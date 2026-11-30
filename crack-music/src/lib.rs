@@ -5,6 +5,7 @@
 
 pub mod db;
 pub mod http_utils;
+pub mod intake;
 pub mod music;
 pub mod proxy;
 pub mod sources;

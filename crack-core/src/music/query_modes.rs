@@ -4,8 +4,7 @@
 
 use super::{
     query::{
-        play_all_plan, spotify_query, unresolved_spotify_link, NewQueryType, PlayAll, Queries,
-        ResolvedQuery,
+        play_all_plan, unresolved_spotify_link, NewQueryType, PlayAll, Queries, ResolvedQuery,
     },
     queue::{
         queue_keyword_list_back, queue_query_list_offset, queue_resolved_list_back,
@@ -23,7 +22,7 @@ use crate::{
     Context, CrackedResult, Error,
 };
 use ::serenity::all::{Attachment, CreateAttachment, CreateMessage};
-use colored::Colorize;
+use crack_music::intake::{classify, resolve, Limits};
 use crack_types::{ytdl_for_url, QueryType, SpotifyTrackTrait as _};
 use poise::ReplyHandle;
 use rusty_ytdl::search::Playlist;
@@ -34,7 +33,6 @@ use songbird::{
 };
 use std::{path::Path, sync::Arc};
 use tokio::sync::Mutex;
-use url::Url;
 
 /// The ways `/play` queues a query, each tied to the invoking command's
 /// context. An extension trait rather than inherent methods, so
@@ -375,118 +373,22 @@ pub async fn query_type_from_url(
     tracing::info!("url: {}", url);
     let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
 
-    // Set by the Spotify branches below; every other query kind has no listing
-    // and so nothing to be short of.
-    let mut shortfall = None;
-    let query_type = match Url::parse(url) {
-        Ok(url_data) => match url_data.host_str() {
-            Some("open.spotify.com") | Some("play.spotify.com") | Some("spotify.link") => {
-                // Spotify is resolved to *searches*, never to audio: sleevenote
-                // gives us titles and artists, and the tracks themselves are
-                // found on YouTube exactly as the old rspotify path did. A
-                // collection becomes a `KeywordList`, which the queueing path
-                // already resolves concurrently.
-                let (query, short) = spotify_query(url).await?;
-                shortfall = short;
-                Some(query)
-            },
-            Some("cdn.discordapp.com") => {
-                tracing::info!("{}: {}", "attachement file".blue(), url.underline().blue());
-                Some(QueryType::File(file.unwrap()))
-            },
-            Some("www.youtube.com") => {
-                let has_list = url_data
-                    .query_pairs()
-                    .any(|(key, _)| key == "list" || key == "playlist");
-                let has_video = url_data.query_pairs().any(|(key, _)| key == "v");
-                // 🔒 A playlist link is carried on as a URL rebuilt from its
-                // validated id, never as the raw `list=` value. That value used
-                // to be passed along as-is and reach yt-dlp as its first
-                // positional argument, where `list=--batch-file%3D…` made it an
-                // option. See `canonical_youtube_playlist_url`.
-                match crack_types::canonical_youtube_playlist_url(url) {
-                    Some(playlist) => {
-                        tracing::warn!(
-                            "{}: {}",
-                            "youtube playlist".blue(),
-                            playlist.underline().blue()
-                        );
-                        Some(QueryType::PlaylistLink(playlist))
-                    },
-                    // Nothing but a bad `list=` to go on.
-                    None if has_list && !has_video => {
-                        return Err(CrackedError::InvalidPlaylist.into());
-                    },
-                    // A video link, perhaps with a `list=` we don't accept.
-                    // The whole URL goes on, and it starts with `https://`, so
-                    // yt-dlp cannot take it for an option.
-                    None => {
-                        tracing::warn!("{}: {}", "youtube video".blue(), url.underline().blue());
-                        Some(QueryType::VideoLink(url.to_string()))
-                    },
-                }
-            },
-            // For all other domains fall back to yt-dlp.
-            Some(other) => {
-                // 🔒 yt-dlp's generic extractor fetches whatever it is handed,
-                // so a link to 127.0.0.1, the LAN or a metadata endpoint is
-                // refused before it gets there.
-                if !crack_types::is_public_http_url(&url_data).await {
-                    tracing::warn!("refusing non-public link: {}", url);
-                    return Err(CrackedError::UrlNotAllowed.into());
-                }
-                tracing::warn!("query_type_from_url: domain: {other}, using yt-dlp");
-                tracing::warn!(
-                    "query_type_from_use: {}: {}",
-                    "LINK".blue(),
-                    url.underline().blue()
-                );
-                let mut ytdl = ytdl_for_url(http_utils::get_client_old().clone(), url)?;
-                // This can fail whenever yt-dlp cannot parse a track from the URL.
-                let metadata = match ytdl.aux_metadata().await {
-                    Ok(metadata) => metadata,
-                    Err(e) => {
-                        tracing::error!("yt-dlp error: {}", e);
-                        return Err(CrackedError::AudioStream(e).into());
-                    },
-                };
-                Some(QueryType::NewYoutubeDl((ytdl, metadata)))
-            },
-            None => {
-                // handle spotify:track:3Vr5jdQHibI2q0A0KW4RWk format?
-                // TODO: Why is this a thing?
-                if url.starts_with("spotify:") {
-                    // `spotify:album:<id>` is as valid as `spotify:track:<id>`,
-                    // so the kind is read from the URI rather than assumed to
-                    // be a track, which is what the old path did -- it built a
-                    // /track/ URL out of an album id and looked up nothing.
-                    let (query, short) = spotify_query(url).await?;
-                    shortfall = short;
-                    Some(query)
-                } else {
-                    Some(QueryType::Keywords(url.to_string()))
-                }
-            },
+    let request = classify(url, file);
+    let resolved = resolve(
+        request,
+        Limits {
+            playlist: ctx.data().bot_settings.get_playlist_limit(),
         },
-        Err(e) => {
-            // 🪤 This is the ORDINARY path, not a failure. `Url::parse` returns
-            // `RelativeUrlWithoutBase` for anything that is not a URL -- which
-            // is to say, for every `/play bohemian rhapsody`. Search keywords
-            // are what most people give this command, and the next line handles
-            // them correctly; logging ERROR first said the opposite.
-            //
-            // Observed in production filling the log alongside #511 and #512.
-            // Kept at `debug!` rather than deleted because a *different* parse
-            // failure here would still be worth seeing.
-            tracing::debug!("not a URL, treating as search keywords: {}", e);
-            Some(QueryType::Keywords(url.to_string()))
-        },
-    };
+    )
+    .await?;
     let guild_settings = ctx
         .data()
         .get_guild_settings(guild_id)
         .await
         .ok_or(CrackedError::NoGuildSettings)?;
-    let query = check_banned_domains(&guild_settings, query_type.map(NewQueryType))?;
-    Ok(query.map(|query| ResolvedQuery { query, shortfall }))
+    let query = check_banned_domains(&guild_settings, Some(resolved.query))?;
+    Ok(query.map(|query| ResolvedQuery {
+        query,
+        shortfall: resolved.shortfall,
+    }))
 }

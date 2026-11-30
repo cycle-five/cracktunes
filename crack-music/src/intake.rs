@@ -1,0 +1,367 @@
+//! What `/play` is given: [`classify`] says what kind of thing it is, and
+//! [`resolve`] turns that into something the queueing path can run.
+//!
+//! `classify` is pure and total, so every input has an answer that needs no
+//! network. All lookups live in `resolve`.
+
+use crate::http_utils;
+use crate::music::query::{spotify_query, NewQueryType, ResolvedQuery};
+use colored::Colorize as _;
+use crack_common::errors::{CrackedError, Error};
+use crack_types::{canonical_youtube_playlist_url, is_public_http_url, ytdl_for_url, QueryType};
+use songbird::input::Compose as _;
+use url::Url;
+
+/// Hosts whose links are resolved through Spotify's listing, never fetched.
+const SPOTIFY_HOSTS: [&str; 3] = ["open.spotify.com", "play.spotify.com", "spotify.link"];
+
+/// What the user asked for. Built by [`classify`], consumed by [`resolve`].
+#[derive(Clone, Debug)]
+pub enum Request {
+    /// Not a link: search words.
+    Search(String),
+    /// A link whose host is exactly `www.youtube.com`. `raw` is the input, untouched.
+    Youtube { raw: String, link: YoutubeLink },
+    /// A Spotify URL (`open.spotify.com`, `play.spotify.com`, `spotify.link`) or a `spotify:` URI, unparsed.
+    Spotify(String),
+    /// A file uploaded with the command.
+    Attachment(serenity::all::Attachment),
+    /// Any other link that has a host.
+    OtherUrl(String),
+}
+
+/// The shapes a `www.youtube.com` link can take.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum YoutubeLink {
+    /// A `list=` / `playlist=` id that validated; `canonical` is the rebuilt playlist URL.
+    Playlist { canonical: String },
+    /// A `list=` / `playlist=` that did not validate, and no `v=`.
+    BadPlaylist,
+    /// Everything else on the host.
+    Video,
+}
+
+/// Bounds on what a lookup may bring back.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// Most entries a listing that pages itself may return.
+    pub playlist: u64,
+}
+
+/// Decide what `input` is. `attachment` is the file uploaded with the command, if any.
+pub fn classify(input: &str, attachment: Option<serenity::all::Attachment>) -> Request {
+    let url_data = match Url::parse(input) {
+        Ok(url_data) => url_data,
+        Err(e) => {
+            // 🪤 This is the ORDINARY path, not a failure. `Url::parse` returns
+            // `RelativeUrlWithoutBase` for anything that is not a URL -- which
+            // is to say, for every `/play bohemian rhapsody`. Search keywords
+            // are what most people give this command, and they are handled
+            // correctly; logging ERROR first said the opposite.
+            //
+            // Observed in production filling the log alongside #511 and #512.
+            // Kept at `debug!` rather than deleted because a *different* parse
+            // failure here would still be worth seeing.
+            tracing::debug!("not a URL, treating as search keywords: {}", e);
+            return Request::Search(input.to_string());
+        },
+    };
+    match url_data.host_str() {
+        None => {
+            // `spotify:album:<id>` is as valid as `spotify:track:<id>`, so the
+            // kind is read from the URI rather than assumed to be a track.
+            if input.starts_with("spotify:") {
+                Request::Spotify(input.to_string())
+            } else {
+                Request::Search(input.to_string())
+            }
+        },
+        Some(host) if SPOTIFY_HOSTS.contains(&host) => Request::Spotify(input.to_string()),
+        Some("cdn.discordapp.com") if attachment.is_some() => {
+            tracing::info!(
+                "{}: {}",
+                "attachement file".blue(),
+                input.underline().blue()
+            );
+            attachment.map_or_else(|| Request::OtherUrl(input.to_string()), Request::Attachment)
+        },
+        Some("www.youtube.com") => {
+            let has_list = url_data
+                .query_pairs()
+                .any(|(key, _)| key == "list" || key == "playlist");
+            let has_video = url_data.query_pairs().any(|(key, _)| key == "v");
+            // 🔒 A playlist link is carried on as a URL rebuilt from its
+            // validated id, never as the raw `list=` value. That value used
+            // to be passed along as-is and reach yt-dlp as its first
+            // positional argument, where `list=--batch-file%3D…` made it an
+            // option. See `canonical_youtube_playlist_url`.
+            let link = match canonical_youtube_playlist_url(input) {
+                Some(canonical) => YoutubeLink::Playlist { canonical },
+                // Nothing but a bad `list=` to go on.
+                None if has_list && !has_video => YoutubeLink::BadPlaylist,
+                // A video link, perhaps with a `list=` we don't accept.
+                // The whole URL goes on, and it starts with `https://`, so
+                // yt-dlp cannot take it for an option.
+                None => YoutubeLink::Video,
+            };
+            Request::Youtube {
+                raw: input.to_string(),
+                link,
+            }
+        },
+        // For all other domains fall back to yt-dlp.
+        Some(_) => Request::OtherUrl(input.to_string()),
+    }
+}
+
+/// Turn a [`Request`] into a query the queueing path can run.
+///
+/// # Errors
+/// A refused link, a failed Spotify lookup, or yt-dlp unable to read a link.
+pub async fn resolve(request: Request, _limits: Limits) -> Result<ResolvedQuery, Error> {
+    let plain = |query: QueryType| ResolvedQuery {
+        query: NewQueryType(query),
+        shortfall: None,
+    };
+    match request {
+        Request::Search(words) => Ok(plain(QueryType::Keywords(words))),
+        Request::Youtube { raw, link } => match link {
+            YoutubeLink::Playlist { canonical } => {
+                tracing::warn!(
+                    "{}: {}",
+                    "youtube playlist".blue(),
+                    canonical.underline().blue()
+                );
+                Ok(plain(QueryType::PlaylistLink(canonical)))
+            },
+            YoutubeLink::BadPlaylist => Err(CrackedError::InvalidPlaylist.into()),
+            YoutubeLink::Video => {
+                tracing::warn!("{}: {}", "youtube video".blue(), raw.underline().blue());
+                Ok(plain(QueryType::VideoLink(raw)))
+            },
+        },
+        Request::Spotify(raw) => {
+            // Spotify is resolved to *searches*, never to audio: sleevenote
+            // gives us titles and artists, and the tracks themselves are
+            // found on YouTube exactly as the old rspotify path did. A
+            // collection becomes a `KeywordList`, which the queueing path
+            // already resolves concurrently.
+            let (query, shortfall) = spotify_query(&raw).await?;
+            Ok(ResolvedQuery {
+                query: NewQueryType(query),
+                shortfall,
+            })
+        },
+        Request::Attachment(file) => Ok(plain(QueryType::File(file))),
+        Request::OtherUrl(raw) => {
+            // 🔒 yt-dlp's generic extractor fetches whatever it is handed,
+            // so a link to 127.0.0.1, the LAN or a metadata endpoint is
+            // refused before it gets there.
+            let parsed = Url::parse(&raw).map_err(|_| CrackedError::UrlNotAllowed)?;
+            if !is_public_http_url(&parsed).await {
+                tracing::warn!("refusing non-public link: {}", raw);
+                return Err(CrackedError::UrlNotAllowed.into());
+            }
+            tracing::warn!("intake: domain: {:?}, using yt-dlp", parsed.host_str());
+            tracing::warn!("intake: {}: {}", "LINK".blue(), raw.underline().blue());
+            let mut ytdl = ytdl_for_url(http_utils::get_client_old().clone(), &raw)?;
+            // This can fail whenever yt-dlp cannot parse a track from the URL.
+            let metadata = match ytdl.aux_metadata().await {
+                Ok(metadata) => metadata,
+                Err(e) => {
+                    tracing::error!("yt-dlp error: {}", e);
+                    return Err(CrackedError::AudioStream(e).into());
+                },
+            };
+            Ok(plain(QueryType::NewYoutubeDl((ytdl, metadata))))
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serenity::all::Attachment;
+
+    fn attachment(url: &str) -> Attachment {
+        let json = format!(
+            r#"{{"id":"1","filename":"a.mp3","size":1,"url":"{url}","proxy_url":"{url}"}}"#
+        );
+        serde_json::from_str::<Attachment>(&json).expect("attachment literal")
+    }
+
+    fn kind(input: &str) -> &'static str {
+        match classify(input, None) {
+            Request::Search(_) => "search",
+            Request::Youtube {
+                link: YoutubeLink::Video,
+                ..
+            } => "yt-video",
+            Request::Youtube {
+                link: YoutubeLink::Playlist { .. },
+                ..
+            } => "yt-playlist",
+            Request::Youtube {
+                link: YoutubeLink::BadPlaylist,
+                ..
+            } => "yt-bad-playlist",
+            Request::Spotify(_) => "spotify",
+            Request::Attachment(_) => "attachment",
+            Request::OtherUrl(_) => "other-url",
+        }
+    }
+
+    #[test]
+    fn every_input_is_classified_as_play_always_did() {
+        for (input, expected) in [
+            ("bohemian rhapsody", "search"),
+            ("spotify greatest hits", "search"),
+            ("", "search"),
+            ("artist: song", "search"),
+            ("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "yt-video"),
+            ("HTTPS://WWW.YOUTUBE.COM/watch?v=dQw4w9WgXcQ", "yt-video"),
+            (
+                "https://www.youtube.com/watch?v=abc&title=spotify-rip",
+                "yt-video",
+            ),
+            (
+                "https://www.youtube.com/playlist?list=PL0123456789",
+                "yt-playlist",
+            ),
+            (
+                "https://www.youtube.com/watch?v=abc&list=PL0123456789",
+                "yt-playlist",
+            ),
+            (
+                "https://www.youtube.com/watch?v=abc&list=--batch-file%3D%2Fproc%2Fself%2Fenviron",
+                "yt-video",
+            ),
+            (
+                "https://www.youtube.com/playlist?list=--batch-file%3D%2Fproc%2Fself%2Fenviron",
+                "yt-bad-playlist",
+            ),
+            (
+                "https://www.youtube.com/playlist?playlist=-x",
+                "yt-bad-playlist",
+            ),
+            // Only `www.youtube.com` is special-cased; the rest go to yt-dlp.
+            ("https://youtu.be/dQw4w9WgXcQ", "other-url"),
+            ("https://youtube.com/watch?v=dQw4w9WgXcQ", "other-url"),
+            ("https://m.youtube.com/watch?v=dQw4w9WgXcQ", "other-url"),
+            ("https://music.youtube.com/watch?v=dQw4w9WgXcQ", "other-url"),
+            (
+                "https://open.spotify.com/track/3Vr5jdQHibI2q0A0KW4RWk",
+                "spotify",
+            ),
+            (
+                "https://open.spotify.com/album/1XkGORuUX2QGOEIL4EbJKm?si=abc",
+                "spotify",
+            ),
+            (
+                "https://open.spotify.com/intl-de/playlist/37i9dQZF1DXcBWIGoYBM5M",
+                "spotify",
+            ),
+            (
+                "https://play.spotify.com/track/3Vr5jdQHibI2q0A0KW4RWk",
+                "spotify",
+            ),
+            ("https://spotify.link/abc123", "spotify"),
+            ("spotify:track:3Vr5jdQHibI2q0A0KW4RWk", "spotify"),
+            ("https://not-spotify.com/track/123", "other-url"),
+            (
+                "https://open.spotify.com.evil.example/track/123",
+                "other-url",
+            ),
+            ("https://soundcloud.com/artist/song", "other-url"),
+            ("http://127.0.0.1:8080/x", "other-url"),
+            // Used to be `file.unwrap()` on `None`.
+            (
+                "https://cdn.discordapp.com/attachments/1/2/a.mp3",
+                "other-url",
+            ),
+        ] {
+            assert_eq!(kind(input), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn the_raw_link_and_the_canonical_playlist_are_both_kept() {
+        let raw = "https://www.youtube.com/watch?v=abc&list=PL0123456789";
+        let Request::Youtube { raw: kept, link } = classify(raw, None) else {
+            panic!("youtube")
+        };
+        assert_eq!(kept, raw);
+        assert_eq!(
+            link,
+            YoutubeLink::Playlist {
+                canonical: "https://www.youtube.com/playlist?list=PL0123456789".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_discord_file_link_with_its_file_is_an_attachment() {
+        let file = attachment("https://cdn.discordapp.com/attachments/1/2/a.mp3");
+        assert!(matches!(
+            classify(
+                "https://cdn.discordapp.com/attachments/1/2/a.mp3",
+                Some(file.clone())
+            ),
+            Request::Attachment(_)
+        ));
+        // The file only counts for its own host.
+        assert!(matches!(
+            classify("bohemian rhapsody", Some(file)),
+            Request::Search(_)
+        ));
+    }
+
+    const LIMITS: Limits = Limits { playlist: 300 };
+
+    #[tokio::test]
+    async fn what_needs_no_lookup_resolves_without_one() {
+        let query = |r: ResolvedQuery| {
+            assert!(r.shortfall.is_none());
+            r.query.0
+        };
+        assert!(matches!(
+            query(resolve(classify("bohemian rhapsody", None), LIMITS).await.unwrap()),
+            QueryType::Keywords(k) if k == "bohemian rhapsody"
+        ));
+        let video = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        assert!(matches!(
+            query(resolve(classify(video, None), LIMITS).await.unwrap()),
+            QueryType::VideoLink(u) if u == video
+        ));
+        assert!(matches!(
+            query(resolve(classify("https://www.youtube.com/watch?v=abc&list=PL0123456789", None), LIMITS).await.unwrap()),
+            QueryType::PlaylistLink(u) if u == "https://www.youtube.com/playlist?list=PL0123456789"
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_bad_playlist_and_a_private_address_are_refused_before_anything_runs() {
+        let bad = resolve(
+            classify("https://www.youtube.com/playlist?list=--batch-file", None),
+            LIMITS,
+        )
+        .await;
+        assert_eq!(
+            bad.unwrap_err().to_string(),
+            CrackedError::InvalidPlaylist.to_string()
+        );
+        for url in [
+            "http://127.0.0.1:8080/x",
+            "http://192.168.1.1/a.mp3",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://cdn.discordapp.com.evil.example@10.0.0.1/a.mp3",
+        ] {
+            let refused = resolve(classify(url, None), LIMITS).await;
+            assert_eq!(
+                refused.unwrap_err().to_string(),
+                CrackedError::UrlNotAllowed.to_string(),
+                "{url}"
+            );
+        }
+    }
+}
