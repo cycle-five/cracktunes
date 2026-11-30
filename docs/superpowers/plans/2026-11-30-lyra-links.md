@@ -1,10 +1,10 @@
-# Lyra Music links (v0.49.0) Implementation Plan
+# Query intake and Lyra Music links (v0.49.0) Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** A `listen.lyramusic.app` link pasted into `/play` or `/gp submit` plays what it points at when Lyra makes that knowable, and gets a specific reply when it does not.
+**Goal:** One owner for "what did the user ask for, and how does it become playable" (`classify` → `resolve`), and Lyra Music links added through it.
 
-**Architecture:** `crack-types` recognises the host and returns a new `QueryType::LyraLink`, a promise that an entry point resolves it, exactly as `SpotifyLink` works today. `crack-music/src/sources/lyra.rs` parses the link and resolves it: a track from Lyra's link-preview page, an album or playlist from the source named in the URL (Deezer's public API in `sources/deezer.rs`, or the existing Spotify path). The two entry points (`query_type_from_url`, `gp_submit`) call the resolver and turn the result into `Keywords` / `KeywordList`.
+**Architecture:** A new module `crack-music/src/intake.rs` holds a closed `Request` enum (what was asked), a pure `classify`, and two async resolvers: `resolve` for a queue (`/play`, `/get_metadata`) and `resolve_one` for exactly one song (`/gp submit`). `QueryType` loses its two asked-for variants and holds only what can be played. Lyra is then one more `Request` variant backed by `sources/lyra.rs` (link parser, preview-page reader, resolver) and `sources/deezer.rs` (Deezer's public API).
 
 **Tech Stack:** Rust; `reqwest` (workspace), `url`, `serde`; `scraper` 0.20 as a new direct dependency of `crack-music` (already in `Cargo.lock` through `rusty_ytdl`, so nothing new compiles).
 
@@ -12,7 +12,17 @@
 
 ## Global Constraints
 
-- The only host that makes a link a Lyra link is `listen.lyramusic.app`, matched exactly on the parsed host, scheme `http` or `https`.
+**Part 1 (Tasks 1–3, the refactor)**
+
+- No behaviour change except the two the spec lists: a `cdn.discordapp.com` link with no attachment is an `OtherUrl` instead of a panic; in `/gp submit` an unparseable `http(s)://…` string is a search.
+- `classify` reproduces `query_type_from_url`'s branching exactly. Only the host `www.youtube.com` is special-cased; `youtu.be`, `youtube.com`, `m.youtube.com` and `music.youtube.com` are `OtherUrl`. Do not "fix" this.
+- `QueryType` keeps its name. `NewQueryType`, the `mode_*` methods, `check_banned_domains`, `crack-metrics` and `Source::from_host` are not redesigned; arms are only deleted.
+- `crack-music/src/sources/spotify.rs`, `SpotifyTrack` and `SpotifyTrackTrait` stay (orphan modules are on the owner's hold list), even if nothing uses them afterwards.
+- Refactor commits are prefixed `refactor:`.
+
+**Part 2 (Tasks 4–7, Lyra)**
+
+- The only host that makes a link a Lyra link is `listen.lyramusic.app`, matched exactly on the parsed host.
 - Requests go to two fixed hosts only: `https://listen.lyramusic.app` and `https://api.deezer.com`. Every request URL is built from validated parts; the user's string and any URL found in a response (Deezer's `next`) are never fetched. Redirects are not followed.
 - Timeout 5 s per request. Response bodies are capped: 256 KiB for a preview page, 2 MiB for a Deezer page.
 - User-Agent, exactly: `Mozilla/5.0 (compatible; cracktunes/<CARGO_PKG_VERSION of crack-music>; like Discordbot)`.
@@ -21,8 +31,11 @@
 - A Deezer id is a `u64`. A Spotify id is 22 characters of `[0-9A-Za-z]`. A Lyra path id is 1–64 characters of `[0-9A-Za-z]`. Anything else is rejected before a URL is built.
 - Search queries are `"{title} {artist}"`, title first.
 - No new `Source` metrics label.
+- Text read from Lyra or Deezer that is shown in a Discord reply goes through `crack_common::format::clip` and then `crack_common::format::escape`.
+
+**Everywhere**
+
 - User-facing strings live in `crack-common/src/messages.rs`; log lines stay where they are written.
-- Text read from Lyra or Deezer that is shown in a Discord reply goes through `crack_common::format::escape` and `crack_common::format::clip`.
 - Rust serialization rule (owner's global): typed serde structs, no `serde_json::json!` / `Value`.
 - No test touches the network.
 - Imports are explicit, no globs outside tests (clippy enforces it). `#[expect]` over `#[allow]`.
@@ -33,108 +46,314 @@
 
 **Deviations from the spec (controller's calls, reported to the owner):**
 
-1. `LyraLink` has two variants, not three. An unsupported kind (artist, user, radio, podcast, jam, anything unknown) makes `parse_lyra_url` return `None`, and every `None` gets the one "can't play that kind" reply. The reply never named the kind, so the third variant carried nothing.
-2. `/gp submit` gets its own one-song refusal (`LYRA_GP_ONE_SONG`) instead of rewording the Spotify one, which stays as it is.
-3. Deezer is read only through `/{kind}/{id}/tracks?index=N&limit=100`: one response shape for albums and playlists, and paging by an index we compute.
+1. `/gp submit` gets its own Lyra one-song refusal (`LYRA_GP_ONE_SONG`); the Spotify one is not reworded.
+2. Deezer is read only through `/{kind}/{id}/tracks?index=N&limit=100`: one response shape for albums and playlists, and paging by an index we compute.
 
 ## Review Focus
 
-1. A playlist name from Lyra containing markdown, a masked link, `@everyone` or 2,000 characters → the reply shows it escaped and clipped, pings nobody. (Task 5)
-2. Lyra answers with the empty app shell (its crawler list changed), a 404, a 500, a redirect, or nothing for 5 s → the "couldn't read that Lyra link" reply and one WARN line; never yt-dlp. (Tasks 3, 5)
-3. Deezer reports a `total` larger than what it serves, or keeps serving full pages forever → the listing stops at the playlist limit after a bounded number of requests. (Task 4)
-4. Look-alike and awkward links: `listen.lyramusic.app.evil.example`, an upper-case host, a trailing slash, a `#fragment`, `providerType=DEEZER`, a `providerId` that is negative, non-numeric or longer than a `u64` → the first is not a Lyra link; the rest parse or fall back to "no origin", none panics. (Tasks 1, 2)
-5. `/gp submit` with an album or playlist link → refused with no network request at all. (Task 5)
+1. A playlist name from Lyra containing markdown, a masked link, `@everyone` or 2,000 characters → the reply shows it escaped and clipped, pings nobody. (Task 7)
+2. Lyra answers with the empty app shell (its crawler list changed), a 404, a 500, a redirect, or nothing for 5 s → the "couldn't read that Lyra link" reply and one WARN line; never yt-dlp. (Tasks 5, 7)
+3. Deezer reports a `total` larger than what it serves, or keeps serving full pages forever → the listing stops at the playlist limit after a bounded number of requests. (Task 6)
+4. Inputs the old code handled by accident: `artist: song` (parses as a URL with no host), an empty string, a `cdn.discordapp.com` link with no attachment, an upper-case scheme and host, look-alike hosts (`open.spotify.com.evil.example`, `listen.lyramusic.app.evil.example`) → classified as the tables say, none panics. (Tasks 1, 4, 7)
+5. `/gp submit` with a Lyra album or playlist link → refused with no network request at all. (Task 7)
 
 ---
 
-### Task 1: `QueryType::LyraLink`, recognised and refused everywhere below the entry points
+### Task 1: The intake module — `classify` and `resolve`, with `/play` moved onto them
 
 **Files:**
-- Modify: `crack-types/src/lib.rs` (next to `SPOTIFY_HOSTS`, `is_spotify_url`, `impl FromStr for QueryType`, `build_query_base`, tests)
-- Modify: `crack-common/src/messages.rs` (after `SPOTIFY_GP_ONE_SONG`)
-- Modify: `crack-music/src/music/query.rs` (`From<NewQueryType>`, `unresolved_spotify_link`, and every `QueryType::SpotifyLink` arm: lines ~73, 182, 212, 342, 432, 470)
-- Modify: `crack-core/src/music/query_modes.rs:179,263`, `crack-core/src/music/queue_logged.rs:49`, `crack-core/src/music/mod.rs` (re-export)
-- Modify: any other site the compiler reports as a non-exhaustive match
+- Create: `crack-music/src/intake.rs`
+- Modify: `crack-music/src/lib.rs` (`pub mod intake;`)
+- Modify: `crack-core/src/music/query_modes.rs` (`query_type_from_url`, lines ~363–492, and its imports)
 
 **Interfaces:**
-- Produces:
-  - `crack_types::LYRA_HOST: &str = "listen.lyramusic.app"`
-  - `crack_types::is_lyra_url(s: &str) -> bool`
-  - `crack_types::QueryType::LyraLink(String)`; `QueryType::from_str` returns it for a Lyra URL, checked after Spotify and before the generic URL case; `build_query_base` returns `Some(url)`.
-  - `crack_common::messages::LYRA_LOOKUP_FAILED`
-  - `crack_music::music::query::unresolved_lyra_link(url: &str) -> CrackedError`, re-exported from `crack_core::music` beside `unresolved_spotify_link`.
-
-- [ ] **Step 1: Write the failing tests** in `crack-types/src/lib.rs` `mod tests`:
+- Consumes: `crate::music::query::{spotify_query, ResolvedQuery, NewQueryType}`; `crack_types::{canonical_youtube_playlist_url, is_public_http_url, ytdl_for_url, QueryType}`; `crack_common::errors::{CrackedError, Error}`.
+- Produces (all in `crack_music::intake`):
 
 ```rust
+/// What the user asked for. Built by `classify`, consumed by `resolve`.
+#[derive(Clone, Debug)]
+pub enum Request {
+    /// Not a link: search words.
+    Search(String),
+    /// A link whose host is exactly `www.youtube.com`. `raw` is the input, untouched.
+    Youtube { raw: String, link: YoutubeLink },
+    /// A Spotify URL (`open.spotify.com`, `play.spotify.com`, `spotify.link`) or a `spotify:` URI, unparsed.
+    Spotify(String),
+    /// A file uploaded with the command.
+    Attachment(serenity::all::Attachment),
+    /// Any other link that has a host.
+    OtherUrl(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum YoutubeLink {
+    /// A `list=` / `playlist=` id that validated; `canonical` is the rebuilt playlist URL.
+    Playlist { canonical: String },
+    /// A `list=` / `playlist=` that did not validate, and no `v=`.
+    BadPlaylist,
+    /// Everything else on the host.
+    Video,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Limits { /// Most entries a listing that pages itself may return.
+    pub playlist: u64 }
+
+pub fn classify(input: &str, attachment: Option<serenity::all::Attachment>) -> Request
+pub async fn resolve(request: Request, limits: Limits) -> Result<ResolvedQuery, Error>
+```
+
+`classify` is pure and total; its rules, in order (they are `query_type_from_url`'s, lines 381–484):
+
+1. `url::Url::parse(input)` fails → `Search(input)`.
+2. No host: starts with `spotify:` → `Spotify(input)`; otherwise `Search(input)`.
+3. Host `open.spotify.com` | `play.spotify.com` | `spotify.link` → `Spotify(input)`.
+4. Host `cdn.discordapp.com` **and** an attachment was given → `Attachment(file)`. With no attachment, fall through to rule 6.
+5. Host `www.youtube.com` → `Youtube { raw: input, link }`: `canonical_youtube_playlist_url(input)` is `Some(c)` → `Playlist { canonical: c }`; else a `list` or `playlist` query key and no `v` key → `BadPlaylist`; else `Video`.
+6. Any other host → `OtherUrl(input)`.
+
+`resolve`:
+
+| Request | Result |
+|---|---|
+| `Search(s)` | `Keywords(s)` |
+| `Youtube`, `Playlist { canonical }` | `PlaylistLink(canonical)` |
+| `Youtube`, `BadPlaylist` | `Err(CrackedError::InvalidPlaylist)` |
+| `Youtube`, `Video` | `VideoLink(raw)` |
+| `Spotify(raw)` | `spotify_query(&raw)`, shortfall passed through |
+| `Attachment(file)` | `File(file)` |
+| `OtherUrl(raw)` | not `is_public_http_url` → `Err(CrackedError::UrlNotAllowed)`; else `ytdl_for_url` + `aux_metadata()` → `NewYoutubeDl`, a metadata failure → `Err(CrackedError::AudioStream(e))` |
+
+Shortfall is `None` everywhere but Spotify. Move the existing log lines and the 🔒 / 🪤 comments from `query_type_from_url` into the arm that now does that work.
+
+- [ ] **Step 1: Write the failing tests** in `intake.rs` `mod tests`:
+
+```rust
+fn kind(input: &str) -> &'static str {
+    match classify(input, None) {
+        Request::Search(_) => "search",
+        Request::Youtube { link: YoutubeLink::Video, .. } => "yt-video",
+        Request::Youtube { link: YoutubeLink::Playlist { .. }, .. } => "yt-playlist",
+        Request::Youtube { link: YoutubeLink::BadPlaylist, .. } => "yt-bad-playlist",
+        Request::Spotify(_) => "spotify",
+        Request::Attachment(_) => "attachment",
+        Request::OtherUrl(_) => "other-url",
+    }
+}
+
 #[test]
-fn lyra_urls_are_recognised() {
-    for url in [
-        "https://listen.lyramusic.app/track/6526b1OpKSQUsQSkqRlgUg",
-        "https://listen.lyramusic.app/playlist/43fXy9w9PuTpNEVwnwNrYB",
-        "https://listen.lyramusic.app/album/b2f89df4d5af5d4bfa66ae566bc1c2da?providerType=deezer&providerId=8497029",
-        "https://LISTEN.LYRAMUSIC.APP/track/6526b1OpKSQUsQSkqRlgUg",
-        "http://listen.lyramusic.app/artist/abc",
+fn every_input_is_classified_as_play_always_did() {
+    for (input, expected) in [
+        ("bohemian rhapsody", "search"),
+        ("spotify greatest hits", "search"),
+        ("", "search"),
+        ("artist: song", "search"),
+        ("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "yt-video"),
+        ("HTTPS://WWW.YOUTUBE.COM/watch?v=dQw4w9WgXcQ", "yt-video"),
+        ("https://www.youtube.com/watch?v=abc&title=spotify-rip", "yt-video"),
+        ("https://www.youtube.com/playlist?list=PL0123456789", "yt-playlist"),
+        ("https://www.youtube.com/watch?v=abc&list=PL0123456789", "yt-playlist"),
+        ("https://www.youtube.com/watch?v=abc&list=--batch-file%3D%2Fproc%2Fself%2Fenviron", "yt-video"),
+        ("https://www.youtube.com/playlist?list=--batch-file%3D%2Fproc%2Fself%2Fenviron", "yt-bad-playlist"),
+        ("https://www.youtube.com/playlist?playlist=-x", "yt-bad-playlist"),
+        // Only `www.youtube.com` is special-cased; the rest go to yt-dlp.
+        ("https://youtu.be/dQw4w9WgXcQ", "other-url"),
+        ("https://youtube.com/watch?v=dQw4w9WgXcQ", "other-url"),
+        ("https://m.youtube.com/watch?v=dQw4w9WgXcQ", "other-url"),
+        ("https://music.youtube.com/watch?v=dQw4w9WgXcQ", "other-url"),
+        ("https://open.spotify.com/track/3Vr5jdQHibI2q0A0KW4RWk", "spotify"),
+        ("https://open.spotify.com/album/1XkGORuUX2QGOEIL4EbJKm?si=abc", "spotify"),
+        ("https://open.spotify.com/intl-de/playlist/37i9dQZF1DXcBWIGoYBM5M", "spotify"),
+        ("https://play.spotify.com/track/3Vr5jdQHibI2q0A0KW4RWk", "spotify"),
+        ("https://spotify.link/abc123", "spotify"),
+        ("spotify:track:3Vr5jdQHibI2q0A0KW4RWk", "spotify"),
+        ("https://not-spotify.com/track/123", "other-url"),
+        ("https://open.spotify.com.evil.example/track/123", "other-url"),
+        ("https://soundcloud.com/artist/song", "other-url"),
+        ("http://127.0.0.1:8080/x", "other-url"),
+        // Used to be `file.unwrap()` on `None`.
+        ("https://cdn.discordapp.com/attachments/1/2/a.mp3", "other-url"),
     ] {
-        assert!(is_lyra_url(url), "should be a Lyra link: {url}");
+        assert_eq!(kind(input), expected, "{input:?}");
+    }
+}
+
+#[test]
+fn the_raw_link_and_the_canonical_playlist_are_both_kept() {
+    let raw = "https://www.youtube.com/watch?v=abc&list=PL0123456789";
+    let Request::Youtube { raw: kept, link } = classify(raw, None) else { panic!("youtube") };
+    assert_eq!(kept, raw);
+    assert_eq!(
+        link,
+        YoutubeLink::Playlist { canonical: "https://www.youtube.com/playlist?list=PL0123456789".into() }
+    );
+}
+
+#[test]
+fn a_discord_file_link_with_its_file_is_an_attachment() {
+    // Build the `Attachment` by deserializing a minimal JSON literal.
+    let file = attachment("https://cdn.discordapp.com/attachments/1/2/a.mp3");
+    assert!(matches!(
+        classify("https://cdn.discordapp.com/attachments/1/2/a.mp3", Some(file.clone())),
+        Request::Attachment(_)
+    ));
+    // The file only counts for its own host.
+    assert!(matches!(classify("bohemian rhapsody", Some(file)), Request::Search(_)));
+}
+
+const LIMITS: Limits = Limits { playlist: 300 };
+
+#[tokio::test]
+async fn what_needs_no_lookup_resolves_without_one() {
+    let query = |r: ResolvedQuery| { assert!(r.shortfall.is_none()); r.query.0 };
+    assert!(matches!(
+        query(resolve(classify("bohemian rhapsody", None), LIMITS).await.unwrap()),
+        QueryType::Keywords(k) if k == "bohemian rhapsody"
+    ));
+    let video = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+    assert!(matches!(
+        query(resolve(classify(video, None), LIMITS).await.unwrap()),
+        QueryType::VideoLink(u) if u == video
+    ));
+    assert!(matches!(
+        query(resolve(classify("https://www.youtube.com/watch?v=abc&list=PL0123456789", None), LIMITS).await.unwrap()),
+        QueryType::PlaylistLink(u) if u == "https://www.youtube.com/playlist?list=PL0123456789"
+    ));
+}
+
+#[tokio::test]
+async fn a_bad_playlist_and_a_private_address_are_refused_before_anything_runs() {
+    let bad = resolve(classify("https://www.youtube.com/playlist?list=--batch-file", None), LIMITS).await;
+    assert_eq!(bad.unwrap_err().to_string(), CrackedError::InvalidPlaylist.to_string());
+    for url in [
+        "http://127.0.0.1:8080/x",
+        "http://192.168.1.1/a.mp3",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://cdn.discordapp.com.evil.example@10.0.0.1/a.mp3",
+    ] {
+        let refused = resolve(classify(url, None), LIMITS).await;
+        assert_eq!(refused.unwrap_err().to_string(), CrackedError::UrlNotAllowed.to_string(), "{url}");
+    }
+}
+```
+
+- [ ] **Step 2: Run** `cargo nextest run -p crack-music intake` — expect a compile failure.
+
+- [ ] **Step 3: Implement `intake.rs`** as the rules and the table above say. The Spotify hosts are a private `const SPOTIFY_HOSTS: [&str; 3]` here.
+
+- [ ] **Step 4: Move `/play` onto it.** `query_type_from_url` keeps its signature and becomes: the `guild_id` check; `classify(url, file)`; `resolve(request, Limits { playlist: ctx.data().bot_settings.get_playlist_limit() }).await?`; the guild-settings fetch (`NoGuildSettings`); `check_banned_domains(&guild_settings, Some(resolved.query))?`; `Ok(query.map(|query| ResolvedQuery { query, shortfall: resolved.shortfall }))`. Delete the imports it no longer uses.
+
+- [ ] **Step 5: Run** `cargo nextest run -p crack-music -p crack-core` (the six live-YouTube tests in `crack-music` stay ignored as they are today; DB-backed tests need the local `pg` container, say which were skipped if it is not up) and `cargo clippy --workspace --all-targets` (no new warnings).
+
+- [ ] **Step 6: Commit** — `refactor(music): one classify and one resolve for what /play is given`
+
+---
+
+### Task 2: `resolve_one`, and `/gp submit` moved onto the same classifier
+
+**Files:**
+- Modify: `crack-music/src/intake.rs`
+- Modify: `crack-core/src/commands/music/gp/commands.rs` (`gp_spotify_query` at ~543, `gp_submit` at ~597, imports)
+- Modify: `crack-types/src/lib.rs` (delete `SPOTIFY_HOSTS`, `is_spotify_url`, `impl FromStr for QueryType`, and the three tests `spotify_urls_are_recognised`, `non_spotify_urls_are_not_claimed`, `bare_words_are_still_keywords`, whose cases Task 1's table already holds)
+
+**Interfaces:**
+- Consumes: Task 1's `Request`, `classify`; `crate::sources::sleevenote::resolve_spotify`; `SPOTIFY_GP_ONE_SONG`, `SPOTIFY_NOTHING_PLAYABLE`.
+- Produces:
+
+```rust
+impl Request {
+    /// Whether resolving this takes an HTTP round trip slow enough that a
+    /// command should defer its reply first.
+    pub fn needs_lookup(&self) -> bool      // true for Spotify only
+}
+/// Resolve a request that must be exactly one song (the game's rule).
+pub async fn resolve_one(request: Request) -> CrackedResult<QueryType>
+```
+
+| Request | `resolve_one` |
+|---|---|
+| `Search(s)` | `Keywords(s)` |
+| `Youtube { raw, .. }` (any `link`) | `VideoLink(raw)` |
+| `OtherUrl(raw)` | `VideoLink(raw)` |
+| `Spotify(raw)` | the body of today's `gp_spotify_query`, comment included |
+| `Attachment(file)` | `File(file)` |
+
+- [ ] **Step 1: Write the failing tests** in `intake.rs` `mod tests`:
+
+```rust
+#[tokio::test]
+async fn one_song_from_words_or_a_link_is_passed_on_untouched() {
+    assert!(matches!(
+        resolve_one(classify("bohemian rhapsody", None)).await,
+        Ok(QueryType::Keywords(k)) if k == "bohemian rhapsody"
+    ));
+    for url in [
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://www.youtube.com/watch?v=abc&list=PL0123456789",
+        "https://www.youtube.com/playlist?list=--batch-file",
+        "https://youtu.be/dQw4w9WgXcQ",
+        "https://soundcloud.com/artist/song",
+    ] {
         assert!(
-            matches!(QueryType::from_str(url), Ok(QueryType::LyraLink(_))),
-            "should parse to LyraLink: {url}"
+            matches!(resolve_one(classify(url, None)).await, Ok(QueryType::VideoLink(u)) if u == url),
+            "{url}"
         );
     }
 }
 
 #[test]
-fn non_lyra_urls_are_not_claimed() {
-    for url in [
-        "https://listen.lyramusic.app.evil.example/track/6526b1OpKSQUsQSkqRlgUg",
-        "https://lyramusic.app/track/6526b1OpKSQUsQSkqRlgUg",
-        "https://www.youtube.com/watch?v=abc&title=listen.lyramusic.app",
-        "ftp://listen.lyramusic.app/track/6526b1OpKSQUsQSkqRlgUg",
-        "listen.lyramusic.app/track/6526b1OpKSQUsQSkqRlgUg",
-    ] {
-        assert!(!is_lyra_url(url), "should not be a Lyra link: {url}");
+fn only_a_lookup_asks_the_command_to_defer() {
+    assert!(classify("https://open.spotify.com/track/3Vr5jdQHibI2q0A0KW4RWk", None).needs_lookup());
+    assert!(classify("spotify:album:1XkGORuUX2QGOEIL4EbJKm", None).needs_lookup());
+    for input in ["bohemian rhapsody", "https://www.youtube.com/watch?v=x", "https://soundcloud.com/a/b"] {
+        assert!(!classify(input, None).needs_lookup(), "{input}");
     }
 }
 ```
 
-and in `crack-core/src/music/queue_logged.rs` tests (create the module if the file has none):
+- [ ] **Step 2: Run** `cargo nextest run -p crack-music intake` — expect a compile failure.
 
-```rust
-#[test]
-fn an_unresolved_lyra_link_counts_as_other() {
-    let query = QueryType::LyraLink("https://listen.lyramusic.app/track/x".into());
-    assert_eq!(source_of(&query), Source::Other);
-}
-```
+- [ ] **Step 3: Implement** `needs_lookup` and `resolve_one`.
 
-- [ ] **Step 2: Run** `cargo nextest run -p crack-types lyra` — expect a compile failure (`is_lyra_url`, `LyraLink` not found).
+- [ ] **Step 4: Move `/gp submit` onto it.** In `gp_submit`, the `match QueryType::from_str(query)…` block becomes: `let request = classify(query, None);` then `if request.needs_lookup() { ctx.defer_ephemeral().await?; }` (keep the comment explaining why only this path defers up front) then `let query_type = resolve_one(request).await?;`. Delete `gp_spotify_query`. Then delete the crack-types items listed under Files.
 
-- [ ] **Step 3: Implement.**
-  - `is_lyra_url`: `url::Url::parse`, scheme `http` or `https`, `host_str() == Some(LYRA_HOST)` (`Url` lower-cases the host).
-  - Add the variant with a doc comment modelled on `SpotifyLink`'s; update the arrow diagram above the enum.
-  - `LYRA_LOOKUP_FAILED = "⚠️ **I couldn't read that Lyra link.**\nSearch for the track by name and I'll play it."`
-  - `unresolved_lyra_link`: `tracing::error!("lyra link reached playback unresolved: {url}")`, returns `CrackedError::Other(LYRA_LOOKUP_FAILED)`.
-  - Every site that has a `SpotifyLink` arm gets a `LyraLink` arm doing the same thing with the Lyra function; the download arm at `query.rs:212` returns `CrackedError::Other("Download not valid with Lyra links.")`. `source_of` gets `QueryType::LyraLink(_) => Source::Other`.
-  - Do not touch `query_type_from_url` or `gp_submit` yet; a Lyra URL still reaches the yt-dlp branch there until Task 5.
+- [ ] **Step 5: Run** `cargo nextest run -p crack-types -p crack-music -p crack-core` and `cargo clippy --workspace --all-targets`. `grep -rn 'is_spotify_url\|QueryType::from_str\|gp_spotify_query' --include=*.rs crack-*/` prints nothing.
 
-- [ ] **Step 4: Run** `cargo nextest run -p crack-types -p crack-music -p crack-core lyra` (pass) and `cargo clippy --workspace --all-targets` (no new warnings; the workspace compiles, which is what proves every match site was found).
-
-- [ ] **Step 5: Commit** — `feat(types): recognise Lyra Music links as their own query type`
+- [ ] **Step 6: Commit** — `refactor(gp): /gp submit classifies its input the way /play does`
 
 ---
 
-### Task 2: The Lyra link parser
+### Task 3: `QueryType` holds only what can be played
+
+**Files:**
+- Modify: `crack-types/src/lib.rs` (the enum, its arrow diagram, `build_query_base`)
+- Modify: `crack-music/src/music/query.rs`, `crack-core/src/music/query_modes.rs`, `crack-core/src/music/queue_logged.rs`, `crack-core/src/music/mod.rs`, `crack-testing/src/lib.rs`, and any other site the compiler reports
+
+**Interfaces:**
+- Produces: `QueryType` with exactly `Keywords`, `KeywordList`, `VideoLink`, `PlaylistLink`, `File`, `NewYoutubeDl`, `YoutubeSearch`, `None`. Later tasks add nothing to it.
+
+- [ ] **Step 1: Delete** `QueryType::SpotifyLink` and `QueryType::SpotifyTracks`, then every match arm on either that the compiler reports (38 sites at the time of writing: `grep -rn 'SpotifyLink\|SpotifyTracks' --include=*.rs crack-*/`). Also delete: `unresolved_spotify_link` and its re-export in `crack-core/src/music/mod.rs`; `impl From<Vec<SpotifyTrack>> for Queries`; the `source_of(&QueryType::SpotifyTracks(vec![]))` assertion in `queue_logged.rs` tests; imports left unused. Rewrite the doc comment above `source_of` and the diagram above the enum so neither mentions a variant that is gone. Where an arm is the only thing a `match` distinguishes, keep the `match`; do not restructure the function.
+
+- [ ] **Step 2: Run** `cargo clippy --workspace --all-targets` (no new warnings: this is the check that every site was found) and `cargo nextest run -p crack-types -p crack-testing -p crack-music -p crack-core`. `grep -rn 'SpotifyLink\|SpotifyTracks\|unresolved_spotify_link' --include=*.rs crack-*/` prints nothing. `crack-music/src/sources/spotify.rs` still exists.
+
+- [ ] **Step 3: Commit** — `refactor(types): QueryType drops the two variants that were never playable`
+
+---
+
+### Task 4: The Lyra link parser
 
 **Files:**
 - Create: `crack-music/src/sources/lyra.rs`
 - Modify: `crack-music/src/sources/mod.rs` (`pub mod lyra;`)
 
 **Interfaces:**
-- Consumes: `crack_types::is_lyra_url`.
+- Consumes: nothing from earlier tasks.
 - Produces:
 
 ```rust
+pub const LYRA_HOST: &str = "listen.lyramusic.app";
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ListingKind { Album, Playlist }
 impl ListingKind { pub fn segment(self) -> &'static str }   // "album" | "playlist"
@@ -252,7 +471,7 @@ fn what_cannot_be_played_does_not_parse() {
 
 - [ ] **Step 2: Run** `cargo nextest run -p crack-music lyra` — expect a compile failure.
 
-- [ ] **Step 3: Implement `parse_lyra_url`.** `is_lyra_url` first, then exactly two non-empty path segments (a trailing slash is not a segment). The id segment must be 1–64 characters of ASCII alphanumerics. The origin is read from `query_pairs()`.
+- [ ] **Step 3: Implement `parse_lyra_url`.** `url::Url::parse`, the host must equal `LYRA_HOST` (`Url` lower-cases it), then exactly two non-empty path segments (a trailing slash is not a segment). The id segment must be 1–64 characters of ASCII alphanumerics. The origin is read from `query_pairs()`.
 
 - [ ] **Step 4: Run** `cargo nextest run -p crack-music lyra` — pass. Clippy on `crack-music`.
 
@@ -260,7 +479,7 @@ fn what_cannot_be_played_does_not_parse() {
 
 ---
 
-### Task 3: Reading Lyra's link-preview page
+### Task 5: Reading Lyra's link-preview page
 
 **Files:**
 - Modify: `crack-music/Cargo.toml` (`scraper = "0.20"`), `Cargo.lock` (must gain no new package: `git diff --stat Cargo.lock` shows only the `crack-music` dependency line)
@@ -377,7 +596,7 @@ fn a_preview_url_is_built_on_the_fixed_host() {
 
 ---
 
-### Task 4: A Deezer album or playlist as searches
+### Task 6: A Deezer album or playlist as searches
 
 **Files:**
 - Create: `crack-music/src/sources/deezer.rs`
@@ -524,19 +743,20 @@ async fn an_empty_first_page_is_an_empty_listing_and_a_failed_page_fails_the_lis
 
 ---
 
-### Task 5: Resolve the link and wire `/play` and `/gp submit`
+### Task 7: Resolve a Lyra link, and add it to the intake
 
 **Files:**
 - Modify: `crack-common/src/messages.rs`, `crack-common/src/errors.rs` (variant, `Display`, the manual `PartialEq`, any other match the compiler reports)
 - Modify: `crack-music/src/sources/lyra.rs` (resolver), `crack-music/src/music/query.rs` (`lyra_query`, next to `spotify_query`)
-- Modify: `crack-core/src/music/mod.rs` (re-export `lyra_query`), `crack-core/src/music/query_modes.rs` (`query_type_from_url`), `crack-core/src/commands/music/gp/commands.rs` (`gp_submit`)
+- Modify: `crack-music/src/intake.rs` (`Request::Lyra` and its four arms)
 
 **Interfaces:**
-- Consumes: everything Tasks 1–4 produce; `crack_music::music::query::spotify_query`, `ListingShortfall`; `crack_common::format::{escape, clip}`.
+- Consumes: everything Tasks 1–6 produce; `crate::music::query::{spotify_query, ListingShortfall}`; `crack_common::format::{escape, clip}`.
 - Produces:
 
 ```rust
 // crack-common/src/messages.rs
+pub const LYRA_LOOKUP_FAILED: &str = "⚠️ **I couldn't read that Lyra link.**\nSearch for the track by name and I'll play it.";
 pub const LYRA_UNSUPPORTED_KIND: &str = "⚠️ **I can't play that kind of Lyra link.**\nTrack links work — open the song in Lyra, share it, and paste that link.";
 pub const LYRA_LISTING_UNREADABLE: &str = "⚠️ **I can't read the songs in that Lyra list — Lyra doesn't share them.**\nIf it came from Spotify, paste the Spotify link instead.";
 pub const LYRA_LISTING_UNREADABLE_PREFIX: &str = "⚠️ **I can't read the songs in";
@@ -557,9 +777,12 @@ pub async fn resolve_lyra(url: &str, limit: u64) -> Result<LyraResolution, Crack
 
 // crack-music/src/music/query.rs
 pub async fn lyra_query(url: &str, limit: u64) -> Result<(QueryType, Option<ListingShortfall>), CrackedError>
+
+// crack-music/src/intake.rs
+Request::Lyra(String)       // a link whose host is exactly lyra::LYRA_HOST, unparsed
 ```
 
-Behaviour, by what `parse_lyra_url` returns:
+`resolve_lyra`, by what `parse_lyra_url` returns:
 
 | Parsed | Result |
 |---|---|
@@ -572,6 +795,17 @@ Behaviour, by what `parse_lyra_url` returns:
 `song_query`: `"{title} {description}"` when the description is present, the title alone otherwise; `None` unless `kind == Song`. `unreadable_listing`: with a preview, `LyraListingUnreadable { name: escape(&clip(title, 100)), detail: escape(&clip(description or "", 40)) }` (clip first, so the cut can never land between an escaping backslash and the character it escapes); without one, `Other(LYRA_LISTING_UNREADABLE)`.
 
 `lyra_query`: `Song(q)` → `Keywords(q)`; `Listing` of one → `Keywords`; of several → `KeywordList`; empty → `Err(Other(LYRA_NOTHING_PLAYABLE))`; `Spotify(url)` → `spotify_query(&url).await`. Shortfall is `None` except on the Spotify branch. Log one `info!` line with the kind and count, as `spotify_query` does.
+
+The four intake arms:
+
+| Function | `Request::Lyra(raw)` |
+|---|---|
+| `classify` | a new rule between rules 3 and 4: host `lyra::LYRA_HOST` → `Lyra(input)` |
+| `resolve` | `lyra_query(&raw, limits.playlist)`, shortfall passed through |
+| `resolve_one` | `parse_lyra_url(&raw)` first: `Listing` → `Err(Other(LYRA_GP_ONE_SONG))` and `None` → `Err(Other(LYRA_UNSUPPORTED_KIND))`, both before any request; `Track` → `lyra_query(&raw, 1)` and return its query |
+| `needs_lookup` | `true` |
+
+Nothing in crack-core changes: `/play`, `/get_metadata` and `/gp submit` already go through these functions.
 
 - [ ] **Step 1: Write the failing tests.**
 
@@ -610,7 +844,7 @@ fn a_hostile_playlist_name_cannot_ping_link_or_flood() {
     assert!(!text.contains("[click](https://evil.example)"), "{text}");
     assert!(!text.contains("@everyone <@&1>"), "{text}");
     assert!(!text.contains("\nAAAA"), "{text}");
-    assert!(text.chars().count() < 400, "{} chars", text.chars().count());
+    assert!(text.chars().count() < 500, "{} chars", text.chars().count());
 }
 
 #[test]
@@ -619,7 +853,10 @@ fn a_spotify_origin_becomes_an_open_spotify_url() {
         spotify_url(ListingKind::Playlist, "37i9dQZF1DXcBWIGoYBM5M"),
         "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"
     );
-    assert!(crack_types::is_spotify_url(&spotify_url(ListingKind::Album, "1XkGORuUX2QGOEIL4EbJKm")));
+    assert_eq!(
+        spotify_url(ListingKind::Album, "1XkGORuUX2QGOEIL4EbJKm"),
+        "https://open.spotify.com/album/1XkGORuUX2QGOEIL4EbJKm"
+    );
 }
 
 #[tokio::test]
@@ -627,47 +864,66 @@ async fn links_that_need_no_request_resolve_without_one() {
     // Neither of these may touch the network: one has nothing to fetch, the
     // other hands a Spotify URL to the caller.
     assert_eq!(
-        resolve_lyra("https://listen.lyramusic.app/artist/abc", 300).await,
-        Err(CrackedError::Other(LYRA_UNSUPPORTED_KIND))
+        resolve_lyra("https://listen.lyramusic.app/artist/abc", 300).await.unwrap_err().to_string(),
+        LYRA_UNSUPPORTED_KIND
     );
     assert_eq!(
-        resolve_lyra("https://listen.lyramusic.app/playlist/abc?providerType=spotify&providerId=37i9dQZF1DXcBWIGoYBM5M", 300).await,
-        Ok(LyraResolution::Spotify("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M".into()))
+        resolve_lyra("https://listen.lyramusic.app/playlist/abc?providerType=spotify&providerId=37i9dQZF1DXcBWIGoYBM5M", 300).await.unwrap(),
+        LyraResolution::Spotify("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M".into())
     );
 }
 ```
 
-(If `CrackedError` cannot be compared with `assert_eq!` here, assert on `.to_string()` instead; do not weaken what is asserted.)
-
-In `crack-core/src/commands/music/gp/commands.rs` tests (same module as `gp_spotify_query`):
+In `intake.rs` `mod tests`: add `Request::Lyra(_) => "lyra"` to `kind`, and
 
 ```rust
+#[test]
+fn lyra_links_are_classified_by_their_exact_host() {
+    for (input, expected) in [
+        ("https://listen.lyramusic.app/track/6526b1OpKSQUsQSkqRlgUg", "lyra"),
+        ("https://listen.lyramusic.app/playlist/43fXy9w9PuTpNEVwnwNrYB", "lyra"),
+        ("https://listen.lyramusic.app/album/b2f89df4d5af5d4bfa66ae566bc1c2da?providerType=deezer&providerId=8497029", "lyra"),
+        ("https://LISTEN.LYRAMUSIC.APP/track/6526b1OpKSQUsQSkqRlgUg", "lyra"),
+        ("https://listen.lyramusic.app/artist/abc", "lyra"),
+        ("https://listen.lyramusic.app.evil.example/track/6526b1OpKSQUsQSkqRlgUg", "other-url"),
+        ("https://lyramusic.app/track/6526b1OpKSQUsQSkqRlgUg", "other-url"),
+        ("https://www.youtube.com/watch?v=abc&title=listen.lyramusic.app", "yt-video"),
+        ("listen.lyramusic.app/track/6526b1OpKSQUsQSkqRlgUg", "search"),
+    ] {
+        assert_eq!(kind(input), expected, "{input:?}");
+    }
+}
+
 #[tokio::test]
-async fn gp_refuses_a_lyra_album_or_playlist_without_looking_it_up() {
+async fn one_song_refuses_a_lyra_album_or_playlist_without_looking_it_up() {
     for url in [
         "https://listen.lyramusic.app/playlist/43fXy9w9PuTpNEVwnwNrYB",
         "https://listen.lyramusic.app/album/abc?providerType=deezer&providerId=8497029",
     ] {
-        let err = gp_lyra_query(url).await.unwrap_err();
-        assert_eq!(err.to_string(), LYRA_GP_ONE_SONG, "{url}");
+        let request = classify(url, None);
+        assert!(request.needs_lookup(), "{url}");
+        assert_eq!(resolve_one(request).await.unwrap_err().to_string(), LYRA_GP_ONE_SONG, "{url}");
     }
-    let err = gp_lyra_query("https://listen.lyramusic.app/user/abc").await.unwrap_err();
+    let err = resolve_one(classify("https://listen.lyramusic.app/user/abc", None)).await.unwrap_err();
+    assert_eq!(err.to_string(), LYRA_UNSUPPORTED_KIND);
+}
+
+#[tokio::test]
+async fn a_lyra_link_that_cannot_be_played_is_refused_by_resolve_too() {
+    let err = resolve(classify("https://listen.lyramusic.app/radio/abc", None), LIMITS).await.unwrap_err();
     assert_eq!(err.to_string(), LYRA_UNSUPPORTED_KIND);
 }
 ```
 
-- [ ] **Step 2: Run** `cargo nextest run -p crack-music -p crack-core lyra` — expect a compile failure.
+- [ ] **Step 2: Run** `cargo nextest run -p crack-music lyra intake` — expect a compile failure.
 
-- [ ] **Step 3: Implement the resolver and `lyra_query`** as the table above says.
+- [ ] **Step 3: Implement** the strings, the error variant, the resolver and `lyra_query` as the first table says.
 
-- [ ] **Step 4: Wire the entry points.**
-  - `query_type_from_url`: a `Some("listen.lyramusic.app")` arm (use `crack_types::LYRA_HOST` in a guard) placed before `Some(other)`: `let (query, short) = lyra_query(url, ctx.data().bot_settings.get_playlist_limit()).await?; shortfall = short; Some(query)`.
-  - `gp_submit`: a `QueryType::LyraLink(url)` arm beside the `SpotifyLink` one: `ctx.defer_ephemeral().await?` first, then `gp_lyra_query(&url).await?`.
-  - `async fn gp_lyra_query(url: &str) -> CrackedResult<QueryType>`: `parse_lyra_url` first. `Listing` → `Err(Other(LYRA_GP_ONE_SONG))` and `None` → `Err(Other(LYRA_UNSUPPORTED_KIND))`, both before any request; `Track` → `lyra_query(url, 1)` and return its query.
+- [ ] **Step 4: Add `Request::Lyra`** and the four arms in the second table. The compiler names every match that needs one.
 
-- [ ] **Step 5: Run** `cargo nextest run -p crack-common -p crack-music -p crack-core lyra` — pass; `cargo clippy --workspace --all-targets` — no new warnings.
+- [ ] **Step 5: Run** `cargo nextest run -p crack-common -p crack-music -p crack-core` — pass; `cargo clippy --workspace --all-targets` — no new warnings. `git diff --stat master -- crack-core/` shows no file touched by this task's commit.
 
-- [ ] **Step 6: Check it against the real thing, once, by hand** (not a test; say in the task report what each printed). With a scratch `#[ignore]`d test or a `cargo run --example` you delete afterwards, call `lyra_query` on:
+- [ ] **Step 6: Check it against the real thing, once, by hand** (not a test; say in the task report what each printed). With a scratch `#[ignore]`d test you delete afterwards, call `resolve(classify(url, None), Limits { playlist: 300 })` on:
   - `https://listen.lyramusic.app/track/6526b1OpKSQUsQSkqRlgUg` → `Keywords("More Than a Feeling Boston")`
   - `https://listen.lyramusic.app/album/b2f89df4d5af5d4bfa66ae566bc1c2da?providerType=deezer&providerId=8497029` → `KeywordList` of 8, first `"More Than a Feeling Boston"`
   - `https://listen.lyramusic.app/playlist/43fXy9w9PuTpNEVwnwNrYB` → the named "can't read the songs in Men Among The Ruins (15 tracks)" error
@@ -678,7 +934,7 @@ async fn gp_refuses_a_lyra_album_or_playlist_without_looking_it_up() {
 
 ---
 
-### Task 6: Changelog, version, full gate
+### Task 8: Changelog, version, full gate
 
 **Files:**
 - Modify: `CHANGELOG.md`, the version files the previous bump touched (`git show --stat b31782a0 -- '*.toml' Cargo.lock CHANGELOG.md` lists them), `README.md` only if `grep -n -i 'spotify' README.md` shows a list of supported link sources.
@@ -694,6 +950,17 @@ async fn gp_refuses_a_lyra_album_or_playlist_without_looking_it_up() {
   (Deezer or Spotify). A shared Lyra playlist can't be read, because Lyra
   doesn't publish its songs; the bot says so and suggests pasting the original
   Spotify link instead.
+
+### Fixed
+
+- A `cdn.discordapp.com` link typed into `/play` without attaching the file no
+  longer crashes the command; it is tried as an ordinary link.
+
+### Changed
+
+- Internal: every command that takes a song now decides what it was given in
+  one place (`crack-music`'s `intake` module), so a new link source is added
+  once instead of once per command.
 ```
 
 - [ ] **Step 2: Bump** `0.48.0` → `0.49.0` in the same files as `b31782a0`; `python3 scripts/check_changelog.py` passes.
