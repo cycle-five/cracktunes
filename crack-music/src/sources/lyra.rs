@@ -34,10 +34,6 @@ const MAX_ID_LEN: usize = 64;
 const SPOTIFY_ID_LEN: usize = 22;
 
 /// How long any one request to Lyra may take.
-#[expect(
-    dead_code,
-    reason = "called by the Lyra resolver, added in a later commit on this branch"
-)]
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The most of a preview page we read; the real ones are a few hundred bytes.
@@ -235,12 +231,8 @@ pub fn parse_preview(html: &str) -> Option<Preview> {
 }
 
 /// Why a request to Lyra gave nothing to read.
-#[expect(
-    dead_code,
-    reason = "called by the Lyra resolver, added in a later commit on this branch"
-)]
 #[derive(Debug)]
-pub(crate) enum FetchFailure {
+pub enum FetchFailure {
     /// A response that was not 2xx; a redirect counts, as none is followed.
     Status(u16),
     /// The body is bigger than the cap.
@@ -252,10 +244,6 @@ pub(crate) enum FetchFailure {
 /// The client for Lyra: no redirects, a 5 s timeout, and [`USER_AGENT`].
 /// Separate from the shared client, which follows redirects and has another
 /// identity.
-#[expect(
-    dead_code,
-    reason = "called by the Lyra resolver, added in a later commit on this branch"
-)]
 pub(crate) fn client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
@@ -275,10 +263,6 @@ pub(crate) fn client() -> &'static reqwest::Client {
 /// [`FetchFailure::Status`]. A `Content-Length` over the cap is refused
 /// before the body is read, and a body without one (or with a wrong one) is
 /// read in chunks and abandoned the moment it passes the cap.
-#[expect(
-    dead_code,
-    reason = "called by the Lyra resolver, added in a later commit on this branch"
-)]
 pub(crate) async fn get_text(url: &str, max_bytes: usize) -> Result<String, FetchFailure> {
     let mut response = client()
         .get(url)
