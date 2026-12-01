@@ -5,11 +5,14 @@
 //! network. All lookups live in `resolve`.
 
 use crate::http_utils;
-use crate::music::query::{spotify_query, NewQueryType, ResolvedQuery};
+use crate::music::query::{lyra_query, spotify_query, NewQueryType, ResolvedQuery};
+use crate::sources::lyra::{self, parse_lyra_url, LyraLink};
 use crate::sources::sleevenote;
 use colored::Colorize as _;
 use crack_common::errors::{CrackedError, Error};
-use crack_common::messages::{SPOTIFY_GP_ONE_SONG, SPOTIFY_NOTHING_PLAYABLE};
+use crack_common::messages::{
+    LYRA_GP_ONE_SONG, LYRA_UNSUPPORTED_KIND, SPOTIFY_GP_ONE_SONG, SPOTIFY_NOTHING_PLAYABLE,
+};
 use crack_common::CrackedResult;
 use crack_types::{canonical_youtube_playlist_url, is_public_http_url, ytdl_for_url, QueryType};
 use songbird::input::Compose as _;
@@ -27,6 +30,8 @@ pub enum Request {
     Youtube { raw: String, link: YoutubeLink },
     /// A Spotify URL (`open.spotify.com`, `play.spotify.com`, `spotify.link`) or a `spotify:` URI, unparsed.
     Spotify(String),
+    /// A link whose host is exactly [`lyra::LYRA_HOST`], unparsed.
+    Lyra(String),
     /// A file uploaded with the command.
     Attachment(serenity::all::Attachment),
     /// Any other link that has a host.
@@ -38,7 +43,7 @@ impl Request {
     /// command should defer its reply first.
     #[must_use]
     pub fn needs_lookup(&self) -> bool {
-        matches!(self, Request::Spotify(_))
+        matches!(self, Request::Spotify(_) | Request::Lyra(_))
     }
 }
 
@@ -97,6 +102,7 @@ pub fn classify(input: &str, attachment: Option<serenity::all::Attachment>) -> R
             );
             Request::Attachment(file)
         },
+        Some(lyra::LYRA_HOST) => Request::Lyra(input.to_string()),
         Some("www.youtube.com") => {
             let has_list = url_data
                 .query_pairs()
@@ -130,7 +136,7 @@ pub fn classify(input: &str, attachment: Option<serenity::all::Attachment>) -> R
 ///
 /// # Errors
 /// A refused link, a failed Spotify lookup, or yt-dlp unable to read a link.
-pub async fn resolve(request: Request, _limits: Limits) -> Result<ResolvedQuery, Error> {
+pub async fn resolve(request: Request, limits: Limits) -> Result<ResolvedQuery, Error> {
     let plain = |query: QueryType| ResolvedQuery {
         query: NewQueryType(query),
         shortfall: None,
@@ -164,6 +170,14 @@ pub async fn resolve(request: Request, _limits: Limits) -> Result<ResolvedQuery,
                 shortfall,
             })
         },
+        Request::Lyra(raw) => {
+            // Resolved to searches, like Spotify; Lyra is never fetched as audio.
+            let (query, shortfall) = lyra_query(&raw, limits.playlist).await?;
+            Ok(ResolvedQuery {
+                query: NewQueryType(query),
+                shortfall,
+            })
+        },
         Request::Attachment(file) => Ok(plain(QueryType::File(file))),
         Request::OtherUrl(raw) => {
             // 🔒 yt-dlp's generic extractor fetches whatever it is handed,
@@ -192,11 +206,12 @@ pub async fn resolve(request: Request, _limits: Limits) -> Result<ResolvedQuery,
 
 /// Resolve a request that must be exactly one song (the game's rule).
 ///
-/// Words and links are passed on untouched: a link is a `VideoLink` whatever
-/// it points at, and the queueing path decides what it can play.
+/// Words are passed on untouched. An http(s) link is a `VideoLink`, and the
+/// queueing path decides what it can play; anything else is searched for as
+/// words. A Lyra link must be a single track, and is read into a search.
 ///
 /// # Errors
-/// A Spotify lookup that fails, or a Spotify link that is not a single song.
+/// A Spotify or Lyra lookup that fails, or a Spotify or Lyra link that is not a single song.
 pub async fn resolve_one(request: Request) -> CrackedResult<QueryType> {
     match request {
         Request::Search(words) => Ok(QueryType::Keywords(words)),
@@ -225,6 +240,15 @@ pub async fn resolve_one(request: Request) -> CrackedResult<QueryType> {
                 .ok_or(CrackedError::Other(SPOTIFY_NOTHING_PLAYABLE))?;
             Ok(QueryType::Keywords(query))
         },
+        Request::Lyra(raw) => {
+            // Same rule as Spotify, and decided from the link alone, before
+            // any request is made.
+            match parse_lyra_url(&raw) {
+                Some(LyraLink::Track { .. }) => lyra_query(&raw, 1).await.map(|(query, _)| query),
+                Some(LyraLink::Listing { .. }) => Err(CrackedError::Other(LYRA_GP_ONE_SONG)),
+                None => Err(CrackedError::Other(LYRA_UNSUPPORTED_KIND)),
+            }
+        },
         Request::Attachment(file) => Ok(QueryType::File(file)),
     }
 }
@@ -232,6 +256,7 @@ pub async fn resolve_one(request: Request) -> CrackedResult<QueryType> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crack_common::messages::{LYRA_GP_ONE_SONG, LYRA_UNSUPPORTED_KIND};
     use serenity::all::Attachment;
 
     fn attachment(url: &str) -> Attachment {
@@ -259,6 +284,7 @@ mod tests {
             Request::Spotify(_) => "spotify",
             Request::Attachment(_) => "attachment",
             Request::OtherUrl(_) => "other-url",
+            Request::Lyra(_) => "lyra",
         }
     }
 
@@ -473,5 +499,53 @@ mod tests {
         let url = "https://cdn.discordapp.com/attachments/1/2/a.mp3";
         let request = classify(url, Some(attachment(url)));
         assert!(matches!(resolve_one(request).await, Ok(QueryType::File(_))));
+    }
+
+    #[test]
+    fn lyra_links_are_classified_by_their_exact_host() {
+        for (input, expected) in [
+            ("https://listen.lyramusic.app/track/6526b1OpKSQUsQSkqRlgUg", "lyra"),
+            ("https://listen.lyramusic.app/playlist/43fXy9w9PuTpNEVwnwNrYB", "lyra"),
+            ("https://listen.lyramusic.app/album/b2f89df4d5af5d4bfa66ae566bc1c2da?providerType=deezer&providerId=8497029", "lyra"),
+            ("https://LISTEN.LYRAMUSIC.APP/track/6526b1OpKSQUsQSkqRlgUg", "lyra"),
+            ("https://listen.lyramusic.app/artist/abc", "lyra"),
+            ("https://listen.lyramusic.app.evil.example/track/6526b1OpKSQUsQSkqRlgUg", "other-url"),
+            ("https://lyramusic.app/track/6526b1OpKSQUsQSkqRlgUg", "other-url"),
+            ("https://www.youtube.com/watch?v=abc&title=listen.lyramusic.app", "yt-video"),
+            ("listen.lyramusic.app/track/6526b1OpKSQUsQSkqRlgUg", "search"),
+        ] {
+            assert_eq!(kind(input), expected, "{input:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn one_song_refuses_a_lyra_album_or_playlist_without_looking_it_up() {
+        for url in [
+            "https://listen.lyramusic.app/playlist/43fXy9w9PuTpNEVwnwNrYB",
+            "https://listen.lyramusic.app/album/abc?providerType=deezer&providerId=8497029",
+        ] {
+            let request = classify(url, None);
+            assert!(request.needs_lookup(), "{url}");
+            assert_eq!(
+                resolve_one(request).await.unwrap_err().to_string(),
+                LYRA_GP_ONE_SONG,
+                "{url}"
+            );
+        }
+        let err = resolve_one(classify("https://listen.lyramusic.app/user/abc", None))
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), LYRA_UNSUPPORTED_KIND);
+    }
+
+    #[tokio::test]
+    async fn a_lyra_link_that_cannot_be_played_is_refused_by_resolve_too() {
+        let err = resolve(
+            classify("https://listen.lyramusic.app/radio/abc", None),
+            LIMITS,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), LYRA_UNSUPPORTED_KIND);
     }
 }

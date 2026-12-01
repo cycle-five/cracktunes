@@ -1,11 +1,12 @@
 use crate::music::track_data::MUSIC_SEARCH_SUFFIX;
+use crate::sources::lyra::{resolve_lyra, LyraResolution};
 use crate::sources::proxy_fallback::with_proxy_fallback;
 use crate::sources::youtube::search_query_to_source_and_metadata;
 use crate::{http_utils, sources::sleevenote};
 use colored::Colorize;
 use crack_common::{
     errors::{CrackedError, Error},
-    messages::PLAY_ALL_FAILED,
+    messages::{LYRA_NOTHING_PLAYABLE, PLAY_ALL_FAILED},
     CrackedResult,
 };
 use crack_types::metadata::{search_result_to_aux_metadata, video_info_to_aux_metadata};
@@ -578,6 +579,39 @@ pub async fn spotify_query(
         return Ok((QueryType::Keywords(queries.swap_remove(0)), shortfall));
     }
     Ok((QueryType::KeywordList(queries), shortfall))
+}
+
+/// Resolve a Lyra link to a query.
+///
+/// A song is one search and a listing is one search per track, as for Spotify.
+/// A listing Lyra imported from Spotify is handed to [`spotify_query`], so its
+/// shortfall comes back too; every other shortfall is `None`.
+///
+/// # Errors
+/// Whatever [`resolve_lyra`] or [`spotify_query`] refuses with, or
+/// `LYRA_NOTHING_PLAYABLE` for a listing that has no songs.
+pub async fn lyra_query(
+    url: &str,
+    limit: u64,
+) -> Result<(QueryType, Option<ListingShortfall>), CrackedError> {
+    match resolve_lyra(url, limit).await? {
+        LyraResolution::Song(query) => {
+            tracing::info!("{}: song", "lyra".blue());
+            Ok((QueryType::Keywords(query), None))
+        },
+        LyraResolution::Listing(mut queries) => {
+            tracing::info!("{}: listing of {} song(s)", "lyra".blue(), queries.len());
+            match queries.len() {
+                0 => Err(CrackedError::Other(LYRA_NOTHING_PLAYABLE)),
+                1 => Ok((QueryType::Keywords(queries.swap_remove(0)), None)),
+                _ => Ok((QueryType::KeywordList(queries), None)),
+            }
+        },
+        LyraResolution::Spotify(spotify) => {
+            tracing::info!("{}: listing from Spotify", "lyra".blue());
+            spotify_query(&spotify).await
+        },
+    }
 }
 
 /// A listing that came back short of what Spotify said it held.

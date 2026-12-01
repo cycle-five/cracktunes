@@ -19,6 +19,12 @@
 //! The user's string is never fetched: every request is built from the
 //! validated parts a [`LyraLink`] holds.
 
+use crate::sources::deezer::{self, DeezerFailure};
+use crack_common::errors::CrackedError;
+use crack_common::format::{clip, escape};
+use crack_common::messages::{
+    LYRA_LISTING_UNREADABLE, LYRA_LOOKUP_FAILED, LYRA_NOTHING_PLAYABLE, LYRA_UNSUPPORTED_KIND,
+};
 use scraper::{Html, Selector};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -37,10 +43,6 @@ const SPOTIFY_ID_LEN: usize = 22;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The most of a preview page we read; the real ones are a few hundred bytes.
-#[expect(
-    dead_code,
-    reason = "called by the Lyra resolver, added in a later commit on this branch"
-)]
 const PREVIEW_MAX_BYTES: usize = 256 * 1024;
 
 /// What we send as `User-Agent`. Lyra serves its Open Graph page only to
@@ -297,10 +299,6 @@ pub(crate) fn preview_url(segment: &str, id: &str) -> String {
 
 /// Fetch and read the preview page for `segment`/`id`. `Ok(None)` when the
 /// page came back but is not a preview (the app shell).
-#[expect(
-    dead_code,
-    reason = "called by the Lyra resolver, added in a later commit on this branch"
-)]
 pub(crate) async fn fetch_preview(
     segment: &str,
     id: &str,
@@ -309,12 +307,127 @@ pub(crate) async fn fetch_preview(
     Ok(parse_preview(&html))
 }
 
+/// What a Lyra link comes to.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum LyraResolution {
+    /// One song, as a search.
+    Song(String),
+    /// The songs of an album or playlist, as searches.
+    Listing(Vec<String>),
+    /// A listing Lyra imported from Spotify: the `open.spotify.com` URL to
+    /// resolve in its place.
+    Spotify(String),
+}
+
+/// The longest listing name shown in a reply, in characters.
+const NAME_MAX: usize = 100;
+
+/// The longest listing detail ("15 tracks") shown in a reply, in characters.
+const DETAIL_MAX: usize = 40;
+
+/// `"{title} {description}"` for a song preview, the title alone when there
+/// is no description, and `None` for anything that is not a song.
+pub(crate) fn song_query(preview: &Preview) -> Option<String> {
+    if preview.kind != PreviewKind::Song || preview.title.trim().is_empty() {
+        return None;
+    }
+    Some(match preview.description.as_deref() {
+        Some(artist) => format!("{} {artist}", preview.title),
+        None => preview.title.clone(),
+    })
+}
+
+/// The refusal for a listing whose songs Lyra does not share. Names the list
+/// when Lyra's preview did. That text is clipped first and escaped second, so
+/// the cut cannot fall between a backslash and what it escapes.
+pub(crate) fn unreadable_listing(preview: Option<Preview>) -> CrackedError {
+    match preview {
+        Some(preview) => CrackedError::LyraListingUnreadable {
+            name: escape(&clip(&preview.title, NAME_MAX)),
+            detail: escape(&clip(
+                preview.description.as_deref().unwrap_or(""),
+                DETAIL_MAX,
+            )),
+        },
+        None => CrackedError::Other(LYRA_LISTING_UNREADABLE),
+    }
+}
+
+/// The `open.spotify.com` URL for a Spotify-sourced listing. `id` has
+/// already been validated as 22 alphanumerics.
+pub(crate) fn spotify_url(kind: ListingKind, id: &str) -> String {
+    format!("https://open.spotify.com/{}/{id}", kind.segment())
+}
+
+/// Turn a Lyra link into searches, or into the Spotify link it came from.
+///
+/// # Errors
+/// A link that names nothing playable, a listing Lyra does not share, an
+/// empty listing, or a lookup that failed. Failures are logged and the user
+/// is told [`LYRA_LOOKUP_FAILED`].
+pub async fn resolve_lyra(url: &str, limit: u64) -> Result<LyraResolution, CrackedError> {
+    let lookup_failed = || CrackedError::Other(LYRA_LOOKUP_FAILED);
+    match parse_lyra_url(url).ok_or(CrackedError::Other(LYRA_UNSUPPORTED_KIND))? {
+        LyraLink::Track { code } => {
+            let request = preview_url("track", &code);
+            let preview = match fetch_preview("track", &code).await {
+                Ok(preview) => preview,
+                Err(failure) => {
+                    tracing::warn!("lyra: {url}: fetching {request} failed: {failure:?}");
+                    return Err(lookup_failed());
+                },
+            };
+            match preview.as_ref().and_then(song_query) {
+                Some(query) => Ok(LyraResolution::Song(query)),
+                None => {
+                    tracing::warn!("lyra: {url}: {request} is not a readable song: {preview:?}");
+                    Err(lookup_failed())
+                },
+            }
+        },
+        LyraLink::Listing {
+            kind,
+            origin: Some(Origin::Deezer(id)),
+            ..
+        } => match deezer::listing_queries(kind, id, limit).await {
+            Ok(queries) => Ok(LyraResolution::Listing(queries)),
+            Err(DeezerFailure::Api { code: 800, .. }) => {
+                Err(CrackedError::Other(LYRA_NOTHING_PLAYABLE))
+            },
+            Err(failure) => {
+                tracing::warn!(
+                    "lyra: {url}: reading {} failed: {failure:?}",
+                    deezer::tracks_url(kind, id, 0)
+                );
+                Err(lookup_failed())
+            },
+        },
+        LyraLink::Listing {
+            kind,
+            origin: Some(Origin::Spotify(id)),
+            ..
+        } => Ok(LyraResolution::Spotify(spotify_url(kind, &id))),
+        LyraLink::Listing {
+            kind,
+            id,
+            origin: None,
+        } => {
+            // Only to name the list in the refusal, so a failed fetch is
+            // simply a refusal without the name.
+            let preview = fetch_preview(kind.segment(), &id).await.ok().flatten();
+            Err(unreadable_listing(preview))
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_lyra_url, parse_preview, preview_url, ListingKind, LyraLink, Origin, Preview,
-        PreviewKind, USER_AGENT,
+        parse_lyra_url, parse_preview, preview_url, resolve_lyra, song_query, spotify_url,
+        unreadable_listing, ListingKind, LyraLink, LyraResolution, Origin, Preview, PreviewKind,
+        USER_AGENT,
     };
+    use crack_common::messages::{LYRA_LISTING_UNREADABLE, LYRA_UNSUPPORTED_KIND};
 
     const T: &str = "https://listen.lyramusic.app/track/6526b1OpKSQUsQSkqRlgUg";
 
@@ -535,5 +648,103 @@ mod tests {
         ] {
             assert_eq!(parse_lyra_url(&url), None, "{url}");
         }
+    }
+
+    fn preview(title: &str, description: Option<&str>, kind: PreviewKind) -> Preview {
+        Preview {
+            title: title.into(),
+            description: description.map(Into::into),
+            kind,
+        }
+    }
+
+    #[test]
+    fn a_song_preview_becomes_title_then_artist() {
+        assert_eq!(
+            song_query(&preview(
+                "More Than a Feeling",
+                Some("Boston"),
+                PreviewKind::Song
+            ))
+            .as_deref(),
+            Some("More Than a Feeling Boston")
+        );
+        assert_eq!(
+            song_query(&preview("--version", None, PreviewKind::Song)).as_deref(),
+            Some("--version")
+        );
+        assert_eq!(
+            song_query(&preview(
+                "Men Among The Ruins",
+                Some("15 tracks"),
+                PreviewKind::Playlist
+            )),
+            None
+        );
+        assert_eq!(song_query(&preview("X", None, PreviewKind::Other)), None);
+    }
+
+    #[test]
+    fn an_unreadable_listing_is_named_when_lyra_names_it() {
+        let err = unreadable_listing(Some(preview(
+            "Men Among The Ruins",
+            Some("15 tracks"),
+            PreviewKind::Playlist,
+        )));
+        assert_eq!(
+            err.to_string(),
+            "⚠️ **I can't read the songs in Men Among The Ruins (15 tracks) — Lyra doesn't share them.**\nIf it came from Spotify, paste the Spotify link instead."
+        );
+        assert_eq!(
+            unreadable_listing(None).to_string(),
+            LYRA_LISTING_UNREADABLE
+        );
+    }
+
+    #[test]
+    fn a_hostile_playlist_name_cannot_ping_link_or_flood() {
+        let name = format!(
+            "[click](https://evil.example) @everyone <@&1> **x**\n{}",
+            "A".repeat(3000)
+        );
+        let text = unreadable_listing(Some(preview(
+            &name,
+            Some(&"9".repeat(500)),
+            PreviewKind::Playlist,
+        )))
+        .to_string();
+        assert!(!text.contains("[click](https://evil.example)"), "{text}");
+        assert!(!text.contains("@everyone <@&1>"), "{text}");
+        assert!(!text.contains("\nAAAA"), "{text}");
+        assert!(text.chars().count() < 500, "{} chars", text.chars().count());
+    }
+
+    #[test]
+    fn a_spotify_origin_becomes_an_open_spotify_url() {
+        assert_eq!(
+            spotify_url(ListingKind::Playlist, "37i9dQZF1DXcBWIGoYBM5M"),
+            "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"
+        );
+        assert_eq!(
+            spotify_url(ListingKind::Album, "1XkGORuUX2QGOEIL4EbJKm"),
+            "https://open.spotify.com/album/1XkGORuUX2QGOEIL4EbJKm"
+        );
+    }
+
+    #[tokio::test]
+    async fn links_that_need_no_request_resolve_without_one() {
+        // Neither of these may touch the network: one has nothing to fetch, the
+        // other hands a Spotify URL to the caller.
+        assert_eq!(
+            resolve_lyra("https://listen.lyramusic.app/artist/abc", 300)
+                .await
+                .unwrap_err()
+                .to_string(),
+            LYRA_UNSUPPORTED_KIND
+        );
+        assert_eq!(
+            resolve_lyra("https://listen.lyramusic.app/playlist/abc?providerType=spotify&providerId=37i9dQZF1DXcBWIGoYBM5M", 300).await.unwrap(),
+            LyraResolution::Spotify("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M".into())
+        );
     }
 }

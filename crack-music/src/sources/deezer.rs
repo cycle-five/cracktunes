@@ -146,11 +146,19 @@ pub async fn listing_queries(
         parse_tracks_page(&raw)
     })
     .await?;
-    Ok(tracks
-        .into_iter()
-        .filter(|t| !t.title.trim().is_empty())
-        .map(|t| format!("{} {}", t.title.trim(), t.artist.name.trim()))
-        .collect())
+    Ok(tracks.iter().filter_map(track_query).collect())
+}
+
+/// `"{title} {artist}"`, both trimmed. The title alone when the artist is
+/// blank, and nothing when the title is: there is nothing to search for.
+fn track_query(track: &DeezerTrack) -> Option<String> {
+    let title = track.title.trim();
+    let artist = track.artist.name.trim();
+    match (title.is_empty(), artist.is_empty()) {
+        (true, _) => None,
+        (false, true) => Some(title.to_string()),
+        (false, false) => Some(format!("{title} {artist}")),
+    }
 }
 
 #[cfg(test)]
@@ -173,6 +181,28 @@ mod tests {
                 .collect(),
             total,
         }
+    }
+
+    fn track(title: &str, artist: &str) -> DeezerTrack {
+        DeezerTrack {
+            title: title.into(),
+            artist: DeezerArtist {
+                name: artist.into(),
+            },
+        }
+    }
+
+    #[test]
+    fn a_track_becomes_title_then_artist_without_stray_spaces() {
+        assert_eq!(
+            track_query(&track("  Peace of Mind ", " Boston ")).as_deref(),
+            Some("Peace of Mind Boston")
+        );
+        assert_eq!(
+            track_query(&track("Peace of Mind", "  ")).as_deref(),
+            Some("Peace of Mind")
+        );
+        assert_eq!(track_query(&track("   ", "Boston")), None);
     }
 
     #[test]
