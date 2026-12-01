@@ -10,9 +10,10 @@ use crate::messages::{
     FAIL_MISSING_VOICE_PERMS, FAIL_NOTHING_PLAYING, FAIL_NOT_IMPLEMENTED, FAIL_NO_QUERY_PROVIDED,
     FAIL_NO_SONGBIRD, FAIL_NO_VIRUSTOTAL_API_KEY, FAIL_NO_VOICE_CONNECTION, FAIL_PARSE_TIME,
     FAIL_PLAYLIST_FETCH, FAIL_RESUME, FAIL_TO_SET_CHANNEL_SIZE, FAIL_URL_NOT_ALLOWED,
-    FAIL_WRONG_CHANNEL, GUILD_ONLY, MISSING_PERMS_FIX, NOT_IN_MUSIC_CHANNEL, NO_CHANNEL_ID,
-    NO_DATABASE_POOL, NO_GUILD_CACHED, NO_GUILD_ID, NO_GUILD_SETTINGS, NO_METADATA, NO_PLAY_LOGGED,
-    NO_USER_AUTOPLAY, QUEUE_IS_EMPTY, ROLE_NOT_FOUND, SPOTIFY_AUTH_FAILED, UNAUTHORIZED_USER,
+    FAIL_WRONG_CHANNEL, GUILD_ONLY, LYRA_LISTING_UNREADABLE_PREFIX, LYRA_LISTING_UNREADABLE_SUFFIX,
+    MISSING_PERMS_FIX, NOT_IN_MUSIC_CHANNEL, NO_CHANNEL_ID, NO_DATABASE_POOL, NO_GUILD_CACHED,
+    NO_GUILD_ID, NO_GUILD_SETTINGS, NO_METADATA, NO_PLAY_LOGGED, NO_USER_AUTOPLAY, QUEUE_IS_EMPTY,
+    ROLE_NOT_FOUND, SPOTIFY_AUTH_FAILED, UNAUTHORIZED_USER,
 };
 use std::borrow::Cow;
 pub use std::error::Error as StdError;
@@ -126,6 +127,12 @@ pub enum CrackedError {
     NotGameHost,
     NotInGameVoiceChannel,
     TooManyPlayers(usize),
+    /// A Lyra album or playlist whose songs cannot be read. `name` and
+    /// `detail` are third-party text, already clipped and escaped.
+    LyraListingUnreadable {
+        name: String,
+        detail: String,
+    },
     StaleRound,
     NotAPlayer,
     WindowClosed,
@@ -283,6 +290,12 @@ impl Display for CrackedError {
             Self::NotGameHost => f.write_str(FAIL_GP_NOT_HOST),
             Self::NotInGameVoiceChannel => f.write_str(FAIL_GP_NOT_IN_GAME_VC),
             Self::TooManyPlayers(max) => f.write_fmt(format_args!("{} {}", FAIL_GP_TOO_MANY, max)),
+            Self::LyraListingUnreadable { name, detail } if detail.is_empty() => f.write_fmt(
+                format_args!("{LYRA_LISTING_UNREADABLE_PREFIX} {name} {LYRA_LISTING_UNREADABLE_SUFFIX}"),
+            ),
+            Self::LyraListingUnreadable { name, detail } => f.write_fmt(format_args!(
+                "{LYRA_LISTING_UNREADABLE_PREFIX} {name} ({detail}) {LYRA_LISTING_UNREADABLE_SUFFIX}"
+            )),
             Self::StaleRound => f.write_str(FAIL_GP_STALE_ROUND),
             Self::NotAPlayer => f.write_str(FAIL_GP_NOT_A_PLAYER),
             Self::WindowClosed => f.write_str(FAIL_GP_WINDOW_CLOSED),

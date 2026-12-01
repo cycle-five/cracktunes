@@ -1,16 +1,16 @@
 use crate::music::track_data::MUSIC_SEARCH_SUFFIX;
+use crate::sources::lyra::{resolve_lyra, LyraResolution};
 use crate::sources::proxy_fallback::with_proxy_fallback;
 use crate::sources::youtube::search_query_to_source_and_metadata;
 use crate::{http_utils, sources::sleevenote};
 use colored::Colorize;
 use crack_common::{
     errors::{CrackedError, Error},
-    messages::{PLAY_ALL_FAILED, SPOTIFY_LOOKUP_FAILED},
+    messages::{LYRA_NOTHING_PLAYABLE, PLAY_ALL_FAILED},
     CrackedResult,
 };
 use crack_types::metadata::{search_result_to_aux_metadata, video_info_to_aux_metadata};
-use crack_types::{ytdl_for_url, NewAuxMetadata, QueryType, SpotifyTrack};
-use futures::future;
+use crack_types::{ytdl_for_url, NewAuxMetadata, QueryType};
 use itertools::Itertools;
 use rusty_ytdl::search::{Playlist, SearchOptions, SearchType, YouTube};
 use rusty_ytdl::{RequestOptions, Video, VideoOptions};
@@ -40,7 +40,6 @@ pub const DEFAULT_PLAYLIST_LIMIT: u64 = 300;
 //     Keywords(String),
 //     KeywordList(Vec<String>),
 //     VideoLink(String),
-//     SpotifyTracks(Vec<SpotifyTrack>),
 //     PlaylistLink(String),
 //     File(serenity::Attachment),
 //     NewYoutubeDl((YoutubeDl<'static>, AuxMetadata)),
@@ -68,9 +67,7 @@ impl From<NewQueryType> for crack_types::QueryType {
                 crack_types::QueryType::KeywordList(keywords_list)
             },
             QueryType::VideoLink(url) => crack_types::QueryType::VideoLink(url),
-            QueryType::SpotifyTracks(tracks) => crack_types::QueryType::SpotifyTracks(tracks),
             QueryType::PlaylistLink(url) => crack_types::QueryType::PlaylistLink(url),
-            QueryType::SpotifyLink(url) => crack_types::QueryType::SpotifyLink(url),
             QueryType::File(file) => crack_types::QueryType::File(file),
             QueryType::NewYoutubeDl((src, metadata)) => {
                 crack_types::QueryType::NewYoutubeDl((src, metadata))
@@ -79,19 +76,6 @@ impl From<NewQueryType> for crack_types::QueryType {
             QueryType::None => crack_types::QueryType::None,
         }
     }
-}
-
-/// A [`QueryType::SpotifyLink`] that reached playback without being resolved.
-///
-/// Resolution happens at the entry points -- `query_type_from_url` (crack-core's `music::query_modes`) for
-/// `/play`, `gp_submit` for the game -- because it needs an HTTP call to
-/// sleevenote and a message written for the user, neither of which belongs
-/// this far down. Holding one here means an entry point was added without
-/// resolving, so it is logged as our bug rather than played as a URL that
-/// cannot be played.
-pub fn unresolved_spotify_link(url: &str) -> CrackedError {
-    tracing::error!("spotify link reached playback unresolved: {url}");
-    CrackedError::Other(SPOTIFY_LOOKUP_FAILED)
 }
 
 pub struct Queries {
@@ -131,16 +115,6 @@ impl From<Vec<String>> for Queries {
     }
 }
 
-impl From<Vec<SpotifyTrack>> for Queries {
-    fn from(v: Vec<SpotifyTrack>) -> Self {
-        let queries = v
-            .into_iter()
-            .map(|x| QueryType::Keywords(x.build_query()))
-            .collect();
-        Queries::new(queries)
-    }
-}
-
 impl From<Playlist> for Queries {
     fn from(v: Playlist) -> Self {
         let queries = v
@@ -157,7 +131,6 @@ impl From<Queries> for Vec<QueryType> {
         q.queries
     }
 }
-use crate::sources::spotify::SpotifyTrackTrait;
 impl NewQueryType {
     /// Build a query string from the query type.
     pub fn build_query(&self) -> Option<String> {
@@ -171,15 +144,7 @@ impl NewQueryType {
             QueryType::Keywords(keywords) => Some(keywords.clone()),
             QueryType::KeywordList(keywords_list) => Some(keywords_list.join(" ")),
             QueryType::VideoLink(url) => Some(url.clone()),
-            QueryType::SpotifyTracks(tracks) => Some(
-                tracks
-                    .iter()
-                    .map(|x| x.build_query())
-                    .collect::<Vec<String>>()
-                    .join(" "),
-            ),
             QueryType::PlaylistLink(url) => Some(url.to_string()),
-            QueryType::SpotifyLink(url) => Some(url.clone()),
             QueryType::File(file) => Some(file.url.to_string()),
             QueryType::NewYoutubeDl((_src, metadata)) => metadata.source_url.clone(),
             QueryType::YoutubeSearch(query) => Some(query.clone()),
@@ -208,9 +173,6 @@ impl NewQueryType {
         match qt {
             QueryType::YoutubeSearch(_) => Err(Box::new(CrackedError::Other(
                 "Download not valid with search results.",
-            ))),
-            QueryType::SpotifyLink(_) => Err(Box::new(CrackedError::Other(
-                "Download not valid with Spotify links.",
             ))),
             QueryType::VideoLink(url) => {
                 tracing::warn!("Mode::Download, QueryType::VideoLink");
@@ -276,34 +238,6 @@ impl NewQueryType {
                 let status = output.status.success();
                 Ok((status, file_name))
             },
-            QueryType::SpotifyTracks(tracks) => {
-                tracing::warn!("In SpotifyTracks");
-                let keywords_list = tracks
-                    .iter()
-                    .map(|x| x.build_query())
-                    .collect::<Vec<String>>();
-                let search = keywords_list
-                    .first()
-                    .ok_or(CrackedError::EmptySearchResult)?
-                    .clone();
-                let mut ytdl = YoutubeDl::new_search(http_utils::get_client_old().clone(), search);
-                let metadata = ytdl.aux_metadata().await?;
-                // Download the hit, not the search: `download_file_ytdlp` takes a link.
-                let url = metadata
-                    .source_url
-                    .clone()
-                    .ok_or(CrackedError::EmptySearchResult)?;
-                let (output, _metadata) = download_file_ytdlp(&url, mp3).await?;
-                let file_name = format!(
-                    "{}/{} [{}].{}",
-                    prefix,
-                    metadata.title.unwrap(),
-                    url.split('=').next_back().unwrap(),
-                    extension,
-                );
-                let status = output.status.success();
-                Ok((status, file_name))
-            },
             QueryType::KeywordList(keywords_list) => {
                 tracing::warn!("In KeywordList");
                 let mut ytdl = YoutubeDl::new_search(
@@ -339,7 +273,6 @@ impl NewQueryType {
     ) -> CrackedResult<Vec<NewAuxMetadata>> {
         let NewQueryType(qt) = self;
         match qt {
-            QueryType::SpotifyLink(url) => Err(unresolved_spotify_link(url)),
             QueryType::YoutubeSearch(query) => {
                 tracing::error!("In YoutubeSearch");
                 let search_options = SearchOptions {
@@ -396,18 +329,6 @@ impl NewQueryType {
                     .map(NewAuxMetadata::from)
                     .collect_vec())
             },
-            QueryType::SpotifyTracks(tracks) => {
-                let keywords_list = tracks
-                    .iter()
-                    .map(|x| ytclient.search_one(x.build_query(), None));
-                let metadatas = future::join_all(keywords_list)
-                    .await
-                    .into_iter()
-                    .filter_map_ok(|x| x.map(NewAuxMetadata::from))
-                    .flatten()
-                    .collect_vec();
-                Ok(metadatas)
-            },
             QueryType::KeywordList(keywords_list) => {
                 let mut metadatas = Vec::with_capacity(keywords_list.len());
                 for keyword in keywords_list {
@@ -429,7 +350,6 @@ impl NewQueryType {
     ) -> CrackedResult<songbird::input::Input> {
         let NewQueryType(qt) = self;
         match qt {
-            QueryType::SpotifyLink(url) => Err(unresolved_spotify_link(url)),
             QueryType::YoutubeSearch(query) => {
                 tracing::error!("In YoutubeSearch");
                 let ytdl = YoutubeDl::new_search(client_old, query.clone());
@@ -449,10 +369,9 @@ impl NewQueryType {
             },
             QueryType::File(file) => Ok(HttpRequest::new(client_old, file.url.to_string()).into()),
             QueryType::NewYoutubeDl(data) => Ok(data.clone().0.into()),
-            QueryType::PlaylistLink(_)
-            | QueryType::SpotifyTracks(_)
-            | QueryType::KeywordList(_)
-            | QueryType::None => unimplemented!(),
+            QueryType::PlaylistLink(_) | QueryType::KeywordList(_) | QueryType::None => {
+                unimplemented!()
+            },
         }
     }
 
@@ -467,7 +386,6 @@ impl NewQueryType {
         tracing::warn!("{}", format!("query_type: {:?}", self).red());
         let NewQueryType(qt) = self;
         match qt {
-            QueryType::SpotifyLink(url) => Err(unresolved_spotify_link(url)),
             QueryType::YoutubeSearch(query) => {
                 tracing::error!("In YoutubeSearch");
                 let mut ytdl = YoutubeDl::new_search(client_old, query.clone());
@@ -551,22 +469,6 @@ impl NewQueryType {
                 // yt-dlp plays it, never rusty_ytdl: see `source_for_search_hit`.
                 let input = ytdl_for_url(client_old, url)?.into();
                 Ok((input, metadata))
-            },
-            QueryType::SpotifyTracks(tracks) => {
-                tracing::error!("In SpotifyTracks, this is broken");
-                let keywords_list = tracks
-                    .iter()
-                    .map(|x| x.build_query())
-                    .collect::<Vec<String>>();
-                let search = keywords_list
-                    .first()
-                    .ok_or(CrackedError::EmptySearchResult)?
-                    .clone();
-                let mut ytdl = YoutubeDl::new_search(client_old.clone(), search);
-                tracing::warn!("ytdl: {:?}", ytdl);
-                let metdata = ytdl.aux_metadata().await.unwrap();
-                let my_metadata = NewAuxMetadata(metdata);
-                Ok((ytdl.into(), vec![my_metadata]))
             },
             QueryType::KeywordList(keywords_list) => {
                 tracing::warn!("In KeywordList");
@@ -679,6 +581,39 @@ pub async fn spotify_query(
     Ok((QueryType::KeywordList(queries), shortfall))
 }
 
+/// Resolve a Lyra link to a query.
+///
+/// A song is one search and a listing is one search per track, as for Spotify.
+/// A listing Lyra imported from Spotify is handed to [`spotify_query`], so its
+/// shortfall comes back too; every other shortfall is `None`.
+///
+/// # Errors
+/// Whatever [`resolve_lyra`] or [`spotify_query`] refuses with, or
+/// `LYRA_NOTHING_PLAYABLE` for a listing that has no songs.
+pub async fn lyra_query(
+    url: &str,
+    limit: u64,
+) -> Result<(QueryType, Option<ListingShortfall>), CrackedError> {
+    match resolve_lyra(url, limit).await? {
+        LyraResolution::Song(query) => {
+            tracing::info!("{}: song", "lyra".blue());
+            Ok((QueryType::Keywords(query), None))
+        },
+        LyraResolution::Listing(mut queries) => {
+            tracing::info!("{}: listing of {} song(s)", "lyra".blue(), queries.len());
+            match queries.len() {
+                0 => Err(CrackedError::Other(LYRA_NOTHING_PLAYABLE)),
+                1 => Ok((QueryType::Keywords(queries.swap_remove(0)), None)),
+                _ => Ok((QueryType::KeywordList(queries), None)),
+            }
+        },
+        LyraResolution::Spotify(spotify) => {
+            tracing::info!("{}: listing from Spotify", "lyra".blue());
+            spotify_query(&spotify).await
+        },
+    }
+}
+
 /// A listing that came back short of what Spotify said it held.
 ///
 /// Only constructed when there is something to report: a whole listing, or one
@@ -737,12 +672,6 @@ pub fn play_all_plan(qt: &QueryType) -> Result<PlayAll<'_>, CrackedError> {
             keywords
                 .iter()
                 .map(|x| QueryType::Keywords(x.clone()))
-                .collect(),
-        )),
-        QueryType::SpotifyTracks(tracks) => Ok(PlayAll::Searches(
-            tracks
-                .iter()
-                .map(|x| QueryType::Keywords(x.build_query()))
                 .collect(),
         )),
         _ => Err(CrackedError::Other(PLAY_ALL_FAILED)),
