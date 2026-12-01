@@ -200,7 +200,15 @@ pub async fn resolve(request: Request, _limits: Limits) -> Result<ResolvedQuery,
 pub async fn resolve_one(request: Request) -> CrackedResult<QueryType> {
     match request {
         Request::Search(words) => Ok(QueryType::Keywords(words)),
-        Request::Youtube { raw, .. } | Request::OtherUrl(raw) => Ok(QueryType::VideoLink(raw)),
+        Request::Youtube { raw, .. } | Request::OtherUrl(raw) => {
+            // `/gp submit`'s old rule: only an exact-case http(s) link is a
+            // link; anything else is searched for as words.
+            if raw.starts_with("https://") || raw.starts_with("http://") {
+                Ok(QueryType::VideoLink(raw))
+            } else {
+                Ok(QueryType::Keywords(raw))
+            }
+        },
         Request::Spotify(url) => {
             // An album or playlist is refused rather than quietly reduced to
             // its first track: *which* song a player submits is the whole
@@ -443,5 +451,27 @@ mod tests {
         ] {
             assert!(!classify(input, None).needs_lookup(), "{input}");
         }
+    }
+
+    #[tokio::test]
+    async fn one_song_from_a_link_that_is_not_http_is_searched_as_words() {
+        for input in [
+            "ftp://example.com/a.mp3",
+            "rtsp://example.com/stream",
+            "foo://bar",
+            "HTTPS://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        ] {
+            assert!(
+                matches!(resolve_one(classify(input, None)).await, Ok(QueryType::Keywords(k)) if k == input),
+                "{input}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn one_song_from_an_attachment_is_its_file() {
+        let url = "https://cdn.discordapp.com/attachments/1/2/a.mp3";
+        let request = classify(url, Some(attachment(url)));
+        assert!(matches!(resolve_one(request).await, Ok(QueryType::File(_))));
     }
 }
