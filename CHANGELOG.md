@@ -10,6 +10,28 @@ checks both.
 
 ## Unreleased
 
+## v0.49.0 (2026-12-01)
+
+### Added
+
+- **Lyra Music links.** `/play` and `/gp submit` now understand
+  `listen.lyramusic.app` links. A track link plays the song. An album or
+  playlist link plays when its address names where the music came from
+  (Deezer or Spotify). A shared Lyra playlist can't be read, because Lyra
+  doesn't publish its songs; the bot says so and suggests pasting the original
+  Spotify link instead.
+
+### Fixed
+
+- A `cdn.discordapp.com` link typed into `/play` without attaching the file no
+  longer crashes the command; it is tried as an ordinary link.
+
+### Changed
+
+- Internal: every command that takes a song now decides what it was given in
+  one place (`crack-music`'s `intake` module), so a new link source is added
+  once instead of once per command.
+
 ## v0.48.0 (2026-11-25)
 
 ### Added
