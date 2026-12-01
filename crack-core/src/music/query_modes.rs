@@ -3,9 +3,7 @@
 //! guild's settings through the command's context.
 
 use super::{
-    query::{
-        play_all_plan, unresolved_spotify_link, NewQueryType, PlayAll, Queries, ResolvedQuery,
-    },
+    query::{play_all_plan, NewQueryType, PlayAll, Queries, ResolvedQuery},
     queue::{
         queue_keyword_list_back, queue_query_list_offset, queue_resolved_list_back,
         queue_track_back, queue_track_front,
@@ -23,7 +21,7 @@ use crate::{
 };
 use ::serenity::all::{Attachment, CreateAttachment, CreateMessage};
 use crack_music::intake::{classify, resolve, Limits};
-use crack_types::{ytdl_for_url, QueryType, SpotifyTrackTrait as _};
+use crack_types::{ytdl_for_url, QueryType};
 use poise::ReplyHandle;
 use rusty_ytdl::search::Playlist;
 use songbird::{
@@ -123,18 +121,6 @@ impl QueryModes for NewQueryType {
             QueryType::Keywords(keywords) => {
                 self.mode_search_keywords(ctx, call, keywords.clone()).await
             },
-            QueryType::SpotifyTracks(tracks) => {
-                self.mode_search_keywords(
-                    ctx,
-                    call,
-                    tracks
-                        .iter()
-                        .map(|x| x.build_query())
-                        .collect::<Vec<String>>()
-                        .join(" "),
-                )
-                .await
-            },
             QueryType::YoutubeSearch(query) => {
                 self.mode_search_keywords(ctx, call, query.clone()).await
             },
@@ -174,7 +160,6 @@ impl QueryModes for NewQueryType {
         let search_msg = &mut search_reply.into_message().await?;
         let NewQueryType(qt) = self;
         match qt {
-            QueryType::SpotifyLink(url) => return Err(unresolved_spotify_link(url)),
             QueryType::Keywords(_)
             | QueryType::VideoLink(_)
             | QueryType::File(_)
@@ -202,20 +187,6 @@ impl QueryModes for NewQueryType {
                     ctx,
                     call,
                     Queries::from(keywords_list.clone()).to_vec(),
-                    1,
-                    search_msg,
-                )
-                .await?;
-            },
-            QueryType::SpotifyTracks(tracks) => {
-                // let keywords_list = tracks
-                //     .iter()
-                //     .map(|x| x.build_query())
-                //     .collect::<Vec<String>>();
-                queue_query_list_offset(
-                    ctx,
-                    call,
-                    Queries::from(tracks.clone()).to_vec(),
                     1,
                     search_msg,
                 )
@@ -258,7 +229,6 @@ impl QueryModes for NewQueryType {
         let search_msg = &search_reply.clone().into_message().await?;
         let NewQueryType(qt) = self;
         match qt {
-            QueryType::SpotifyLink(url) => Err(unresolved_spotify_link(url)),
             QueryType::YoutubeSearch(query) => {
                 tracing::trace!("Mode::End, QueryType::YoutubeSearch");
 
@@ -295,14 +265,6 @@ impl QueryModes for NewQueryType {
                     .resolve_playlist_limit(url, ctx.data().bot_settings.get_playlist_limit())
                     .await?;
                 queue_resolved_list_back(ctx, call, tracks, search_msg).await?;
-                Ok(true)
-            },
-            QueryType::SpotifyTracks(tracks) => {
-                let queries = tracks
-                    .iter()
-                    .map(|x| QueryType::Keywords(x.build_query()))
-                    .collect::<Vec<QueryType>>();
-                queue_keyword_list_back(ctx, call, queries, search_msg).await?;
                 Ok(true)
             },
             QueryType::KeywordList(keywords_list) => {

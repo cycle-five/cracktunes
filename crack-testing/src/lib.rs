@@ -10,7 +10,6 @@ pub use yt_playlist::{fetch_playlist, PlaylistEntry};
 //------------------------------------
 // crack_types imports
 //------------------------------------
-use crack_types::SpotifyTrackTrait;
 use crack_types::TrackResolveError;
 use crack_types::{or_ask_ytdlp, Error, QueryType, SearchResult, YoutubeDl};
 use crack_types::{parse_url, video_info_to_aux_metadata};
@@ -193,14 +192,6 @@ impl<'a> CrackTrackClient<'a> {
                     .with_details(info.video_details)
                     .with_metadata(opts)
                     .with_video(video)])
-            },
-            QueryType::SpotifyTracks(tracks) => {
-                let queries = tracks
-                    .iter()
-                    .map(|x| QueryType::Keywords(x.build_query()))
-                    .collect::<Vec<QueryType>>();
-
-                self.resolve_track_many(queries).await
             },
             _ => {
                 tracing::error!("Query type not implemented: {query:?}");

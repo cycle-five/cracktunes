@@ -251,11 +251,9 @@ impl SpotifyTrackTrait for SpotifyTrack {
 //           -> VideoLink      -> ResolvedTrack
 //           -> File           -> ResolvedTrack
 //           -> NewYoutubeDl   -> ResolvedTrack        X
-//           -> SpotifyTracks  -> Vec<ResolvedTrack>
 //           -> PlaylistLink   -> Vec<ResolvedTrack>
 //           -> KeywordList    -> Vec<ResolvedTrack>
 //           -> YoutubeSearch  -> Vec<ResolvedTrack>
-//           -> SpotifyLink    -> KeywordList          (resolved out-of-crate)
 // The `NewYoutubeDl` variant is ~560 bytes against ~250 for the next largest.
 // Boxing it is worth doing, but it touches every construction and match site
 // across three crates, so it belongs in its own change rather than here.
@@ -265,17 +263,7 @@ pub enum QueryType {
     Keywords(String),
     KeywordList(Vec<String>),
     VideoLink(String),
-    SpotifyTracks(Vec<SpotifyTrack>),
     PlaylistLink(String),
-    /// A Spotify track / album / playlist link, not yet resolved.
-    ///
-    /// Resolution needs an HTTP call to the sleevenote service, which this
-    /// crate deliberately does not depend on -- so this variant is a promise
-    /// that an entry point higher up will turn it into something playable
-    /// (in practice a [`QueryType::KeywordList`]) before the query reaches
-    /// any code that plays it. Nothing below that entry point should ever
-    /// observe this variant.
-    SpotifyLink(String),
     File(Attachment),
     NewYoutubeDl((YoutubeDl<'static>, AuxMetadata)),
     YoutubeSearch(String),
@@ -296,15 +284,7 @@ impl QueryType {
             QueryType::Keywords(keywords) => Some(keywords.clone()),
             QueryType::KeywordList(keywords_list) => Some(keywords_list.join(" ")),
             QueryType::VideoLink(url) => Some(url.clone()),
-            QueryType::SpotifyTracks(tracks) => Some(
-                tracks
-                    .iter()
-                    .map(SpotifyTrackTrait::build_query)
-                    .collect::<Vec<String>>()
-                    .join(" "),
-            ),
             QueryType::PlaylistLink(url) => Some(url.to_string()),
-            QueryType::SpotifyLink(url) => Some(url.clone()),
             QueryType::File(file) => Some(file.url.to_string()),
             QueryType::NewYoutubeDl((_src, metadata)) => metadata.source_url.clone(),
             QueryType::YoutubeSearch(query) => Some(query.clone()),

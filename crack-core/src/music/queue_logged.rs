@@ -33,8 +33,7 @@ use tokio::sync::Mutex;
 /// Every variant is named, so a new one forces a decision here. A pasted Spotify
 /// link is turned into keyword searches before it gets this far, so it counts as
 /// `Youtube`, which is where it is searched and played. `Spotify` is returned only
-/// for a `SpotifyTracks` / `SpotifyLink` query that reaches a queue call directly,
-/// or for a `VideoLink` / `NewYoutubeDl` URL whose host is Spotify's.
+/// for a `VideoLink` / `NewYoutubeDl` URL whose host is Spotify's.
 fn source_of(query: &QueryType) -> Source {
     match query {
         QueryType::Keywords(_)
@@ -46,7 +45,6 @@ fn source_of(query: &QueryType) -> Source {
             .source_url
             .as_deref()
             .map_or(Source::Other, source_of_url),
-        QueryType::SpotifyTracks(_) | QueryType::SpotifyLink(_) => Source::Spotify,
         QueryType::File(_) => Source::File,
         QueryType::None => Source::Other,
     }
@@ -961,10 +959,6 @@ mod metrics_tests {
                 "c - d".into()
             ])),
             Source::Youtube
-        );
-        assert_eq!(
-            source_of(&QueryType::SpotifyTracks(vec![])),
-            Source::Spotify
         );
         assert_eq!(source_of(&QueryType::File(attachment())), Source::File);
         assert_eq!(
