@@ -6,8 +6,11 @@
 
 use crate::http_utils;
 use crate::music::query::{spotify_query, NewQueryType, ResolvedQuery};
+use crate::sources::sleevenote;
 use colored::Colorize as _;
 use crack_common::errors::{CrackedError, Error};
+use crack_common::messages::{SPOTIFY_GP_ONE_SONG, SPOTIFY_NOTHING_PLAYABLE};
+use crack_common::CrackedResult;
 use crack_types::{canonical_youtube_playlist_url, is_public_http_url, ytdl_for_url, QueryType};
 use songbird::input::Compose as _;
 use url::Url;
@@ -28,6 +31,15 @@ pub enum Request {
     Attachment(serenity::all::Attachment),
     /// Any other link that has a host.
     OtherUrl(String),
+}
+
+impl Request {
+    /// Whether resolving this takes an HTTP round trip slow enough that a
+    /// command should defer its reply first.
+    #[must_use]
+    pub fn needs_lookup(&self) -> bool {
+        matches!(self, Request::Spotify(_))
+    }
 }
 
 /// The shapes a `www.youtube.com` link can take.
@@ -77,13 +89,13 @@ pub fn classify(input: &str, attachment: Option<serenity::all::Attachment>) -> R
             }
         },
         Some(host) if SPOTIFY_HOSTS.contains(&host) => Request::Spotify(input.to_string()),
-        Some("cdn.discordapp.com") if attachment.is_some() => {
+        Some("cdn.discordapp.com") if let Some(file) = attachment => {
             tracing::info!(
                 "{}: {}",
                 "attachement file".blue(),
                 input.underline().blue()
             );
-            attachment.map_or_else(|| Request::OtherUrl(input.to_string()), Request::Attachment)
+            Request::Attachment(file)
         },
         Some("www.youtube.com") => {
             let has_list = url_data
@@ -175,6 +187,37 @@ pub async fn resolve(request: Request, _limits: Limits) -> Result<ResolvedQuery,
             };
             Ok(plain(QueryType::NewYoutubeDl((ytdl, metadata))))
         },
+    }
+}
+
+/// Resolve a request that must be exactly one song (the game's rule).
+///
+/// Words and links are passed on untouched: a link is a `VideoLink` whatever
+/// it points at, and the queueing path decides what it can play.
+///
+/// # Errors
+/// A Spotify lookup that fails, or a Spotify link that is not a single song.
+pub async fn resolve_one(request: Request) -> CrackedResult<QueryType> {
+    match request {
+        Request::Search(words) => Ok(QueryType::Keywords(words)),
+        Request::Youtube { raw, .. } | Request::OtherUrl(raw) => Ok(QueryType::VideoLink(raw)),
+        Request::Spotify(url) => {
+            // An album or playlist is refused rather than quietly reduced to
+            // its first track: *which* song a player submits is the whole
+            // game, so choosing one for them would replace their move with
+            // ours and they would never know.
+            let resolution = sleevenote::resolve_spotify(&url).await?;
+            if resolution.media_type.is_collection() {
+                return Err(CrackedError::Other(SPOTIFY_GP_ONE_SONG));
+            }
+            let query = resolution
+                .queries()
+                .into_iter()
+                .next()
+                .ok_or(CrackedError::Other(SPOTIFY_NOTHING_PLAYABLE))?;
+            Ok(QueryType::Keywords(query))
+        },
+        Request::Attachment(file) => Ok(QueryType::File(file)),
     }
 }
 
@@ -362,6 +405,43 @@ mod tests {
                 CrackedError::UrlNotAllowed.to_string(),
                 "{url}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn one_song_from_words_or_a_link_is_passed_on_untouched() {
+        assert!(matches!(
+            resolve_one(classify("bohemian rhapsody", None)).await,
+            Ok(QueryType::Keywords(k)) if k == "bohemian rhapsody"
+        ));
+        for url in [
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?v=abc&list=PL0123456789",
+            "https://www.youtube.com/playlist?list=--batch-file",
+            "https://youtu.be/dQw4w9WgXcQ",
+            "https://soundcloud.com/artist/song",
+        ] {
+            assert!(
+                matches!(resolve_one(classify(url, None)).await, Ok(QueryType::VideoLink(u)) if u == url),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_lookup_asks_the_command_to_defer() {
+        assert!(classify(
+            "https://open.spotify.com/track/3Vr5jdQHibI2q0A0KW4RWk",
+            None
+        )
+        .needs_lookup());
+        assert!(classify("spotify:album:1XkGORuUX2QGOEIL4EbJKm", None).needs_lookup());
+        for input in [
+            "bohemian rhapsody",
+            "https://www.youtube.com/watch?v=x",
+            "https://soundcloud.com/a/b",
+        ] {
+            assert!(!classify(input, None).needs_lookup(), "{input}");
         }
     }
 }
