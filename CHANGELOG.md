@@ -25,6 +25,9 @@ checks both.
 
 - A `cdn.discordapp.com` link typed into `/play` without attaching the file no
   longer crashes the command; it is tried as an ordinary link.
+- `/gp submit` searches for text that starts with `http://` or `https://` but
+  is not a usable link (for example a link with spaces in it), instead of
+  failing on it.
 
 ### Changed
 

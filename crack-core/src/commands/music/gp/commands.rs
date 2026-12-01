@@ -576,12 +576,12 @@ pub async fn gp_submit_internal(ctx: Context<'_>, query: String) -> CrackedResul
         return Err(CrackedError::NoQuery);
     }
     let request = classify(query, None);
-    // Resolving a Spotify link is an HTTP round trip that takes ten seconds
-    // or more on a cold cache, well past Discord's three-second interaction
-    // deadline -- so defer before doing any of it, or the command fails before
-    // the answer exists. Only this path defers up front: a search or a YouTube
-    // link usually answers fast enough that a "thinking" state would be a
-    // downgrade.
+    // Resolving a Spotify or Lyra link is an HTTP round trip -- ten seconds or
+    // more for Spotify on a cold cache, well past Discord's three-second
+    // interaction deadline -- so defer before doing any of it, or the command
+    // fails before the answer exists. Only these defer up front: a search or a
+    // YouTube link usually answers fast enough that a "thinking" state would
+    // be a downgrade.
     if request.needs_lookup() {
         ctx.defer_ephemeral().await?;
     }

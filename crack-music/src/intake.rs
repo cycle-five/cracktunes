@@ -486,6 +486,9 @@ mod tests {
             "rtsp://example.com/stream",
             "foo://bar",
             "HTTPS://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            // Starts like a link but is not a parseable URL: a search, where
+            // the old classifier made it a link that could only fail.
+            "https://foo bar",
         ] {
             assert!(
                 matches!(resolve_one(classify(input, None)).await, Ok(QueryType::Keywords(k)) if k == input),
