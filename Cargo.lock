@@ -1323,6 +1323,7 @@ dependencies = [
  "reqwest 0.12.28",
  "rspotify",
  "rusty_ytdl",
+ "scraper",
  "serde",
  "serde_json",
  "serenity",
