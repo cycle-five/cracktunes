@@ -1,3 +1,6 @@
+pub mod deezer;
+pub mod lyra;
+pub mod proxy_fallback;
 pub mod retry;
 pub mod rusty_ytdl;
 pub mod sleevenote;

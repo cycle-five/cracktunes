@@ -10,6 +10,90 @@ checks both.
 
 ## Unreleased
 
+## v0.49.0 (2026-12-01)
+
+### Added
+
+- **Lyra Music links.** `/play` and `/gp submit` now understand
+  `listen.lyramusic.app` links. A track link plays the song. An album or
+  playlist link plays when its address names where the music came from
+  (Deezer or Spotify). A shared Lyra playlist can't be read, because Lyra
+  doesn't publish its songs; the bot says so and suggests pasting the original
+  Spotify link instead.
+
+### Fixed
+
+- A `cdn.discordapp.com` link typed into `/play` without attaching the file no
+  longer crashes the command; it is tried as an ordinary link.
+- `/gp submit` searches for text that starts with `http://` or `https://` but
+  is not a usable link (for example a link with spaces in it), instead of
+  failing on it.
+
+### Changed
+
+- Internal: every command that takes a song now decides what it was given in
+  one place (`crack-music`'s `intake` module), so a new link source is added
+  once instead of once per command.
+
+## v0.48.0 (2026-11-25)
+
+### Added
+
+- **Prometheus metrics.** The bot can now serve its own counters, gauges and
+  histograms at `GET /metrics`: commands and their timings, track resolves,
+  failures, starts and ends, per-server playback time, gateway state (whether
+  a gateway event arrived lately, and when the last one did), the
+  residential-proxy, search and sleevenote fallbacks, and process stats. It is
+  off unless `METRICS_BIND` is set (for example `0.0.0.0:9091`); with it unset
+  nothing listens. The endpoint has no login, so keep it on a private network
+  and never route it through a public proxy. The old `crack-metrics` build
+  feature is gone: metrics are always compiled in. Every metric is listed in
+  `docs/metrics.md`.
+
+### Changed
+
+- **The per-command "crack-metrics feature not enabled!" warning is gone from
+  the logs.**
+
+## v0.47.1 (2026-11-25)
+
+### Fixed
+
+- **A song picked from `/play`'s suggestions no longer fails with "no
+  results".** Discord sometimes sends the bot a suggestion's label, such as
+  "Tyler Cassidy - Chris Watts (02:53)", in place of the link behind it, and
+  a YouTube search for a title with its length on the end finds nothing. The
+  bot now remembers which link each recent suggestion stood for and plays
+  that exact video when the label comes back. A label it no longer remembers
+  is searched for without the trailing length.
+
+## v0.47.0 (2026-11-24)
+
+### Added
+
+- **Residential-proxy fallback for age/login-gated YouTube.** A video that
+  YouTube refuses to a datacenter IP ("Sign in to confirm you're not a bot")
+  is retried through a paid residential proxy, carrying both the metadata
+  resolve and the audio stream through one sticky residential exit IP so the
+  IP-bound stream URL still fetches. Normal tracks are unaffected and never
+  touch the proxy. The feature is inert unless `PROXY_FALLBACK_HOST`,
+  `PROXY_FALLBACK_USER` and `PROXY_FALLBACK_PASSWORD` are set (see
+  `docs/residential-proxy-fallback.md`); when a proxy exit IP is itself
+  flagged by YouTube, it retries fresh exits (up to five) until one clears.
+  Spend is bounded by the provider's prepaid balance — there is no in-bot
+  metering.
+
+## v0.46.5 (2026-11-21)
+
+### Fixed
+
+- **`/gp submit` answers when the search is slow.** When the first search
+  found nothing, the bot asked yt-dlp, which takes four or five seconds.
+  Discord drops a command left unanswered for three, so the player saw "The
+  application did not respond" and never learned whether the song was found.
+  `/gp submit` now tells Discord the answer is coming once a search has run
+  for a second and a half. A song found quickly is still confirmed at once.
+
 ## v0.46.4 (2026-11-17)
 
 ### Fixed
