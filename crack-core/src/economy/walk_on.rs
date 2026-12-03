@@ -14,6 +14,7 @@ use crate::db::economy::{self as db, ActionRow};
 use crate::guild::operations::GuildSettingsOperations;
 use crate::messaging::{courier, render::Rendered, status::DiscordTransport};
 use crate::music::audit::{Actor, BotReason};
+use crate::music::PlaybackOwner;
 use crate::Data;
 use ::serenity::async_trait;
 use chrono::Utc;
@@ -108,7 +109,12 @@ async fn play_on_join(
     let turn = data.economy.try_theme_guard(guild);
     let call = connected_call(&data.songbird, guild, None).await;
     let bot_in = channel_of(call.as_ref()).await;
-    let plan = theme_plan(bot_in, channel, data.gp_is_active(guild), turn.is_none());
+    let plan = theme_plan(
+        bot_in,
+        channel,
+        data.playback_owner(guild) != PlaybackOwner::Free,
+        turn.is_none(),
+    );
     let (call, plan) = match (plan, call) {
         (ThemePlan::MixHere, Some(call)) => (call, ThemePlan::MixHere),
         (ThemePlan::JoinPlayLeave, _) => match join_for_theme(data, ctx, guild, channel).await {
@@ -154,7 +160,12 @@ async fn join_for_theme(
     let now = connected_call(&data.songbird, guild, None).await;
     let bot_in = channel_of(now.as_ref()).await;
     match (
-        theme_plan(bot_in, channel, data.gp_is_active(guild), false),
+        theme_plan(
+            bot_in,
+            channel,
+            data.playback_owner(guild) != PlaybackOwner::Free,
+            false,
+        ),
         now,
     ) {
         (ThemePlan::JoinPlayLeave, _) => {},
@@ -228,12 +239,14 @@ async fn play(
     };
     // The guild's music volume, as the queue's tracks play at.
     let (volume, _) = data.get_volume(guild).await;
-    // Marked before the track exists, so its end can never reach the
-    // queue's handler unmarked.
     let id = Uuid::new_v4();
-    data.economy.add_theme_track(id);
     let handle = {
         let mut call = call.lock().await;
+        if data.playback_owner(guild) != PlaybackOwner::Free {
+            return None;
+        }
+        // Mark the track before it exists so its end cannot reach the queue unmarked.
+        data.economy.add_theme_track(id);
         crate::music::queue::play_beside_queue(
             &mut call,
             crate::music::queue::new_track(input, None, Some(row.buyer)),
@@ -361,7 +374,7 @@ async fn leave_if_idle(data: &Data, guild: GuildId, call: &Arc<Mutex<Call>>, joi
         here,
         joined,
         turn.is_none(),
-        data.gp_is_active(guild),
+        data.playback_owner(guild) != PlaybackOwner::Free,
     ) {
         return;
     }

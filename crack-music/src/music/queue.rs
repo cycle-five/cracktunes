@@ -240,7 +240,6 @@ pub struct QueuedTrack(Track);
 ///
 /// A track with no requester (autoplay's) is recorded as user 1, as it always
 /// has been.
-#[allow(clippy::disallowed_methods)]
 pub fn new_track(
     source: SongbirdInput,
     metadata: Option<AuxMetadata>,
@@ -251,12 +250,29 @@ pub fn new_track(
         Some(metadata) => data.with_metadata(metadata),
         None => data,
     };
-    // Every queued track passes here, so this is where a refused stream URL
-    // gets its second try: see `sources::retry`.
-    QueuedTrack(Track::new_with_data(
-        crate::sources::retry::retry_refused(source),
-        data,
-    ))
+    QueuedTrack(new_track_with_data(source, data))
+}
+
+#[expect(clippy::disallowed_methods, reason = "all tracks carry TrackData")]
+fn new_track_with_data(source: SongbirdInput, data: Arc<TrackData>) -> Track {
+    // A refused stream URL gets its second try here.
+    Track::new_with_data(crate::sources::retry::retry_refused(source), data)
+}
+
+/// Add a paused game clip to the mixer without touching the public queue.
+/// The caller attaches its handlers before starting the clip.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "plays a TrackData-backed game clip outside the queue"
+)]
+pub fn play_private_track(
+    _guard: &QueueGuard,
+    call: &mut Call,
+    source: SongbirdInput,
+    volume: f32,
+) -> TrackHandle {
+    let track = new_track_with_data(source, TrackData::new_private_clip());
+    call.play(track.pause().volume(volume))
 }
 
 /// Put a [`QueuedTrack`] at the back of `call`'s queue.

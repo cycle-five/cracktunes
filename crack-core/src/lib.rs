@@ -340,7 +340,7 @@ pub struct DataInner {
     // Why not Arc here?
     /// Who owns playback per guild. Written ONLY by `claim_playback` /
     /// `release_playback`, which are called from inside the methods that move
-    /// `gp_games` -- see `music/lease.rs`. Do not write it anywhere else.
+    /// active game state. See `music/lease.rs`.
     pub playback_owners:
         Arc<dashmap::DashMap<serenity::GuildId, crate::music::lease::PlaybackOwner>>,
     /// Per-guild queue-mutation mutex. Held for milliseconds; see `lock_queue`.
@@ -374,6 +374,9 @@ pub struct DataInner {
     pub guild_cnt_map: dashmap::DashMap<GuildId, u64>,
     /// Guilty pleasure games, one per guild. See `commands::music::gp`.
     pub gp_games: Arc<dashmap::DashMap<GuildId, commands::music::gp::GpGame>>,
+    /// Active Finish the Lyrics games, shared by the command and interaction handlers.
+    pub(crate) finish_lyrics_games:
+        Arc<dashmap::DashMap<GuildId, commands::music::finish_lyrics::LyricsGame>>,
     /// Where `gp_games` are written down, when there is a database. `None` runs
     /// the game in memory only. See `commands::music::gp_persist`.
     pub gp_persist:
@@ -577,6 +580,7 @@ impl Default for DataInner {
             guild_command_msg_queue: Default::default(),
             guild_cnt_map: Default::default(),
             gp_games: Default::default(),
+            finish_lyrics_games: Default::default(),
             gp_persist: None,
             audit_tx: None,
             http_client: http_utils::get_client().clone(),

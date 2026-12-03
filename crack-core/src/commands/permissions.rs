@@ -1,6 +1,6 @@
 use crate::{
     commands::music::gp::GP_BLOCKED_COMMANDS, guild::operations::GuildSettingsOperations,
-    utils::OptionTryUnwrap, Context, CrackedError, Data, Error,
+    music::PlaybackOwner, utils::OptionTryUnwrap, Context, CrackedError, Data, Error,
 };
 use crack_types::discord::generic_channel_id;
 use poise::serenity_prelude as serenity;
@@ -9,7 +9,7 @@ use std::borrow::Cow;
 
 /// The rules every music control obeys, typed or pressed: the slash check and
 /// the now-playing buttons both call this, so they cannot drift. `command` is
-/// the qualified name `/gp` checks against [`GP_BLOCKED_COMMANDS`].
+/// the qualified name used by [`GP_BLOCKED_COMMANDS`] when a game owns playback.
 ///
 /// A bot, or a member the role check refuses, is `UnauthorizedUser`; the slash
 /// check turns exactly that back into a silent `Ok(false)`, as before.
@@ -24,10 +24,11 @@ pub async fn music_access(
     if is_bot {
         return Err(CrackedError::UnauthorizedUser);
     }
-    // While a guilty pleasure game owns playback, queue-mutating commands would
-    // corrupt the round order. Matched on the qualified name so the game's own
-    // `gp skip` is not caught by the top-level `skip`.
-    if data.gp_is_active(guild) && GP_BLOCKED_COMMANDS.contains(&command) {
+    let owner = data.playback_owner(guild);
+    let blocks_music_control =
+        owner != PlaybackOwner::Free && GP_BLOCKED_COMMANDS.contains(&command);
+    let blocks_gp_start = owner == PlaybackOwner::FinishLyrics && command == "gp start";
+    if blocks_music_control || blocks_gp_start {
         return Err(CrackedError::GameInProgress);
     }
     let music_channel = data

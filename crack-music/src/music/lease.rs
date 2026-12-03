@@ -4,20 +4,16 @@
 //! three orders of magnitude:
 //!
 //! * **Ownership** ([`PlaybackOwner`]) -- long-lived and declarative. Who owns
-//!   playback in this guild. Claimed by `/gp start`, released at game end,
+//!   playback in this guild. Claimed by a voice game and released at game end,
 //!   checked cheaply, and **fails fast**.
 //! * **Exclusion** ([`QueueGuard`]) -- short-lived and operational. A per-guild
 //!   mutex serialising queue mutation, held for milliseconds.
 //!
-//! # 🔑 Ownership is written in exactly five places
+//! # 🔑 Ownership follows the game lifecycle
 //!
-//! [`crate::music::MusicData::claim_playback`] and [`crate::music::MusicData::release_playback`] are called from
-//! *inside* the methods that move `gp_games`, never alongside them. An explicit
-//! lease is a second source of truth, and a lease that outlives its game wedges
-//! `/play` forever with no game left to end. Co-locating the two writes makes
-//! divergence structurally impossible rather than merely unlikely. If you find
-//! yourself calling `claim_playback` from a new place, you are adding the bug
-//! this design exists to prevent.
+//! Call [`crate::music::MusicData::claim_playback`] and
+//! [`crate::music::MusicData::release_playback`] when adding or removing the
+//! game. A claim that outlives its game would block `/play` indefinitely.
 //!
 //! # 🪤 Lock ordering: queue lease FIRST, songbird's `Call` SECOND
 //!
@@ -82,9 +78,6 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 /// Who owns playback in a guild.
-///
-/// An enum rather than a bool because a third owner is foreseeable; adding one
-/// now would be speculative.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PlaybackOwner {
     /// Nobody owns playback; ordinary music commands may mutate the queue.
@@ -92,6 +85,18 @@ pub enum PlaybackOwner {
     Free,
     /// A `/gp` game owns playback for the duration of the game.
     Game,
+    /// Finish the Lyrics owns playback during its rounds.
+    FinishLyrics,
+}
+
+impl PlaybackOwner {
+    fn allows_queue_access(self, requested: Self) -> bool {
+        match requested {
+            // A /gp cleanup may run after the game releases playback.
+            Self::Game => matches!(self, Self::Free | Self::Game),
+            _ => self == requested,
+        }
+    }
 }
 
 /// Proof that the holder may mutate this guild's queue, and that nobody else is
@@ -159,10 +164,8 @@ impl crate::music::MusicData {
     /// # Errors
     ///
     /// [`CrackedError::GameInProgress`] if a *different* owner already holds it.
-    /// Re-claiming as the current owner succeeds: the callers claim from inside
-    /// an `Entry::Vacant` branch on `gp_games`, so a collision should be
-    /// unreachable, and failing here would turn a harmless double-claim into a
-    /// refused `/gp start`.
+    /// Re-claiming as the current owner succeeds. The game checks its own
+    /// entry to prevent two sessions of the same kind starting together.
     pub fn claim_playback(
         &self,
         guild_id: GuildId,
@@ -194,8 +197,8 @@ impl crate::music::MusicData {
     ///
     /// # Errors
     ///
-    /// [`CrackedError::GameInProgress`] -- immediately, without touching the
-    /// mutex -- when a game owns playback and `as_` is not that owner.
+    /// [`CrackedError::GameInProgress`] when the requested owner cannot access
+    /// the queue. A refusal is immediate if ownership is already incompatible.
     ///
     /// `actor` is who every change made under the guard is recorded as.
     pub async fn lock_queue(
@@ -206,8 +209,7 @@ impl crate::music::MusicData {
     ) -> Result<QueueGuard, CrackedError> {
         // Ownership is checked BEFORE the mutex, deliberately. A caller refused
         // on ownership must not first wait out whoever holds the mutex.
-        let owner = self.playback_owner(guild_id);
-        if owner != PlaybackOwner::Free && owner != as_ {
+        if !self.playback_owner(guild_id).allows_queue_access(as_) {
             return Err(CrackedError::GameInProgress);
         }
 
@@ -220,11 +222,16 @@ impl crate::music::MusicData {
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone();
 
+        let exclusion = lock.lock_owned().await;
+        // The caller holding the guard may have started a game while we waited.
+        if !self.playback_owner(guild_id).allows_queue_access(as_) {
+            return Err(CrackedError::GameInProgress);
+        }
         Ok(QueueGuard {
             guild_id,
             actor,
             audit_tx: self.audit_tx.clone(),
-            _exclusion: lock.lock_owned().await,
+            _exclusion: exclusion,
         })
     }
 }
@@ -384,6 +391,42 @@ mod test {
         )
         .await
         .expect("the lock is released on drop");
+    }
+
+    #[tokio::test]
+    async fn a_waiting_command_cannot_mutate_after_a_game_claims_playback() {
+        use crate::music::audit::{Actor, BotReason};
+
+        let d = data();
+        let actor = Actor::bot(BotReason::Game);
+        let starter = d
+            .lock_queue(G, PlaybackOwner::Free, actor.clone())
+            .await
+            .unwrap();
+        let waiting = d.lock_queue(G, PlaybackOwner::Free, actor.clone());
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+
+        d.claim_playback(G, PlaybackOwner::FinishLyrics).unwrap();
+        drop(starter);
+
+        assert!(matches!(waiting.await, Err(CrackedError::GameInProgress)));
+        assert!(matches!(
+            d.lock_queue(G, PlaybackOwner::Game, actor.clone()).await,
+            Err(CrackedError::GameInProgress)
+        ));
+        d.lock_queue(G, PlaybackOwner::FinishLyrics, actor.clone())
+            .await
+            .expect("the voice game owns playback");
+        d.release_playback(G);
+        assert!(matches!(
+            d.lock_queue(G, PlaybackOwner::FinishLyrics, actor.clone())
+                .await,
+            Err(CrackedError::GameInProgress)
+        ));
+        d.lock_queue(G, PlaybackOwner::Game, actor)
+            .await
+            .expect("a Guilty Pleasure game may clean up after releasing playback");
     }
 
     #[tokio::test]

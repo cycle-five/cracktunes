@@ -4,6 +4,7 @@ use crate::commands::registration::{
 use crate::messaging::discord;
 use crate::{
     // commands::queue_aux_metadata,
+    commands::music::finish_lyrics,
     commands::music::gp::{handle_gp_component, GP_CUSTOM_ID_PREFIX},
     db::GuildEntity,
     errors::CrackedError,
@@ -204,6 +205,32 @@ impl EventHandler for SerenityHandler {
                 if let Err(e) = handle_gp_component(&self.data, ctx, mci).await {
                     tracing::warn!("gp component: {e}");
                 }
+            },
+            FullEvent::InteractionCreate {
+                interaction: Interaction::Component(button),
+            } if button
+                .data
+                .custom_id
+                .starts_with(finish_lyrics::GUESS_PREFIX) =>
+            {
+                if let Err(error) = finish_lyrics::handle_button(&self.data, ctx, button).await {
+                    tracing::warn!("Finish the Lyrics button: {error}");
+                }
+                // The generic interaction logger would expose the selected button.
+                return;
+            },
+            FullEvent::InteractionCreate {
+                interaction: Interaction::Modal(modal),
+            } if modal
+                .data
+                .custom_id
+                .starts_with(finish_lyrics::GUESS_PREFIX) =>
+            {
+                if let Err(error) = finish_lyrics::handle_modal(&self.data, ctx, modal).await {
+                    tracing::warn!("Finish the Lyrics guess: {error}");
+                }
+                // The generic interaction logger serializes the modal's answer.
+                return;
             },
             // Now-playing buttons: routed by custom-id prefix, like `/gp`'s.
             FullEvent::InteractionCreate {
@@ -531,7 +558,10 @@ impl SerenityHandler {
             return;
         }
 
-        // Only a disconnect (no channel) needs handling here.
+        if let Some(guild) = new.guild_id {
+            finish_lyrics::cancel_if_voice_changed(&self.data, guild, new.channel_id);
+        }
+        // Only a disconnect (no channel) needs the teardown below.
         if new.channel_id.is_some() {
             return;
         }

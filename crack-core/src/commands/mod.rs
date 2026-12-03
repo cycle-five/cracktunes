@@ -68,6 +68,7 @@ pub fn all_commands() -> Vec<crate::Command> {
     .chain(music::music_commands())
     //.chain(music::game_commands())
     .chain(music::gp_commands())
+    .chain(cfg!(feature = "crack-music").then(music::finish_lyrics::finishlyrics))
     .chain(utility::utility_commands())
     .chain(rooms::commands())
     .chain(modlog::commands())
