@@ -14,7 +14,7 @@ use crate::{
     music::autoplay,
     music::query::NewQueryType,
     music::queue::{enqueue_input_back, pause_queue, preload_from_metadata},
-    music::PlaybackOwner,
+    music::{track_data::track_data, PlaybackOwner},
     utils::{calculate_num_pages, forget_queue_message, get_track_handle_metadata},
     Data, //, Error,
 };
@@ -128,13 +128,13 @@ pub enum TrackEndStatus {
     Finished,
     /// Nothing is next and autoplay is on: ask for a recommendation.
     Autoplay,
-    /// A `/gp` game owns playback.
+    /// A voice game owns playback.
     Nothing,
 }
 
 /// Decide [`TrackEndStatus`] from the three facts that matter.
-pub fn track_end_status(gp_active: bool, next_exists: bool, autoplay: bool) -> TrackEndStatus {
-    if gp_active {
+pub fn track_end_status(game_active: bool, next_exists: bool, autoplay: bool) -> TrackEndStatus {
+    if game_active {
         TrackEndStatus::Nothing
     } else if next_exists {
         TrackEndStatus::NowPlaying
@@ -156,10 +156,14 @@ impl EventHandler for TrackEndHandler {
         // queue's tracks go on from here.
         let tracks = match event_ctx {
             EventContext::Track(tracks) => {
-                match without_themes(&self.data.economy, tracks, |(_, handle)| handle.uuid()) {
-                    Some(queue_tracks) => queue_tracks,
-                    None => return None,
+                let mut queue_tracks =
+                    without_themes(&self.data.economy, tracks, |(_, handle)| handle.uuid())?;
+                // A private clip can end after its game has released playback.
+                queue_tracks.retain(|(_, handle)| !track_data(handle).is_private_clip());
+                if !tracks.is_empty() && queue_tracks.is_empty() {
+                    return None;
                 }
+                queue_tracks
             },
             _ => Vec::new(),
         };
@@ -201,15 +205,14 @@ impl EventHandler for TrackEndHandler {
             Err(e) => tracing::warn!("Error forgetting skip votes: {}", e),
         };
 
-        // A guilty pleasure game owns playback: its per-track handler advances
-        // the rounds, so no autopause, no autoplay filler and no duplicate
-        // now-playing embed while it runs.
-        if self.data.gp_is_active(self.guild_id) {
+        // Games advance their own rounds and publish their own status.
+        let owner = self.data.playback_owner(self.guild_id);
+        if owner != PlaybackOwner::Free {
             // A game parked by `/gp end` stayed in the map for exactly this event:
             // `stop()` queues the `End` rather than firing it, so the game has to
             // outlive the command or this handler treats the result as an ordinary
             // track ending and starts autoplay. That `End` is here, so collect it.
-            if self.data.gp_remove_if_parked(self.guild_id) {
+            if owner == PlaybackOwner::Game && self.data.gp_remove_if_parked(self.guild_id) {
                 tracing::trace!("gp: collected the parked game in {}", self.guild_id);
             }
             return None;
@@ -293,7 +296,8 @@ impl EventHandler for TrackEndHandler {
         }
 
         let next_exists = self.call.lock().await.queue().current().is_some();
-        match track_end_status(self.data.gp_is_active(self.guild_id), next_exists, autoplay) {
+        let game_active = self.data.playback_owner(self.guild_id) != PlaybackOwner::Free;
+        match track_end_status(game_active, next_exists, autoplay) {
             TrackEndStatus::Nothing => return None,
             TrackEndStatus::NowPlaying => {
                 self.show_now_playing().await;
@@ -321,6 +325,9 @@ impl EventHandler for TrackEndHandler {
         // credentials production does not have, and Spotify stopped issuing new
         // Web API apps around 2025-12.
         let Some(next) = self.next_autoplay_track(ended).await else {
+            if self.data.playback_owner(self.guild_id) != PlaybackOwner::Free {
+                return None;
+            }
             // Turning a feature the user switched ON back OFF is not something
             // to do silently: from the channel's point of view the music would
             // simply stop.
@@ -343,6 +350,7 @@ impl EventHandler for TrackEndHandler {
             Ok(_) => {
                 self.show_now_playing().await;
             },
+            Err(CrackedError::GameInProgress) => {},
             Err(e) => {
                 self.data.set_autoplay(self.guild_id, false).await;
                 tracing::warn!("autoplay disabled for {}: {}", self.guild_id, e);
@@ -695,11 +703,10 @@ mod tests {
         assert!(!reg.is_theme_track(other_theme));
     }
 
-    /// The guard is `act`'s first line: a theme ending alone leaves what the
-    /// queue owns alone. The skip votes are what `act` touches first, so they
-    /// show it; a queue track's end still forgets them.
+    /// Theme and private game clips can end beside queue tracks. Only the
+    /// queue track's end should clear the skip votes.
     #[tokio::test]
-    async fn a_theme_ending_leaves_the_queue_alone() {
+    async fn out_of_queue_track_ends_leave_the_queue_alone() {
         use serenity::all::UserId;
         use songbird::tracks::TrackState;
         let data = Data(Arc::new(crate::DataInner::default()));
@@ -724,6 +731,28 @@ mod tests {
         };
         let theme = play(theme_id).await;
         let other = play(uuid::Uuid::from_u128(8)).await;
+        data.claim_playback(guild_id, PlaybackOwner::FinishLyrics)
+            .unwrap();
+        let clip = {
+            let guard = data
+                .lock_queue(
+                    guild_id,
+                    PlaybackOwner::FinishLyrics,
+                    crate::music::audit::Actor::bot(crate::music::audit::BotReason::Game),
+                )
+                .await
+                .unwrap();
+            let mut handler = call.lock().await;
+            crate::music::queue::play_private_track(
+                &guard,
+                &mut handler,
+                songbird::input::File::new("/nonexistent/private-clip.opus").into(),
+                1.0,
+            )
+        };
+        // The driver may deliver its End after the game has closed.
+        data.release_playback(guild_id);
+
         let vote = |data: Data| async move {
             data.guild_cache_map
                 .lock()
@@ -755,8 +784,16 @@ mod tests {
         assert_eq!(votes(data.clone()).await, 1, "the theme's end kept them");
         assert!(!data.economy.is_theme_track(theme_id), "forgotten");
 
-        // The observation works: any other track's end forgets them.
-        handler.act(&EventContext::Track(&[(&state, &other)])).await;
+        handler.act(&EventContext::Track(&[(&state, &clip)])).await;
+        assert_eq!(
+            votes(data.clone()).await,
+            1,
+            "the private clip's end kept them"
+        );
+
+        handler
+            .act(&EventContext::Track(&[(&state, &clip), (&state, &other)]))
+            .await;
         assert_eq!(votes(data.clone()).await, 0);
     }
 

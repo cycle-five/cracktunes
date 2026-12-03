@@ -1,0 +1,134 @@
+{
+  "id": "80s",
+  "name": "80s Hits",
+  "rounds_per_game": 5,
+  "answer_window_seconds": 20,
+  "cards": [
+    {
+      "id": "billie-jean",
+      "artist": "Michael Jackson",
+      "song": "Billie Jean",
+      "year": 1982,
+      "youtube_url": "https://www.youtube.com/watch?v=Kr4EQDVETuA",
+      "clip_start_ms": 32990,
+      "clip_cutoff_ms": 43150,
+      "accepted_answers": [
+        "She said I am the one"
+      ],
+      "distractors": [
+        "She said we'd only begun",
+        "She said to follow her lead",
+        "Then she said it was true"
+      ],
+      "timing_source": "https://www.lyricdown.com/lrc/michael-jackson-billie-jean-16717140"
+    },
+    {
+      "id": "every-breath-you-take",
+      "artist": "The Police",
+      "song": "Every Breath You Take",
+      "year": 1983,
+      "youtube_url": "https://www.youtube.com/watch?v=-SaUrDhp034",
+      "clip_start_ms": 15050,
+      "clip_cutoff_ms": 27170,
+      "accepted_answers": [
+        "I'll be watching you"
+      ],
+      "distractors": [
+        "I'll be close behind",
+        "I'll be keeping score",
+        "I'll be where you go"
+      ],
+      "timing_source": "https://www.lyricdown.com/lrc/the-police-every-breath-you-take-2003-stereo-remastered-version-1005397"
+    },
+    {
+      "id": "sweet-dreams",
+      "artist": "Eurythmics",
+      "song": "Sweet Dreams (Are Made of This)",
+      "year": 1983,
+      "youtube_url": "https://www.youtube.com/watch?v=zvMMaKYfAkk",
+      "clip_start_ms": 7860,
+      "clip_cutoff_ms": 19070,
+      "accepted_answers": [
+        "Everybody's looking for something"
+      ],
+      "distractors": [
+        "Everybody's waiting for a signal",
+        "Everybody's got a place to hide",
+        "Everybody's longing for a secret"
+      ],
+      "timing_source": "https://www.lyricdown.com/lrc/eurythmics-eurythmics-sweet-dreams-are-made-of-this-21907777"
+    },
+    {
+      "id": "girls-just-want-to-have-fun",
+      "artist": "Cyndi Lauper",
+      "song": "Girls Just Want to Have Fun",
+      "year": 1983,
+      "youtube_url": "https://www.youtube.com/watch?v=gvLMhpzYic0",
+      "clip_start_ms": 50000,
+      "clip_cutoff_ms": 60260,
+      "accepted_answers": [
+        "That's all they really want"
+      ],
+      "distractors": [
+        "That's what the night is for",
+        "And they won't wait around",
+        "That's when they get their chance"
+      ],
+      "timing_source": "https://www.lyricdown.com/lrc/cyndi-lauper-cyndi-lauper-girls-just-want-to-have-fun-23706556"
+    },
+    {
+      "id": "take-on-me",
+      "artist": "a-ha",
+      "song": "Take On Me",
+      "year": 1985,
+      "youtube_url": "https://www.youtube.com/watch?v=jtsHy6KMtsA",
+      "clip_start_ms": 33200,
+      "clip_cutoff_ms": 36690,
+      "accepted_answers": [
+        "I don't know what I'm to say"
+      ],
+      "distractors": [
+        "I lose track of the time of day",
+        "I don't think you should slip away",
+        "I can't tell what you meant today"
+      ],
+      "timing_source": "https://www.lyricdown.com/lrc/a-ha-take-on-me-2015-remastered-11754699"
+    },
+    {
+      "id": "livin-on-a-prayer",
+      "artist": "Bon Jovi",
+      "song": "Livin' on a Prayer",
+      "year": 1986,
+      "youtube_url": "https://www.youtube.com/watch?v=YBdyc1WDlBQ",
+      "clip_start_ms": 37400,
+      "clip_cutoff_ms": 45470,
+      "accepted_answers": [
+        "Tommy used to work on the docks"
+      ],
+      "distractors": [
+        "Tommy used to haul steel at night",
+        "Tommy punched the clock at the mill",
+        "Tommy laid the rails out of town"
+      ],
+      "timing_source": "https://www.lyricdown.com/lrc/bon-jovi-bon-jovi-livin-on-a-prayer-7563435"
+    },
+    {
+      "id": "never-gonna-give-you-up",
+      "artist": "Rick Astley",
+      "song": "Never Gonna Give You Up",
+      "year": 1987,
+      "youtube_url": "https://www.youtube.com/watch?v=lYBUbBu4W08",
+      "clip_start_ms": 34750,
+      "clip_cutoff_ms": 40200,
+      "accepted_answers": [
+        "Gotta make you understand"
+      ],
+      "distractors": [
+        "Gotta show you where I stand",
+        "Gotta get it off my mind",
+        "Gotta say it while I can"
+      ],
+      "timing_source": "https://www.lyricdown.com/lrc/rick-astley-never-gonna-give-you-up-1009665"
+    }
+  ]
+}

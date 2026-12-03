@@ -1,0 +1,107 @@
+{
+  "id": "90s",
+  "name": "90s Hits",
+  "rounds_per_game": 5,
+  "answer_window_seconds": 20,
+  "cards": [
+    {
+      "id": "smells-like-teen-spirit",
+      "artist": "Nirvana",
+      "song": "Smells Like Teen Spirit",
+      "year": 1991,
+      "youtube_url": "https://www.youtube.com/watch?v=ljUtuoFt-8c",
+      "clip_start_ms": 65750,
+      "clip_cutoff_ms": 74100,
+      "accepted_answers": [
+        "I feel stupid and contagious"
+      ],
+      "distractors": ["I feel restless and impatient", "I feel helpless and defensive", "I feel wired and disconnected"],
+      "timing_source": "https://www.lyricdown.com/lrc/nirvana-nirvana-smells-like-teen-spirit-25460546"
+    },
+    {
+      "id": "wonderwall",
+      "artist": "Oasis",
+      "song": "Wonderwall",
+      "year": 1995,
+      "youtube_url": "https://www.youtube.com/watch?v=hpSrLjc5SMs",
+      "clip_start_ms": 76550,
+      "clip_cutoff_ms": 87500,
+      "accepted_answers": [
+        "Because maybe"
+      ],
+      "distractors": ["Perhaps someday", "Still I'm waiting", "If you'd listen"],
+      "timing_source": "https://www.lyricdown.com/lrc/wonderwall-13726230"
+    },
+    {
+      "id": "wannabe",
+      "artist": "Spice Girls",
+      "song": "Wannabe",
+      "year": 1996,
+      "youtube_url": "https://www.youtube.com/watch?v=tscL_I2v7pU",
+      "clip_start_ms": 17950,
+      "clip_cutoff_ms": 26690,
+      "accepted_answers": [
+        "Now don't go wasting my precious time"
+      ],
+      "distractors": ["Now keep up if you've got plans", "Now don't start making up excuses", "Now don't go leaving me behind"],
+      "timing_source": "https://www.lyricdown.com/lrc/spice-girls-wannabe-625375"
+    },
+    {
+      "id": "torn",
+      "artist": "Natalie Imbruglia",
+      "song": "Torn",
+      "year": 1997,
+      "youtube_url": "https://www.youtube.com/watch?v=dGJfoztZhuQ",
+      "clip_start_ms": 38550,
+      "clip_cutoff_ms": 43910,
+      "accepted_answers": [
+        "Our conversation has run dry"
+      ],
+      "distractors": ["Your explanation came too late", "My patience with you wore thin", "The room went quiet when you lied"],
+      "timing_source": "https://www.lyricdown.com/lrc/natalie-imbruglia-torn-91496"
+    },
+    {
+      "id": "baby-one-more-time",
+      "artist": "Britney Spears",
+      "song": "...Baby One More Time",
+      "year": 1998,
+      "youtube_url": "https://www.youtube.com/watch?v=91Niv2q4gvc",
+      "clip_start_ms": 22000,
+      "clip_cutoff_ms": 29080,
+      "accepted_answers": [
+        "And now you're out of sight, yeah"
+      ],
+      "distractors": ["And now I can't sleep alone, yeah", "And every night I wait, yeah", "And now you smile at her, yeah"],
+      "timing_source": "https://www.lyricdown.com/lrc/britney-spears-baby-one-more-time-original-version-15208217"
+    },
+    {
+      "id": "iris",
+      "artist": "Goo Goo Dolls",
+      "song": "Iris",
+      "year": 1998,
+      "youtube_url": "https://www.youtube.com/watch?v=Dy_eP-mqWow",
+      "clip_start_ms": 30750,
+      "clip_cutoff_ms": 40190,
+      "accepted_answers": [
+        "And sooner or later it's over"
+      ],
+      "distractors": ["And nothing can stop us from falling", "And every new breath comes in slowly", "And one of these nights we'll be strangers"],
+      "timing_source": "https://www.foxsoundi.com/track/74320578/iris"
+    },
+    {
+      "id": "no-scrubs",
+      "artist": "TLC",
+      "song": "No Scrubs",
+      "year": 1999,
+      "youtube_url": "https://www.youtube.com/watch?v=q3MkrF5fPew",
+      "clip_start_ms": 33100,
+      "clip_cutoff_ms": 39720,
+      "accepted_answers": [
+        "Tryin' to holla at me",
+        "Trying to holla at me"
+      ],
+      "distractors": ["Thinkin' he knows my name", "Actin' like he got game", "Beggin' me for my number"],
+      "timing_source": "https://www.lyricdown.com/lrc/tlc-no-scrubs-1999-9513002"
+    }
+  ]
+}

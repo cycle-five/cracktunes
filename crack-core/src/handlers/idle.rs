@@ -10,6 +10,7 @@ use crate::messaging::courier::{self, Destination};
 use crate::messaging::message::CrackedMessage;
 use crate::messaging::messages::IDLE_ALERT;
 use crate::messaging::render::RenderCx;
+use crate::music::PlaybackOwner;
 
 /// Handler for the idle event.
 pub struct IdleHandler {
@@ -52,10 +53,8 @@ impl EventHandler for IdleHandler {
             return None;
         };
 
-        // A `/gp` game is silent on purpose between songs: a submission window can
-        // run for ten minutes with nothing playing, which otherwise reads as an
-        // idle bot and disconnects mid-round, taking the game with it.
-        if data.gp_is_active(self.guild_id) {
+        // Games are deliberately silent during submission or answer windows.
+        if data.playback_owner(self.guild_id) != PlaybackOwner::Free {
             self.count.store(0, Ordering::Relaxed);
             return None;
         }
@@ -94,14 +93,22 @@ impl EventHandler for IdleHandler {
             self.count.fetch_add(60, Ordering::Relaxed)
         };
         if times_out(no_timeout, self.limit, count) {
-            match crate::music::disconnect::disconnect(
-                &data.music_data(),
-                manager,
-                self.guild_id,
-                crate::music::audit::Actor::bot(crate::music::audit::BotReason::IdleTimeout),
-            )
-            .await
-            {
+            let disconnected = {
+                // A walk-on or lyrics game can begin while the idle timer ticks.
+                let _turn = data.economy.try_theme_guard(self.guild_id)?;
+                if data.playback_owner(self.guild_id) != PlaybackOwner::Free {
+                    self.count.store(0, Ordering::Relaxed);
+                    return None;
+                }
+                crate::music::disconnect::disconnect(
+                    &data.music_data(),
+                    manager,
+                    self.guild_id,
+                    crate::music::audit::Actor::bot(crate::music::audit::BotReason::IdleTimeout),
+                )
+                .await
+            };
+            match disconnected {
                 Ok(_) => {
                     crate::messaging::status::show_finished(
                         &data,

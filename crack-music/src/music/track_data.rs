@@ -18,6 +18,7 @@ pub const MUSIC_SEARCH_SUFFIX: &str = r#"\"topic\""#;
 pub struct TrackData {
     pub user_id: Arc<RwLock<Option<UserId>>>,
     pub aux_metadata: Arc<RwLock<Option<AuxMetadata>>>,
+    private_clip: bool,
 }
 
 unsafe impl Send for TrackData {}
@@ -28,13 +29,28 @@ impl TrackData {
         Arc::new(Self {
             user_id: Arc::new(RwLock::new(Some(UserId::new(1)))),
             aux_metadata: Arc::new(RwLock::new(None)),
+            private_clip: false,
         })
+    }
+
+    pub(crate) fn new_private_clip() -> Arc<Self> {
+        Arc::new(Self {
+            private_clip: true,
+            ..Self::default()
+        })
+    }
+
+    /// Whether this off-queue audio belongs to a private game round.
+    #[must_use]
+    pub fn is_private_clip(&self) -> bool {
+        self.private_clip
     }
 
     pub fn with_user_id(self: Arc<Self>, user_id: UserId) -> Arc<Self> {
         Arc::new(Self {
             user_id: Arc::new(RwLock::new(Some(user_id))),
             aux_metadata: Arc::clone(&self.aux_metadata),
+            private_clip: self.private_clip,
         })
     }
 
@@ -42,6 +58,7 @@ impl TrackData {
         Arc::new(Self {
             user_id: Arc::clone(&self.user_id),
             aux_metadata: Arc::new(RwLock::new(Some(md))),
+            private_clip: self.private_clip,
         })
     }
 }

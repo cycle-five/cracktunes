@@ -524,7 +524,8 @@ pub const FAIL_GP_ALREADY_RUNNING: &str =
     "🎭 A game is already running here. `/gp status` to see it, `/gp end` to abort.";
 pub const FAIL_GP_NO_GAME: &str = "🎭 No game is running. `/gp start` to begin one.";
 pub const FAIL_GP_NOT_PLAYING: &str = "🎭 No song is playing right now.";
-pub const FAIL_GP_OWNS_PLAYBACK: &str = "🎭 A game is running; that command would break the rounds. `/gp skip`, `/gp close` or `/gp end` instead.";
+pub const FAIL_GP_OWNS_PLAYBACK: &str =
+    "A game is using voice playback. The host can end it with `/gp end` or `/finishlyrics end`.";
 pub const FAIL_GP_NOT_HOST: &str = "🎭 Only the game's host can do that.";
 pub const FAIL_GP_NOT_IN_GAME_VC: &str = "🎭 You need to be in the game's voice channel for that.";
 pub const FAIL_GP_TOO_MANY: &str = "🎭 That's the maximum number of players this round:";

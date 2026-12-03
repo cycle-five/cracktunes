@@ -9,6 +9,7 @@ use crate::messaging::message::CrackedMessage;
 use crate::messaging::messages::NOW_PLAYING_POINTER;
 use crate::messaging::render::RenderCx;
 use crate::messaging::render::Rendered;
+use crate::music::PlaybackOwner;
 use crate::Data;
 use serenity::all::{Cache, GenericChannelId, GuildId, Http, MessageId, MessageLink};
 use songbird::Call;
@@ -311,8 +312,8 @@ pub(crate) async fn show_now_playing_on(
     call: &Arc<Mutex<Call>>,
     after: Option<(GenericChannelId, MessageId)>,
 ) -> Option<StatusMessage> {
-    // A `/gp` round is guessing the song: the status would give it away.
-    if data.gp_is_active(guild) {
+    // Games publish their own status in the round message.
+    if data.playback_owner(guild) != PlaybackOwner::Free {
         return None;
     }
     let track = call.lock().await.queue().current()?;
@@ -382,7 +383,7 @@ pub async fn show_finished(
     cache: Arc<Cache>,
     guild: GuildId,
 ) -> Option<StatusMessage> {
-    if data.gp_is_active(guild) {
+    if data.playback_owner(guild) != PlaybackOwner::Free {
         return None;
     }
     post(
