@@ -1,8 +1,3 @@
-// Poise keeps command attributes on its inner function, not the generated factory.
-#![allow(
-    unreachable_code,
-    reason = "Poise's generated rest-string error branches trigger this lint on Rust 1.100"
-)]
 //----------------------------------------------------
 //! Contains the help command and related functions.
 //! This file contains much code originally written by gnomeddev
@@ -11,6 +6,15 @@
 //! cycle.five
 
 #![expect(clippy::disallowed_methods, reason = "messaging arc: not migrated yet")]
+// Rust 1.100 reports an `Err(Infallible)` arm as unreachable code. poise's
+// prefix parser for a `#[rest]` `String` has one (`String`'s converter cannot
+// fail), and the lint lands on `#[poise::command]`, whose generated function
+// no attribute on the command can reach, so it is expected for the file.
+// Remove this when poise stops generating that arm; clippy will say so.
+#![expect(
+    unreachable_code,
+    reason = "poise::command generates an Err(Infallible) arm for a #[rest] String"
+)]
 //---------------------------------------------------
 
 use crate::commands::CrackedError;

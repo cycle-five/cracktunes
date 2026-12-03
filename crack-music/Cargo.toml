@@ -21,6 +21,7 @@ test-support = []
 
 [dependencies]
 async-trait = "0.1"
+crack-metrics = { path = "../crack-metrics" }
 chrono = { version = "0.4", features = ["serde"] }
 colored = "3.1"
 dashmap = "6"
@@ -34,6 +35,7 @@ serde_json = "1.0"
 url = "2.5"
 uuid = "1"
 regex = "1.11"
+scraper = "0.20"
 crack-common = { path = "../crack-common" }
 crack-guild = { path = "../crack-guild" }
 crack-model = { path = "../crack-model" }
@@ -61,6 +63,7 @@ default-features = false
 features = ["client-reqwest", "reqwest-rustls-tls"]
 
 [dev-dependencies]
+crack-metrics = { path = "../crack-metrics", features = ["testing"] }
 ctor = "1.0"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 crack-test-macros = { path = "../crack-test-macros" }

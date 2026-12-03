@@ -26,8 +26,8 @@ pub mod queue {
 pub mod query {
     pub use super::query_modes::query_type_from_url;
     pub use crack_music::music::query::{
-        play_all_plan, spotify_query, unresolved_spotify_link, ListingShortfall, NewQueryType,
-        PlayAll, Queries, ResolvedQuery, DEFAULT_PLAYLIST_LIMIT,
+        play_all_plan, spotify_query, ListingShortfall, NewQueryType, PlayAll, Queries,
+        ResolvedQuery, DEFAULT_PLAYLIST_LIMIT,
     };
 }
 pub(crate) use query::NewQueryType;

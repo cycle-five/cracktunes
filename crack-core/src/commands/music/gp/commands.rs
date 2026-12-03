@@ -9,7 +9,7 @@ use crate::{
     messaging::message::CrackedMessage,
     messaging::messages::{
         GP_PICK_CANCELLED, GP_PICK_CHOSEN, GP_PICK_NOT_HOST, GP_PICK_TEXT, GP_PICK_TIMED_OUT,
-        GP_SCOREBOARD, SPOTIFY_GP_ONE_SONG, SPOTIFY_NOTHING_PLAYABLE,
+        GP_SCOREBOARD,
     },
     messaging::{
         courier,
@@ -19,7 +19,6 @@ use crate::{
     music::queue::{force_skip_top_track, stop_queue},
     music::PlaybackOwner,
     poise_ext::PoiseContextExt,
-    sources::sleevenote,
     Context, CrackedResult, Error,
 };
 use ::serenity::all::{ChannelId, ComponentInteractionDataKind, GuildId, UserId};
@@ -30,10 +29,10 @@ use crack_gp::gp::{
     GP_MAX_ROUNDS, GP_MAX_TIMER_SECS, GP_MIN_CLIP_LENGTH_SECS, GP_MIN_TIMER_SECS,
     GP_PARK_GRACE_SECS, GP_PICK_CANCEL_ID, GP_PICK_START_ID, GP_PICK_TIMEOUT_SECS,
 };
-use crack_types::QueryType;
+use crack_music::intake::{classify, resolve_one};
 use poise::serenity_prelude::CollectComponentInteractions;
 use songbird::Call;
-use std::{str::FromStr, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 
 // ------------------------------------------------------------------
@@ -536,22 +535,36 @@ pub(in crate::commands::music::gp) fn refuse_gp(
     CrackedMessage::from(err)
 }
 
-/// Resolve a Spotify link for `/gp submit`, which takes exactly one song.
+/// How long `/gp submit` looks for the song before it tells Discord the answer
+/// is on its way. Discord drops an interaction left unanswered for three
+/// seconds, and that clock started before this command did, so the margin is
+/// generous.
+pub(in crate::commands::music::gp) const GP_SUBMIT_DEFER_AFTER: Duration =
+    Duration::from_millis(1500);
+
+/// Run `work`, and call `defer` once if it is still going after `after`.
 ///
-/// An album or playlist is refused rather than quietly reduced to its first
-/// track: *which* song a player submits is the whole game, so choosing one for
-/// them would replace their move with ours and they would never know.
-async fn gp_spotify_query(url: &str) -> CrackedResult<QueryType> {
-    let resolution = sleevenote::resolve_spotify(url).await?;
-    if resolution.media_type.is_collection() {
-        return Err(CrackedError::Other(SPOTIFY_GP_ONE_SONG));
+/// A fast answer is sent as it always was, with no "thinking" state in front
+/// of it. A slow one is deferred in time: without that the reply, right or
+/// wrong, arrives after Discord has given up and the player sees "The
+/// application did not respond".
+pub(in crate::commands::music::gp) async fn defer_if_slow<T, D, DFut>(
+    work: impl std::future::Future<Output = T>,
+    after: Duration,
+    defer: D,
+) -> T
+where
+    D: FnOnce() -> DFut,
+    DFut: std::future::Future<Output = ()>,
+{
+    tokio::pin!(work);
+    tokio::select! {
+        biased;
+        out = &mut work => return out,
+        () = tokio::time::sleep(after) => {},
     }
-    let query = resolution
-        .queries()
-        .into_iter()
-        .next()
-        .ok_or(CrackedError::Other(SPOTIFY_NOTHING_PLAYABLE))?;
-    Ok(QueryType::Keywords(query))
+    defer().await;
+    work.await
 }
 
 pub async fn gp_submit_internal(ctx: Context<'_>, query: String) -> CrackedResult<CrackedMessage> {
@@ -563,24 +576,31 @@ pub async fn gp_submit_internal(ctx: Context<'_>, query: String) -> CrackedResul
     if query.is_empty() {
         return Err(CrackedError::NoQuery);
     }
-    let query_type = match QueryType::from_str(query).map_err(CrackedError::TrackResolveError)? {
-        QueryType::SpotifyLink(url) => {
-            // Resolving a Spotify link is an HTTP round trip that takes ten
-            // seconds or more on a cold cache, well past Discord's
-            // three-second interaction deadline -- so defer before doing any
-            // of it, or the command fails before the answer exists. Only this
-            // path defers: a search or a YouTube link answers fast enough that
-            // a "thinking" state would be a downgrade.
-            ctx.defer_ephemeral().await?;
-            gp_spotify_query(&url).await?
+    let request = classify(query, None);
+    // Resolving a Spotify or Lyra link is an HTTP round trip -- ten seconds or
+    // more for Spotify on a cold cache, well past Discord's three-second
+    // interaction deadline -- so defer before doing any of it, or the command
+    // fails before the answer exists. Only these defer up front: a search or a
+    // YouTube link usually answers fast enough that a "thinking" state would
+    // be a downgrade.
+    if request.needs_lookup() {
+        ctx.defer_ephemeral().await?;
+    }
+    let query_type = resolve_one(request).await?;
+    // Usually fast, but not always: when the first search finds nothing the
+    // yt-dlp fallback takes four or five seconds, found or not. poise's defer
+    // does nothing if the Spotify path above already deferred.
+    let track = defer_if_slow(
+        data.ct_client.resolve_track(query_type),
+        GP_SUBMIT_DEFER_AFTER,
+        || async {
+            if let Err(e) = ctx.defer_ephemeral().await {
+                tracing::warn!("gp: deferring a slow submit in {guild_id}: {e}");
+            }
         },
-        other => other,
-    };
-    let track = data
-        .ct_client
-        .resolve_track(query_type)
-        .await
-        .map_err(CrackedError::TrackFail)?;
+    )
+    .await
+    .map_err(CrackedError::TrackFail)?;
     let name = author_display_name(ctx).await;
     let title = track.get_title();
     let vc_members = gp_vc_members(ctx, game_vc);

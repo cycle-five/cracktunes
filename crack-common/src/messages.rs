@@ -362,6 +362,21 @@ pub const SPOTIFY_NOTHING_PLAYABLE: &str = "⚠️ **Nothing playable at that li
 // silently taking track one of an album would replace the player's choice with
 // ours.
 pub const SPOTIFY_GP_ONE_SONG: &str = "⚠️ **That link is a whole album or playlist, and I need one song.**\nOpen it on Spotify, pick the track you want, and link that one.";
+// Lyra Music links (`listen.lyramusic.app`). Lyra is only read to find out what
+// to search for; none of these say anything about audio.
+pub const LYRA_LOOKUP_FAILED: &str =
+    "⚠️ **I couldn't read that Lyra link.**\nSearch for the track by name and I'll play it.";
+pub const LYRA_UNSUPPORTED_KIND: &str = "⚠️ **I can't play that kind of Lyra link.**\nTrack links work — open the song in Lyra, share it, and paste that link.";
+// A shared Lyra album or playlist names no source we can read.
+pub const LYRA_LISTING_UNREADABLE: &str = "⚠️ **I can't read the songs in that Lyra list — Lyra doesn't share them.**\nIf it came from Spotify, paste the Spotify link instead.";
+// The same, with the list's name between the two halves. See
+// `CrackedError::LyraListingUnreadable`.
+pub const LYRA_LISTING_UNREADABLE_PREFIX: &str = "⚠️ **I can't read the songs in";
+pub const LYRA_LISTING_UNREADABLE_SUFFIX: &str =
+    "— Lyra doesn't share them.**\nIf it came from Spotify, paste the Spotify link instead.";
+pub const LYRA_NOTHING_PLAYABLE: &str =
+    "⚠️ **Nothing playable at that link.**\nI couldn't find any songs in it.";
+pub const LYRA_GP_ONE_SONG: &str = "⚠️ **That link is a whole album or playlist, and I need one song.**\nOpen it in Lyra, pick the track you want, and share that one.";
 pub const SONG_MOVED: &str = "🔀 Moved song";
 pub const SONG_MOVED_FROM: &str = "from index";
 pub const SONG_MOVED_TO: &str = "to index";
