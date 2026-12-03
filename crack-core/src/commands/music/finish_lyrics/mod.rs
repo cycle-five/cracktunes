@@ -38,7 +38,6 @@ use tokio::{
 
 pub(crate) const GUESS_PREFIX: &str = "finishlyrics:";
 const MAX_CONSECUTIVE_CLIP_FAILURES: usize = 3;
-const DISNEY_CLASSICS: &str = "disney-classics";
 const DISNEY_CLASSICS_LAST_YEAR: u16 = 2016;
 const DECADE_PACKS: [(&str, u16); 4] = [
     ("80s", 1980),
@@ -819,7 +818,7 @@ mod tests {
     fn disney_classics_includes_frozen_moana_and_the_mermaid_sequel() {
         let pack = PACKS
             .iter()
-            .find(|pack| pack.id == DISNEY_CLASSICS)
+            .find(|pack| pack.id == "disney-classics")
             .unwrap();
         assert!(pack.cards.len() >= 25);
         let films: HashSet<_> = pack
