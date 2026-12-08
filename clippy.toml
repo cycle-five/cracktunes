@@ -93,6 +93,8 @@ disallowed-methods = [
     { path = "songbird::tracks::TrackHandle::stop", reason = "stopping the current track is a skip, made without an audit record; use music::queue::force_skip_top_track" },
     { path = "songbird::tracks::TrackHandle::pause", reason = "pausing the current track is a pause, made without an audit record; use music::queue::pause_queue" },
     { path = "songbird::tracks::TrackHandle::play", reason = "playing the current track is a resume, made without an audit record; use music::queue::resume_queue" },
+    { path = "songbird::driver::Driver::queue", reason = "read songbird's queue through music::playing (queued, has_current, queue_view, ...); crack-music's own code uses queue::songbird_queue" },
+    { path = "crack_music::music::playing::PlayingTrack::stop", reason = "stopping a queue track is an unaudited skip; only a theme or a /gp clip stops its own track, each with a reasoned #[expect]" },
     { path = "songbird::driver::Driver::stop", reason = "stops the whole queue without an audit record; use music::queue::stop_queue" },
     # 🔒 songbird hands `YoutubeDl::new`'s string to yt-dlp as a bare positional
     # argument, with no `--` in front of it, so a string starting with `-` is read

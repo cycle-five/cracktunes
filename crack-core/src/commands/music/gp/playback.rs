@@ -537,6 +537,10 @@ pub async fn gp_play_track(pb: &GpPlayback, start: GpTrackStart) -> Result<(), E
 /// started under, the same way the submission-window timer is, so a timer left
 /// over from an abandoned round cannot cut a later song short. Stands down if the
 /// room has voted the song up to its full length in the meantime.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the game ending its own clip; a track ending is not recorded"
+)]
 fn gp_spawn_clip_timer(
     pb: GpPlayback,
     handle: PlayingTrack,

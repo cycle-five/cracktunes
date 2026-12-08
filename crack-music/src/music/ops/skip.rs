@@ -3,7 +3,7 @@ use super::{begin, Arc, Call, Done, Failure, Mutex, OpCx, OpRefused, QueueGuard,
 use crate::{
     music::connected::get_voice_channel_for_user,
     music::{
-        playing::entry_of,
+        playing::{entry_of, queued},
         queue::{drain_after_current, force_skip_top_track},
         remote::TrackSummary,
     },
@@ -139,7 +139,7 @@ pub async fn voteskip(cx: &OpCx, voter: UserId) -> Result<Done<Vote>, OpRefused>
             .count()
     };
     let (g, call) = begin(cx).await?;
-    if call.lock().await.queue().is_empty() {
+    if queued(&*call.lock().await) == 0 {
         return Err(OpRefused::NothingPlaying);
     }
     match cast_vote(&cx.data, cx.guild_id, voter, skip_threshold(in_channel)).await {

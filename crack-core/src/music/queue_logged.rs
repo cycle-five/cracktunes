@@ -17,7 +17,7 @@ use crate::{
     Context as CrackContext, Error,
 };
 use crack_metrics::{FailureReason, ResolveOutcome, Source};
-use crack_music::music::playing::queue_view;
+use crack_music::music::playing::{queue_view, queued};
 use crack_music::music::view::{QueueEntry, QueueView};
 use crack_testing::{CrackTrackClient, ResolvedTrack};
 use crack_types::{Mode, NewAuxMetadata, QueryType};
@@ -588,7 +588,7 @@ pub async fn queue_query_list_offset(
         .await?;
     let queue_size = {
         let handler = call.lock().await;
-        handler.queue().len()
+        queued(&handler)
     };
 
     if queue_size <= 1 {

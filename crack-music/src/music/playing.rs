@@ -8,6 +8,7 @@
 
 use crate::music::{
     ops::{SEEK_TIMEOUT, TRACK_INFO_TIMEOUT},
+    queue::songbird_queue,
     track_data::{get_requesting_user, get_track_handle_metadata},
     view::{
         EndKind, Ending, Playback, QueueEntry, QueueView, Requester, SeekOutcome, SignalKind,
@@ -28,7 +29,10 @@ use tokio::sync::Mutex;
 pub async fn queue_view(call: &Arc<Mutex<Call>>) -> QueueView {
     let (channel, handles) = {
         let handler = call.lock().await;
-        (handler.current_channel(), handler.queue().current_queue())
+        (
+            handler.current_channel(),
+            songbird_queue(&handler).current_queue(),
+        )
     };
     view_of(channel, &handles).await
 }
@@ -51,19 +55,34 @@ pub(crate) async fn view_of(
 
 /// The playing track, if any.
 pub async fn current_entry(call: &Arc<Mutex<Call>>) -> Option<QueueEntry> {
-    let current = call.lock().await.queue().current()?;
+    let current = songbird_queue(&*call.lock().await).current()?;
     Some(entry_of(&current).await)
 }
 
 /// How many tracks are queued, the playing one included.
 pub async fn queue_len(call: &Arc<Mutex<Call>>) -> usize {
-    call.lock().await.queue().len()
+    queued(&*call.lock().await)
+}
+
+/// How many tracks are queued on a call the caller has already locked, the
+/// playing one included. Never locks: callers that hold the `Call` guard use
+/// this, since [`queue_len`] would wait on their own lock.
+#[must_use]
+pub fn queued(call: &Call) -> usize {
+    songbird_queue(call).len()
+}
+
+/// Whether a track is current on a call the caller has already locked. Never
+/// locks, as [`queued`].
+#[must_use]
+pub fn has_current(call: &Call) -> bool {
+    songbird_queue(call).current().is_some()
 }
 
 /// What the current track is doing. `None`: nothing is current, or the driver
 /// did not answer within [`TRACK_INFO_TIMEOUT`].
 pub async fn playback(call: &Arc<Mutex<Call>>) -> Option<Playback> {
-    let current = call.lock().await.queue().current()?;
+    let current = songbird_queue(&*call.lock().await).current()?;
     let state = tokio::time::timeout(TRACK_INFO_TIMEOUT, current.get_info())
         .await
         .ok()?
@@ -267,7 +286,7 @@ impl PlayingTrack {
 /// current, else [`SeekOutcome::Failed`]. The call lock is not held while
 /// waiting on the driver.
 pub async fn seek_current(call: &Arc<Mutex<Call>>, id: uuid::Uuid, to: Duration) -> SeekOutcome {
-    let current = call.lock().await.queue().current();
+    let current = songbird_queue(&*call.lock().await).current();
     let Some(current) = current.filter(|t| t.uuid() == id) else {
         return SeekOutcome::Failed;
     };
@@ -280,7 +299,7 @@ pub async fn seek_current(call: &Arc<Mutex<Call>>, id: uuid::Uuid, to: Duration)
 
 /// Set the current track's volume; a track that has just ended is not an error.
 pub async fn set_current_volume(call: &Arc<Mutex<Call>>, volume: f32) {
-    let current = call.lock().await.queue().current();
+    let current = songbird_queue(&*call.lock().await).current();
     if let Some(track) = current {
         if let Err(e) = track.set_volume(volume) {
             tracing::debug!("could not set the track volume: {e}");
@@ -786,6 +805,10 @@ mod test {
         );
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: stop is the way to see whether the track is gone"
+    )]
     #[tokio::test]
     async fn watching_an_ended_track_is_track_gone() {
         let (call, handle) = offline_track("x", 1).await;

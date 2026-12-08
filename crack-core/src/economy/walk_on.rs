@@ -18,7 +18,7 @@ use crate::Data;
 use ::serenity::async_trait;
 use chrono::Utc;
 use crack_music::music::{
-    playing::{queue_len, PlayingTrack, TrackListener},
+    playing::{queued, PlayingTrack, TrackListener},
     view::{SignalKind, TrackSignal, Watch},
 };
 use serenity::all::{
@@ -347,13 +347,13 @@ async fn post_card(
 /// while leaving, so no theme starts into a call being dropped.
 async fn leave_if_idle(data: &Data, guild: GuildId, call: &Arc<Mutex<Call>>, joined: ChannelId) {
     let turn = data.economy.try_theme_guard(guild);
-    // `queue_len` takes the call's lock itself, so the two reads are separate.
-    let empty = queue_len(call).await == 0;
-    let here = call
-        .lock()
-        .await
-        .current_channel()
-        .map(|c| ChannelId::new(c.get()));
+    let (empty, here) = {
+        let handler = call.lock().await;
+        (
+            queued(&handler) == 0,
+            handler.current_channel().map(|c| ChannelId::new(c.get())),
+        )
+    };
     if !leave_after_theme(
         empty,
         here,
@@ -377,6 +377,10 @@ async fn leave_if_idle(data: &Data, guild: GuildId, call: &Arc<Mutex<Call>>, joi
 
 /// Stop a theme's track. It may have gone already (ended, or removed by a
 /// failed seek): that is no error.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a walk-on theme ending its own clip: it is mixed over the queue, not in it, so this is no skip"
+)]
 fn stop_theme(handle: &PlayingTrack, guild: GuildId) {
     if let Err(err) = handle.stop() {
         tracing::debug!("economy: the theme in {guild} had already stopped: {err}");

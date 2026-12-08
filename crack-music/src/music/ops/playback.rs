@@ -11,7 +11,7 @@ use super::{
 };
 use crate::music::{
     audit::Action,
-    queue::{pause_queue, resume_queue},
+    queue::{pause_queue, resume_queue, songbird_queue},
 };
 use crack_common::message::CrackedMessage;
 use crack_guild::operations::GuildSettingsOperations;
@@ -147,7 +147,9 @@ pub async fn repeat_on(
     let (track, voice) = {
         let handler = call.lock().await;
         (
-            handler.queue().current().ok_or(OpRefused::NothingPlaying)?,
+            songbird_queue(&handler)
+                .current()
+                .ok_or(OpRefused::NothingPlaying)?,
             handler.current_channel(),
         )
     };
@@ -220,10 +222,7 @@ pub(crate) async fn seek_send(
     call: &Arc<Mutex<Call>>,
     to: Duration,
 ) -> Result<TrackCallback<Duration>, OpRefused> {
-    let track = call
-        .lock()
-        .await
-        .queue()
+    let track = songbird_queue(&*call.lock().await)
         .current()
         .ok_or(OpRefused::NothingPlaying)?;
     Ok(track.seek(to))
@@ -247,7 +246,7 @@ pub(crate) async fn volume_on(
 ) -> Result<Done<VolumeSet>, OpRefused> {
     let new = percent as f32 / 100.0;
     let old = data.guild.set_volume(guild, new).await;
-    let current = call.lock().await.queue().current();
+    let current = songbird_queue(&*call.lock().await).current();
     if let Some(track) = current {
         if let Err(e) = track.set_volume(new) {
             tracing::warn!("could not set the track volume: {e}");
@@ -266,7 +265,7 @@ pub async fn volume_now(cx: &OpCx) -> Result<VolumeNow, OpRefused> {
         .await
         .ok_or(OpRefused::NotConnected)?;
     let setting = cx.data.guild.get_volume(cx.guild_id).await.0;
-    let current = call.lock().await.queue().current();
+    let current = songbird_queue(&*call.lock().await).current();
     let track = match current {
         Some(track) => match timeout(TRACK_INFO_TIMEOUT, track.get_info()).await {
             Ok(Ok(info)) => info.volume,

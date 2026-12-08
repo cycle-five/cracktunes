@@ -18,13 +18,23 @@ use rand::RngExt;
 use serenity::{all::UserId, small_fixed_array::FixedString};
 use songbird::{
     input::{AuxMetadata, Input as SongbirdInput},
-    tracks::{Track, TrackHandle, TrackResult},
+    tracks::{Track, TrackHandle, TrackQueue, TrackResult},
     Call,
 };
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, MutexGuard};
+
+/// songbird's own queue on a locked call, for the reads and audited primitives
+/// of this crate only. Everything else reads through `music::playing`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the one accessor to songbird's queue; `Driver::queue` is banned so that no reader bypasses music::playing"
+)]
+pub(crate) fn songbird_queue(call: &Call) -> &TrackQueue {
+    call.queue()
+}
 
 /// Takes a resolved track and queues it to the back of the queue.
 /// Returns a snapshot of the new queue.
@@ -50,7 +60,7 @@ pub async fn queue_resolved_track_back(
     let track_handle = enqueue(&mut handler, track, preload_time(&track_resolved));
     record_add(guard, &handler, &[track_handle], AddAt::Back);
     // .enqueue_input(Into::<SongbirdInput>::into(track))
-    let new_q = handler.queue().current_queue();
+    let new_q = songbird_queue(&handler).current_queue();
     let channel = handler.current_channel();
     drop(handler);
     // if let Some(metadata) = track_resolved.metadata {
@@ -469,7 +479,7 @@ pub async fn _queue_track_ready_back(
     let track = new_track(source, Some(metadata.into()), user_id);
     let track_handle = enqueue(&mut handler, track, preload);
     record_add(guard, &handler, &[track_handle], AddAt::Back);
-    let new_q = handler.queue().current_queue();
+    let new_q = songbird_queue(&handler).current_queue();
     let channel = handler.current_channel();
     drop(handler);
 
@@ -970,33 +980,11 @@ pub fn get_msg(
 
 #[cfg(test)]
 mod test {
-    #[tokio::test]
-    async fn track_ref_of_matches_track_ref() {
-        use crate::music::{
-            ops::test_support::{offline_call, titled},
-            playing::entry_of,
-            queue::{enqueue, new_track},
-        };
-        let call = offline_call();
-        let h = enqueue(
-            &mut *call.lock().await,
-            new_track(
-                songbird::input::File::new("/nonexistent/x.mp3").into(),
-                Some(titled("T")),
-                None,
-            ),
-            None,
-        );
-        assert_eq!(
-            crate::music::audit::track_ref_of(&entry_of(&h).await),
-            track_ref(&h)
-        );
-    }
-
     use crack_types::{to_fixed, QueryType};
 
     use super::*;
     use crate::music::audit::Actor;
+    use crate::music::playing::queued;
     use crate::music::audit::{AuditEvent, BotReason, TrackRef};
     use crate::music::ops::test_support::*;
     use crate::music::track_data::get_requesting_user;
@@ -1031,7 +1019,7 @@ mod test {
             )
         };
         assert_eq!(handle.uuid(), id);
-        assert!(call.lock().await.queue().is_empty(), "not queued");
+        assert!(queued(&*call.lock().await) == 0, "not queued");
         // TrackData is there: a reader gets an answer, not a panic.
         assert_eq!(
             get_requesting_user(&handle).await.ok(),
@@ -1232,9 +1220,7 @@ mod test {
     }
 
     async fn order(call: &Arc<Mutex<Call>>) -> Vec<uuid::Uuid> {
-        call.lock()
-            .await
-            .queue()
+        songbird_queue(&*call.lock().await)
             .current_queue()
             .iter()
             .map(|h| h.uuid())
@@ -1530,5 +1516,28 @@ mod test {
         let is_prefix = true;
         let res = get_msg(mode, query_or_url, is_prefix);
         assert_eq!(res, Some("asdf asdf asdf asd f".to_string()));
+    }
+
+    #[tokio::test]
+    async fn track_ref_of_matches_track_ref() {
+        use crate::music::{
+            ops::test_support::{offline_call, titled},
+            playing::entry_of,
+            queue::{enqueue, new_track},
+        };
+        let call = offline_call();
+        let h = enqueue(
+            &mut *call.lock().await,
+            new_track(
+                songbird::input::File::new("/nonexistent/x.mp3").into(),
+                Some(titled("T")),
+                None,
+            ),
+            None,
+        );
+        assert_eq!(
+            crate::music::audit::track_ref_of(&entry_of(&h).await),
+            track_ref(&h)
+        );
     }
 }

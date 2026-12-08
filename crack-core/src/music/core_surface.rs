@@ -10,7 +10,7 @@ use crate::messaging::transport::Transport;
 use crate::music::ops::{OpCx, Settle};
 use crate::music::surface::Surface;
 use crate::Data;
-use crack_music::music::playing::queue_view;
+use crack_music::music::playing::{has_current, queue_view};
 use serenity::all::{GenericChannelId, GuildId, MessageId};
 use songbird::Call;
 use std::sync::Arc;
@@ -36,7 +36,7 @@ impl Surface for CoreSurface {
                     .await;
             },
             (Settle::NowPlaying, Some(call)) => {
-                let playing = call.lock().await.queue().current().is_some();
+                let playing = has_current(&*call.lock().await);
                 if playing {
                     status::show_now_playing_after(
                         &self.data,

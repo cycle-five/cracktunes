@@ -5,7 +5,7 @@ use crack_metrics::{
     set_gateway_connected, set_gateway_latency, set_guilds, set_queued_tracks, set_tracks_playing,
     set_voice_connections, GatewayEvent,
 };
-use crack_music::music::playing::playback;
+use crack_music::music::playing::{playback, queued};
 use poise::serenity_prelude::Context as SerenityContext;
 use songbird::Songbird;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -141,7 +141,7 @@ pub async fn observe(songbird: &Songbird) -> Vec<CallSample> {
         // Hold the call lock only long enough to copy what we need.
         let (connected, queued) = {
             let call = call.lock().await;
-            (call.current_connection().is_some(), call.queue().len())
+            (call.current_connection().is_some(), queued(&call))
         };
         let playing = playback(&call).await.is_some_and(|p| p.playing);
         samples.push(CallSample {
