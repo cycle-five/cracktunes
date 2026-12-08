@@ -265,6 +265,15 @@ pub fn track_ref(track: &TrackHandle) -> TrackRef {
     TrackRef { title, url }
 }
 
+/// [`track_ref`] for an entry already read: its title and URL.
+#[must_use]
+pub fn track_ref_of(entry: &crate::music::view::QueueEntry) -> TrackRef {
+    TrackRef {
+        title: entry.title().map(str::to_owned),
+        url: entry.url().map(str::to_owned),
+    }
+}
+
 /// Hand an event to the writer. Never waits and never fails: a full channel
 /// drops the event with a warning, and with no writer (no database) the event
 /// goes to the log instead.
@@ -289,6 +298,26 @@ pub fn emit(tx: Option<&mpsc::Sender<AuditEvent>>, event: AuditEvent) {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[tokio::test]
+    async fn track_ref_of_matches_track_ref() {
+        use crate::music::{
+            ops::test_support::{offline_call, titled},
+            playing::entry_of,
+            queue::{enqueue, new_track},
+        };
+        let call = offline_call();
+        let h = enqueue(
+            &mut *call.lock().await,
+            new_track(
+                songbird::input::File::new("/nonexistent/x.mp3").into(),
+                Some(titled("T")),
+                None,
+            ),
+            None,
+        );
+        assert_eq!(track_ref_of(&entry_of(&h).await), track_ref(&h));
+    }
 
     #[test]
     fn a_label_reads_an_audit_ref() {

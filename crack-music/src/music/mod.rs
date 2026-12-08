@@ -8,6 +8,7 @@ pub mod disconnect;
 pub mod lease;
 pub mod ops;
 pub mod perms;
+pub mod playing;
 pub mod query;
 pub(crate) use query::NewQueryType;
 pub mod queue;
@@ -15,6 +16,7 @@ pub mod remote;
 pub mod search;
 pub mod surface;
 pub mod track_data;
+pub mod view;
 
 pub use lease::{PlaybackOwner, QueueGuard};
 

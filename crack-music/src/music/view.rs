@@ -1,0 +1,99 @@
+//! What the rest of the bot reads of a guild's queue, as plain types. Nothing
+//! here names a songbird track type; `music::playing` is where they are read.
+
+use serenity::all::{ChannelId, UserId};
+use songbird::input::AuxMetadata;
+use std::{collections::HashSet, time::Duration};
+use uuid::Uuid;
+
+/// Who queued a track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Requester {
+    /// Autoplay picked it (stored as user id 1, see `requesting_user_to_string`).
+    Auto,
+    User(UserId),
+}
+
+/// One queued track.
+#[derive(Debug, Clone)]
+pub struct QueueEntry {
+    pub id: Uuid,
+    /// `None`: the track carries none.
+    pub meta: Option<AuxMetadata>,
+    /// `None`: could not be read.
+    pub requester: Option<Requester>,
+}
+
+impl QueueEntry {
+    #[must_use]
+    pub fn title(&self) -> Option<&str> {
+        self.meta.as_ref()?.title.as_deref()
+    }
+
+    #[must_use]
+    pub fn url(&self) -> Option<&str> {
+        self.meta.as_ref()?.source_url.as_deref()
+    }
+
+    #[must_use]
+    pub fn duration(&self) -> Option<Duration> {
+        self.meta.as_ref()?.duration
+    }
+
+    /// Who asked; `Auto` is user id 1, as it is stored.
+    #[must_use]
+    pub fn requester_id(&self) -> Option<UserId> {
+        match self.requester? {
+            Requester::Auto => Some(UserId::new(1)),
+            Requester::User(u) => Some(u),
+        }
+    }
+}
+
+/// What the current track is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Playback {
+    pub position: Duration,
+    pub play_time: Duration,
+    /// Playing, not paused or stopped.
+    pub playing: bool,
+    pub paused: bool,
+    /// Repeats forever.
+    pub looping: bool,
+}
+
+/// A guild's queue at one moment.
+#[derive(Debug, Clone, Default)]
+pub struct QueueView {
+    /// The voice channel the bot is in, if any.
+    pub channel: Option<ChannelId>,
+    /// `entries[0]` is the current track.
+    pub entries: Vec<QueueEntry>,
+}
+
+impl QueueView {
+    #[must_use]
+    pub fn current(&self) -> Option<&QueueEntry> {
+        self.entries.first()
+    }
+
+    #[must_use]
+    pub fn upcoming(&self) -> &[QueueEntry] {
+        self.entries.get(1..).unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[must_use]
+    pub fn ids(&self) -> HashSet<Uuid> {
+        self.entries.iter().map(|e| e.id).collect()
+    }
+}
