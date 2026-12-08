@@ -1,6 +1,10 @@
 //! Playback ops. Pause, resume, seek and repeat change what the now-playing
 //! status shows (its progress line), so they settle `NowPlaying` (ruling R9);
 //! volume is shown nowhere, and settles `Nothing`.
+#![expect(
+    clippy::disallowed_types,
+    reason = "ops control the current track through its songbird handle (loop state)"
+)]
 use super::{
     begin, connected_call, Arc, Call, Done, Failure, GuildId, MusicData, Mutex, OpCx, OpRefused,
     QueueGuard, Settle,

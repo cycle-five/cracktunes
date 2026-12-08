@@ -5,7 +5,7 @@ use crate::{
     music::{
         playing::entry_of,
         queue::{drain_after_current, force_skip_top_track},
-        remote::{summarize, TrackSummary},
+        remote::TrackSummary,
     },
 };
 use crack_common::format::TrackLabel;
@@ -85,11 +85,11 @@ pub(crate) async fn skip_on(
             .map_err(|_| OpRefused::Failed(Failure::Skip))?;
         (was, handler.queue().current(), count)
     };
-    // 🔑 The Call lock is released: `summarize` reads track metadata.
+    // 🔑 The Call lock is released: `entry_of` reads track metadata.
     let (was, next, count) = next;
     let skipped = Some(TrackSummary::from(&entry_of(&was).await));
     let now = match next {
-        Some(h) => summarize(std::slice::from_ref(&h)).await.pop(),
+        Some(h) => Some(TrackSummary::from(&entry_of(&h).await)),
         None => None,
     };
     Ok(Done {

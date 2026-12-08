@@ -1,4 +1,8 @@
 //! The data a queued track carries, and the reads of it.
+#![expect(
+    clippy::disallowed_types,
+    reason = "track_data is one of the few modules allowed to name songbird track types: it is the one read of TrackHandle::data"
+)]
 
 use crack_common::errors::CrackedError;
 use serenity::all::UserId;

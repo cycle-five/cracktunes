@@ -482,7 +482,7 @@ mod tests {
                 Some(meta(i, *url)),
                 who.map(UserId::new),
             );
-            queue::enqueue_track_back(&guard, &call, t, None).await;
+            queue::enqueue_playing_back(&guard, &call, t, None).await;
         }
         (data, call)
     }

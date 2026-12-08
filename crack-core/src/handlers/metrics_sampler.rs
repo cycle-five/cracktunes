@@ -5,8 +5,8 @@ use crack_metrics::{
     set_gateway_connected, set_gateway_latency, set_guilds, set_queued_tracks, set_tracks_playing,
     set_voice_connections, GatewayEvent,
 };
-use poise::serenity_prelude::Context as SerenityContext;
 use crack_music::music::playing::playback;
+use poise::serenity_prelude::Context as SerenityContext;
 use songbird::Songbird;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};

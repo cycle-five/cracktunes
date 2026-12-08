@@ -599,8 +599,8 @@ mod test {
     use crate::music::audit::{Actor, BotReason};
     use crate::music::ops::test_support::*;
     use crate::music::queue::*;
-    use crate::music::track_data::{get_requesting_user, get_track_handle_metadata};
     use crate::music::PlaybackOwner;
+    use crack_music::music::view::Requester;
     use crack_testing::ResolvedTrack;
     use crack_types::{NewAuxMetadata, QueryType};
     use serenity::all::UserId;
@@ -772,7 +772,7 @@ mod test {
         std::sync::Arc<tokio::sync::Mutex<songbird::Call>>,
         Vec<crack_music::music::view::QueueEntry>,
     ) {
-        use crate::music::queue::{enqueue_track_back, new_track};
+        use crate::music::queue::{enqueue_playing_back, new_track};
         use crate::music::PlaybackOwner;
         use crate::{Data, DataInner};
         use serenity::model::id::{GuildId, UserId};
@@ -793,7 +793,7 @@ mod test {
         for (metadata, requester) in tracks {
             let source = songbird::input::File::new("/nonexistent/queued.opus").into();
             let track = new_track(source, Some(metadata), requester.map(UserId::new));
-            enqueue_track_back(&guard, &call, track, None).await;
+            enqueue_playing_back(&guard, &call, track, None).await;
         }
         let queued = crack_music::music::playing::queue_view(&call).await.entries;
         (call, queued)
@@ -1249,7 +1249,6 @@ mod test {
             username: None,
         };
 
-        let mut handles = Vec::new();
         // The untitled track first: the queue embed takes its thumbnail from
         // the first track, and that read has to survive no metadata too.
         for resolved in [
@@ -1259,16 +1258,14 @@ mod test {
                 .with_user_id(UserId::new(9)),
         ] {
             let track = build_track(&resolved, &client).expect("built");
-            handles.push(enqueue_track_back(&guard, &call, track, None).await);
+            enqueue_playing_back(&guard, &call, track, None).await;
         }
-        let titled_track = &handles[1];
-        let meta = get_track_handle_metadata(titled_track)
-            .await
-            .expect("metadata");
-        assert_eq!(meta.title.as_deref(), Some("Hit That"));
+        let queued = crack_music::music::playing::queue_view(&call).await.entries;
+        let titled_track = &queued[1];
+        assert_eq!(titled_track.title(), Some("Hit That"));
         assert_eq!(
-            get_requesting_user(titled_track).await.unwrap(),
-            UserId::new(9)
+            titled_track.requester,
+            Some(Requester::User(UserId::new(9)))
         );
         queue_track_ready_front(&guard, &call, ready())
             .await

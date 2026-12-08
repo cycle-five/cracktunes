@@ -9,7 +9,7 @@ use crate::music::connected::connected_call;
 use crate::music::{
     audit::Actor,
     ops,
-    playing::{entry_of, playback, queue_view},
+    playing::{playback, queue_view},
     view::{Playback, QueueEntry},
     MusicData, PlaybackOwner, QueueGuard,
 };
@@ -18,10 +18,7 @@ use crack_common::message::CrackedMessage;
 use crack_common::render::RenderCx;
 use crack_common::transport::DiscordTransport;
 use serenity::all::{Cache, ChannelId, GuildId, Http, UserId};
-use songbird::{
-    tracks::{LoopState, PlayMode, TrackHandle, TrackState},
-    Call,
-};
+use songbird::Call;
 use std::{future::Future, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -119,28 +116,10 @@ impl From<&QueueEntry> for TrackSummary {
     }
 }
 
-/// `(paused, looping)` for a track's state; `None` (unknown) is `(false, false)`.
-pub fn playback_flags(info: Option<&TrackState>) -> (bool, bool) {
-    match info {
-        Some(i) => (i.playing == PlayMode::Pause, i.loops == LoopState::Infinite),
-        None => (false, false),
-    }
-}
-
 /// `(paused, looping)` for a [`Playback`]; `None` (unknown) is `(false, false)`.
 /// A stalled driver never answers, so `playback` is bounded and reads as `None`.
 pub fn flags_of_playback(info: Option<&Playback>) -> (bool, bool) {
     info.map_or((false, false), |p| (p.paused, p.looping))
-}
-
-/// Read what the dashboard shows from each handle.
-pub(crate) async fn summarize(handles: &[TrackHandle]) -> Vec<TrackSummary> {
-    let mut out = Vec::with_capacity(handles.len());
-    for handle in handles {
-        // No metadata is a blank row, not an error: `/queue` does the same.
-        out.push(TrackSummary::from(&entry_of(handle).await));
-    }
-    out
 }
 
 /// The voice channel the bot is connected to in `guild_id`, if any.
@@ -606,16 +585,17 @@ mod test {
     }
 
     #[test]
-    fn flags_read_pause_and_infinite_loop_and_default_to_false() {
-        use songbird::tracks::{LoopState, PlayMode, TrackState};
-        let mut s = TrackState::default();
-        assert_eq!(playback_flags(None), (false, false));
-        s.playing = PlayMode::Pause;
-        s.loops = LoopState::Infinite;
-        assert_eq!(playback_flags(Some(&s)), (true, true));
-        s.playing = PlayMode::Play;
-        s.loops = LoopState::Finite(Default::default());
-        assert_eq!(playback_flags(Some(&s)), (false, false));
+    fn flags_read_pause_and_loop_and_default_to_false() {
+        let pb = |paused: bool, looping: bool| Playback {
+            position: Duration::ZERO,
+            play_time: Duration::ZERO,
+            playing: !paused,
+            paused,
+            looping,
+        };
+        assert_eq!(flags_of_playback(None), (false, false));
+        assert_eq!(flags_of_playback(Some(&pb(true, true))), (true, true));
+        assert_eq!(flags_of_playback(Some(&pb(false, false))), (false, false));
     }
 
     #[tokio::test]

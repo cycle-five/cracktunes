@@ -6,7 +6,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serenity::all::{ChannelId, GenericChannelId, GuildId, UserId};
-use songbird::tracks::TrackHandle;
 use std::borrow::Cow;
 use tokio::sync::mpsc;
 
@@ -246,26 +245,7 @@ pub struct AuditEvent {
     pub action: Action,
 }
 
-/// Title and URL of a queued track, read without waiting.
-///
-/// The primitives run inside `modify_queue`'s synchronous closure, so this
-/// uses `try_read`. The metadata lock is written once, as the track is built,
-/// so contention is not expected; if it happens, the track is recorded without
-/// a title rather than the queue waiting.
-#[must_use]
-pub fn track_ref(track: &TrackHandle) -> TrackRef {
-    let data = crate::music::track_data::track_data(track);
-    let (title, url) = match data.aux_metadata.try_read() {
-        Ok(meta) => (
-            meta.as_ref().and_then(|m| m.title.clone()),
-            meta.as_ref().and_then(|m| m.source_url.clone()),
-        ),
-        Err(_) => (None, None),
-    };
-    TrackRef { title, url }
-}
-
-/// [`track_ref`] for an entry already read: its title and URL.
+/// Title and URL of a queued track, from an entry already read.
 #[must_use]
 pub fn track_ref_of(entry: &crate::music::view::QueueEntry) -> TrackRef {
     TrackRef {
@@ -298,26 +278,6 @@ pub fn emit(tx: Option<&mpsc::Sender<AuditEvent>>, event: AuditEvent) {
 #[cfg(test)]
 mod test {
     use super::*;
-
-    #[tokio::test]
-    async fn track_ref_of_matches_track_ref() {
-        use crate::music::{
-            ops::test_support::{offline_call, titled},
-            playing::entry_of,
-            queue::{enqueue, new_track},
-        };
-        let call = offline_call();
-        let h = enqueue(
-            &mut *call.lock().await,
-            new_track(
-                songbird::input::File::new("/nonexistent/x.mp3").into(),
-                Some(titled("T")),
-                None,
-            ),
-            None,
-        );
-        assert_eq!(track_ref_of(&entry_of(&h).await), track_ref(&h));
-    }
 
     #[test]
     fn a_label_reads_an_audit_ref() {

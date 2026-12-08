@@ -17,11 +17,10 @@ pub mod queue {
     };
     pub use crack_music::music::queue::{
         _queue_track_ready_back, build_track, enqueue, enqueue_input_back, enqueue_playing_back,
-        enqueue_resolved_tracks_at, enqueue_resolved_tracks_back, enqueue_track_back,
-        force_skip_top_track, get_mode, get_msg, new_track, pause_queue, play_beside_queue,
-        play_theme_beside_queue, preload_from_metadata, preload_time, queue_resolved_track_back,
-        queue_track_ready_front, record_add, remove_at, remove_by_id, stop_queue, QueuedTrack,
-        TrackReadyData,
+        enqueue_resolved_tracks_at, enqueue_resolved_tracks_back, force_skip_top_track, get_mode,
+        get_msg, new_track, pause_queue, play_theme_beside_queue, preload_from_metadata,
+        preload_time, queue_resolved_track_back, queue_track_ready_front, record_add, remove_at,
+        remove_by_id, stop_queue, QueuedTrack, TrackReadyData,
     };
 }
 pub mod query {

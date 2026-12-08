@@ -1,9 +1,13 @@
+#![expect(
+    clippy::disallowed_types,
+    reason = "the queue module is one of the few allowed to name songbird track types; everything else reads through music::playing and music::view"
+)]
 use crate::{
     music::playing::{entry_of, view_of, PlayingTrack},
-    music::track_data::TrackData,
+    music::track_data::{track_data, TrackData},
     music::view::{QueueEntry, QueueView},
     music::{
-        audit::{track_ref, Action, AddAt},
+        audit::{Action, AddAt, TrackRef},
         QueueGuard,
     },
 };
@@ -342,7 +346,7 @@ fn beside_queue(track: QueuedTrack, uuid: uuid::Uuid, volume: f32) -> Track {
     clippy::disallowed_methods,
     reason = "a walk-on theme is mixed beside the queue on purpose; it carries TrackData (new_track)"
 )]
-pub fn play_beside_queue(
+fn play_beside_queue(
     call: &mut Call,
     track: QueuedTrack,
     uuid: uuid::Uuid,
@@ -360,6 +364,25 @@ pub fn play_theme_beside_queue(
     volume: f32,
 ) -> PlayingTrack {
     PlayingTrack::new(play_beside_queue(call, track, uuid, volume))
+}
+
+/// Title and URL of a queued track, read without waiting.
+///
+/// The primitives run inside `modify_queue`'s synchronous closure, so this
+/// uses `try_read`. The metadata lock is written once, as the track is built,
+/// so contention is not expected; if it happens, the track is recorded without
+/// a title rather than the queue waiting.
+#[must_use]
+pub(crate) fn track_ref(track: &TrackHandle) -> TrackRef {
+    let data = track_data(track);
+    let (title, url) = match data.aux_metadata.try_read() {
+        Ok(meta) => (
+            meta.as_ref().and_then(|m| m.title.clone()),
+            meta.as_ref().and_then(|m| m.source_url.clone()),
+        ),
+        Err(_) => (None, None),
+    };
+    TrackRef { title, url }
 }
 
 /// Record one `Add` for everything a single entry-point call queued. Nothing
@@ -747,7 +770,7 @@ pub fn resume_queue(guard: &QueueGuard, handler: &Call) -> TrackResult<()> {
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild. That is what makes forgetting a `GP_BLOCKED_COMMANDS` entry a worse
 /// error message rather than a corrupted `/gp` round.
-pub async fn enqueue_track_back(
+async fn enqueue_track_back(
     guard: &QueueGuard,
     call: &Arc<Mutex<Call>>,
     track: QueuedTrack,
@@ -947,6 +970,29 @@ pub fn get_msg(
 
 #[cfg(test)]
 mod test {
+    #[tokio::test]
+    async fn track_ref_of_matches_track_ref() {
+        use crate::music::{
+            ops::test_support::{offline_call, titled},
+            playing::entry_of,
+            queue::{enqueue, new_track},
+        };
+        let call = offline_call();
+        let h = enqueue(
+            &mut *call.lock().await,
+            new_track(
+                songbird::input::File::new("/nonexistent/x.mp3").into(),
+                Some(titled("T")),
+                None,
+            ),
+            None,
+        );
+        assert_eq!(
+            crate::music::audit::track_ref_of(&entry_of(&h).await),
+            track_ref(&h)
+        );
+    }
+
     use crack_types::{to_fixed, QueryType};
 
     use super::*;
@@ -1256,7 +1302,7 @@ mod test {
 
     #[tokio::test]
     async fn a_summary_carries_the_id_title_and_who_asked() {
-        use crate::music::remote::{summarize, Requester};
+        use crate::music::remote::{Requester, TrackSummary};
         let data = test_music_data();
         let call = offline_call();
         let guard = data
@@ -1285,8 +1331,8 @@ mod test {
         .unwrap();
         drop(guard);
 
-        let handles = call.lock().await.queue().current_queue();
-        let s = summarize(&handles).await;
+        let entries = crate::music::playing::queue_view(&call).await.entries;
+        let s: Vec<TrackSummary> = entries.iter().map(TrackSummary::from).collect();
 
         let by_id = |id| s.iter().find(|t| t.id == id).expect("summarized");
         assert_eq!(by_id(auto.id).title.as_deref(), Some("Auto Pick"));

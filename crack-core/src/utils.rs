@@ -315,7 +315,7 @@ pub async fn edit_embed_response2(
     Ok(())
 }
 
-pub use crate::music::track_data::{get_requesting_user, get_track_handle_metadata, TrackData};
+pub use crate::music::track_data::TrackData;
 
 /// Creates an embed for the first N metadata in the queue.
 async fn build_queue_page_metadata(metadata: &[NewAuxMetadata], page: usize) -> String {

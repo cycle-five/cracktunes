@@ -1,6 +1,10 @@
 //! The songbird-touching reads of a guild's queue, as the plain types of
 //! `music::view`. The `Call` lock is held only to clone handles; metadata and
 //! the driver are read after it is released.
+#![expect(
+    clippy::disallowed_types,
+    reason = "playing is the songbird player seam: the one place that reads handles and track states into music::view types"
+)]
 
 use crate::music::{
     ops::{SEEK_TIMEOUT, TRACK_INFO_TIMEOUT},

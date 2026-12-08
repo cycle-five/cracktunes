@@ -13,8 +13,8 @@ use crate::messaging::message::CrackedMessage;
 use crate::messaging::render::{render, RenderCx};
 use crate::messaging::transport::{Transport, TransportError};
 use crate::Data;
-use serenity::all::{GenericChannelId, GuildId, MessageId};
 use crack_music::music::view::{EndKind, TrackEnded};
+use serenity::all::{GenericChannelId, GuildId, MessageId};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
