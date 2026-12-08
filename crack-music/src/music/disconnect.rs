@@ -3,7 +3,6 @@
 //! the discard is recorded like any other queue change. See `music::audit`.
 
 use crate::music::audit::{emit, Action, Actor, AuditEvent};
-use crate::music::playing::queued;
 use crate::music::MusicData;
 use serenity::all::{ChannelId, GuildId};
 use songbird::Songbird;
@@ -23,30 +22,27 @@ pub async fn disconnect(
 ) -> Result<(), songbird::error::JoinError> {
     // Raw `get` on purpose: what is registered is what `remove` will discard,
     // connected or not. Read it first; `remove` drops the Call.
-    let seen = match manager.get(guild_id) {
-        Some(call) => {
-            let h = call.lock().await;
-            Some((queued(&h), h.current_channel()))
-        },
+    let discarded = data.queues.len_of(guild_id);
+    let voice = match manager.get(guild_id) {
+        Some(call) => call.lock().await.current_channel(),
         None => None,
     };
     let result = manager.remove(guild_id).await;
     // Only a leave that happened is recorded: a failed one (gateway down) leaves
     // the Call and its queue in place.
     if result.is_ok() {
-        if let Some((discarded, voice)) = seen {
-            if discarded > 0 {
-                emit(
-                    data.audit_tx.as_ref(),
-                    AuditEvent {
-                        at: chrono::Utc::now(),
-                        guild_id,
-                        voice_channel: voice.map(|c| ChannelId::new(c.get())),
-                        actor,
-                        action: Action::Leave { discarded },
-                    },
-                );
-            }
+        data.queues.discard(guild_id);
+        if discarded > 0 {
+            emit(
+                data.audit_tx.as_ref(),
+                AuditEvent {
+                    at: chrono::Utc::now(),
+                    guild_id,
+                    voice_channel: voice.map(|c| ChannelId::new(c.get())),
+                    actor,
+                    action: Action::Leave { discarded },
+                },
+            );
         }
     }
     result
@@ -94,7 +90,7 @@ mod test {
             crate::music::queue::enqueue_input_back(
                 &guard,
                 &call,
-                songbird::input::File::new(format!("/nonexistent/{i}.opus")).into(),
+                crate::music::player::PlaySource::url(format!("https://example.invalid/{i}")),
                 None,
                 None,
             )
@@ -114,6 +110,46 @@ mod test {
         let e = rx.try_recv().expect("recorded");
         assert_eq!(e.action, Action::Leave { discarded: 2 });
         assert_eq!(e.actor, Actor::bot(BotReason::IdleTimeout));
+    }
+
+    #[tokio::test]
+    async fn leaving_discards_the_queue() {
+        let (data, _rx) = data_with_audit();
+        let manager = manager();
+        register(&data, &manager, 3).await;
+        assert_eq!(data.queues.len_of(G), 3);
+        disconnect(&data, &manager, G, Actor::bot(BotReason::IdleTimeout))
+            .await
+            .expect("an unconnected Call leaves Ok");
+        assert_eq!(data.queues.len_of(G), 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_leave_keeps_the_queue() {
+        let (data, _rx) = data_with_audit();
+        let manager = manager();
+        // No Call is registered, so the leave fails; the guild's queue stays.
+        let guard = data
+            .lock_queue(
+                G,
+                crate::music::PlaybackOwner::Free,
+                Actor::bot(BotReason::Autopause),
+            )
+            .await
+            .unwrap();
+        guard.queue().push_back(vec![crate::music::queue::new_track(
+            crate::music::player::PlaySource::url("https://example.invalid/x"),
+            None,
+            None,
+        )
+        .into_new_entry()]);
+        drop(guard);
+        assert!(
+            disconnect(&data, &manager, G, Actor::bot(BotReason::Kicked))
+                .await
+                .is_err()
+        );
+        assert_eq!(data.queues.len_of(G), 1);
     }
 
     #[tokio::test]

@@ -385,6 +385,8 @@ pub struct DataInner {
     // What fundemental limitation comes up that must be solved by this?
     pub ct_client: CrackTrackClient<'static>,
     pub songbird: Arc<Songbird>,
+    /// Every guild's own queue. ONE per process, shared with `MusicData`.
+    pub queues: crack_music::music::guild_queue::Queues,
     /// The autoplay recommender. ONE per process (Ruling 42): the MusicBrainz
     /// 1/sec gate and a provider's disabled flag both live
     /// inside it, and a second instance would quietly reset them. `None` when
@@ -555,6 +557,18 @@ impl EventLogAsync {
 
 impl Default for DataInner {
     fn default() -> Self {
+        let songbird = Songbird::serenity();
+        let http_client = http_utils::get_client().clone();
+        // Tests never have a voice call, so their queues play through a fake.
+        #[cfg(test)]
+        let queues = crack_music::music::guild_queue::Queues::fake();
+        #[cfg(not(test))]
+        let queues = crack_music::music::guild_queue::Queues::new(
+            crack_music::music::songbird_player::SongbirdPlayer::factory(
+                songbird.clone(),
+                http_client.clone(),
+            ),
+        );
         Self {
             start_time: SystemTime::now(),
             #[cfg(feature = "crack-activity")]
@@ -562,7 +576,8 @@ impl Default for DataInner {
             #[cfg(feature = "crack-activity")]
             activity_user_map: Arc::new(dashmap::DashMap::new()),
             ct_client: CrackTrackClient::default(),
-            songbird: Songbird::serenity(), // Initialize with an uninitialized Songbird instance
+            songbird, // An uninitialized Songbird instance
+            queues,
             bot_settings: Default::default(),
             playback_owners: Arc::default(),
             queue_locks: Arc::default(),
@@ -579,7 +594,7 @@ impl Default for DataInner {
             gp_games: Default::default(),
             gp_persist: None,
             audit_tx: None,
-            http_client: http_utils::get_client().clone(),
+            http_client,
             event_log_async: EventLogAsync::default(),
             database_pool: None,
             play_log_writer: None,
@@ -669,11 +684,17 @@ impl Data {
             guild_cache_map: self.guild_cache_map.clone(),
             playback_owners: self.playback_owners.clone(),
             queue_locks: self.queue_locks.clone(),
+            queues: self.queues.clone(),
             guild: self.guild_data(),
             surface: Arc::new(crate::music::core_surface::CoreSurface {
                 data: Arc::new(self.clone()),
             }),
         }
+    }
+
+    /// The guild's own queue.
+    pub fn queue(&self, guild: GuildId) -> Arc<crack_music::music::guild_queue::GuildQueue> {
+        self.queues.get(guild)
     }
 
     /// Insert a guild into the guild settings map.

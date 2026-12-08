@@ -1,6 +1,6 @@
 pub use crack_music::music::{
     audit, audit_view, autoplay, connected, disconnect, lease, ops, perms, remote, search, surface,
-    track_data, MusicData, PlaybackOwner, QueueGuard,
+    MusicData, PlaybackOwner, QueueGuard,
 };
 pub mod context;
 pub mod core_surface;
@@ -16,11 +16,11 @@ pub mod queue {
         queue_track_back, queue_track_front,
     };
     pub use crack_music::music::queue::{
-        _queue_track_ready_back, build_track, enqueue, enqueue_input_back, enqueue_playing_back,
+        _queue_track_ready_back, build_track, enqueue_input_back, enqueue_playing_back,
         enqueue_resolved_tracks_at, enqueue_resolved_tracks_back, force_skip_top_track, get_mode,
         get_msg, new_track, pause_queue, play_theme_beside_queue, preload_from_metadata,
-        preload_time, queue_resolved_track_back, queue_track_ready_front, record_add, remove_at,
-        remove_by_id, stop_queue, QueuedTrack, TrackReadyData,
+        preload_time, queue_resolved_track_back, queue_track_ready_front, remove_at, remove_by_id,
+        seek_current, set_current_volume, stop_queue, QueuedTrack, TrackReadyData,
     };
 }
 pub mod query {

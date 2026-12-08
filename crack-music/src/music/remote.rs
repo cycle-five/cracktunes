@@ -1,15 +1,14 @@
 //! Queue operations for callers with no poise `Context` -- the web dashboard and the now-playing buttons.
 //!
-//! Everything that touches songbird for the dashboard lives here, inside
-//! crack-music, so it stays behind the workspace `clippy.toml`'s bans (no
-//! `Songbird::get`, no `TrackHandle::data`). crack-web only sees the plain
-//! types below.
+//! Everything that touches the queue or songbird for the dashboard lives here,
+//! inside crack-music, so it stays behind the workspace `clippy.toml`'s bans
+//! (no `Songbird::get`). crack-web only sees the plain types below.
 
 use crate::music::connected::connected_call;
 use crate::music::{
     audit::Actor,
+    guild_queue::GuildQueue,
     ops,
-    playing::{playback, view_and_playback},
     view::{Playback, QueueEntry},
     MusicData, PlaybackOwner, QueueGuard,
 };
@@ -59,7 +58,7 @@ pub enum QueueState {
 pub async fn queue_state(data: &MusicData, guild_id: GuildId) -> QueueState {
     unless_a_game(data, guild_id, async {
         match connected_call(&data.songbird, guild_id, None).await {
-            Some(call) => state_of_call(&call).await,
+            Some(_) => state_of_queue(&data.queues.get(guild_id)).await,
             None => QueueState::Idle,
         }
     })
@@ -84,10 +83,9 @@ async fn unless_a_game(
     state
 }
 
-/// The queue on one call. The call lock is held only to clone the handles;
-/// metadata is read after it is released.
-pub(crate) async fn state_of_call(call: &Arc<Mutex<Call>>) -> QueueState {
-    let (view, info) = view_and_playback(call).await;
+/// A guild's queue, as the dashboard may show it.
+pub(crate) async fn state_of_queue(queue: &GuildQueue) -> QueueState {
+    let (view, info) = queue.view_and_playback().await;
     match view.channel {
         Some(bot_channel) if !view.is_empty() => {
             let (paused, looping) = flags_of_playback(info.as_ref());
@@ -269,10 +267,9 @@ pub(crate) fn changes(c: Control, before: Option<(bool, bool)>) -> bool {
 }
 
 /// The playing track's `(paused, looping)`, or `None` when nothing plays or
-/// the driver does not answer within the bound. The Call lock is held only to
-/// clone the handle.
-pub(crate) async fn flags_before(call: &Arc<Mutex<Call>>) -> Option<(bool, bool)> {
-    let info = playback(call).await?;
+/// the player does not answer within the bound.
+pub(crate) async fn flags_before(queue: &GuildQueue) -> Option<(bool, bool)> {
+    let info = queue.playback().await?;
     Some(flags_of_playback(Some(&info)))
 }
 
@@ -311,7 +308,9 @@ pub async fn control(
     // Under the lease, bounded: only pause, resume and repeat echo according
     // to what the track was doing, so only they pay for the read.
     let before = match c {
-        Control::Pause | Control::Resume | Control::Repeat { .. } => flags_before(&call).await,
+        Control::Pause | Control::Resume | Control::Repeat { .. } => {
+            flags_before(guard.queue()).await
+        },
         _ => None,
     };
     let (echo, settle) = run_control(&guard, &call, c, before)
@@ -602,10 +601,15 @@ mod test {
     async fn a_stalled_driver_reads_as_neither_paused_nor_looping() {
         // An offline Call::standalone never answers get_info. The outer guard
         // makes a missing timeout fail the test instead of hanging it.
-        let (_data, call, _ids, _rx) = crate::music::ops::test_support::queue_of(1).await;
-        let got = tokio::time::timeout(Duration::from_secs(5), playback(&call))
-            .await
-            .expect("playback outlived TRACK_INFO_TIMEOUT");
+        let (data, _call, _ids, _rx) = crate::music::ops::test_support::queue_of(1).await;
+        let got = tokio::time::timeout(
+            Duration::from_secs(5),
+            data.queues
+                .get(crate::music::ops::test_support::GUILD)
+                .playback(),
+        )
+        .await
+        .expect("playback outlived TRACK_INFO_TIMEOUT");
         assert_eq!(flags_of_playback(got.as_ref()), (false, false));
         assert_eq!(flags_of_playback(None), (false, false));
     }
@@ -880,7 +884,7 @@ mod test {
                 })
             );
             assert_eq!(settle, Settle::QueueMessages);
-            assert_eq!(ids_of(&call).await, vec![ids[0], ids[1], ids[3]]);
+            assert_eq!(ids_of(&data).await, vec![ids[0], ids[1], ids[3]]);
         }
 
         #[tokio::test]
@@ -897,7 +901,7 @@ mod test {
                 })
             );
             assert_eq!(settle, Settle::NowPlaying);
-            assert_eq!(ids_of(&call).await, ids[1..].to_vec());
+            assert_eq!(ids_of(&data).await, ids[1..].to_vec());
         }
 
         #[tokio::test]
@@ -906,7 +910,7 @@ mod test {
             let g = guard(&data).await;
             let got = run_control(&g, &call, Control::Skip { expect: ids[1] }, None).await;
             assert!(matches!(got, Err(OpRefused::Stale)), "{got:?}");
-            assert_eq!(ids_of(&call).await, ids);
+            assert_eq!(ids_of(&data).await, ids);
             assert!(recorded(&mut rx).is_empty());
         }
 
@@ -938,10 +942,10 @@ mod test {
         /// before-read.
         #[tokio::test]
         async fn the_before_read_of_a_stalled_driver_is_unknown_within_the_bound() {
-            let (_data, call, _, _) = queue_of(1).await;
+            let (data, _call, _, _) = queue_of(1).await;
             let got = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                super::super::flags_before(&call),
+                super::super::flags_before(&data.queues.get(GUILD)),
             )
             .await
             .expect("flags_before outlived TRACK_INFO_TIMEOUT");
@@ -957,7 +961,7 @@ mod test {
                 .unwrap();
             assert_eq!(echo, Some(Echo::Shuffled));
             assert_eq!(settle, Settle::QueueMessages);
-            let after = ids_of(&call).await;
+            let after = ids_of(&data).await;
             assert_eq!(after[0], ids[0]);
             let mut sorted = after.clone();
             sorted.sort();

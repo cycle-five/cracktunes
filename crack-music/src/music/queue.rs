@@ -1,39 +1,64 @@
-#![expect(
-    clippy::disallowed_types,
-    reason = "the queue module is one of the few allowed to name songbird track types; everything else reads through music::playing and music::view"
-)]
-use crate::{
-    music::playing::{entry_of, view_of, PlayingTrack},
-    music::track_data::{track_data, TrackData},
-    music::view::{QueueEntry, QueueView},
-    music::{
-        audit::{Action, AddAt, TrackRef},
-        QueueGuard,
-    },
+//! The audited primitives of a guild's queue: each changes the guild's
+//! [`GuildQueue`](crate::music::guild_queue::GuildQueue) under a
+//! [`QueueGuard`] and records what it did.
+//!
+//! 🔑 The primitives that take `&Call` hold the caller's `Call` lock while they
+//! run, and the player needs that lock to do its work. They therefore only
+//! edit the list and never wait on the player: the queue sends the player its
+//! commands from its own task.
+use crate::music::{
+    audit::{track_ref_of, Action, AddAt},
+    guild_queue::NewEntry,
+    player::PlaySource,
+    playing::PlayingTrack,
+    view::{QueueEntry, QueueView, Requester, SeekOutcome, TrackGone},
+    QueueGuard,
 };
 use crack_common::errors::CrackedError;
 use crack_testing::ResolvedTrack;
-use crack_types::{Mode, NewAuxMetadata};
-use rand::RngExt;
-use serenity::{all::UserId, small_fixed_array::FixedString};
-use songbird::{
-    input::{AuxMetadata, Input as SongbirdInput},
-    tracks::{Track, TrackHandle, TrackQueue, TrackResult},
-    Call,
+use crack_types::{ytdl_for_url, Mode, NewAuxMetadata};
+use serenity::{
+    all::{ChannelId, UserId},
+    small_fixed_array::FixedString,
 };
+use songbird::{input::AuxMetadata, Call};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, MutexGuard};
 
-/// songbird's own queue on a locked call, for the reads and audited primitives
-/// of this crate only. Everything else reads through `music::playing`.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the one accessor to songbird's queue; `Driver::queue` is banned so that no reader bypasses music::playing"
-)]
-pub(crate) fn songbird_queue(call: &Call) -> &TrackQueue {
-    call.queue()
+pub use crate::music::songbird_player::play_theme_beside_queue;
+
+/// The voice channel of `call`, as the audit log names it.
+async fn voice_of(call: &Arc<Mutex<Call>>) -> Option<songbird::id::ChannelId> {
+    call.lock().await.current_channel()
+}
+
+fn view_in(voice: Option<songbird::id::ChannelId>, entries: Vec<QueueEntry>) -> QueueView {
+    QueueView {
+        channel: voice.map(|c| ChannelId::new(c.get())),
+        entries,
+    }
+}
+
+/// Record one `Add` for everything a single entry-point call queued. Nothing
+/// queued, nothing recorded.
+fn record_add(
+    guard: &QueueGuard,
+    voice: Option<songbird::id::ChannelId>,
+    added: &[QueueEntry],
+    at: AddAt,
+) {
+    if added.is_empty() {
+        return;
+    }
+    guard.record(
+        voice,
+        Action::Add {
+            tracks: added.iter().map(track_ref_of).collect(),
+            at,
+        },
+    );
 }
 
 /// Takes a resolved track and queues it to the back of the queue.
@@ -43,45 +68,36 @@ pub(crate) fn songbird_queue(call: &Call) -> &TrackQueue {
 /// guild. That is what makes forgetting a `GP_BLOCKED_COMMANDS` entry a worse
 /// error message rather than a corrupted `/gp` round.
 /// # Errors
-/// Returns a [`CrackedError`] if the track cannot be queued.
-/// Can fail during the search itself, or when adding the metadata to the track,
-/// or when adding the track to the internal queue.
+/// Returns a [`CrackedError`] if the track cannot be queued: its link is not
+/// one yt-dlp may be given.
 pub async fn queue_resolved_track_back(
     guard: &QueueGuard,
     call: &Arc<Mutex<Call>>,
     track_resolved: ResolvedTrack<'static>,
     http_client: reqwest::Client,
 ) -> Result<QueueView, CrackedError> {
-    // Through `build_track`, not a second copy of it. This function used to
-    // construct its own `RustyYoutubeSearch` inline, which is why fixing the
-    // source in `build_track` fixed `/gp` and left `/play` still silent.
+    // Through `build_track`, not a second copy of it: fixing the source there
+    // fixes every path.
     let track = build_track(&track_resolved, &http_client)?;
-    let mut handler = call.lock().await;
-    let track_handle = enqueue(&mut handler, track, preload_time(&track_resolved));
-    record_add(guard, &handler, &[track_handle], AddAt::Back);
-    // .enqueue_input(Into::<SongbirdInput>::into(track))
-    let new_q = songbird_queue(&handler).current_queue();
-    let channel = handler.current_channel();
-    drop(handler);
-    // if let Some(metadata) = track_resolved.metadata {
-    //     set_track_handle_metadata(&mut track_handle, metadata.clone()).await?;
-    // }
-    // set_track_handle_requesting_user(&mut track_handle, track_resolved.user_id).await?;
-
-    Ok(view_of(channel, &new_q).await)
+    let voice = voice_of(call).await;
+    let queue = guard.queue();
+    let added = queue.push_back(vec![track.0]);
+    record_add(guard, voice, &added, AddAt::Back);
+    Ok(view_in(voice, queue.entries()))
 }
 
-/// Build the songbird [`Track`] for an already-resolved track.
+/// Check that `resolved` has a link yt-dlp may be given, and say what to play.
 ///
-/// This performs no I/O: [`YoutubeDl`] is a lazy [`Compose`], so yt-dlp is not
-/// run and the stream is not opened until the track reaches the front of the
-/// queue.
+/// This performs no I/O and starts nothing: the player makes the input, and
+/// yt-dlp is not run, when the track is played (or prepared, as the next
+/// one).
 ///
 /// Every playback path goes through here. Two of them used to build their own
 /// source inline instead, which is how `/play` stayed broken after `/gp` was
 /// fixed -- keep it that way.
 ///
-/// [`Compose`]: songbird::input::Compose
+/// # Errors
+/// The link is not an http(s) URL yt-dlp may be given.
 pub fn build_track(
     resolved: &ResolvedTrack<'static>,
     http_client: &reqwest::Client,
@@ -90,43 +106,28 @@ pub fn build_track(
     // it hands back is rejected: `c=ANDROID` fetches 403, songbird gets an empty
     // stream, and symphonia reports it as "no suitable format reader found",
     // which reads like a codec problem and is not one. yt-dlp negotiates a
-    // client whose URL actually serves (`c=VISIONOS` at the time of writing) and
-    // keeps up with YouTube's changes, which is the whole reason it exists.
+    // client whose URL actually serves and keeps up with YouTube's changes.
     //
-    // Needs `yt-dlp` on PATH -- see the Dockerfile, and note it must be the musl
-    // build on this Alpine base.
-    let ytdl = crack_types::ytdl_for_url(http_client.clone(), &resolved.get_url())?;
+    // The result is dropped: the player makes the input from the link when it
+    // plays it, and the check here is only that it can.
+    let url = resolved.get_url();
+    drop(ytdl_for_url(http_client.clone(), &url)?);
     Ok(new_track(
-        ytdl.into(),
+        PlaySource::url(url),
         resolved.metadata.clone(),
         Some(resolved.user_id),
     ))
 }
 
 /// When to start loading the *next* track, given what we already know about this
-/// one.
+/// one: its duration minus five seconds, as songbird's own queue did.
 ///
-/// # 🪤 This exists to keep yt-dlp out of the guard
-///
-/// `Call::enqueue` (songbird `driver/mod.rs:301`) calls
-/// `TrackQueue::get_preload_time`, which does
-/// `Input::Lazy(rec).aux_metadata().await` purely to read the duration.
-/// [`build_track`] hands songbird a `YoutubeDl` with `metadata: None`, so that
-/// `aux_metadata` falls through to `query(1)` and **spawns yt-dlp** -- 1-3s, per
-/// track, inside the enqueue, inside the [`QueueGuard`]. A 20-track playlist
-/// paid it twenty times and made a second `/play` in the same guild wait out
-/// every one of them.
-///
-/// songbird's `YoutubeDl::metadata` is private with no setter on the pinned rev
-/// (`3fe7289`), so it cannot be primed; `enqueue_with_preload` is the way out.
-/// This computes exactly what `get_preload_time` would have -- duration minus
-/// five seconds -- from the [`ResolvedTrack`] metadata resolution already
-/// produced, so preload is preserved rather than disabled.
+/// The queue derives this itself from an entry's metadata; this stays for the
+/// callers that hold a [`ResolvedTrack`].
 ///
 /// `None` (no metadata, or metadata with no duration) disables preload for that
 /// track: it is readied when the previous one ends instead of five seconds
-/// early. That is a small gap, not a failure, and it is what songbird itself
-/// falls back to when the query yields no duration.
+/// early. That is a small gap, not a failure.
 pub fn preload_time(resolved: &ResolvedTrack<'_>) -> Option<Duration> {
     preload_from_metadata(resolved.metadata.as_ref())
 }
@@ -142,11 +143,10 @@ pub fn preload_from_metadata(meta: Option<&AuxMetadata>) -> Option<Duration> {
 /// What one enqueue call put into the queue.
 ///
 /// 🔑 Deliberately NOT the whole queue. `enqueue_resolved_tracks_back` used to
-/// return `handler.queue().current_queue()` *after* enqueueing, so two
-/// concurrent `/play` calls both read the post-both state and both replies
-/// listed both sets of songs -- #333, reported as "one of the songs got queued
-/// twice". A reply built from what *this* call inserted cannot be corrupted by
-/// a concurrent one.
+/// return the queue *after* enqueueing, so two concurrent `/play` calls both
+/// read the post-both state and both replies listed both sets of songs -- #333,
+/// reported as "one of the songs got queued twice". A reply built from what
+/// *this* call inserted cannot be corrupted by a concurrent one.
 #[derive(Debug, Clone)]
 pub struct Inserted {
     /// The entries this call added, in the order they were added.
@@ -163,9 +163,6 @@ impl Inserted {
 
 /// Queue a batch of resolved tracks to the back of the queue.
 ///
-/// Takes the call lock once for the whole batch instead of once per track,
-/// which matters when a playlist adds tens of tracks at a time.
-///
 /// Returns only what THIS call inserted -- see [`Inserted`]. Callers that also
 /// want a whole-queue snapshot (to redraw a queue message, say) take it
 /// explicitly and separately; see #333.
@@ -179,39 +176,25 @@ pub async fn enqueue_resolved_tracks_back(
     tracks: Vec<ResolvedTrack<'static>>,
     http_client: reqwest::Client,
 ) -> Result<Inserted, CrackedError> {
-    let mut handler = call.lock().await;
-    let mut handles = Vec::with_capacity(tracks.len());
+    let mut built = Vec::with_capacity(tracks.len());
     for resolved in &tracks {
         match build_track(resolved, &http_client) {
-            // An explicit preload, not a derived one: see [`enqueue`]. This is
-            // the loop that made it matter -- a 20-track playlist ran yt-dlp
-            // twenty times here, under the guard, before this.
-            Ok(track) => handles.push(enqueue(&mut handler, track, preload_time(resolved))),
+            Ok(track) => built.push(track.0),
             Err(e) => tracing::warn!("Failed to enqueue {}: {e}", resolved.get_url()),
         }
     }
-    record_add(guard, &handler, &handles, AddAt::Back);
-    let mut entries = Vec::with_capacity(handles.len());
-    for handle in &handles {
-        entries.push(entry_of(handle).await);
-    }
+    let voice = voice_of(call).await;
+    let entries = guard.queue().push_back(built);
+    record_add(guard, voice, &entries, AddAt::Back);
     Ok(Inserted { entries })
 }
 
 /// Queue a batch of resolved tracks so the first lands at `offset` in the
-/// queue and the rest follow it. As [`enqueue_resolved_tracks_back`], but each
-/// track is moved from the back into place; the audit row is
-/// [`AddAt::Index`]`(offset)`.
-///
-/// One call lock for the whole insert. The `Compose` per track is lazy, but
-/// [`enqueue`] is not unless given the explicit preload from [`preload_time`].
+/// queue and the rest follow it: the i-th lands at `(i + offset).min(len)`.
+/// The playing track stays first. The audit row is [`AddAt::Index`]`(offset)`.
 ///
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "an audited primitive: records below; see clippy.toml"
-)]
 pub async fn enqueue_resolved_tracks_at(
     guard: &QueueGuard,
     call: &Arc<Mutex<Call>>,
@@ -219,8 +202,8 @@ pub async fn enqueue_resolved_tracks_at(
     http_client: reqwest::Client,
     offset: usize,
 ) -> Inserted {
-    let mut handler = call.lock().await;
-    let mut handles = Vec::with_capacity(tracks.len());
+    let queue = guard.queue();
+    let mut entries = Vec::with_capacity(tracks.len());
     for (idx, resolved) in tracks.iter().enumerate() {
         let track = match build_track(resolved, &http_client) {
             Ok(track) => track,
@@ -229,36 +212,22 @@ pub async fn enqueue_resolved_tracks_at(
                 continue;
             },
         };
-        handles.push(enqueue(&mut handler, track, preload_time(resolved)));
-        handler.queue().modify_queue(|q| {
-            if let Some(back) = q.pop_back() {
-                q.insert((idx + offset).min(q.len()), back);
-            }
-        });
+        entries.extend(queue.insert_at((idx + offset).min(queue.len()), vec![track.0]));
     }
-    record_add(guard, &handler, &handles, AddAt::Index(offset));
-    let mut entries = Vec::with_capacity(handles.len());
-    for handle in &handles {
-        entries.push(entry_of(handle).await);
-    }
+    let voice = voice_of(call).await;
+    record_add(guard, voice, &entries, AddAt::Index(offset));
     Inserted { entries }
 }
 
 /// Queue one resolved track to play next: behind the playing track, ahead of
 /// everything else. Returns its entry.
 ///
-/// The move happens under the same call lock as the enqueue, so nothing can
-/// land between them. With nothing after the playing track (or nothing
-/// playing) the new track is already next, and stays where it went in, as
-/// `/playnext` does.
+/// With nothing after the playing track (or nothing playing) the new track is
+/// already next, and stays where it went in, as `/playnext` does.
 ///
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild. Takes no ctx and so cannot log; its caller, `ops::add`, sends its
 /// own play-log message.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "an audited primitive: records below; see clippy.toml"
-)]
 pub async fn enqueue_resolved_track_next(
     guard: &QueueGuard,
     call: &Arc<Mutex<Call>>,
@@ -266,159 +235,71 @@ pub async fn enqueue_resolved_track_next(
     http_client: reqwest::Client,
 ) -> Result<QueueEntry, CrackedError> {
     let built = build_track(&track, &http_client)?;
-    let mut handler = call.lock().await;
-    let handle = enqueue(&mut handler, built, preload_time(&track));
-    if handler.queue().len() >= 3 {
-        handler.queue().modify_queue(|q| {
-            if let Some(back) = q.pop_back() {
-                q.insert(1, back);
-            }
-        });
-    }
-    record_add(guard, &handler, std::slice::from_ref(&handle), AddAt::Front);
-    Ok(entry_of(&handle).await)
+    let voice = voice_of(call).await;
+    let queue = guard.queue();
+    // Three or more entries once added: the new one goes to index 1.
+    let mut added = if queue.len() >= 2 {
+        queue.insert_at(1, vec![built.0])
+    } else {
+        queue.push_back(vec![built.0])
+    };
+    record_add(guard, voice, &added, AddAt::Front);
+    added
+        .pop()
+        .ok_or_else(|| CrackedError::Other("the track was not queued"))
 }
 
 /// Data needed to queue a track.
 /// TODO: This is mostly become redundant with ResolvedTrack, need to clean this up.
 pub struct TrackReadyData {
-    pub source: SongbirdInput,
+    pub source: PlaySource,
     pub metadata: NewAuxMetadata,
     pub user_id: Option<UserId>,
     pub username: Option<String>,
 }
 
-/// A songbird [`Track`] that carries the [`TrackData`] every reader expects.
-///
-/// Only [`new_track`] makes one, and only [`enqueue`] queues one. `clippy.toml`
-/// bans songbird's `Track` constructors and every songbird method that queues
-/// or plays a bare `Track` or `Input`, so a track built any other way -- the
-/// blanket `Track::from(input)` cannot be banned -- has nowhere to go.
-pub struct QueuedTrack(Track);
+/// One track to queue, with how to play it. Made by [`new_track`].
+pub struct QueuedTrack(NewEntry);
 
-/// Build a [`QueuedTrack`]: the crate's one songbird `Track` constructor.
+impl QueuedTrack {
+    /// The entry readers will see, and how it is played.
+    pub(crate) fn into_new_entry(self) -> NewEntry {
+        self.0
+    }
+
+    /// The id the track will have in the queue.
+    #[must_use]
+    pub fn id(&self) -> uuid::Uuid {
+        self.0.entry.id
+    }
+}
+
+/// Build a [`QueuedTrack`]: a fresh id, the metadata and requester readers
+/// will see, and what to play. A missing requester is autoplay's
+/// ([`Requester::Auto`]).
 ///
-/// 🪤 `/queue`, `/nowplaying`, `/lyrics` and autoplay's refill read every
-/// queued track through `TrackHandle::data::<TrackData>()`, which panics on a
-/// track built any other way: `Track::from(input)` attaches `()`. Writing the
-/// data in after enqueueing reads it first and panics the same way. Until
-/// v0.12.1 `/play mode:next` and autoplay each built their track like that, and
-/// autoplay's panic took songbird's event task for the call down with it.
-///
-/// A track with no requester (autoplay's) is recorded as user 1, as it always
-/// has been.
-#[allow(clippy::disallowed_methods)]
+/// Nothing is started or resolved here.
+#[must_use]
 pub fn new_track(
-    source: SongbirdInput,
+    source: PlaySource,
     metadata: Option<AuxMetadata>,
     requester: Option<UserId>,
 ) -> QueuedTrack {
-    let data = TrackData::new().with_user_id(requester.unwrap_or(UserId::new(1)));
-    let data = match metadata {
-        Some(metadata) => data.with_metadata(metadata),
-        None => data,
-    };
-    // Every queued track passes here, so this is where a refused stream URL
-    // gets its second try: see `sources::retry`.
-    QueuedTrack(Track::new_with_data(
-        crate::sources::retry::retry_refused(source),
-        data,
-    ))
-}
-
-/// Put a [`QueuedTrack`] at the back of `call`'s queue.
-///
-/// **The crate's only way into a songbird queue**; `clippy.toml` bans the rest
-/// (see [`QueuedTrack`]).
-///
-/// `preload` is explicit rather than left to songbird, which derives it by
-/// reading the duration back off the input -- and for a lazy source that runs
-/// yt-dlp, under the queue guard. See [`preload_time`].
-#[allow(clippy::disallowed_methods)]
-pub fn enqueue(call: &mut Call, track: QueuedTrack, preload: Option<Duration>) -> TrackHandle {
-    call.enqueue_with_preload(track.0, preload)
-}
-
-/// The songbird track for [`play_beside_queue`]: `track` under the caller's
-/// `uuid`, at `volume` (the guild's music volume).
-fn beside_queue(track: QueuedTrack, uuid: uuid::Uuid, volume: f32) -> Track {
-    track.0.uuid(uuid).volume(volume)
-}
-
-/// Play `track` over `call`'s queue rather than in it: a walk-on theme, mixed
-/// with whatever the queue plays and gone when it ends. It is a
-/// [`QueuedTrack`], so a reader that meets it finds its [`TrackData`], but it
-/// is not queued: the queue's order, its audit log and `/queue` never see it.
-/// `uuid` is the track's id, chosen by the caller so it can be marked before
-/// the track exists (see `handlers::track_end::without_themes`). It plays at
-/// `volume`, the guild's music volume.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "a walk-on theme is mixed beside the queue on purpose; it carries TrackData (new_track)"
-)]
-fn play_beside_queue(
-    call: &mut Call,
-    track: QueuedTrack,
-    uuid: uuid::Uuid,
-    volume: f32,
-) -> TrackHandle {
-    call.play(beside_queue(track, uuid, volume))
-}
-
-/// [`play_beside_queue`], returning the [`PlayingTrack`] and not songbird's
-/// handle.
-pub fn play_theme_beside_queue(
-    call: &mut Call,
-    track: QueuedTrack,
-    uuid: uuid::Uuid,
-    volume: f32,
-) -> PlayingTrack {
-    PlayingTrack::new(play_beside_queue(call, track, uuid, volume))
-}
-
-/// Title and URL of a queued track, read without waiting.
-///
-/// The primitives run inside `modify_queue`'s synchronous closure, so this
-/// uses `try_read`. The metadata lock is written once, as the track is built,
-/// so contention is not expected; if it happens, the track is recorded without
-/// a title rather than the queue waiting.
-#[must_use]
-pub(crate) fn track_ref(track: &TrackHandle) -> TrackRef {
-    let data = track_data(track);
-    let (title, url) = match data.aux_metadata.try_read() {
-        Ok(meta) => (
-            meta.as_ref().and_then(|m| m.title.clone()),
-            meta.as_ref().and_then(|m| m.source_url.clone()),
-        ),
-        Err(_) => (None, None),
-    };
-    TrackRef { title, url }
-}
-
-/// Record one `Add` for everything a single entry-point call queued. Nothing
-/// queued, nothing recorded.
-pub fn record_add(guard: &QueueGuard, handler: &Call, handles: &[TrackHandle], at: AddAt) {
-    if handles.is_empty() {
-        return;
-    }
-    guard.record(
-        handler.current_channel(),
-        Action::Add {
-            tracks: handles.iter().map(track_ref).collect(),
-            at,
+    QueuedTrack(NewEntry {
+        entry: QueueEntry {
+            id: uuid::Uuid::new_v4(),
+            meta: metadata,
+            requester: Some(requester.map_or(Requester::Auto, Requester::from_stored)),
         },
-    );
+        source,
+    })
 }
 
-/// Pushes a track to the front of the queue, after readying it.
+/// Pushes a track to the front of the queue (next up), after readying it.
 ///
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild. That is what makes forgetting a `GP_BLOCKED_COMMANDS` entry a worse
 /// error message rather than a corrupted `/gp` round.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "an audited primitive: records below; see clippy.toml"
-)]
 pub async fn queue_track_ready_front(
     guard: &QueueGuard,
     call: &Arc<Mutex<Call>>,
@@ -430,29 +311,28 @@ pub async fn queue_track_ready_front(
         user_id,
         ..
     } = ready_track;
-    // An explicit preload: see [`enqueue`]. The readied metadata is right
-    // here, so songbird never has to go and ask.
-    let preload = preload_from_metadata(Some(&metadata.0));
     let track = new_track(source, Some(metadata.into()), user_id);
-    let mut handler = call.lock().await;
-    let track_handle = enqueue(&mut handler, track, preload);
-    let new_q = handler.queue().current_queue();
-    // Zeroth index: Currently playing track
-    // First index: Current next track
-    // Second index onward: Tracks to be played, we get in here most likely,
-    // but if we're in one of the first two we don't want to do anything.
-    if new_q.len() >= 3 {
-        handler.queue().modify_queue(|queue| {
-            let back = queue.pop_back().unwrap();
-            queue.insert(1, back);
-        });
+    let voice = voice_of(call).await;
+    let queue = guard.queue();
+    // Zeroth index: the playing track. First index: the next track. With
+    // three or more entries once added, the new one goes to index 1; otherwise
+    // it is already there or last.
+    let added = if queue.len() >= 2 {
+        queue.insert_at(1, vec![track.0])
+    } else {
+        queue.push_back(vec![track.0])
+    };
+    record_add(guard, voice, &added, AddAt::Front);
+    // The snapshot from before the move, as this has always returned: the new
+    // track last.
+    let mut entries = queue.entries();
+    if let Some(new) = added.first() {
+        if let Some(at) = entries.iter().position(|e| e.id == new.id) {
+            let moved = entries.remove(at);
+            entries.push(moved);
+        }
     }
-
-    record_add(guard, &handler, &[track_handle], AddAt::Front);
-    // The snapshot from before the move, as this has always returned.
-    let channel = handler.current_channel();
-    drop(handler);
-    Ok(view_of(channel, &new_q).await)
+    Ok(view_in(voice, entries))
 }
 
 /// Pushes a track to the back of the queue, after readying it.
@@ -465,25 +345,18 @@ pub async fn _queue_track_ready_back(
     call: &Arc<Mutex<Call>>,
     ready_track: TrackReadyData,
 ) -> Result<QueueView, CrackedError> {
-    let mut handler = call.lock().await;
-
     let TrackReadyData {
         source,
         metadata,
         user_id,
         ..
     } = ready_track;
-
-    // Computed before `metadata` is moved into the track below.
-    let preload = preload_from_metadata(Some(&metadata.0));
     let track = new_track(source, Some(metadata.into()), user_id);
-    let track_handle = enqueue(&mut handler, track, preload);
-    record_add(guard, &handler, &[track_handle], AddAt::Back);
-    let new_q = songbird_queue(&handler).current_queue();
-    let channel = handler.current_channel();
-    drop(handler);
-
-    Ok(view_of(channel, &new_q).await)
+    let voice = voice_of(call).await;
+    let queue = guard.queue();
+    let added = queue.push_back(vec![track.0]);
+    record_add(guard, voice, &added, AddAt::Back);
+    Ok(view_in(voice, queue.entries()))
 }
 
 /// Drop everything from `from` onward, stopping each track. Used by `/clear`.
@@ -491,20 +364,8 @@ pub async fn _queue_track_ready_back(
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild. That is what makes forgetting a `GP_BLOCKED_COMMANDS` entry a worse
 /// error message rather than a corrupted `/gp` round.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "an audited primitive: records below; see clippy.toml"
-)]
 pub fn clear_from(guard: &QueueGuard, handler: &Call, from: usize) {
-    let removed = handler.queue().modify_queue(|v| {
-        let mut removed = 0;
-        v.drain(from..).for_each(|x| {
-            let _ = x.stop();
-            drop(x);
-            removed += 1;
-        });
-        removed
-    });
+    let removed = guard.queue().drain(from..usize::MAX);
     if removed > 0 {
         guard.record(handler.current_channel(), Action::Clear { removed });
     }
@@ -515,18 +376,8 @@ pub fn clear_from(guard: &QueueGuard, handler: &Call, from: usize) {
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild. That is what makes forgetting a `GP_BLOCKED_COMMANDS` entry a worse
 /// error message rather than a corrupted `/gp` round.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "an audited primitive: records below; see clippy.toml"
-)]
 pub fn drain_after_current(guard: &QueueGuard, handler: &Call, count: usize) {
-    let removed = handler.queue().modify_queue(|v| {
-        let end = (1 + count).min(v.len());
-        if end <= 1 {
-            return 0;
-        }
-        v.drain(1..end).count()
-    });
+    let removed = guard.queue().drain(1..count.saturating_add(1));
     if removed > 0 {
         guard.record(handler.current_channel(), Action::Clear { removed });
     }
@@ -537,21 +388,9 @@ pub fn drain_after_current(guard: &QueueGuard, handler: &Call, count: usize) {
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild. That is what makes forgetting a `GP_BLOCKED_COMMANDS` entry a worse
 /// error message rather than a corrupted `/gp` round.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "an audited primitive: records below; see clippy.toml"
-)]
 pub fn shuffle_behind_current(guard: &QueueGuard, handler: &Call) {
-    let count = handler.queue().modify_queue(|queue| {
-        // Fewer than two upcoming tracks cannot be reordered.
-        let upcoming = queue.len().saturating_sub(1);
-        if upcoming < 2 {
-            return 0;
-        }
-        // skip the first track on queue because it's being played
-        fisher_yates(queue.make_contiguous()[1..].as_mut(), &mut rand::rng());
-        upcoming
-    });
+    // Fewer than two upcoming tracks cannot be reordered, and are not recorded.
+    let count = guard.queue().shuffle_upcoming();
     if count >= 2 {
         guard.record(handler.current_channel(), Action::Shuffle { count });
     }
@@ -559,32 +398,26 @@ pub fn shuffle_behind_current(guard: &QueueGuard, handler: &Call) {
 
 /// Move a track from one queue index to another. Used by `/movesong`.
 ///
+/// The caller verifies both indices are in range (and not the playing track's)
+/// before calling.
+///
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild. That is what makes forgetting a `GP_BLOCKED_COMMANDS` entry a worse
 /// error message rather than a corrupted `/gp` round.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "an audited primitive: records below; see clippy.toml"
-)]
 pub fn move_track(guard: &QueueGuard, handler: &Call, at: usize, to: usize) {
     if at == to {
         return;
     }
-    let track = handler.queue().modify_queue(|queue| {
-        // The caller verifies both indices are in range before calling.
-        let song = queue.remove(at).expect("index out of bounds");
-        let moved = track_ref(&song.handle());
-        queue.insert(to, song);
-        moved
-    });
-    guard.record(
-        handler.current_channel(),
-        Action::Move {
-            track,
-            from: at,
-            to,
-        },
-    );
+    if let Some(moved) = guard.queue().move_entry(at, to) {
+        guard.record(
+            handler.current_channel(),
+            Action::Move {
+                track: track_ref_of(&moved),
+                from: at,
+                to,
+            },
+        );
+    }
 }
 
 /// Move a track, named by its id, to a position among the upcoming tracks.
@@ -598,10 +431,6 @@ pub fn move_track(guard: &QueueGuard, handler: &Call, at: usize, to: usize) {
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild. That is what makes forgetting a `GP_BLOCKED_COMMANDS` entry a worse
 /// error message rather than a corrupted `/gp` round.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "an audited primitive: records below; see clippy.toml"
-)]
 pub fn move_track_by_id(
     guard: &QueueGuard,
     handler: &Call,
@@ -609,26 +438,23 @@ pub fn move_track_by_id(
     to_upcoming: usize,
 ) -> Result<usize, crate::music::remote::MoveRefused> {
     use crate::music::remote::MoveRefused;
-    let (at, to, track) = handler.queue().modify_queue(|queue| {
-        let at = queue
-            .iter()
-            .position(|q| q.uuid() == id)
-            .ok_or(MoveRefused::Absent)?;
-        if at == 0 {
-            return Err(MoveRefused::NowPlaying);
-        }
-        // `at >= 1` means at least two tracks, so the range is never empty.
-        let to = to_upcoming.saturating_add(1).clamp(1, queue.len() - 1);
-        let track = queue.remove(at).expect("the position came from this queue");
-        let moved = track_ref(&track.handle());
-        queue.insert(to, track);
-        Ok((at, to, moved))
-    })?;
+    let queue = guard.queue();
+    let entries = queue.entries();
+    let at = entries
+        .iter()
+        .position(|e| e.id == id)
+        .ok_or(MoveRefused::Absent)?;
+    if at == 0 {
+        return Err(MoveRefused::NowPlaying);
+    }
+    // `at >= 1` means at least two tracks, so the range is never empty.
+    let to = to_upcoming.saturating_add(1).clamp(1, entries.len() - 1);
+    let moved = queue.move_entry(at, to).ok_or(MoveRefused::Absent)?;
     if at != to {
         guard.record(
             handler.current_channel(),
             Action::Move {
-                track,
+                track: track_ref_of(&moved),
                 from: at - 1,
                 to: to - 1,
             },
@@ -642,46 +468,33 @@ pub fn move_track_by_id(
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild. That is what makes forgetting a `GP_BLOCKED_COMMANDS` entry a worse
 /// error message rather than a corrupted `/gp` round.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "an audited primitive: records below; see clippy.toml"
-)]
 pub fn remove_at(guard: &QueueGuard, handler: &Call, index: usize) {
-    let removed = handler.queue().modify_queue(|v| {
-        v.remove(index).map(|track| {
-            let gone = track_ref(&track.handle());
-            let _ = track.stop();
-            gone
-        })
-    });
-    if let Some(track) = removed {
-        guard.record(handler.current_channel(), Action::Remove { track, index });
+    if let Some(removed) = guard.queue().remove_at(index) {
+        guard.record(
+            handler.current_channel(),
+            Action::Remove {
+                track: track_ref_of(&removed),
+                index,
+            },
+        );
     }
 }
 
 /// Remove the track with `id`, wherever it is (the playing one included), if it
-/// is still queued. Looks the index up and removes under one hold of the
-/// queue, so a track songbird drops meanwhile cannot shift the removal onto a
-/// neighbour. Returns whether anything was removed.
+/// is still queued. Returns whether anything was removed.
 ///
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "an audited primitive: records below; see clippy.toml"
-)]
 pub fn remove_by_id(guard: &QueueGuard, handler: &Call, id: uuid::Uuid) -> bool {
-    let removed = handler.queue().modify_queue(|v| {
-        let index = v.iter().position(|t| t.uuid() == id)?;
-        v.remove(index).map(|track| {
-            let gone = track_ref(&track.handle());
-            let _ = track.stop();
-            (gone, index)
-        })
-    });
-    match removed {
-        Some((track, index)) => {
-            guard.record(handler.current_channel(), Action::Remove { track, index });
+    match guard.queue().remove_by_id(id) {
+        Some((removed, index)) => {
+            guard.record(
+                handler.current_channel(),
+                Action::Remove {
+                    track: track_ref_of(&removed),
+                    index,
+                },
+            );
             true
         },
         None => false,
@@ -692,27 +505,18 @@ pub fn remove_by_id(guard: &QueueGuard, handler: &Call, id: uuid::Uuid) -> bool 
 /// path.
 ///
 /// Takes the already-locked `handler` rather than the `Arc<Mutex<Call>>`, like
-/// the other synchronous helpers above: two of its three callers read
-/// `queue().is_empty()` under the same lock to report what they cleared, and a
-/// helper that re-locked internally would deadlock them.
+/// the other synchronous helpers above: two of its three callers read the queue
+/// under the same lock to report what they cleared, and a helper that
+/// re-locked internally would deadlock them.
 ///
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild. That is what makes forgetting a `GP_BLOCKED_COMMANDS` entry a worse
 /// error message rather than a corrupted `/gp` round.
 ///
-/// # 🪤 This fires `TrackEvent::End`
-///
-/// `stop()` queues the `End` rather than firing it inline, and songbird's event
-/// task dispatches handlers inline. So a handler that awaits `lock_queue` parks
-/// that task until this caller's guard drops -- release it before anything slow
-/// (Discord HTTP, resolution, the database), never after.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "an audited primitive: records below; see clippy.toml"
-)]
+/// The playing track is stopped by the queue's own task, after this returns
+/// and the caller's `Call` lock is released.
 pub fn stop_queue(guard: &QueueGuard, handler: &Call) {
-    let removed = handler.queue().len();
-    handler.queue().stop();
+    let removed = guard.queue().stop_all();
     if removed > 0 {
         guard.record(handler.current_channel(), Action::Stop { removed });
     }
@@ -721,25 +525,21 @@ pub fn stop_queue(guard: &QueueGuard, handler: &Call) {
 /// Pause the queue. Used by `/pause` and by autopause in the global track-end
 /// handler.
 ///
-/// Same `&Call` shape as [`stop_queue`]. The failure is handed back rather than
-/// swallowed, because the two callers want opposite things with it: `/pause`
-/// has a user to tell, autopause does not.
+/// Same `&Call` shape as [`stop_queue`]. Always `Ok` today; it stays a
+/// `Result` so its callers keep their shape.
 ///
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild. That is what makes forgetting a `GP_BLOCKED_COMMANDS` entry a worse
 /// error message rather than a corrupted `/gp` round.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "an audited primitive: records below; see clippy.toml"
-)]
-pub fn pause_queue(guard: &QueueGuard, handler: &Call) -> TrackResult<()> {
-    // songbird answers Ok on an empty queue, and autopause lands here after
-    // every session: nothing paused, so nothing to record.
-    if handler.queue().current().is_none() {
-        return Ok(());
+///
+/// # Errors
+/// Never, as yet.
+pub fn pause_queue(guard: &QueueGuard, handler: &Call) -> Result<(), TrackGone> {
+    // Nothing current: nothing paused, so nothing to record. Autopause lands
+    // here after every session.
+    if guard.queue().set_paused(true) {
+        guard.record(handler.current_channel(), Action::Pause);
     }
-    handler.queue().pause()?;
-    guard.record(handler.current_channel(), Action::Pause);
     Ok(())
 }
 
@@ -752,66 +552,46 @@ pub fn pause_queue(guard: &QueueGuard, handler: &Call) -> TrackResult<()> {
 /// `GP_BLOCKED_COMMANDS` nor the funnel, so it was the one queue mutation a
 /// user could still land on a running `/gp` round. The guard is what closes it;
 /// the blocklist entry added alongside only makes the refusal arrive earlier.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "an audited primitive: records below; see clippy.toml"
-)]
-pub fn resume_queue(guard: &QueueGuard, handler: &Call) -> TrackResult<()> {
-    // As in `pause_queue`: nothing to resume is not a change.
-    if handler.queue().current().is_none() {
-        return Ok(());
+///
+/// # Errors
+/// Never, as yet.
+pub fn resume_queue(guard: &QueueGuard, handler: &Call) -> Result<(), TrackGone> {
+    if guard.queue().set_paused(false) {
+        guard.record(handler.current_channel(), Action::Resume);
     }
-    handler.queue().resume()?;
-    guard.record(handler.current_channel(), Action::Resume);
     Ok(())
 }
 
 /// Enqueue an already-built [`QueuedTrack`] at the back of the queue, returning
-/// its handle. Used by `/gp` to play a round's song.
+/// the [`PlayingTrack`] to arm event handlers on. Used by `/gp` to play a
+/// round's song.
 ///
-/// Returns the [`TrackHandle`] rather than a queue snapshot because the caller
-/// arms per-track event handlers on it; [`queue_resolved_track_back`] is the
-/// snapshot-returning shape.
-///
-/// `preload` is passed explicitly rather than letting songbird derive it,
-/// because deriving it spawns yt-dlp inside the guard -- see [`preload_time`],
-/// which is how the caller should compute this.
+/// `preload` is ignored: the queue derives it from the track's metadata.
 ///
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild. That is what makes forgetting a `GP_BLOCKED_COMMANDS` entry a worse
 /// error message rather than a corrupted `/gp` round.
-async fn enqueue_track_back(
-    guard: &QueueGuard,
-    call: &Arc<Mutex<Call>>,
-    track: QueuedTrack,
-    preload: Option<Duration>,
-) -> TrackHandle {
-    let mut handler = call.lock().await;
-    let handle = enqueue(&mut handler, track, preload);
-    record_add(guard, &handler, std::slice::from_ref(&handle), AddAt::Back);
-    handle
-}
-
-/// [`enqueue_track_back`], returning the [`PlayingTrack`] and not songbird's
-/// handle. The same audit row.
 pub async fn enqueue_playing_back(
     guard: &QueueGuard,
     call: &Arc<Mutex<Call>>,
     track: QueuedTrack,
-    preload: Option<Duration>,
+    _preload: Option<Duration>,
 ) -> PlayingTrack {
-    PlayingTrack::new(enqueue_track_back(guard, call, track, preload).await)
+    let id = track.id();
+    let voice = voice_of(call).await;
+    let queue = guard.queue();
+    let added = queue.push_back(vec![track.0]);
+    record_add(guard, voice, &added, AddAt::Back);
+    PlayingTrack::of_queue_entry(queue.clone(), id)
 }
 
-/// Enqueue an already-resolved songbird [`Input`](SongbirdInput) at the back of
-/// the queue, returning its handle. Used by autoplay in the global track-end
-/// handler.
+/// Enqueue an already-resolved source at the back of the queue. Used by
+/// autoplay in the global track-end handler.
 ///
-/// `preload` is passed explicitly for the same reason as
-/// [`enqueue_track_back`]: `enqueue_input` would derive it by spawning yt-dlp
-/// under the guard. The caller has the resolved metadata and can supply it.
+/// `preload` is ignored (it stays in the signature for the callers): the queue
+/// derives it from `metadata`.
 ///
-/// `metadata` goes into the track as it is built, not afterwards: see
+/// `metadata` goes into the entry as it is built, not afterwards: see
 /// [`new_track`]. An autoplayed track has no requester.
 ///
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
@@ -820,65 +600,63 @@ pub async fn enqueue_playing_back(
 pub async fn enqueue_input_back(
     guard: &QueueGuard,
     call: &Arc<Mutex<Call>>,
-    source: SongbirdInput,
+    source: PlaySource,
     metadata: Option<AuxMetadata>,
-    preload: Option<Duration>,
+    _preload: Option<Duration>,
 ) -> QueueEntry {
-    let mut handler = call.lock().await;
-    let handle = enqueue(&mut handler, new_track(source, metadata, None), preload);
-    record_add(guard, &handler, std::slice::from_ref(&handle), AddAt::Back);
-    entry_of(&handle).await
+    let track = new_track(source, metadata, None);
+    let entry = track.0.entry.clone();
+    let voice = voice_of(call).await;
+    let added = guard.queue().push_back(vec![track.0]);
+    record_add(guard, voice, &added, AddAt::Back);
+    entry
 }
 
 /// Do the actual skipping of the top track.
 ///
+/// Takes the caller's `Call` lock guard and does not wait on the player: the
+/// view is read from the list and the call, never from the player.
+///
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild. That is what makes forgetting a `GP_BLOCKED_COMMANDS` entry a worse
 /// error message rather than a corrupted `/gp` round.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "an audited primitive: records below; see clippy.toml"
-)]
+///
+/// # Errors
+/// Never, as yet.
 pub async fn force_skip_top_track(
     guard: &QueueGuard,
     handler: &MutexGuard<'_, Call>,
 ) -> Result<QueueView, CrackedError> {
-    // this is an odd sequence of commands to ensure the queue is properly updated
-    // apparently, skipping/stopping a track takes a while to remove it from the queue
-    // also, manually removing tracks doesn't trigger the next track to play
-    // so first, stop the top song, manually remove it and then resume playback
     // #480: the caller saw something playing, but a track that ends on its own
-    // in between empties the queue first. Nothing left to stop is already
+    // in between empties the queue first. Nothing left to skip is already
     // skipped; everything below is safe on an empty queue.
-    let skipped = handler.queue().current().map(|track| {
-        // Named before the stop and the dequeue: it is the track that was playing.
-        let named = track_ref(&track);
-        track.stop().ok();
-        named
-    });
-    let _ = handler.queue().dequeue(0);
-    handler.queue().resume().ok();
-    if let Some(track) = skipped {
+    let queue = guard.queue();
+    if let Some(skipped) = queue.skip_current() {
         guard.record(
             handler.current_channel(),
-            Action::Skip { track: Some(track) },
+            Action::Skip {
+                track: Some(track_ref_of(&skipped)),
+            },
         );
     }
-
-    // From the handles already in hand: the caller holds the `Call` lock.
-    Ok(view_of(handler.current_channel(), &handler.queue().current_queue()).await)
+    Ok(view_in(handler.current_channel(), queue.entries()))
 }
 
-/// Shuffle `values` in place using the Fisher-Yates algorithm.
-fn fisher_yates<T, R>(values: &mut [T], mut rng: R)
-where
-    R: rand::Rng + Sized,
-{
-    let mut index = values.len();
-    while index >= 2 {
-        index -= 1;
-        values.swap(index, rng.random_range(0..(index + 1)));
-    }
+/// Seek the current track, bounded by [`SEEK_TIMEOUT`](crate::music::ops::SEEK_TIMEOUT).
+/// `id` must still be current, else [`SeekOutcome::Failed`].
+pub async fn seek_current(
+    queue: &crate::music::guild_queue::GuildQueue,
+    id: uuid::Uuid,
+    to: Duration,
+) -> SeekOutcome {
+    queue
+        .seek(id, to, Some(crate::music::ops::SEEK_TIMEOUT))
+        .await
+}
+
+/// Set the volume: stored, and applied to the current track.
+pub fn set_current_volume(queue: &crate::music::guild_queue::GuildQueue, volume: f32) {
+    queue.set_volume(volume);
 }
 
 /// Get the play mode and the message from the parameters to the play command.
@@ -985,55 +763,237 @@ mod test {
     use super::*;
     use crate::music::audit::Actor;
     use crate::music::audit::{AuditEvent, BotReason, TrackRef};
+    use crate::music::guild_queue::Queues;
     use crate::music::ops::test_support::*;
-    use crate::music::playing::queued;
-    use crate::music::track_data::get_requesting_user;
+    use crate::music::player::{FakeCall, PlayLink, Player, PlayerFactory};
+    use crate::music::songbird_player::SongbirdPlayer;
     use crate::music::{MusicData, PlaybackOwner};
 
-    /// Every queued track gets a second try at a refused stream URL.
-    #[tokio::test]
-    async fn a_queued_track_retries_a_refused_stream() {
-        let (inner, calls) = crate::sources::retry::refuses_once();
-        let track = new_track(SongbirdInput::Lazy(inner), None, None);
-        let SongbirdInput::Lazy(mut source) = track.0.input else {
-            panic!("still lazy");
-        };
-        assert!(source.create_async().await.is_ok());
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    #[test]
+    fn a_built_track_carries_its_link_and_no_warm_input() {
+        let url = "https://example.invalid/v";
+        let resolved = ResolvedTrack::new(QueryType::VideoLink(url.to_owned()))
+            .with_metadata(AuxMetadata {
+                source_url: Some(url.to_owned()),
+                ..titled("Built")
+            })
+            .with_user_id(UserId::new(5));
+        let built = build_track(&resolved, &reqwest::Client::new())
+            .expect("an https link is playable")
+            .into_new_entry();
+        assert_eq!(built.source.link, PlayLink::Url(url.to_owned()));
+        assert!(built.source.warm.is_none(), "nothing was resolved");
+        assert_eq!(built.entry.title(), Some("Built"));
+        assert_eq!(built.entry.requester, Some(Requester::User(UserId::new(5))));
     }
 
-    /// A walk-on theme plays beside the queue: not in it, under the id the
-    /// caller chose, and with the track data every reader expects.
+    /// The same refusal as when the track was built from the `YoutubeDl`
+    /// itself: a link yt-dlp must not be given never reaches the queue.
+    #[test]
+    fn a_refused_link_is_refused_at_build_time() {
+        // `ResolvedTrack::get_url` wraps a bare id (so `--evil` becomes a
+        // YouTube URL); a link that starts with http but is not a URL is what
+        // reaches yt-dlp's check.
+        for link in ["http://[not a host", "https://"] {
+            let resolved = ResolvedTrack::new(QueryType::VideoLink(link.to_owned())).with_metadata(
+                AuxMetadata {
+                    source_url: Some(link.to_owned()),
+                    ..AuxMetadata::default()
+                },
+            );
+            let Err(refused) = build_track(&resolved, &reqwest::Client::new()) else {
+                panic!("{link} must be refused");
+            };
+            assert_eq!(
+                refused.to_string(),
+                CrackedError::from(crack_types::NotAYtdlUrl).to_string(),
+                "{link}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_track_with_no_requester_is_autoplays() {
+        let source = || PlaySource::url("https://example.invalid/a");
+        let auto = new_track(source(), None, None).into_new_entry();
+        assert_eq!(auto.entry.requester, Some(Requester::Auto));
+        let user = new_track(source(), None, Some(UserId::new(8))).into_new_entry();
+        assert_eq!(user.entry.requester, Some(Requester::User(UserId::new(8))));
+        assert_ne!(auto.entry.id, user.entry.id, "each track has its own id");
+    }
+
+    /// The primitives are called with the guild's `Call` locked, and the
+    /// player needs that lock to do anything: a primitive that waited on the
+    /// player would deadlock the bot.
     #[tokio::test]
-    async fn a_theme_plays_beside_the_queue_under_its_own_id() {
+    #[expect(clippy::disallowed_methods, reason = "test fixture")]
+    async fn a_primitive_under_the_call_lock_does_not_wait() {
         let call = offline_call();
-        let id = uuid::Uuid::from_u128(42);
-        let source = songbird::input::File::new("/nonexistent/theme.opus");
-        let handle = {
-            let mut h = call.lock().await;
-            play_beside_queue(
-                &mut h,
-                new_track(source.into(), None, Some(UserId::new(9))),
-                id,
-                1.0,
-            )
+        let factory: PlayerFactory = {
+            let call = call.clone();
+            Arc::new(move |_guild, events| {
+                SongbirdPlayer::on_call(call.clone(), reqwest::Client::new(), events)
+                    as Arc<dyn Player>
+            })
         };
-        assert_eq!(handle.uuid(), id);
-        assert!(queued(&*call.lock().await) == 0, "not queued");
-        // TrackData is there: a reader gets an answer, not a panic.
-        assert_eq!(
-            get_requesting_user(&handle).await.ok(),
-            Some(UserId::new(9))
+        let data = MusicData {
+            queues: Queues::new(factory),
+            ..test_music_data()
+        };
+        let guard = data
+            .lock_queue(GUILD, PlaybackOwner::Free, actor())
+            .await
+            .unwrap();
+        let queue = guard.queue().clone();
+        let handler = call.lock().await;
+        queue.push_back(
+            (0..3)
+                .map(|i| {
+                    new_track(
+                        PlaySource::url(format!("https://example.invalid/{i}")),
+                        Some(titled(&format!("t{i}"))),
+                        None,
+                    )
+                    .into_new_entry()
+                })
+                .collect(),
+        );
+        tokio::time::timeout(Duration::from_secs(1), async {
+            move_track(&guard, &handler, 2, 1);
+            pause_queue(&guard, &handler).unwrap();
+            resume_queue(&guard, &handler).unwrap();
+            drain_after_current(&guard, &handler, 1);
+            clear_from(&guard, &handler, 1);
+            force_skip_top_track(&guard, &handler).await.unwrap();
+            stop_queue(&guard, &handler);
+        })
+        .await
+        .expect("a primitive waited on the player while the call was locked");
+        drop(handler);
+        tokio::time::timeout(Duration::from_secs(10), queue.settled())
+            .await
+            .expect("the queue settles once the call is free");
+        assert!(queue.is_empty());
+    }
+
+    /// What the player is told for a primitive's change, in order.
+    #[tokio::test]
+    #[expect(clippy::disallowed_methods, reason = "test fixture")]
+    async fn the_player_is_told_what_a_primitive_did() {
+        let (data, call, ids, _rx) = queue_of(3).await;
+        let fake = fake_player(&data);
+        data.queues.get(GUILD).settled().await;
+        fake.clear_calls();
+        let guard = data
+            .lock_queue(GUILD, PlaybackOwner::Free, actor())
+            .await
+            .unwrap();
+        {
+            let h = call.lock().await;
+            force_skip_top_track(&guard, &h).await.unwrap();
+        }
+        data.queues.get(GUILD).settled().await;
+        let calls = fake.calls();
+        assert!(calls.contains(&FakeCall::Stop(ids[0])), "{calls:?}");
+        assert!(
+            calls
+                .iter()
+                .any(|c| matches!(c, FakeCall::Play { id, .. } if *id == ids[1])),
+            "{calls:?}"
         );
     }
 
-    /// It plays at the guild's music volume, not songbird's 1.0.
-    #[test]
-    fn a_theme_track_carries_its_id_and_the_guild_volume() {
-        let id = uuid::Uuid::from_u128(43);
-        let source = songbird::input::File::new("/nonexistent/theme.opus");
-        let track = beside_queue(new_track(source.into(), None, None), id, 0.3);
-        assert_eq!((track.uuid, track.volume), (id, 0.3));
+    /// `queue_track_ready_front`: three or more once added, the new track goes
+    /// to index 1, and the view returned is the one from before the move.
+    #[tokio::test]
+    async fn a_track_ready_front_goes_next_and_returns_the_view_from_before() {
+        let (data, call, ids, _rx) = queue_of(3).await;
+        let guard = data
+            .lock_queue(GUILD, PlaybackOwner::Free, actor())
+            .await
+            .unwrap();
+        let view = queue_track_ready_front(
+            &guard,
+            &call,
+            TrackReadyData {
+                source: PlaySource::url("https://example.invalid/front"),
+                metadata: NewAuxMetadata(titled("front")),
+                user_id: None,
+                username: None,
+            },
+        )
+        .await
+        .unwrap();
+        let now = order(&data).await;
+        assert_eq!(
+            (now.len(), now[0], now[2], now[3]),
+            (4, ids[0], ids[1], ids[2])
+        );
+        assert_eq!(view.entries.last().map(|e| e.id), Some(now[1]));
+        assert_eq!(
+            view.entries
+                .iter()
+                .take(3)
+                .map(|e| e.id)
+                .collect::<Vec<_>>(),
+            ids
+        );
+    }
+
+    /// The i-th track lands at `(i + offset).min(len)`.
+    #[tokio::test]
+    async fn tracks_enqueued_at_a_far_offset_land_last_in_order() {
+        let (data, call, ids, _rx) = queue_of(2).await;
+        let guard = data
+            .lock_queue(GUILD, PlaybackOwner::Free, actor())
+            .await
+            .unwrap();
+        let tracks = (0..2)
+            .map(|i| {
+                ResolvedTrack::new(QueryType::VideoLink("https://example.invalid/x".to_owned()))
+                    .with_metadata(titled(&format!("n{i}")))
+            })
+            .collect::<Vec<_>>();
+        enqueue_resolved_tracks_at(&guard, &call, tracks, reqwest::Client::new(), 9).await;
+        let titles = data
+            .queues
+            .get(GUILD)
+            .entries()
+            .iter()
+            .map(|e| e.title().map(str::to_owned))
+            .collect::<Vec<_>>();
+        assert_eq!(titles, ["t0", "t1", "n0", "n1"].map(|t| Some(t.to_owned())));
+        assert_eq!(order(&data).await[..2], ids[..]);
+    }
+
+    /// The `/play` track a request refused at build time is not queued, and
+    /// the others are.
+    #[tokio::test]
+    async fn a_batch_skips_a_refused_link_and_queues_the_rest() {
+        let (data, call, _ids, mut rx) = queue_of(0).await;
+        let guard = data
+            .lock_queue(GUILD, PlaybackOwner::Free, actor())
+            .await
+            .unwrap();
+        let tracks = ["https://example.invalid/ok", "http://[not a host"]
+            .map(|u| {
+                ResolvedTrack::new(QueryType::VideoLink(u.to_owned())).with_metadata(AuxMetadata {
+                    source_url: Some(u.to_owned()),
+                    ..titled(u)
+                })
+            })
+            .to_vec();
+        let inserted = enqueue_resolved_tracks_back(&guard, &call, tracks, reqwest::Client::new())
+            .await
+            .unwrap();
+        assert_eq!(inserted.count(), 1);
+        assert!(matches!(
+            rx.try_recv().expect("one record").action,
+            Action::Add {
+                at: AddAt::Back,
+                ..
+            }
+        ));
     }
 
     fn actor() -> Actor {
@@ -1174,9 +1134,10 @@ mod test {
         let inserted =
             enqueue_resolved_tracks_at(&guard, &call, tracks, reqwest::Client::new(), 1).await;
         assert_eq!(inserted.entries.len(), 2);
-        let titles = crate::music::playing::queue_view(&call)
-            .await
-            .entries
+        let titles = data
+            .queues
+            .get(GUILD)
+            .entries()
             .iter()
             .map(|e| e.title().map(str::to_owned))
             .collect::<Vec<_>>();
@@ -1221,7 +1182,7 @@ mod test {
         );
         assert!(!remove_by_id(&guard, &h, uuid::Uuid::new_v4()));
         assert!(rx.try_recv().is_err(), "an unknown id records nothing");
-        assert_eq!(queued(&h), 2);
+        assert_eq!(data.queues.get(GUILD).len(), 2);
     }
 
     #[tokio::test]
@@ -1241,12 +1202,23 @@ mod test {
             remove_at(&guard, &h, 7);
         }
         assert!(rx.try_recv().is_err());
+        drop(guard);
+        // An empty guild, as its own data: nothing to stop, skip or pause.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let empty_data = MusicData {
+            audit_tx: Some(tx),
+            ..test_music_data()
+        };
+        let guard = empty_data
+            .lock_queue(GUILD, PlaybackOwner::Free, actor())
+            .await
+            .unwrap();
         let empty = offline_call();
         let h = empty.lock().await;
         stop_queue(&guard, &h);
         force_skip_top_track(&guard, &h).await.unwrap();
-        // songbird answers Ok to pause/resume on an empty queue (autopause
-        // does this after every session); that is not a change.
+        // Pause and resume on an empty queue are Ok (autopause does this after
+        // every session); that is not a change.
         pause_queue(&guard, &h).unwrap();
         resume_queue(&guard, &h).unwrap();
         assert!(rx.try_recv().is_err());
@@ -1289,12 +1261,8 @@ mod test {
         assert!(remaining.is_empty());
     }
 
-    async fn order(call: &Arc<Mutex<Call>>) -> Vec<uuid::Uuid> {
-        songbird_queue(&*call.lock().await)
-            .current_queue()
-            .iter()
-            .map(|h| h.uuid())
-            .collect()
+    async fn order(data: &MusicData) -> Vec<uuid::Uuid> {
+        ids_of(data).await
     }
 
     #[expect(clippy::disallowed_methods, reason = "test fixture")]
@@ -1316,21 +1284,21 @@ mod test {
     async fn a_track_moves_by_id_to_an_upcoming_position() {
         let (data, call, ids, _rx) = queue_of(4).await;
         assert_eq!(move_in(&data, &call, ids[3], 0).await, Ok(0));
-        assert_eq!(order(&call).await, vec![ids[0], ids[3], ids[1], ids[2]]);
+        assert_eq!(order(&data).await, vec![ids[0], ids[3], ids[1], ids[2]]);
     }
 
     #[tokio::test]
     async fn a_target_past_the_end_lands_last() {
         let (data, call, ids, _rx) = queue_of(4).await;
         assert_eq!(move_in(&data, &call, ids[1], 99).await, Ok(2));
-        assert_eq!(order(&call).await, vec![ids[0], ids[2], ids[3], ids[1]]);
+        assert_eq!(order(&data).await, vec![ids[0], ids[2], ids[3], ids[1]]);
     }
 
     #[tokio::test]
     async fn a_target_of_usize_max_lands_last() {
         let (data, call, ids, _rx) = queue_of(4).await;
         assert_eq!(move_in(&data, &call, ids[1], usize::MAX).await, Ok(2));
-        assert_eq!(order(&call).await, vec![ids[0], ids[2], ids[3], ids[1]]);
+        assert_eq!(order(&data).await, vec![ids[0], ids[2], ids[3], ids[1]]);
     }
 
     #[tokio::test]
@@ -1341,7 +1309,7 @@ mod test {
             move_in(&data, &call, ids[0], 1).await,
             Err(MoveRefused::NowPlaying)
         );
-        assert_eq!(order(&call).await, ids);
+        assert_eq!(order(&data).await, ids);
     }
 
     #[tokio::test]
@@ -1353,7 +1321,7 @@ mod test {
             move_in(&data, &call, gone, 0).await,
             Err(MoveRefused::Absent)
         );
-        assert_eq!(order(&call).await, ids);
+        assert_eq!(order(&data).await, ids);
     }
 
     #[tokio::test]
@@ -1368,7 +1336,7 @@ mod test {
         let auto = enqueue_input_back(
             &guard,
             &call,
-            songbird::input::File::new("/nonexistent/a.opus").into(),
+            PlaySource::url("https://example.invalid/a"),
             Some(titled("Auto Pick")),
             None,
         )
@@ -1377,7 +1345,7 @@ mod test {
             &guard,
             &call,
             TrackReadyData {
-                source: songbird::input::File::new("/nonexistent/b.opus").into(),
+                source: PlaySource::url("https://example.invalid/b"),
                 metadata: NewAuxMetadata(titled("Asked For")),
                 user_id: Some(UserId::new(7)),
                 username: None,
@@ -1387,7 +1355,7 @@ mod test {
         .unwrap();
         drop(guard);
 
-        let entries = crate::music::playing::queue_view(&call).await.entries;
+        let entries = data.queues.get(GUILD).entries();
         let s: Vec<TrackSummary> = entries.iter().map(TrackSummary::from).collect();
 
         let by_id = |id| s.iter().find(|t| t.id == id).expect("summarized");
@@ -1403,16 +1371,18 @@ mod test {
 
     #[tokio::test]
     async fn an_offline_call_with_tracks_is_idle_not_playing() {
-        use crate::music::remote::{state_of_call, QueueState};
-        let (_data, call, _ids, _rx) = queue_of(2).await;
+        use crate::music::remote::{state_of_queue, QueueState};
+        let (data, _call, _ids, _rx) = queue_of(2).await;
         // No voice connection means no channel, and a dashboard cannot say
         // who may control a queue with no channel.
-        assert!(matches!(state_of_call(&call).await, QueueState::Idle));
+        assert!(matches!(
+            state_of_queue(&data.queues.get(GUILD)).await,
+            QueueState::Idle
+        ));
     }
 
-    /// `/queue` and `/nowplaying` read a queued track through
-    /// `TrackHandle::data::<TrackData>()`, which panics on a track built
-    /// without it -- as `/play mode:next` built its track until v0.12.1.
+    /// `/queue` and `/nowplaying` read a queued track's title and requester:
+    /// a track queued next carries both.
     #[tokio::test]
     async fn a_track_queued_next_carries_what_queue_and_nowplaying_read() {
         let data = test_music_data();
@@ -1422,7 +1392,7 @@ mod test {
             .unwrap();
         let call = offline_call();
         let ready = TrackReadyData {
-            source: songbird::input::File::new("/nonexistent/next.opus").into(),
+            source: PlaySource::url("https://example.invalid/next"),
             metadata: NewAuxMetadata(titled("Hit That")),
             user_id: Some(UserId::new(7)),
             username: None,
@@ -1452,7 +1422,7 @@ mod test {
         let titled_track = enqueue_input_back(
             &guard,
             &call,
-            songbird::input::File::new("/nonexistent/a.opus").into(),
+            PlaySource::url("https://example.invalid/a"),
             Some(titled("Want You Bad")),
             None,
         )
@@ -1460,7 +1430,7 @@ mod test {
         let untitled_track = enqueue_input_back(
             &guard,
             &call,
-            songbird::input::File::new("/nonexistent/b.opus").into(),
+            PlaySource::url("https://example.invalid/b"),
             None,
             None,
         )
@@ -1469,13 +1439,6 @@ mod test {
         assert_eq!(titled_track.title(), Some("Want You Bad"));
         assert_eq!(titled_track.requester_id(), Some(UserId::new(1)));
         assert!(untitled_track.meta.is_none());
-    }
-
-    #[test]
-    fn test_fisher_yates() {
-        let mut values = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
-        fisher_yates(&mut values, &mut rand::rng());
-        assert_ne!(values, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
     }
 
     #[test]
@@ -1586,28 +1549,5 @@ mod test {
         let is_prefix = true;
         let res = get_msg(mode, query_or_url, is_prefix);
         assert_eq!(res, Some("asdf asdf asdf asd f".to_string()));
-    }
-
-    #[tokio::test]
-    async fn track_ref_of_matches_track_ref() {
-        use crate::music::{
-            ops::test_support::{offline_call, titled},
-            playing::entry_of,
-            queue::{enqueue, new_track},
-        };
-        let call = offline_call();
-        let h = enqueue(
-            &mut *call.lock().await,
-            new_track(
-                songbird::input::File::new("/nonexistent/x.mp3").into(),
-                Some(titled("T")),
-                None,
-            ),
-            None,
-        );
-        assert_eq!(
-            crate::music::audit::track_ref_of(&entry_of(&h).await),
-            track_ref(&h)
-        );
     }
 }

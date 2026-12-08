@@ -9,8 +9,8 @@
 //! roughly December 2025, so [`Spotify::auth`] fails on every deployment that
 //! did not already hold a client id and secret.
 
-use crate::music::track_data::MUSIC_SEARCH_SUFFIX;
 use crack_common::errors::CrackedError;
+use crack_types::MUSIC_SEARCH_SUFFIX;
 use crack_types::{QueryType, SpotifyTrack};
 use lazy_static::lazy_static;
 use rspotify::model::{FullTrack, SimplifiedAlbum};

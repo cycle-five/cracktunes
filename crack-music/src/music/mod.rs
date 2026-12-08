@@ -5,17 +5,19 @@ pub mod autoplay;
 mod autoplay_probe;
 pub mod connected;
 pub mod disconnect;
+pub mod guild_queue;
 pub mod lease;
 pub mod ops;
 pub mod perms;
+pub mod player;
 pub mod playing;
 pub mod query;
 pub(crate) use query::NewQueryType;
 pub mod queue;
 pub mod remote;
 pub mod search;
+pub mod songbird_player;
 pub mod surface;
-pub mod track_data;
 pub mod view;
 
 pub use lease::{PlaybackOwner, QueueGuard};
@@ -44,6 +46,8 @@ pub struct MusicData {
     >,
     pub guild: crack_guild::operations::GuildData,
     pub surface: std::sync::Arc<dyn surface::Surface>,
+    /// Every guild's own queue.
+    pub queues: guild_queue::Queues,
 }
 
 impl std::fmt::Debug for MusicData {

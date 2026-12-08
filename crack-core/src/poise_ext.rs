@@ -10,7 +10,6 @@ use crate::{
 };
 use core::panic;
 use crack_model::Card;
-use crack_music::music::playing::{playback, queue_view};
 use crack_music::music::view::QueueView;
 use crack_testing::ResolvedTrack;
 use crack_types::NewAuxMetadata;
@@ -239,8 +238,8 @@ impl<'ctx> ContextExt<'ctx> for crate::Context<'ctx> {
 
     /// Get the queue owned.
     async fn get_queue(self) -> Result<QueueView, CrackedError> {
-        let call = self.get_call().await?;
-        Ok(queue_view(&call).await)
+        let (_call, guild_id) = self.get_call_guild_id().await?;
+        Ok(self.data().queue(guild_id).view().await)
     }
 
     /// Get the database pool
@@ -304,8 +303,13 @@ impl<'ctx> ContextExt<'ctx> for crate::Context<'ctx> {
 
     // -------------- Music related functions -------------- //
     async fn is_paused(&self) -> CrackedResult<bool> {
-        let call = self.get_call().await?;
-        Ok(playback(&call).await.is_some_and(|p| p.paused))
+        let (_call, guild_id) = self.get_call_guild_id().await?;
+        Ok(self
+            .data()
+            .queue(guild_id)
+            .playback()
+            .await
+            .is_some_and(|p| p.paused))
     }
 
     async fn push_latest_msg(self, mor: MessageOrReplyHandle) -> CrackedResult<()> {

@@ -1,0 +1,1409 @@
+//! A guild's queue: our own list of tracks, deciding what plays next, with a
+//! [`Player`] underneath that only plays what it is told.
+//!
+//! 🔑 Every change is synchronous: it edits the list under one `std` lock and,
+//! still under that lock, pushes the commands the player now needs onto an
+//! unbounded channel (`reconcile`). A driver task runs those commands against
+//! the player in order and turns the player's events back into list changes;
+//! a listener task announces what ended. So a change never waits on the
+//! player, and the player's order is the order of the changes.
+
+use crate::music::{
+    ops::TRACK_INFO_TIMEOUT,
+    player::{
+        PlayLink, PlayRequest, PlaySource, Player, PlayerEvent, PlayerFactory, Progress, Warm,
+    },
+    playing::{QueueListener, TrackListener},
+    queue::preload_from_metadata,
+    view::{
+        Playback, QueueEntry, QueueView, SeekOutcome, SignalKind, TrackEnded, TrackGone,
+        TrackSignal, Watch,
+    },
+};
+use dashmap::DashMap;
+use futures::FutureExt;
+use rand::RngExt;
+use serenity::all::GuildId;
+use std::{
+    any::Any,
+    collections::{HashMap, VecDeque},
+    ops::Range,
+    panic::AssertUnwindSafe,
+    sync::{Arc, Mutex, MutexGuard, Weak},
+    time::Duration,
+};
+use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
+
+/// One entry to add: what readers see, and how to play it.
+pub struct NewEntry {
+    pub entry: QueueEntry,
+    pub source: PlaySource,
+}
+
+struct Item {
+    entry: QueueEntry,
+    link: PlayLink,
+    warm: Option<Warm>,
+}
+
+struct Watcher {
+    kind: SignalKind,
+    listener: Arc<dyn TrackListener>,
+}
+
+#[derive(Default)]
+struct State {
+    /// `[0]` is the current entry.
+    entries: VecDeque<Item>,
+    /// Left the list, but the player has not yet said its `Ended`.
+    departing: HashMap<Uuid, QueueEntry>,
+    watchers: HashMap<Uuid, Vec<Watcher>>,
+    listeners: Vec<Arc<dyn QueueListener>>,
+    paused: bool,
+    looping: bool,
+    volume: Option<f32>,
+    /// The entry the player was last told to play.
+    playing: Option<Uuid>,
+    /// The entry the player holds as next.
+    prepared: Option<Uuid>,
+}
+
+/// What the driver does to the player, in order.
+enum Cmd {
+    Play(PlayRequest),
+    Prepare(PlayRequest),
+    ForgetPrepared,
+    Stop(Uuid),
+    Pause,
+    Resume,
+    Volume(f32),
+    Looping(bool),
+    Barrier(oneshot::Sender<()>),
+}
+
+/// What the listener task announces, in order.
+enum Announce {
+    Ended(Box<TrackEnded>),
+    Signal(Uuid, TrackSignal),
+    Barrier(oneshot::Sender<()>),
+}
+
+pub struct GuildQueue {
+    state: Mutex<State>,
+    player: Arc<dyn Player>,
+    cmds: mpsc::UnboundedSender<Cmd>,
+    announce: mpsc::UnboundedSender<Announce>,
+}
+
+impl std::fmt::Debug for GuildQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuildQueue")
+            .field("len", &self.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl GuildQueue {
+    /// Spawns the driver and listener tasks; needs a tokio runtime.
+    #[must_use]
+    pub fn new(guild: GuildId, factory: &PlayerFactory) -> Arc<Self> {
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let (cmds, cmd_rx) = mpsc::unbounded_channel();
+        let (announce, announce_rx) = mpsc::unbounded_channel();
+        let player = factory(guild, events_tx);
+        let queue = Arc::new(Self {
+            state: Mutex::new(State::default()),
+            player: player.clone(),
+            cmds,
+            announce,
+        });
+        tokio::spawn(drive(Arc::downgrade(&queue), player, cmd_rx, events_rx));
+        tokio::spawn(listen(Arc::downgrade(&queue), announce_rx));
+        queue
+    }
+
+    fn st(&self) -> MutexGuard<'_, State> {
+        self.state.lock().expect("queue state poisoned")
+    }
+
+    // ---- reads ----
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.st().entries.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.st().entries.is_empty()
+    }
+
+    #[must_use]
+    pub fn has_current(&self) -> bool {
+        !self.is_empty()
+    }
+
+    #[must_use]
+    pub fn current(&self) -> Option<QueueEntry> {
+        self.st().entries.front().map(|i| i.entry.clone())
+    }
+
+    /// `[0]` is the current entry.
+    #[must_use]
+    pub fn entries(&self) -> Vec<QueueEntry> {
+        self.st().entries.iter().map(|i| i.entry.clone()).collect()
+    }
+
+    #[must_use]
+    pub fn paused(&self) -> bool {
+        self.st().paused
+    }
+
+    #[must_use]
+    pub fn looping(&self) -> bool {
+        self.st().looping
+    }
+
+    pub async fn view(&self) -> QueueView {
+        let entries = self.entries();
+        let channel = tokio::time::timeout(TRACK_INFO_TIMEOUT, self.player.voice_channel())
+            .await
+            .ok()
+            .flatten();
+        QueueView { channel, entries }
+    }
+
+    /// The current entry's playback; `None` when nothing is current or the
+    /// player does not answer.
+    pub async fn playback(&self) -> Option<Playback> {
+        let (id, paused, looping) = self.current_flags()?;
+        self.playback_of_flags(id, paused, looping).await
+    }
+
+    /// `None` unless `id` is the current entry.
+    pub async fn playback_of(&self, id: Uuid) -> Option<Playback> {
+        let (current, paused, looping) = self.current_flags()?;
+        if current != id {
+            return None;
+        }
+        self.playback_of_flags(id, paused, looping).await
+    }
+
+    pub async fn view_and_playback(&self) -> (QueueView, Option<Playback>) {
+        let view = self.view().await;
+        let playback = match view.current() {
+            Some(current) => self.playback_of(current.id).await,
+            None => None,
+        };
+        (view, playback)
+    }
+
+    pub async fn current_and_playback(&self) -> Option<(QueueEntry, Option<Playback>)> {
+        let current = self.current()?;
+        let playback = self.playback_of(current.id).await;
+        Some((current, playback))
+    }
+
+    /// The player's progress of the current entry.
+    pub async fn progress(&self) -> Option<Progress> {
+        let id = self.current()?.id;
+        self.progress_of(id).await
+    }
+
+    fn current_flags(&self) -> Option<(Uuid, bool, bool)> {
+        let st = self.st();
+        st.entries
+            .front()
+            .map(|i| (i.entry.id, st.paused, st.looping))
+    }
+
+    async fn progress_of(&self, id: Uuid) -> Option<Progress> {
+        tokio::time::timeout(TRACK_INFO_TIMEOUT, self.player.progress(id))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn playback_of_flags(&self, id: Uuid, paused: bool, looping: bool) -> Option<Playback> {
+        let progress = self.progress_of(id).await?;
+        Some(Playback {
+            position: progress.position,
+            play_time: progress.play_time,
+            playing: !paused,
+            paused,
+            looping,
+        })
+    }
+
+    // ---- listeners ----
+
+    pub fn add_listener(&self, listener: Arc<dyn QueueListener>) {
+        self.st().listeners.push(listener);
+    }
+
+    pub fn clear_listeners(&self) {
+        self.st().listeners.clear();
+    }
+
+    /// Everything sent so far has been acted on: commands by the player,
+    /// events by the queue, announcements by the listeners.
+    ///
+    /// 🪤 Never call this from a listener callback: callbacks run on the
+    /// listener task, so it would wait on itself.
+    pub async fn settled(&self) {
+        // An event the driver handles can make a command and an
+        // announcement, and a command can make an event; three passes reach
+        // the end of every chain the player and queue produce.
+        for _ in 0..3 {
+            let (tx, rx) = oneshot::channel();
+            if self.cmds.send(Cmd::Barrier(tx)).is_err() || rx.await.is_err() {
+                return;
+            }
+            let (tx, rx) = oneshot::channel();
+            if self.announce.send(Announce::Barrier(tx)).is_err() || rx.await.is_err() {
+                return;
+            }
+        }
+    }
+
+    // ---- changes ----
+
+    pub(crate) fn push_back(&self, new: Vec<NewEntry>) -> Vec<QueueEntry> {
+        let mut st = self.st();
+        let len = st.entries.len();
+        self.insert_locked(&mut st, len, new)
+    }
+
+    pub(crate) fn insert_at(&self, index: usize, new: Vec<NewEntry>) -> Vec<QueueEntry> {
+        let mut st = self.st();
+        let len = st.entries.len();
+        // The current entry stays first while there is one.
+        let index = if len == 0 { 0 } else { index.clamp(1, len) };
+        self.insert_locked(&mut st, index, new)
+    }
+
+    fn insert_locked(&self, st: &mut State, index: usize, new: Vec<NewEntry>) -> Vec<QueueEntry> {
+        let added: Vec<QueueEntry> = new.iter().map(|n| n.entry.clone()).collect();
+        for (offset, n) in new.into_iter().enumerate() {
+            st.entries.insert(
+                index + offset,
+                Item {
+                    entry: n.entry,
+                    link: n.source.link,
+                    warm: n.source.warm,
+                },
+            );
+        }
+        self.reconcile(st, None);
+        added
+    }
+
+    pub(crate) fn remove_at(&self, index: usize) -> Option<QueueEntry> {
+        let mut st = self.st();
+        let (entry, stop) = self.take_out(&mut st, index)?;
+        self.reconcile(&mut st, stop);
+        Some(entry)
+    }
+
+    pub(crate) fn remove_by_id(&self, id: Uuid) -> Option<(QueueEntry, usize)> {
+        let mut st = self.st();
+        let index = st.entries.iter().position(|i| i.entry.id == id)?;
+        let (entry, stop) = self.take_out(&mut st, index)?;
+        self.reconcile(&mut st, stop);
+        Some((entry, index))
+    }
+
+    /// Take `index` out of the list. The current entry departs (and must be
+    /// stopped); an upcoming one is forgotten. No reconcile.
+    fn take_out(&self, st: &mut State, index: usize) -> Option<(QueueEntry, Option<Uuid>)> {
+        let item = st.entries.remove(index)?;
+        let entry = item.entry.clone();
+        if index == 0 {
+            st.departing.insert(entry.id, entry.clone());
+            Some((entry.clone(), Some(entry.id)))
+        } else {
+            st.watchers.remove(&entry.id);
+            Some((entry, None))
+        }
+    }
+
+    pub(crate) fn move_entry(&self, at: usize, to: usize) -> Option<QueueEntry> {
+        let mut st = self.st();
+        // The current entry neither moves nor is moved over.
+        let (at, to) = (at.max(1), to.max(1));
+        let item = st.entries.remove(at)?;
+        let entry = item.entry.clone();
+        let to = to.min(st.entries.len());
+        st.entries.insert(to, item);
+        self.reconcile(&mut st, None);
+        Some(entry)
+    }
+
+    /// Remove `range` (clamped); returns how many were removed.
+    pub(crate) fn drain(&self, range: Range<usize>) -> usize {
+        let mut st = self.st();
+        let len = st.entries.len();
+        let (start, end) = (range.start.min(len), range.end.min(len));
+        if start >= end {
+            return 0;
+        }
+        let mut stop = None;
+        for index in (start..end).rev() {
+            if let Some((_, s)) = self.take_out(&mut st, index) {
+                stop = stop.or(s);
+            }
+        }
+        self.reconcile(&mut st, stop);
+        end - start
+    }
+
+    /// Returns how many were reordered; fewer than two changes nothing.
+    pub(crate) fn shuffle_upcoming(&self) -> usize {
+        let mut st = self.st();
+        let upcoming = st.entries.len().saturating_sub(1);
+        if upcoming < 2 {
+            return 0;
+        }
+        fisher_yates(&mut st.entries.make_contiguous()[1..], rand::rng());
+        self.reconcile(&mut st, None);
+        upcoming
+    }
+
+    pub(crate) fn skip_current(&self) -> Option<QueueEntry> {
+        self.remove_at(0)
+    }
+
+    /// Empty the queue; returns how many were queued.
+    pub(crate) fn stop_all(&self) -> usize {
+        let mut st = self.st();
+        let len = st.entries.len();
+        let mut stop = None;
+        for index in (0..len).rev() {
+            if let Some((_, s)) = self.take_out(&mut st, index) {
+                stop = stop.or(s);
+            }
+        }
+        self.reconcile(&mut st, stop);
+        len
+    }
+
+    /// `false`: nothing is current.
+    pub(crate) fn set_paused(&self, paused: bool) -> bool {
+        let mut st = self.st();
+        if st.entries.is_empty() {
+            return false;
+        }
+        if st.paused != paused {
+            st.paused = paused;
+            self.send(if paused { Cmd::Pause } else { Cmd::Resume });
+        }
+        true
+    }
+
+    /// `false`: nothing is current.
+    pub(crate) fn set_looping(&self, on: bool) -> bool {
+        let mut st = self.st();
+        if st.entries.is_empty() {
+            return false;
+        }
+        if st.looping != on {
+            st.looping = on;
+            self.send(Cmd::Looping(on));
+        }
+        true
+    }
+
+    pub(crate) fn set_volume(&self, volume: f32) {
+        let mut st = self.st();
+        st.volume = Some(volume);
+        self.send(Cmd::Volume(volume));
+    }
+
+    /// Seek the current entry `id`. Waits for the commands already sent (a
+    /// `Play` just queued has reached the player), not for listeners, so it
+    /// may be called from inside a listener callback.
+    pub(crate) async fn seek(
+        &self,
+        id: Uuid,
+        to: Duration,
+        limit: Option<Duration>,
+    ) -> SeekOutcome {
+        let (tx, rx) = oneshot::channel();
+        {
+            let st = self.st();
+            if st.entries.front().is_none_or(|i| i.entry.id != id) {
+                return SeekOutcome::Failed;
+            }
+            self.send(Cmd::Barrier(tx));
+        }
+        // 🔑 The barrier wait is inside the limit: a hung player stalls the
+        // driver, and so the barrier, and the caller's limit must still hold.
+        let run = async {
+            if rx.await.is_err() {
+                return SeekOutcome::Failed;
+            }
+            match self.player.seek(id, to).await {
+                Ok(()) => SeekOutcome::Done,
+                Err(_) => SeekOutcome::Failed,
+            }
+        };
+        match limit {
+            Some(limit) => tokio::time::timeout(limit, run)
+                .await
+                .unwrap_or(SeekOutcome::TimedOut),
+            None => run.await,
+        }
+    }
+
+    /// # Errors
+    /// `id` is not current, upcoming or departing.
+    pub(crate) fn watch(
+        &self,
+        id: Uuid,
+        on: &[SignalKind],
+        l: Arc<dyn TrackListener>,
+    ) -> Result<(), TrackGone> {
+        let mut st = self.st();
+        if !st.departing.contains_key(&id) && !st.entries.iter().any(|i| i.entry.id == id) {
+            return Err(TrackGone(format!("{id} is not in the queue")));
+        }
+        let list = st.watchers.entry(id).or_default();
+        for &kind in on {
+            list.push(Watcher {
+                kind,
+                listener: l.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    /// The current entry departs (as a skip, unaudited); an upcoming one is
+    /// removed and nothing is announced.
+    ///
+    /// # Errors
+    /// `id` is not current or upcoming.
+    pub(crate) fn stop_entry(&self, id: Uuid) -> Result<(), TrackGone> {
+        self.remove_by_id(id)
+            .map(|_| ())
+            .ok_or_else(|| TrackGone(format!("{id} is not in the queue")))
+    }
+
+    // ---- the one place commands are made ----
+
+    fn send(&self, cmd: Cmd) {
+        // The driver ends only when the queue is dropped; nothing to tell.
+        let _ = self.cmds.send(cmd);
+    }
+
+    fn request(id: Uuid, item: &mut Item, volume: Option<f32>) -> PlayRequest {
+        PlayRequest {
+            id,
+            link: item.link.clone(),
+            warm: item.warm.take(),
+            volume,
+            preload_at: preload_from_metadata(item.entry.meta.as_ref()),
+        }
+    }
+
+    /// Bring the player in line with the list, in this order: `Stop(old
+    /// current)` if `stop`; `Play(new current)`; `ForgetPrepared`;
+    /// `Prepare(entries[1])`.
+    fn reconcile(&self, st: &mut State, stop: Option<Uuid>) {
+        if let Some(old) = stop {
+            self.send(Cmd::Stop(old));
+        }
+        let volume = st.volume;
+        let current = st.entries.front().map(|i| i.entry.id);
+        if current != st.playing {
+            st.playing = current;
+            st.paused = false;
+            st.looping = false;
+            if let Some(id) = current {
+                if st.prepared == Some(id) {
+                    // The player uses its prepared track as it is.
+                    st.prepared = None;
+                }
+                if let Some(item) = st.entries.front_mut() {
+                    self.send(Cmd::Play(Self::request(id, item, volume)));
+                }
+            }
+        }
+        let next = st.entries.get(1).map(|i| i.entry.id);
+        if st.prepared.is_some() && st.prepared != next {
+            st.prepared = None;
+            self.send(Cmd::ForgetPrepared);
+        }
+        if let (Some(id), None) = (next, st.prepared) {
+            if let Some(item) = st.entries.get_mut(1) {
+                self.send(Cmd::Prepare(Self::request(id, item, volume)));
+                st.prepared = Some(id);
+            }
+        }
+    }
+
+    /// A player event, handled under the lock; maybe an announcement.
+    fn on_event(&self, event: PlayerEvent) {
+        let mut st = self.st();
+        match event {
+            PlayerEvent::Ended(id, ending) => {
+                let entry = if st.entries.front().is_some_and(|i| i.entry.id == id) {
+                    let Some(item) = st.entries.pop_front() else {
+                        return;
+                    };
+                    self.reconcile(&mut st, None);
+                    item.entry
+                } else if let Some(entry) = st.departing.remove(&id) {
+                    entry
+                } else {
+                    return;
+                };
+                let _ = self
+                    .announce
+                    .send(Announce::Ended(Box::new(TrackEnded { entry, ending })));
+            },
+            PlayerEvent::Playable(id) => self.signal(&st, id, TrackSignal::Playable),
+            PlayerEvent::Errored(id, ending) => {
+                self.signal(&st, id, TrackSignal::Errored(ending));
+            },
+        }
+    }
+
+    fn signal(&self, st: &State, id: Uuid, signal: TrackSignal) {
+        let known =
+            st.departing.contains_key(&id) || st.entries.front().is_some_and(|i| i.entry.id == id);
+        if known {
+            let _ = self.announce.send(Announce::Signal(id, signal));
+        }
+    }
+}
+
+fn fisher_yates<T, R>(values: &mut [T], mut rng: R)
+where
+    R: rand::Rng + Sized,
+{
+    let mut index = values.len();
+    while index >= 2 {
+        index -= 1;
+        values.swap(index, rng.random_range(0..(index + 1)));
+    }
+}
+
+/// Runs commands against the player and feeds its events back, each channel
+/// in the order it delivers. Events first: they only edit the list, so an
+/// event already sent is always seen before a barrier behind it.
+async fn drive(
+    queue: Weak<GuildQueue>,
+    player: Arc<dyn Player>,
+    mut cmds: mpsc::UnboundedReceiver<Cmd>,
+    mut events: mpsc::UnboundedReceiver<PlayerEvent>,
+) {
+    loop {
+        tokio::select! {
+            biased;
+            Some(event) = events.recv() => {
+                let Some(queue) = queue.upgrade() else { return };
+                queue.on_event(event);
+            }
+            cmd = cmds.recv() => {
+                let Some(cmd) = cmd else { return };
+                match cmd {
+                    Cmd::Play(req) => player.play(req).await,
+                    Cmd::Prepare(req) => player.prepare(req).await,
+                    Cmd::ForgetPrepared => player.forget_prepared().await,
+                    Cmd::Stop(id) => player.stop(id).await,
+                    Cmd::Pause => player.pause().await,
+                    Cmd::Resume => player.resume().await,
+                    Cmd::Volume(v) => player.set_volume(v).await,
+                    Cmd::Looping(on) => player.set_looping(on).await,
+                    Cmd::Barrier(done) => {
+                        let _ = done.send(());
+                    },
+                }
+            }
+        }
+    }
+}
+
+/// Announces in order. A panicking listener is logged and stops nothing.
+async fn listen(queue: Weak<GuildQueue>, mut announcements: mpsc::UnboundedReceiver<Announce>) {
+    while let Some(announcement) = announcements.recv().await {
+        let Some(queue) = queue.upgrade() else { return };
+        match announcement {
+            Announce::Barrier(done) => {
+                let _ = done.send(());
+            },
+            Announce::Ended(ended) => {
+                let (listeners, watchers) = {
+                    let mut st = queue.st();
+                    (
+                        st.listeners.clone(),
+                        st.watchers.remove(&ended.entry.id).unwrap_or_default(),
+                    )
+                };
+                for listener in listeners {
+                    guarded(
+                        "queue listener",
+                        listener.tracks_ended(std::slice::from_ref(&ended)),
+                    )
+                    .await;
+                }
+                let signal = TrackSignal::Ended(ended.ending.clone());
+                for w in watchers.iter().filter(|w| w.kind == SignalKind::Ended) {
+                    guarded("track listener", w.listener.signal(&signal)).await;
+                }
+            },
+            Announce::Signal(id, signal) => {
+                let kind = match signal {
+                    TrackSignal::Playable => SignalKind::Playable,
+                    TrackSignal::Errored(_) => SignalKind::Errored,
+                    TrackSignal::Ended(_) => SignalKind::Ended,
+                };
+                let heard: Vec<Arc<dyn TrackListener>> = {
+                    let st = queue.st();
+                    st.watchers
+                        .get(&id)
+                        .map(|list| {
+                            list.iter()
+                                .filter(|w| w.kind == kind)
+                                .map(|w| w.listener.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                for listener in heard {
+                    let answer = guarded("track listener", listener.signal(&signal)).await;
+                    if answer == Some(Watch::Cancel) {
+                        let mut st = queue.st();
+                        if let Some(list) = st.watchers.get_mut(&id) {
+                            list.retain(|w| w.kind != kind || !Arc::ptr_eq(&w.listener, &listener));
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Await `fut`; a panic is logged and becomes `None`.
+async fn guarded<T>(what: &str, fut: impl std::future::Future<Output = T>) -> Option<T> {
+    match AssertUnwindSafe(fut).catch_unwind().await {
+        Ok(value) => Some(value),
+        Err(panic) => {
+            tracing::error!(
+                "{what} panicked; the queue goes on: {}",
+                panic_message(panic.as_ref())
+            );
+            None
+        },
+    }
+}
+
+pub(crate) fn panic_message(panic: &(dyn Any + Send)) -> &str {
+    if let Some(message) = panic.downcast_ref::<&'static str>() {
+        message
+    } else if let Some(message) = panic.downcast_ref::<String>() {
+        message
+    } else {
+        "a panic with no message"
+    }
+}
+
+/// Every guild's queue. Cheap to clone; clones share the map.
+#[derive(Clone)]
+pub struct Queues {
+    map: Arc<DashMap<GuildId, Arc<GuildQueue>>>,
+    factory: PlayerFactory,
+    #[cfg(any(test, feature = "test-support"))]
+    fakes: Option<crate::music::player::FakePlayers>,
+}
+
+impl Queues {
+    #[must_use]
+    pub fn new(factory: PlayerFactory) -> Self {
+        Self {
+            map: Arc::default(),
+            factory,
+            #[cfg(any(test, feature = "test-support"))]
+            fakes: None,
+        }
+    }
+
+    /// Every guild gets a `FakePlayer`; see [`Queues::fake_player`].
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn fake() -> Self {
+        let (factory, fakes) = crate::music::player::FakePlayer::factory();
+        Self {
+            fakes: Some(fakes),
+            ..Self::new(factory)
+        }
+    }
+
+    /// The guild's fake player, making its queue first if need be.
+    ///
+    /// # Panics
+    /// Not built by [`Queues::fake`].
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn fake_player(&self, guild: GuildId) -> Arc<crate::music::player::FakePlayer> {
+        let _ = self.get(guild);
+        self.fakes
+            .as_ref()
+            .expect("Queues::fake_player needs Queues::fake")
+            .of(guild)
+            .expect("the factory made the guild's player")
+    }
+
+    /// The guild's queue, made on first use.
+    #[must_use]
+    pub fn get(&self, guild: GuildId) -> Arc<GuildQueue> {
+        self.map
+            .entry(guild)
+            .or_insert_with(|| GuildQueue::new(guild, &self.factory))
+            .clone()
+    }
+
+    /// How many entries the guild's queue holds, without making one.
+    #[must_use]
+    pub fn len_of(&self, guild: GuildId) -> usize {
+        self.map.get(&guild).map_or(0, |q| q.len())
+    }
+
+    /// Drop the guild's queue. Publishes nothing.
+    pub fn discard(&self, guild: GuildId) {
+        self.map.remove(&guild);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::music::player::{FakeCall, FakePlayer};
+    use crate::music::view::{EndKind, Ending};
+    use serenity::async_trait;
+    use songbird::input::AuxMetadata;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const G: GuildId = GuildId::new(1);
+    const SECS: fn(u64) -> Duration = Duration::from_secs;
+
+    fn queue() -> (Arc<GuildQueue>, Arc<FakePlayer>) {
+        let (factory, fakes) = FakePlayer::factory();
+        let q = GuildQueue::new(G, &factory);
+        let fake = fakes.of(G).expect("the factory made a player");
+        (q, fake)
+    }
+
+    fn entry(title: &str) -> NewEntry {
+        NewEntry {
+            entry: QueueEntry {
+                id: Uuid::new_v4(),
+                meta: Some(AuxMetadata {
+                    title: Some(title.to_string()),
+                    duration: Some(SECS(200)),
+                    ..AuxMetadata::default()
+                }),
+                requester: None,
+            },
+            source: PlaySource::url(format!("https://example.invalid/{title}")),
+        }
+    }
+
+    /// Push entries titled by `titles`; their ids.
+    fn push(q: &GuildQueue, titles: &[&str]) -> Vec<Uuid> {
+        q.push_back(titles.iter().map(|t| entry(t)).collect())
+            .iter()
+            .map(|e| e.id)
+            .collect()
+    }
+
+    fn ids(q: &GuildQueue) -> Vec<Uuid> {
+        q.entries().iter().map(|e| e.id).collect()
+    }
+
+    fn play_of(calls: &[FakeCall]) -> Vec<Uuid> {
+        calls
+            .iter()
+            .filter_map(|c| match c {
+                FakeCall::Play { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[derive(Default)]
+    struct Heard(Mutex<Vec<TrackEnded>>);
+
+    impl Heard {
+        fn ended(&self) -> Vec<TrackEnded> {
+            self.0.lock().unwrap().clone()
+        }
+        fn ids(&self) -> Vec<Uuid> {
+            self.ended().iter().map(|e| e.entry.id).collect()
+        }
+    }
+
+    #[async_trait]
+    impl QueueListener for Heard {
+        async fn tracks_ended(&self, ended: &[TrackEnded]) {
+            self.0.lock().unwrap().extend_from_slice(ended);
+        }
+    }
+
+    struct Boom(AtomicBool);
+
+    #[async_trait]
+    impl QueueListener for Boom {
+        async fn tracks_ended(&self, _ended: &[TrackEnded]) {
+            if !self.0.swap(true, Ordering::SeqCst) {
+                panic!("the listener broke");
+            }
+        }
+    }
+
+    struct Signals {
+        heard: Mutex<Vec<TrackSignal>>,
+        answer: Watch,
+    }
+
+    impl Signals {
+        fn new(answer: Watch) -> Arc<Self> {
+            Arc::new(Self {
+                heard: Mutex::default(),
+                answer,
+            })
+        }
+        fn heard(&self) -> Vec<TrackSignal> {
+            self.heard.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl TrackListener for Signals {
+        async fn signal(&self, signal: &TrackSignal) -> Watch {
+            self.heard.lock().unwrap().push(signal.clone());
+            self.answer
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_entry_plays_and_the_second_is_prepared() {
+        let (q, fake) = queue();
+        let v = push(&q, &["a", "b"]);
+        q.settled().await;
+        assert_eq!(
+            fake.calls(),
+            vec![
+                FakeCall::Play {
+                    id: v[0],
+                    link: PlayLink::Url("https://example.invalid/a".into()),
+                    warm: false,
+                    volume: None,
+                    preload_at: Some(SECS(195)),
+                },
+                FakeCall::Prepare { id: v[1] },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_end_starts_the_next_without_a_new_prepare_of_it() {
+        let (q, fake) = queue();
+        let v = push(&q, &["a", "b", "c"]);
+        q.settled().await;
+        fake.clear_calls();
+        fake.finish(v[0], SECS(200));
+        q.settled().await;
+        let calls = fake.calls();
+        assert!(matches!(&calls[0], FakeCall::Play { id, .. } if *id == v[1]));
+        assert_eq!(calls[1], FakeCall::Prepare { id: v[2] });
+        assert_eq!(calls.len(), 2);
+        assert_eq!(ids(&q), vec![v[1], v[2]]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_track_advances() {
+        let (q, fake) = queue();
+        let heard = Arc::new(Heard::default());
+        q.add_listener(heard.clone());
+        let v = push(&q, &["a", "b"]);
+        fake.fail(v[0], "boom");
+        q.settled().await;
+        assert_eq!(ids(&q), vec![v[1]]);
+        let ended = heard.ended();
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].entry.id, v[0]);
+        assert!(matches!(&ended[0].ending.kind, EndKind::Failed { error, .. } if error == "boom"));
+    }
+
+    #[tokio::test]
+    async fn a_stale_event_is_ignored() {
+        let (q, fake) = queue();
+        let heard = Arc::new(Heard::default());
+        q.add_listener(heard.clone());
+        let v = push(&q, &["a", "b"]);
+        q.settled().await;
+        let ending = Ending {
+            play_time: SECS(1),
+            position: SECS(1),
+            kind: EndKind::Finished,
+        };
+        fake.emit(PlayerEvent::Ended(Uuid::new_v4(), ending.clone()));
+        fake.emit(PlayerEvent::Ended(v[1], ending));
+        q.settled().await;
+        assert_eq!(ids(&q), v);
+        assert!(heard.ended().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_end_advances_once() {
+        let (q, fake) = queue();
+        let heard = Arc::new(Heard::default());
+        q.add_listener(heard.clone());
+        let v = push(&q, &["a", "b", "c"]);
+        fake.finish(v[0], SECS(1));
+        fake.finish(v[0], SECS(1));
+        q.settled().await;
+        assert_eq!(ids(&q), vec![v[1], v[2]]);
+        assert_eq!(heard.ids(), vec![v[0]]);
+    }
+
+    #[tokio::test]
+    async fn a_skip_departs_and_is_announced_once_with_the_players_times() {
+        let (q, fake) = queue();
+        fake.auto_end_on_stop(false);
+        let heard = Arc::new(Heard::default());
+        q.add_listener(heard.clone());
+        let v = push(&q, &["a", "b"]);
+        q.settled().await;
+        fake.clear_calls();
+        assert_eq!(q.skip_current().map(|e| e.id), Some(v[0]));
+        q.settled().await;
+        let calls = fake.calls();
+        assert_eq!(calls[0], FakeCall::Stop(v[0]));
+        assert!(matches!(&calls[1], FakeCall::Play { id, .. } if *id == v[1]));
+        assert_eq!(calls.len(), 2);
+        assert!(heard.ended().is_empty());
+        let ending = Ending {
+            play_time: SECS(30),
+            position: SECS(30),
+            kind: EndKind::Stopped,
+        };
+        fake.emit(PlayerEvent::Ended(v[0], ending.clone()));
+        fake.emit(PlayerEvent::Ended(v[0], ending.clone()));
+        q.settled().await;
+        let ended = heard.ended();
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].entry.id, v[0]);
+        assert_eq!(ended[0].ending, ending);
+    }
+
+    #[tokio::test]
+    async fn a_skip_while_paused_plays_the_next() {
+        let (q, fake) = queue();
+        let v = push(&q, &["a", "b"]);
+        assert!(q.set_paused(true));
+        q.skip_current();
+        q.settled().await;
+        assert!(!q.paused());
+        let calls = fake.calls();
+        assert!(play_of(&calls).contains(&v[1]));
+        let resumes = calls.iter().filter(|c| **c == FakeCall::Resume).count();
+        assert_eq!(resumes, 0);
+    }
+
+    #[tokio::test]
+    async fn a_skip_during_prepare_uses_the_prepared_entry() {
+        let (q, fake) = queue();
+        let v = push(&q, &["a", "b"]);
+        q.settled().await;
+        fake.clear_calls();
+        q.skip_current();
+        q.settled().await;
+        let calls = fake.calls();
+        let play = calls
+            .iter()
+            .position(|c| matches!(c, FakeCall::Play { id, .. } if *id == v[1]))
+            .expect("b is played");
+        assert!(!calls[..play].contains(&FakeCall::ForgetPrepared));
+    }
+
+    #[tokio::test]
+    async fn the_prepared_entry_follows_every_reorder() {
+        let (q, fake) = queue();
+        push(&q, &["a", "b", "c", "d"]);
+        q.settled().await;
+        type Change = Box<dyn Fn(&GuildQueue)>;
+        let steps: [(&str, Change); 4] = [
+            (
+                "move",
+                Box::new(|q| {
+                    q.move_entry(3, 1);
+                }),
+            ),
+            (
+                "remove",
+                Box::new(|q| {
+                    q.remove_at(1);
+                }),
+            ),
+            (
+                "insert",
+                Box::new(|q| {
+                    q.insert_at(1, vec![entry("e")]);
+                }),
+            ),
+            (
+                "shuffle",
+                Box::new(|q| {
+                    q.shuffle_upcoming();
+                }),
+            ),
+        ];
+        for (label, change) in steps {
+            let before = ids(&q)[1];
+            fake.clear_calls();
+            change(&q);
+            q.settled().await;
+            let after = ids(&q)[1];
+            let calls = fake.calls();
+            if after == before {
+                assert!(calls.is_empty(), "{label}: {calls:?}");
+            } else {
+                assert_eq!(
+                    calls,
+                    vec![FakeCall::ForgetPrepared, FakeCall::Prepare { id: after }],
+                    "{label}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn repeat_is_cleared_when_the_track_changes() {
+        let (q, fake) = queue();
+        let v = push(&q, &["a", "b"]);
+        assert!(q.set_looping(true));
+        q.settled().await;
+        assert!(fake.calls().contains(&FakeCall::Looping(true)));
+        fake.clear_calls();
+        fake.finish(v[0], SECS(1));
+        q.settled().await;
+        assert!(!q.looping());
+        assert!(!fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, FakeCall::Looping(_))));
+    }
+
+    #[tokio::test]
+    async fn stop_empties_the_queue_and_announces_only_the_current() {
+        let (q, fake) = queue();
+        let heard = Arc::new(Heard::default());
+        q.add_listener(heard.clone());
+        let v = push(&q, &["a", "b", "c"]);
+        q.set_paused(true);
+        q.set_looping(true);
+        assert_eq!(q.stop_all(), 3);
+        q.settled().await;
+        let calls = fake.calls();
+        assert_eq!(
+            calls[calls.len() - 2..],
+            [FakeCall::Stop(v[0]), FakeCall::ForgetPrepared]
+        );
+        assert_eq!(heard.ids(), vec![v[0]]);
+        assert!(q.is_empty());
+        assert!(!q.paused() && !q.looping());
+    }
+
+    #[tokio::test]
+    async fn removing_an_upcoming_entry_announces_nothing() {
+        let (q, _fake) = queue();
+        let heard = Arc::new(Heard::default());
+        q.add_listener(heard.clone());
+        let v = push(&q, &["a", "b", "c"]);
+        assert_eq!(
+            q.remove_by_id(v[2]).map(|(e, i)| (e.id, i)),
+            Some((v[2], 2))
+        );
+        assert_eq!(q.remove_at(1).map(|e| e.id), Some(v[1]));
+        q.settled().await;
+        assert_eq!(ids(&q), vec![v[0]]);
+        assert!(heard.ended().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_volume_rides_on_the_next_play() {
+        let (q, fake) = queue();
+        let v = push(&q, &["a", "b"]);
+        q.set_volume(0.3);
+        q.settled().await;
+        assert!(fake.calls().contains(&FakeCall::Volume(0.3)));
+        fake.clear_calls();
+        fake.finish(v[0], SECS(1));
+        q.settled().await;
+        assert!(matches!(
+            &fake.calls()[0],
+            FakeCall::Play { id, volume: Some(vol), .. } if *id == v[1] && (*vol - 0.3).abs() < f32::EPSILON
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_watcher_hears_playable_and_the_end_then_is_dropped() {
+        let (q, fake) = queue();
+        let v = push(&q, &["a", "b"]);
+        let w = Signals::new(Watch::Keep);
+        q.watch(v[0], &[SignalKind::Playable, SignalKind::Ended], w.clone())
+            .expect("a is current");
+        fake.playable(v[0]);
+        fake.finish(v[0], SECS(2));
+        q.settled().await;
+        let heard = w.heard();
+        assert_eq!(heard.len(), 2);
+        assert_eq!(heard[0], TrackSignal::Playable);
+        assert!(matches!(heard[1], TrackSignal::Ended(_)));
+        // Dropped after its end: the id is gone, so watching it is refused.
+        assert!(q.watch(v[0], &[SignalKind::Ended], w).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_watcher_on_a_skipped_entry_still_hears_its_end() {
+        let (q, fake) = queue();
+        fake.auto_end_on_stop(false);
+        let heard = Arc::new(Heard::default());
+        q.add_listener(heard.clone());
+        let v = push(&q, &["a", "b"]);
+        q.settled().await;
+        let w = Signals::new(Watch::Keep);
+        q.watch(v[0], &[SignalKind::Ended], w.clone())
+            .expect("a is current");
+        assert_eq!(q.skip_current().map(|e| e.id), Some(v[0]));
+        q.settled().await;
+        assert!(w.heard().is_empty(), "the skip alone is not the end");
+        fake.finish(v[0], SECS(2));
+        q.settled().await;
+        let told = w.heard();
+        assert_eq!(told.len(), 1);
+        assert!(matches!(told[0], TrackSignal::Ended(_)));
+        assert_eq!(heard.ids(), vec![v[0]]);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_watcher_hears_no_more() {
+        let (q, fake) = queue();
+        let v = push(&q, &["a"]);
+        let w = Signals::new(Watch::Cancel);
+        q.watch(v[0], &[SignalKind::Playable], w.clone()).unwrap();
+        fake.playable(v[0]);
+        q.settled().await;
+        fake.playable(v[0]);
+        q.settled().await;
+        assert_eq!(w.heard(), vec![TrackSignal::Playable]);
+    }
+
+    #[tokio::test]
+    async fn watching_an_unknown_id_is_refused() {
+        let (q, _fake) = queue();
+        let w = Signals::new(Watch::Keep);
+        assert!(q.watch(Uuid::new_v4(), &[SignalKind::Ended], w).is_err());
+        assert!(q.stop_entry(Uuid::new_v4()).is_err());
+    }
+
+    #[tokio::test]
+    async fn stopping_an_entry_departs_the_current_and_drops_an_upcoming() {
+        let (q, _fake) = queue();
+        let heard = Arc::new(Heard::default());
+        q.add_listener(heard.clone());
+        let v = push(&q, &["a", "b", "c"]);
+        q.stop_entry(v[2]).unwrap();
+        q.stop_entry(v[0]).unwrap();
+        q.settled().await;
+        assert_eq!(ids(&q), vec![v[1]]);
+        assert_eq!(heard.ids(), vec![v[0]]);
+    }
+
+    #[tokio::test]
+    async fn a_panicking_listener_does_not_stop_the_queue() {
+        let (q, fake) = queue();
+        let heard = Arc::new(Heard::default());
+        q.add_listener(Arc::new(Boom(AtomicBool::new(false))));
+        q.add_listener(heard.clone());
+        let v = push(&q, &["a", "b"]);
+        fake.finish(v[0], SECS(1));
+        fake.finish(v[1], SECS(1));
+        q.settled().await;
+        assert_eq!(heard.ids(), v);
+        assert!(q.is_empty());
+    }
+
+    #[tokio::test]
+    async fn seek_waits_for_the_play_to_reach_the_player() {
+        let (q, fake) = queue();
+        let v = push(&q, &["a"]);
+        assert_eq!(q.seek(v[0], SECS(5), None).await, SeekOutcome::Done);
+        let calls = fake.calls();
+        assert!(matches!(&calls[0], FakeCall::Play { id, .. } if *id == v[0]));
+        assert_eq!(calls[1], FakeCall::Seek(v[0], SECS(5)));
+        assert_eq!(
+            q.seek(Uuid::new_v4(), SECS(5), Some(SECS(1))).await,
+            SeekOutcome::Failed
+        );
+        fake.set_seek_result(Err(TrackGone("no".into())));
+        assert_eq!(q.seek(v[0], SECS(5), None).await, SeekOutcome::Failed);
+    }
+
+    #[tokio::test]
+    async fn playback_reads_flags_from_the_queue_and_position_from_the_player() {
+        let (q, fake) = queue();
+        let v = push(&q, &["a", "b"]);
+        fake.set_progress(Some(Progress {
+            position: SECS(12),
+            play_time: SECS(15),
+            volume: 1.0,
+        }));
+        q.set_paused(true);
+        let expected = Playback {
+            position: SECS(12),
+            play_time: SECS(15),
+            playing: false,
+            paused: true,
+            looping: false,
+        };
+        assert_eq!(q.playback().await, Some(expected));
+        assert_eq!(q.playback_of(v[0]).await, Some(expected));
+        assert_eq!(q.playback_of(v[1]).await, None);
+        let (view, playback) = q.view_and_playback().await;
+        assert_eq!(view.len(), 2);
+        assert_eq!(playback, Some(expected));
+        let (cur, playback) = q.current_and_playback().await.unwrap();
+        assert_eq!(cur.id, v[0]);
+        assert_eq!(playback, Some(expected));
+        assert_eq!(q.progress().await.map(|p| p.position), Some(SECS(12)));
+    }
+
+    #[tokio::test]
+    async fn playback_is_none_when_the_player_does_not_answer() {
+        let (q, _fake) = queue();
+        assert_eq!(q.playback().await, None);
+        push(&q, &["a"]);
+        assert_eq!(q.playback().await, None);
+    }
+
+    struct PendingPlayer;
+
+    #[async_trait]
+    impl Player for PendingPlayer {
+        async fn play(&self, _req: PlayRequest) {
+            std::future::pending::<()>().await;
+        }
+        async fn prepare(&self, _req: PlayRequest) {}
+        async fn forget_prepared(&self) {}
+        async fn stop(&self, _id: Uuid) {}
+        async fn pause(&self) {}
+        async fn resume(&self) {}
+        async fn set_volume(&self, _volume: f32) {}
+        async fn set_looping(&self, _on: bool) {}
+        async fn seek(&self, _id: Uuid, _to: Duration) -> Result<(), TrackGone> {
+            Ok(())
+        }
+        async fn progress(&self, _id: Uuid) -> Option<Progress> {
+            None
+        }
+        async fn voice_channel(&self) -> Option<serenity::all::ChannelId> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn changes_do_not_wait_on_the_player() {
+        let factory: PlayerFactory = Arc::new(|_guild, _events| Arc::new(PendingPlayer));
+        let q = GuildQueue::new(G, &factory);
+        let v = push(&q, &["a", "b", "c"]);
+        assert_eq!(ids(&q), v);
+        assert_eq!(q.skip_current().map(|e| e.id), Some(v[0]));
+        assert_eq!(ids(&q), vec![v[1], v[2]]);
+        assert_eq!(q.stop_all(), 2);
+        assert!(q.entries().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_seek_times_out_when_the_player_hangs() {
+        let factory: PlayerFactory = Arc::new(|_guild, _events| Arc::new(PendingPlayer));
+        let q = GuildQueue::new(G, &factory);
+        let v = push(&q, &["a"]);
+        assert_eq!(
+            q.seek(v[0], SECS(5), Some(Duration::from_millis(50))).await,
+            SeekOutcome::TimedOut
+        );
+    }
+
+    #[tokio::test]
+    async fn discard_drops_the_queue_and_announces_nothing() {
+        let queues = Queues::fake();
+        let q = queues.get(G);
+        let heard = Arc::new(Heard::default());
+        q.add_listener(heard.clone());
+        push(&q, &["a", "b"]);
+        assert_eq!(queues.len_of(G), 2);
+        queues.discard(G);
+        assert_eq!(queues.len_of(G), 0);
+        assert!(!Arc::ptr_eq(&q, &queues.get(G)));
+        drop(q);
+        tokio::task::yield_now().await;
+        assert!(heard.ended().is_empty());
+    }
+
+    #[tokio::test]
+    async fn drain_removes_a_clamped_range_and_departs_the_current() {
+        let (q, _fake) = queue();
+        let heard = Arc::new(Heard::default());
+        q.add_listener(heard.clone());
+        let v = push(&q, &["a", "b", "c", "d"]);
+        assert_eq!(q.drain(2..9), 2);
+        assert_eq!(ids(&q), vec![v[0], v[1]]);
+        assert_eq!(q.drain(5..7), 0);
+        assert_eq!(q.drain(0..1), 1);
+        q.settled().await;
+        assert_eq!(ids(&q), vec![v[1]]);
+        assert_eq!(heard.ids(), vec![v[0]]);
+    }
+
+    #[tokio::test]
+    async fn queues_get_returns_the_same_queue() {
+        let queues = Queues::fake();
+        assert!(Arc::ptr_eq(&queues.get(G), &queues.get(G)));
+        assert_eq!(queues.len_of(GuildId::new(9)), 0);
+    }
+
+    #[tokio::test]
+    async fn the_fake_registry_hands_back_each_guilds_player() {
+        let queues = Queues::fake();
+        let (a, b) = (GuildId::new(1), GuildId::new(2));
+        let fa = queues.fake_player(a);
+        assert!(Arc::ptr_eq(&fa, &queues.fake_player(a)));
+        assert!(!Arc::ptr_eq(&fa, &queues.fake_player(b)));
+        push(&queues.get(a), &["x"]);
+        queues.get(a).settled().await;
+        assert_eq!(fa.calls().len(), 1);
+        assert!(queues.fake_player(b).calls().is_empty());
+    }
+
+    #[test]
+    fn test_fisher_yates() {
+        let mut values = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+        fisher_yates(&mut values, &mut rand::rng());
+        assert_ne!(values, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    }
+
+    #[test]
+    fn a_panic_message_is_read_from_either_payload() {
+        let literal: Box<dyn Any + Send> = Box::new("literal");
+        let formatted: Box<dyn Any + Send> = Box::new(String::from("formatted"));
+        let neither: Box<dyn Any + Send> = Box::new(7_u8);
+
+        assert_eq!(panic_message(literal.as_ref()), "literal");
+        assert_eq!(panic_message(formatted.as_ref()), "formatted");
+        assert_eq!(panic_message(neither.as_ref()), "a panic with no message");
+    }
+}

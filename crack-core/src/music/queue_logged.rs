@@ -17,13 +17,13 @@ use crate::{
     Context as CrackContext, Error,
 };
 use crack_metrics::{FailureReason, ResolveOutcome, Source};
-use crack_music::music::playing::{queue_view, queued};
+use crack_music::music::player::PlaySource;
 use crack_music::music::view::{QueueEntry, QueueView};
 use crack_testing::{CrackTrackClient, ResolvedTrack};
 use crack_types::{Mode, NewAuxMetadata, QueryType};
 use serenity::all::GuildId;
 use serenity::all::Message;
-use songbird::{input::Input as SongbirdInput, Call};
+use songbird::Call;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -129,7 +129,7 @@ pub async fn ready_query(
 ) -> Result<TrackReadyData, CrackedError> {
     let user_id = Some(ctx.author().id);
     let qt = NewQueryType(query_type);
-    let (source, metadata_vec): (SongbirdInput, Vec<NewAuxMetadata>) =
+    let (source, metadata_vec): (PlaySource, Vec<NewAuxMetadata>) =
         qt.get_track_source_and_metadata(None).await?;
     let metadata = match metadata_vec.first() {
         Some(x) => x.clone(),
@@ -401,7 +401,7 @@ pub async fn queue_resolved_list_back(
         std::iter::repeat_n(Source::Youtube, first.count()),
         guild_id,
     );
-    let snapshot = queue_view(&call).await.entries;
+    let snapshot = ctx.data().queue(guild_id).entries();
     drop(guard);
     update_queue_messages(
         &crate::messaging::transport::DiscordTransport::of(ctx.serenity_context()),
@@ -435,7 +435,7 @@ pub async fn queue_resolved_list_back(
             guild_id,
         );
         queued += inserted.count();
-        let snapshot = queue_view(&call).await.entries;
+        let snapshot = ctx.data().queue(guild_id).entries();
         drop(guard);
         update_queue_messages(
             &crate::messaging::transport::DiscordTransport::of(ctx.serenity_context()),
@@ -500,7 +500,7 @@ async fn enqueue_resolved_and_snapshot(
         .await?;
     // The whole queue, not what this call added -- `update_queue_messages`
     // redraws the whole queue message. See #333.
-    Ok(queue_view(call).await.entries)
+    Ok(ctx.data().queue(guild_id).entries())
 }
 
 /// Queue a list of keywords to be played with an offset.
@@ -586,10 +586,7 @@ pub async fn queue_query_list_offset(
         .data()
         .lock_queue(guild_id, PlaybackOwner::Free, Actor::from_ctx(&ctx))
         .await?;
-    let queue_size = {
-        let handler = call.lock().await;
-        queued(&handler)
-    };
+    let queue_size = ctx.data().queue(guild_id).len();
 
     if queue_size <= 1 {
         let resolved = tracks
@@ -617,7 +614,7 @@ pub async fn queue_query_list_offset(
     let client = http_utils::get_client_old().clone();
     let inserted = enqueue_resolved_tracks_at(&guard, &call, tracks, client, offset).await;
     note_started(sources.iter().copied().take(inserted.count()), guild_id);
-    let cur_q = queue_view(&call).await.entries;
+    let cur_q = ctx.data().queue(guild_id).entries();
     drop(guard);
 
     update_queue_messages(

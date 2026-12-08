@@ -18,7 +18,8 @@ use crate::Data;
 use ::serenity::async_trait;
 use chrono::Utc;
 use crack_music::music::{
-    playing::{queued, PlayingTrack, TrackListener},
+    player::PlaySource,
+    playing::{PlayingTrack, TrackListener},
     view::{SignalKind, TrackSignal, Watch},
 };
 use serenity::all::{
@@ -34,11 +35,6 @@ use uuid::Uuid;
 /// After a join-play-leave, how long the bot stays before it leaves: a
 /// `/play` resolving into the call meanwhile must not have it dropped.
 const THEME_LEAVE_GRACE: Duration = Duration::from_secs(30);
-
-/// How long a theme track stays marked after its player is done. Its end
-/// reaches the global track-end handler within a tick of the stop; this only
-/// bounds the set when no end ever comes (the bot left first).
-const THEME_TRACK_FORGET_AFTER: Duration = Duration::from_secs(60);
 
 /// A voice change: play the theme waiting for this member if it is a join
 /// (or the move out of the rooms hub, [`theme_trigger`]). Never waits: the
@@ -123,16 +119,12 @@ async fn play_on_join(
             return;
         },
     };
-    let track = play(data, ctx, guild, &call, &row, user, channel).await;
+    play(data, ctx, guild, &call, &row, user, channel).await;
     // The clip is over: the next theme in this server may play.
     drop(turn);
     if plan == ThemePlan::JoinPlayLeave {
         tokio::time::sleep(THEME_LEAVE_GRACE).await;
         leave_if_idle(data, guild, &call, channel).await;
-    }
-    if let Some(track) = track {
-        tokio::time::sleep(THEME_TRACK_FORGET_AFTER).await;
-        data.economy.take_theme_track(track);
     }
 }
 
@@ -186,8 +178,7 @@ async fn join_for_theme(
 }
 
 /// Play `row`'s clip over `call`'s queue and settle it: spent and carded
-/// once audible, refunded if it never is. Returns once the clip has stopped,
-/// with the track's id when one was started.
+/// once audible, refunded if it never is. Returns once the clip has stopped.
 async fn play(
     data: &Data,
     ctx: &SerenityContext,
@@ -196,8 +187,10 @@ async fn play(
     row: &ActionRow,
     target: UserId,
     channel: ChannelId,
-) -> Option<Uuid> {
-    let pool = data.database_pool.as_ref()?;
+) {
+    let Some(pool) = data.database_pool.as_ref() else {
+        return;
+    };
     let unplayable = |why: &str| {
         tracing::warn!("economy: theme {} in {guild} could not play: {why}", row.id);
     };
@@ -208,38 +201,35 @@ async fn play(
         Ok(state) => state,
         Err(err) => {
             tracing::warn!("economy: reading theme {} failed: {err}", row.id);
-            return None;
+            return;
         },
     };
     if !still_on(state, voice_of(&ctx.cache, guild, target), channel) {
         tracing::debug!("economy: theme {} waits ({state:?}, target moved?)", row.id);
-        return None;
+        return;
     }
     let ActionPayload::Theme { url, start_secs } = &row.payload else {
         unplayable("its payload is not a theme's");
         refund_unplayable(pool, row.id).await;
-        return None;
+        return;
     };
     // The link's only way to yt-dlp.
-    let input = match crack_types::ytdl_for_url(crate::http_utils::get_client_old().clone(), url) {
-        Ok(ytdl) => ytdl.into(),
+    let source = match crack_types::ytdl_for_url(crate::http_utils::get_client_old().clone(), url) {
+        Ok(_) => PlaySource::url(url.clone()),
         Err(err) => {
             unplayable(&format!("its link was refused: {err}"));
             refund_unplayable(pool, row.id).await;
-            return None;
+            return;
         },
     };
     // The guild's music volume, as the queue's tracks play at.
     let (volume, _) = data.get_volume(guild).await;
-    // Marked before the track exists, so its end can never reach the
-    // queue's handler unmarked.
     let id = Uuid::new_v4();
-    data.economy.add_theme_track(id);
     let handle = {
         let mut call = call.lock().await;
         crate::music::queue::play_theme_beside_queue(
             &mut call,
-            crate::music::queue::new_track(input, None, Some(row.buyer)),
+            crate::music::queue::new_track(source, None, Some(row.buyer)),
             id,
             volume,
         )
@@ -263,7 +253,7 @@ async fn play(
             unplayable(&format!("arming its {kind:?} handler failed: {err}"));
             stop_theme(&handle, guild);
             refund_unplayable(pool, row.id).await;
-            return Some(id);
+            return;
         }
     }
     // Only the handlers hold a sender now: when the track goes, so do they.
@@ -273,7 +263,7 @@ async fn play(
         unplayable(&format!("{why:?}"));
         stop_theme(&handle, guild);
         refund_unplayable(pool, row.id).await;
-        return Some(id);
+        return;
     }
     // Audible: the 10 s run from here, whatever the settle and the card do.
     let audible_at = Instant::now();
@@ -311,7 +301,6 @@ async fn play(
         },
         ClipOutcome::Played { .. } => {},
     }
-    Some(id)
 }
 
 /// Give the buyer their credits back: the theme never played.
@@ -347,13 +336,12 @@ async fn post_card(
 /// while leaving, so no theme starts into a call being dropped.
 async fn leave_if_idle(data: &Data, guild: GuildId, call: &Arc<Mutex<Call>>, joined: ChannelId) {
     let turn = data.economy.try_theme_guard(guild);
-    let (empty, here) = {
-        let handler = call.lock().await;
-        (
-            queued(&handler) == 0,
-            handler.current_channel().map(|c| ChannelId::new(c.get())),
-        )
-    };
+    let empty = data.queue(guild).is_empty();
+    let here = call
+        .lock()
+        .await
+        .current_channel()
+        .map(|c| ChannelId::new(c.get()));
     if !leave_after_theme(
         empty,
         here,

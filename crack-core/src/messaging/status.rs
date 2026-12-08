@@ -10,7 +10,6 @@ use crate::messaging::messages::NOW_PLAYING_POINTER;
 use crate::messaging::render::RenderCx;
 use crate::messaging::render::Rendered;
 use crate::Data;
-use crack_music::music::playing::current_and_playback;
 use serenity::all::{Cache, GenericChannelId, GuildId, Http, MessageId, MessageLink};
 use songbird::Call;
 use std::sync::Arc;
@@ -272,16 +271,16 @@ pub async fn announce(
 
 /// Show what is playing now.
 ///
-/// 🔑 Lock order: the Call lock is taken and released here, before the slot
-/// lock in [`update`]. Callers must not hold a Call lock themselves.
+/// 🔑 Lock order: the queue is read (it takes the Call lock to learn the voice
+/// channel) before the slot lock in [`update`]. Callers must not hold a Call
+/// lock themselves.
 pub async fn show_now_playing(
     data: &Data,
     http: Arc<Http>,
     cache: Arc<Cache>,
     guild: GuildId,
-    call: &Arc<Mutex<Call>>,
 ) -> Option<StatusMessage> {
-    show_now_playing_after(data, http, cache, guild, call, None).await
+    show_now_playing_after(data, http, cache, guild, None).await
 }
 
 /// [`show_now_playing`] below a visible reply the caller just posted, as
@@ -295,10 +294,9 @@ pub async fn show_now_playing_after(
     http: Arc<Http>,
     cache: Arc<Cache>,
     guild: GuildId,
-    call: &Arc<Mutex<Call>>,
     after: Option<(GenericChannelId, MessageId)>,
 ) -> Option<StatusMessage> {
-    show_now_playing_on(data, &DiscordTransport { http, cache }, guild, call, after).await
+    show_now_playing_on(data, &DiscordTransport { http, cache }, guild, after).await
 }
 
 /// [`show_now_playing_after`] over any [`Transport`], so a test can read
@@ -309,14 +307,13 @@ pub(crate) async fn show_now_playing_on(
     data: &Data,
     transport: &dyn Transport,
     guild: GuildId,
-    call: &Arc<Mutex<Call>>,
     after: Option<(GenericChannelId, MessageId)>,
 ) -> Option<StatusMessage> {
     // A `/gp` round is guessing the song: the status would give it away.
     if data.gp_is_active(guild) {
         return None;
     }
-    let (track, playback) = current_and_playback(call).await?;
+    let (track, playback) = data.queue(guild).current_and_playback().await?;
     let mut card = now_playing_status_card(&track, playback, guild);
     // A server can turn the buttons off (`/buttons`).
     if !data.get_now_playing_buttons(guild).await {
@@ -357,8 +354,9 @@ pub(crate) async fn buttons_switched(
     call: Option<&Arc<Mutex<Call>>>,
 ) {
     if on {
-        if let Some(call) = call {
-            show_now_playing_on(data, transport, guild, call, None).await;
+        // Connected: with no call there is nothing playing to show.
+        if call.is_some() {
+            show_now_playing_on(data, transport, guild, None).await;
         }
         return;
     }
@@ -1011,11 +1009,11 @@ mod tests {
         use crate::music::ops::test_support::queue_on;
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let data = crate::Data::default();
-            let (call, _ids) = queue_on(&data.music_data(), 1).await;
+            let (_call, _ids) = queue_on(&data.music_data(), 1).await;
             note_command_channel(&data, GUILD, ch(10)).await;
             let t = FakeTransport::default();
 
-            let shown = show_now_playing_on(&data, &t, GUILD, &call, None).await;
+            let shown = show_now_playing_on(&data, &t, GUILD, None).await;
 
             assert!(shown.is_some());
             assert_eq!(t.ops(), vec![Op::Send(10)]);
@@ -1045,14 +1043,12 @@ mod tests {
         use crate::music::ops::test_support::queue_on;
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let data = crate::Data::default();
-            let (call, _ids) = queue_on(&data.music_data(), 1).await;
+            let (_call, _ids) = queue_on(&data.music_data(), 1).await;
             buttons_off(&data).await;
             note_command_channel(&data, GUILD, ch(10)).await;
             let t = FakeTransport::default();
 
-            assert!(show_now_playing_on(&data, &t, GUILD, &call, None)
-                .await
-                .is_some());
+            assert!(show_now_playing_on(&data, &t, GUILD, None).await.is_some());
             let sent = t.sent.lock().unwrap();
             assert!(sent[0].rows.is_empty());
             assert!(!sent[0].cards.is_empty(), "still the now-playing card");

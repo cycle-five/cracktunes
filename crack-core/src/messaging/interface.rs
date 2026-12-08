@@ -600,11 +600,12 @@ mod test {
     use crate::music::ops::test_support::*;
     use crate::music::queue::*;
     use crate::music::PlaybackOwner;
+    use crack_music::music::player::PlaySource;
     use crack_music::music::view::Requester;
     use crack_testing::ResolvedTrack;
     use crack_types::{NewAuxMetadata, QueryType};
     use serenity::all::UserId;
-    use songbird::input::{AuxMetadata, Input as SongbirdInput};
+    use songbird::input::AuxMetadata;
     use std::time::Duration;
 
     use super::discord;
@@ -638,12 +639,12 @@ mod test {
     async fn a_driver_that_never_answers_does_not_hang_the_card() {
         use super::now_playing_card;
         use crate::messaging::format::Progress;
-        use crack_music::music::playing::{playback, queue_view};
         use std::time::Duration;
-        let (_data, call, _ids, _rx) = crate::music::ops::test_support::queue_of(1).await;
-        let entry = queue_view(&call).await.entries[0].clone();
+        let (data, _call, _ids, _rx) = crate::music::ops::test_support::queue_of(1).await;
+        let queue = data.queues.get(crate::music::ops::test_support::GUILD);
+        let entry = queue.entries()[0].clone();
         let card = tokio::time::timeout(Duration::from_secs(5), async {
-            now_playing_card(&entry, playback(&call).await)
+            now_playing_card(&entry, queue.playback().await)
         })
         .await
         .expect("now_playing_card outlived its bound");
@@ -659,14 +660,14 @@ mod test {
     async fn the_status_card_of_a_stalled_driver_has_default_controls() {
         use super::now_playing_status_card;
         use crate::messaging::buttons::Controls;
-        use crack_music::music::playing::{playback, queue_view};
         use crack_types::discord::ToRef;
         use std::time::Duration;
-        let (_data, call, ids, _rx) = crate::music::ops::test_support::queue_of(1).await;
-        let entry = queue_view(&call).await.entries[0].clone();
+        let (data, _call, ids, _rx) = crate::music::ops::test_support::queue_of(1).await;
+        let queue = data.queues.get(crate::music::ops::test_support::GUILD);
+        let entry = queue.entries()[0].clone();
         let guild = serenity::all::GuildId::new(1);
         let card = tokio::time::timeout(Duration::from_secs(5), async {
-            now_playing_status_card(&entry, playback(&call).await, guild)
+            now_playing_status_card(&entry, queue.playback().await, guild)
         })
         .await
         .expect("now_playing_status_card outlived its bound");
@@ -685,12 +686,12 @@ mod test {
     #[tokio::test]
     async fn a_reply_card_has_no_controls() {
         use super::now_playing_card;
-        use crack_music::music::playing::{playback, queue_view};
         use std::time::Duration;
-        let (_data, call, _ids, _rx) = crate::music::ops::test_support::queue_of(1).await;
-        let entry = queue_view(&call).await.entries[0].clone();
+        let (data, _call, _ids, _rx) = crate::music::ops::test_support::queue_of(1).await;
+        let queue = data.queues.get(crate::music::ops::test_support::GUILD);
+        let entry = queue.entries()[0].clone();
         let card = tokio::time::timeout(Duration::from_secs(5), async {
-            now_playing_card(&entry, playback(&call).await)
+            now_playing_card(&entry, queue.playback().await)
         })
         .await
         .expect("bounded");
@@ -776,6 +777,7 @@ mod test {
         use crate::music::queue::{enqueue_playing_back, new_track};
         use crate::music::PlaybackOwner;
         use crate::{Data, DataInner};
+        use crack_music::music::player::PlaySource;
         use serenity::model::id::{GuildId, UserId};
 
         let guild = GuildId::new(1);
@@ -792,11 +794,11 @@ mod test {
             crate::music::ops::test_support::standalone_call(guild, UserId::new(2)),
         ));
         for (metadata, requester) in tracks {
-            let source = songbird::input::File::new("/nonexistent/queued.opus").into();
+            let source = PlaySource::url("https://example.invalid/queued");
             let track = new_track(source, Some(metadata), requester.map(UserId::new));
             enqueue_playing_back(&guard, &call, track, None).await;
         }
-        let queued = crack_music::music::playing::queue_view(&call).await.entries;
+        let queued = data.queue(guild).entries();
         (call, queued)
     }
 
@@ -1242,7 +1244,7 @@ mod test {
                 "http://127.0.0.1:9/unreachable".to_owned(),
             ))
         };
-        let file = || -> SongbirdInput { songbird::input::File::new("/nonexistent/t.opus").into() };
+        let file = || PlaySource::url("https://example.invalid/t");
         let ready = || TrackReadyData {
             source: file(),
             metadata: NewAuxMetadata(AuxMetadata::default()),
@@ -1261,7 +1263,8 @@ mod test {
             let track = build_track(&resolved, &client).expect("built");
             enqueue_playing_back(&guard, &call, track, None).await;
         }
-        let queued = crack_music::music::playing::queue_view(&call).await.entries;
+        let queue = data.queues.get(GUILD);
+        let queued = queue.entries();
         let titled_track = &queued[1];
         assert_eq!(titled_track.title(), Some("Hit That"));
         assert_eq!(
@@ -1277,7 +1280,7 @@ mod test {
         enqueue_input_back(&guard, &call, file(), Some(titled("Want You Bad")), None).await;
         enqueue_input_back(&guard, &call, file(), None, None).await;
 
-        let entries = crack_music::music::playing::queue_view(&call).await.entries;
+        let entries = queue.entries();
         let _ = create_queue_embed(&entries, 0).await;
         for track in &entries {
             // The embed reads the metadata and the requester first, then asks
@@ -1285,7 +1288,7 @@ mod test {
             // answers. A panic in the readers still fails this test; the wait
             // after them is cut short and ignored.
             let _ = tokio::time::timeout(Duration::from_millis(200), async {
-                now_playing_card(track, crack_music::music::playing::playback(&call).await)
+                now_playing_card(track, queue.playback().await)
             })
             .await;
             track.requester.expect("a requester");

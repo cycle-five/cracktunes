@@ -12,7 +12,6 @@ use crate::{
     errors::CrackedError,
     Context, Error,
 };
-use crack_music::music::playing::current_entry;
 use serenity::all::MessageLink;
 use songbird::input::AuxMetadata;
 
@@ -66,12 +65,12 @@ fn pointer_text(meta: &AuxMetadata, link: Option<MessageLink>) -> String {
 /// The status message shows the track; this replies with a one-line pointer
 /// to it (spec: `/nowplaying` ordering).
 pub async fn nowplaying_internal(ctx: Context<'_>) -> Result<(), Error> {
-    let call = ctx.get_call().await?;
+    ctx.get_call().await?;
     let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
-    // 🔑 The Call lock is released at the end of this statement: the status
-    // update below takes it.
-    let track = current_entry(&call)
-        .await
+    let track = ctx
+        .data()
+        .queue(guild_id)
+        .current()
         .ok_or(CrackedError::NothingPlaying)?;
     // A track without metadata still gets a pointer, just an untitled one --
     // but not silently.
@@ -104,7 +103,6 @@ pub async fn nowplaying_internal(ctx: Context<'_>) -> Result<(), Error> {
             serenity_ctx.http.clone(),
             serenity_ctx.cache.clone(),
             guild_id,
-            &call,
             after,
         )
         .await;
@@ -114,7 +112,6 @@ pub async fn nowplaying_internal(ctx: Context<'_>) -> Result<(), Error> {
             serenity_ctx.http.clone(),
             serenity_ctx.cache.clone(),
             guild_id,
-            &call,
         )
         .await;
         let link = shown.map(|status| status.id.link(status.channel, Some(guild_id)));

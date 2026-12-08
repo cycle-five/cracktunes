@@ -17,7 +17,6 @@ use crate::{
 use ::serenity::builder::CreateInteractionResponse;
 use ::serenity::futures::StreamExt;
 use crack_model::Card;
-use crack_music::music::playing::{queue_view, watch_queue};
 use std::{cmp::min, ops::Add, sync::Arc, time::Duration};
 use tokio::sync::RwLock;
 
@@ -58,12 +57,13 @@ use poise::serenity_prelude::CollectComponentInteractions;
 pub async fn queue_internal(ctx: Context<'_>) -> Result<(), Error> {
     let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
     let manager = ctx.data().songbird.clone();
-    let call = crate::commands::connected_call(&manager, guild_id, None)
+    crate::commands::connected_call(&manager, guild_id, None)
         .await
         .ok_or(CrackedError::NotConnected)?;
+    let own_queue = ctx.data().queue(guild_id);
 
     // FIXME
-    let tracks = queue_view(&call).await.entries;
+    let tracks = own_queue.entries();
     tracing::info!("tracks: {:?}", tracks.len());
 
     let num_pages = calculate_num_pages(&tracks);
@@ -89,16 +89,12 @@ pub async fn queue_internal(ctx: Context<'_>) -> Result<(), Error> {
         .push((message.clone(), page.clone()));
 
     // refresh the queue interaction whenever a track ends
-    watch_queue(
-        &mut *call.lock().await,
-        ModifyQueueHandler {
-            http: ctx.serenity_context().http.clone(),
-            cache: ctx.serenity_context().cache.clone(),
-            data: data.clone(),
-            call: call.clone(),
-            guild_id,
-        },
-    );
+    own_queue.add_listener(Arc::new(ModifyQueueHandler {
+        http: ctx.serenity_context().http.clone(),
+        cache: ctx.serenity_context().cache.clone(),
+        data: data.clone(),
+        guild_id,
+    }));
 
     let mut cib = message
         .id
@@ -110,7 +106,7 @@ pub async fn queue_internal(ctx: Context<'_>) -> Result<(), Error> {
         let btn_id = &mci.data.custom_id;
 
         // refetch the queue in case it changed
-        let tracks = queue_view(&call).await.entries;
+        let tracks = own_queue.entries();
 
         let page_num = {
             let mut page_wlock = page.write().await;

@@ -3,7 +3,6 @@
 use super::{begin, Arc, Call, Done, Mutex, OpCx, OpRefused, QueueGuard, Settle, Target};
 use crate::music::{
     audit::TrackRef,
-    playing::entry_of,
     queue::{clear_from, remove_at, shuffle_behind_current},
     remote::{MoveRefused, TrackSummary},
 };
@@ -88,13 +87,13 @@ pub async fn remove_on(
 ) -> Result<Done<Removed>, OpRefused> {
     let (first, count) = {
         let handler = call.lock().await;
-        let queue = handler.queue().current_queue();
+        let queue = g.queue().entries();
         let len = queue.len();
         let (start, until) = match target {
             Target::Id(id) => {
                 let pos = queue
                     .iter()
-                    .position(|t| t.uuid() == id)
+                    .position(|t| t.id == id)
                     .ok_or(OpRefused::Absent)?;
                 if pos == 0 {
                     return Err(OpRefused::NowPlaying);
@@ -132,12 +131,10 @@ pub async fn remove_on(
         }
         (first, until - start + 1)
     };
-    // 🔑 The Call lock is released: reading metadata awaits. Removing a
-    // track does not drop its metadata. Nothing below may fail: the removal
-    // is done and recorded, so it is reported, metadata or not.
-    let entry = entry_of(&first).await;
-    let thumbnail = entry.meta.as_ref().and_then(|m| m.thumbnail.clone());
-    let first = TrackSummary::from(&entry);
+    // The entry was read before it left, so nothing below can fail: the
+    // removal is done and recorded, so it is reported, metadata or not.
+    let thumbnail = first.meta.as_ref().and_then(|m| m.thumbnail.clone());
+    let first = TrackSummary::from(&first);
     Ok(Done {
         outcome: Removed {
             first,
@@ -165,7 +162,7 @@ pub(crate) async fn shuffle_on(
     call: &Arc<Mutex<Call>>,
 ) -> Result<Done<Shuffled>, OpRefused> {
     let handler = call.lock().await;
-    let upcoming = handler.queue().len().saturating_sub(1);
+    let upcoming = g.queue().len().saturating_sub(1);
     shuffle_behind_current(g, &handler);
     Ok(Done {
         outcome: Shuffled {
@@ -197,7 +194,7 @@ pub(crate) async fn move_on(
     let handler = call.lock().await;
     let used = match target {
         Target::Index(at) => {
-            let len = handler.queue().len();
+            let len = g.queue().len();
             if !(at > 0 && at < len) {
                 return Err(OpRefused::Invalid("Index for `at` out of bounds"));
             }
@@ -239,7 +236,7 @@ pub(crate) async fn clear_on(
     call: &Arc<Mutex<Call>>,
 ) -> Result<Done<Cleared>, OpRefused> {
     let handler = call.lock().await;
-    let len = handler.queue().len();
+    let len = g.queue().len();
     if len <= 1 {
         return Err(OpRefused::QueueEmpty);
     }
@@ -266,9 +263,9 @@ mod test {
             (ids[2], 1, Settle::QueueMessages)
         );
         assert_eq!(d.outcome().first.title.as_deref(), Some("t2"));
-        assert_eq!(ids_of(&call).await, vec![ids[0], ids[1], ids[3], ids[4]]);
+        assert_eq!(ids_of(&data).await, vec![ids[0], ids[1], ids[3], ids[4]]);
         let _ = remove_on(&g, &call, Target::Range(1, 2)).await.unwrap();
-        assert_eq!(ids_of(&call).await, vec![ids[0], ids[4]]);
+        assert_eq!(ids_of(&data).await, vec![ids[0], ids[4]]);
         assert_eq!(recorded(&mut rx).len(), 3);
     }
 
@@ -285,7 +282,7 @@ mod test {
             Err(OpRefused::Absent)
         ));
         let _ = remove_on(&g, &call, Target::Id(ids[2])).await.unwrap();
-        assert_eq!(ids_of(&call).await, vec![ids[0], ids[1]]);
+        assert_eq!(ids_of(&data).await, vec![ids[0], ids[1]]);
     }
 
     #[tokio::test]
@@ -412,7 +409,7 @@ mod test {
         let (data, call, ids, mut rx) = queue_of(6).await;
         let g = guard(&data).await;
         let d = shuffle_on(&g, &call).await.unwrap();
-        let after = ids_of(&call).await;
+        let after = ids_of(&data).await;
         assert_eq!(after[0], ids[0]);
         let mut sorted = after.clone();
         sorted.sort();
@@ -438,10 +435,10 @@ mod test {
             (d.outcome().to, d.settle().clone()),
             (1, Settle::QueueMessages)
         );
-        assert_eq!(ids_of(&call).await, vec![ids[0], ids[3], ids[1], ids[2]]);
+        assert_eq!(ids_of(&data).await, vec![ids[0], ids[3], ids[1], ids[2]]);
         let d = move_on(&g, &call, Target::Id(ids[1]), 99).await.unwrap();
         assert_eq!(d.outcome().to, 2);
-        assert_eq!(ids_of(&call).await, vec![ids[0], ids[3], ids[2], ids[1]]);
+        assert_eq!(ids_of(&data).await, vec![ids[0], ids[3], ids[2], ids[1]]);
         assert!(matches!(
             move_on(&g, &call, Target::Index(0), 1).await,
             Err(OpRefused::Invalid("Index for `at` out of bounds"))
@@ -462,7 +459,7 @@ mod test {
         let g = guard(&data).await;
         let d = clear_on(&g, &call).await.unwrap();
         assert_eq!(d.outcome().removed, 3);
-        assert_eq!(ids_of(&call).await, vec![ids[0]]);
+        assert_eq!(ids_of(&data).await, vec![ids[0]]);
         let (data, call, _, _) = queue_of(1).await;
         let g = guard(&data).await;
         assert!(matches!(

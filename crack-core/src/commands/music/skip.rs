@@ -14,7 +14,6 @@ use crate::{
     poise_ext::PoiseContextExt,
     Context, Error,
 };
-use crack_music::music::playing::current_entry;
 use serenity::all::Message;
 
 /// Skip the current track, or a number of tracks.
@@ -87,7 +86,7 @@ pub async fn downvote(ctx: Context<'_>) -> Result<(), Error> {
         ctx.defer().await?;
     }
     // Never joins: downvoting is about the track playing right now.
-    let call = connected_call(&ctx.data().songbird, guild_id, None)
+    connected_call(&ctx.data().songbird, guild_id, None)
         .await
         .ok_or(CrackedError::NotConnected)?;
 
@@ -96,8 +95,10 @@ pub async fn downvote(ctx: Context<'_>) -> Result<(), Error> {
     // skip carries the id it read: if the track moved on in between, the op
     // refuses `Stale` and nothing else is skipped.
     let (current_id, source_url) = {
-        let current = current_entry(&call)
-            .await
+        let current = ctx
+            .data()
+            .queue(guild_id)
+            .current()
             .ok_or(CrackedError::NothingPlaying)?;
         let metadata = current.meta.ok_or(CrackedError::NoMetadata)?;
         (current.id, metadata.source_url)

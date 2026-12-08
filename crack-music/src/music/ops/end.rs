@@ -43,7 +43,7 @@ pub(crate) async fn stop_on(
     call: &Arc<Mutex<Call>>,
 ) -> Result<Done<Stopped>, OpRefused> {
     let handler = call.lock().await;
-    let removed = handler.queue().len();
+    let removed = g.queue().len();
     if removed == 0 {
         return Err(OpRefused::NothingPlaying);
     }
@@ -90,7 +90,7 @@ mod test {
             (d.outcome().removed, d.settle().clone()),
             (3, Settle::Finished)
         );
-        assert!(ids_of(&call).await.is_empty());
+        assert!(ids_of(&data).await.is_empty());
         assert!(matches!(
             recorded(&mut rx).as_slice(),
             [Action::Stop { removed: 3 }]

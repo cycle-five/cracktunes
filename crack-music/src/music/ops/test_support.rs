@@ -2,7 +2,9 @@
 use super::{OpCx, Settle};
 use crate::music::{
     audit::{Action, Actor, AuditEvent, BotReason},
-    queue::{enqueue_input_back, songbird_queue},
+    guild_queue::Queues,
+    player::{FakePlayer, PlaySource},
+    queue::enqueue_input_back,
     PlaybackOwner,
 };
 use crate::music::{surface::Surface, MusicData};
@@ -77,7 +79,14 @@ pub fn test_music_data() -> MusicData {
         queue_locks: Arc::default(),
         guild: crack_guild::operations::GuildData::default(),
         surface: Arc::new(RecordingSurface::default()),
+        queues: Queues::fake(),
     }
+}
+
+/// The fake player of guild [`GUILD`], made on demand, so a test can script
+/// what the player reports.
+pub fn fake_player(data: &MusicData) -> Arc<FakePlayer> {
+    data.queues.fake_player(GUILD)
 }
 
 /// `n` tracks titled t0..t(n-1) queued on `data`'s guild 1 and a new offline
@@ -93,7 +102,7 @@ pub async fn queue_on(data: &MusicData, n: usize) -> (Arc<Mutex<Call>>, Vec<uuid
         let h = enqueue_input_back(
             &guard,
             &call,
-            songbird::input::File::new(format!("/nonexistent/{i}.opus")).into(),
+            PlaySource::url(format!("https://example.invalid/{i}")),
             Some(titled(&format!("t{i}"))),
             None,
         )
@@ -144,12 +153,13 @@ pub fn recorded(rx: &mut mpsc::Receiver<AuditEvent>) -> Vec<Action> {
     out
 }
 
-/// The queued ids, in order.
-pub async fn ids_of(call: &Arc<Mutex<Call>>) -> Vec<uuid::Uuid> {
-    songbird_queue(&*call.lock().await)
-        .current_queue()
+/// The queued ids of guild [`GUILD`], in order.
+pub async fn ids_of(data: &MusicData) -> Vec<uuid::Uuid> {
+    data.queues
+        .get(GUILD)
+        .entries()
         .iter()
-        .map(|h| h.uuid())
+        .map(|e| e.id)
         .collect()
 }
 
