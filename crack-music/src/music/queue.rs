@@ -1,6 +1,7 @@
 use crate::{
-    music::playing::PlayingTrack,
+    music::playing::{entry_of, view_of, PlayingTrack},
     music::track_data::TrackData,
+    music::view::{QueueEntry, QueueView},
     music::{
         audit::{track_ref, Action, AddAt},
         QueueGuard,
@@ -22,7 +23,7 @@ use std::time::Duration;
 use tokio::sync::{Mutex, MutexGuard};
 
 /// Takes a resolved track and queues it to the back of the queue.
-/// Returns a snapshot of th new queue as a [`Vec<TrackHandle>`].
+/// Returns a snapshot of the new queue.
 ///
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild. That is what makes forgetting a `GP_BLOCKED_COMMANDS` entry a worse
@@ -36,7 +37,7 @@ pub async fn queue_resolved_track_back(
     call: &Arc<Mutex<Call>>,
     track_resolved: ResolvedTrack<'static>,
     http_client: reqwest::Client,
-) -> Result<Vec<TrackHandle>, CrackedError> {
+) -> Result<QueueView, CrackedError> {
     // Through `build_track`, not a second copy of it. This function used to
     // construct its own `RustyYoutubeSearch` inline, which is why fixing the
     // source in `build_track` fixed `/gp` and left `/play` still silent.
@@ -46,13 +47,14 @@ pub async fn queue_resolved_track_back(
     record_add(guard, &handler, &[track_handle], AddAt::Back);
     // .enqueue_input(Into::<SongbirdInput>::into(track))
     let new_q = handler.queue().current_queue();
+    let channel = handler.current_channel();
     drop(handler);
     // if let Some(metadata) = track_resolved.metadata {
     //     set_track_handle_metadata(&mut track_handle, metadata.clone()).await?;
     // }
     // set_track_handle_requesting_user(&mut track_handle, track_resolved.user_id).await?;
 
-    Ok(new_q)
+    Ok(view_of(channel, &new_q).await)
 }
 
 /// Build the songbird [`Track`] for an already-resolved track.
@@ -133,15 +135,15 @@ pub fn preload_from_metadata(meta: Option<&AuxMetadata>) -> Option<Duration> {
 /// a concurrent one.
 #[derive(Debug, Clone)]
 pub struct Inserted {
-    /// The handles this call added, in the order they were added.
-    pub handles: Vec<TrackHandle>,
+    /// The entries this call added, in the order they were added.
+    pub entries: Vec<QueueEntry>,
 }
 
 impl Inserted {
     /// How many tracks this call added.
     #[must_use]
     pub fn count(&self) -> usize {
-        self.handles.len()
+        self.entries.len()
     }
 }
 
@@ -175,11 +177,61 @@ pub async fn enqueue_resolved_tracks_back(
         }
     }
     record_add(guard, &handler, &handles, AddAt::Back);
-    Ok(Inserted { handles })
+    let mut entries = Vec::with_capacity(handles.len());
+    for handle in &handles {
+        entries.push(entry_of(handle).await);
+    }
+    Ok(Inserted { entries })
+}
+
+/// Queue a batch of resolved tracks so the first lands at `offset` in the
+/// queue and the rest follow it. As [`enqueue_resolved_tracks_back`], but each
+/// track is moved from the back into place; the audit row is
+/// [`AddAt::Index`]`(offset)`.
+///
+/// One call lock for the whole insert. The `Compose` per track is lazy, but
+/// [`enqueue`] is not unless given the explicit preload from [`preload_time`].
+///
+/// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
+/// guild.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "an audited primitive: records below; see clippy.toml"
+)]
+pub async fn enqueue_resolved_tracks_at(
+    guard: &QueueGuard,
+    call: &Arc<Mutex<Call>>,
+    tracks: Vec<ResolvedTrack<'static>>,
+    http_client: reqwest::Client,
+    offset: usize,
+) -> Inserted {
+    let mut handler = call.lock().await;
+    let mut handles = Vec::with_capacity(tracks.len());
+    for (idx, resolved) in tracks.iter().enumerate() {
+        let track = match build_track(resolved, &http_client) {
+            Ok(track) => track,
+            Err(e) => {
+                tracing::warn!("Failed to build track {}: {e}", resolved.get_url());
+                continue;
+            },
+        };
+        handles.push(enqueue(&mut handler, track, preload_time(resolved)));
+        handler.queue().modify_queue(|q| {
+            if let Some(back) = q.pop_back() {
+                q.insert((idx + offset).min(q.len()), back);
+            }
+        });
+    }
+    record_add(guard, &handler, &handles, AddAt::Index(offset));
+    let mut entries = Vec::with_capacity(handles.len());
+    for handle in &handles {
+        entries.push(entry_of(handle).await);
+    }
+    Inserted { entries }
 }
 
 /// Queue one resolved track to play next: behind the playing track, ahead of
-/// everything else. Returns its handle.
+/// everything else. Returns its entry.
 ///
 /// The move happens under the same call lock as the enqueue, so nothing can
 /// land between them. With nothing after the playing track (or nothing
@@ -198,7 +250,7 @@ pub async fn enqueue_resolved_track_next(
     call: &Arc<Mutex<Call>>,
     track: ResolvedTrack<'static>,
     http_client: reqwest::Client,
-) -> Result<TrackHandle, CrackedError> {
+) -> Result<QueueEntry, CrackedError> {
     let built = build_track(&track, &http_client)?;
     let mut handler = call.lock().await;
     let handle = enqueue(&mut handler, built, preload_time(&track));
@@ -210,7 +262,7 @@ pub async fn enqueue_resolved_track_next(
         });
     }
     record_add(guard, &handler, std::slice::from_ref(&handle), AddAt::Front);
-    Ok(handle)
+    Ok(entry_of(&handle).await)
 }
 
 /// Data needed to queue a track.
@@ -338,7 +390,7 @@ pub async fn queue_track_ready_front(
     guard: &QueueGuard,
     call: &Arc<Mutex<Call>>,
     ready_track: TrackReadyData,
-) -> Result<Vec<TrackHandle>, CrackedError> {
+) -> Result<QueueView, CrackedError> {
     let TrackReadyData {
         source,
         metadata,
@@ -364,8 +416,10 @@ pub async fn queue_track_ready_front(
     }
 
     record_add(guard, &handler, &[track_handle], AddAt::Front);
+    // The snapshot from before the move, as this has always returned.
+    let channel = handler.current_channel();
     drop(handler);
-    Ok(new_q)
+    Ok(view_of(channel, &new_q).await)
 }
 
 /// Pushes a track to the back of the queue, after readying it.
@@ -377,7 +431,7 @@ pub async fn _queue_track_ready_back(
     guard: &QueueGuard,
     call: &Arc<Mutex<Call>>,
     ready_track: TrackReadyData,
-) -> Result<Vec<TrackHandle>, CrackedError> {
+) -> Result<QueueView, CrackedError> {
     let mut handler = call.lock().await;
 
     let TrackReadyData {
@@ -393,9 +447,10 @@ pub async fn _queue_track_ready_back(
     let track_handle = enqueue(&mut handler, track, preload);
     record_add(guard, &handler, &[track_handle], AddAt::Back);
     let new_q = handler.queue().current_queue();
+    let channel = handler.current_channel();
     drop(handler);
 
-    Ok(new_q)
+    Ok(view_of(channel, &new_q).await)
 }
 
 /// Drop everything from `from` onward, stopping each track. Used by `/clear`.
@@ -706,11 +761,11 @@ pub async fn enqueue_input_back(
     source: SongbirdInput,
     metadata: Option<AuxMetadata>,
     preload: Option<Duration>,
-) -> TrackHandle {
+) -> QueueEntry {
     let mut handler = call.lock().await;
     let handle = enqueue(&mut handler, new_track(source, metadata, None), preload);
     record_add(guard, &handler, std::slice::from_ref(&handle), AddAt::Back);
-    handle
+    entry_of(&handle).await
 }
 
 /// Do the actual skipping of the top track.
@@ -725,7 +780,7 @@ pub async fn enqueue_input_back(
 pub async fn force_skip_top_track(
     guard: &QueueGuard,
     handler: &MutexGuard<'_, Call>,
-) -> Result<Vec<TrackHandle>, CrackedError> {
+) -> Result<QueueView, CrackedError> {
     // this is an odd sequence of commands to ensure the queue is properly updated
     // apparently, skipping/stopping a track takes a while to remove it from the queue
     // also, manually removing tracks doesn't trigger the next track to play
@@ -748,7 +803,8 @@ pub async fn force_skip_top_track(
         );
     }
 
-    Ok(handler.queue().current_queue())
+    // From the handles already in hand: the caller holds the `Call` lock.
+    Ok(view_of(handler.current_channel(), &handler.queue().current_queue()).await)
 }
 
 /// Shuffle `values` in place using the Fisher-Yates algorithm.
@@ -868,7 +924,7 @@ mod test {
     use crate::music::audit::Actor;
     use crate::music::audit::{AuditEvent, BotReason, TrackRef};
     use crate::music::ops::test_support::*;
-    use crate::music::track_data::{get_requesting_user, get_track_handle_metadata};
+    use crate::music::track_data::get_requesting_user;
     use crate::music::{MusicData, PlaybackOwner};
 
     /// Every queued track gets a second try at a refused stream URL.
@@ -1024,7 +1080,7 @@ mod test {
         let inserted = enqueue_resolved_tracks_back(&guard, &call, tracks, reqwest::Client::new())
             .await
             .expect("queued");
-        assert_eq!(inserted.handles.len(), 3);
+        assert_eq!(inserted.entries.len(), 3);
         assert_eq!(
             next(&mut rx),
             Action::Add {
@@ -1204,15 +1260,12 @@ mod test {
         let s = summarize(&handles).await;
 
         let by_id = |id| s.iter().find(|t| t.id == id).expect("summarized");
-        assert_eq!(by_id(auto.uuid()).title.as_deref(), Some("Auto Pick"));
+        assert_eq!(by_id(auto.id).title.as_deref(), Some("Auto Pick"));
+        assert!(matches!(by_id(auto.id).requester, Some(Requester::Auto)));
+        let asked = asked.entries.last().unwrap();
+        assert_eq!(by_id(asked.id).title.as_deref(), Some("Asked For"));
         assert!(matches!(
-            by_id(auto.uuid()).requester,
-            Some(Requester::Auto)
-        ));
-        let asked = asked.last().unwrap();
-        assert_eq!(by_id(asked.uuid()).title.as_deref(), Some("Asked For"));
-        assert!(matches!(
-            by_id(asked.uuid()).requester,
+            by_id(asked.id).requester,
             Some(Requester::User(u)) if u == UserId::new(7)
         ));
     }
@@ -1248,10 +1301,9 @@ mod test {
             .await
             .expect("queued");
 
-        let track = queue.last().expect("the queued track");
-        let meta = get_track_handle_metadata(track).await.expect("metadata");
-        assert_eq!(meta.title.as_deref(), Some("Hit That"));
-        assert_eq!(get_requesting_user(track).await.unwrap(), UserId::new(7));
+        let track = queue.entries.last().expect("the queued track");
+        assert_eq!(track.title(), Some("Hit That"));
+        assert_eq!(track.requester_id(), Some(UserId::new(7)));
     }
 
     /// Autoplay's own enqueue. A recommendation with metadata reads back the
@@ -1283,18 +1335,9 @@ mod test {
         )
         .await;
 
-        let meta = get_track_handle_metadata(&titled_track)
-            .await
-            .expect("metadata");
-        assert_eq!(meta.title.as_deref(), Some("Want You Bad"));
-        assert_eq!(
-            get_requesting_user(&titled_track).await.unwrap(),
-            UserId::new(1)
-        );
-        assert!(matches!(
-            get_track_handle_metadata(&untitled_track).await,
-            Err(CrackedError::NoMetadata)
-        ));
+        assert_eq!(titled_track.title(), Some("Want You Bad"));
+        assert_eq!(titled_track.requester_id(), Some(UserId::new(1)));
+        assert!(untitled_track.meta.is_none());
     }
 
     #[test]

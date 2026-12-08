@@ -98,7 +98,7 @@ pub async fn queue_on(data: &MusicData, n: usize) -> (Arc<Mutex<Call>>, Vec<uuid
             None,
         )
         .await;
-        ids.push(h.uuid());
+        ids.push(h.id);
     }
     drop(guard);
     (call, ids)

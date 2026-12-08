@@ -1270,20 +1270,14 @@ mod test {
             get_requesting_user(titled_track).await.unwrap(),
             UserId::new(9)
         );
-        handles.extend(
-            queue_track_ready_front(&guard, &call, ready())
-                .await
-                .expect("queued next"),
-        );
-        handles.extend(
-            _queue_track_ready_back(&guard, &call, ready())
-                .await
-                .expect("queued back"),
-        );
-        handles.push(
-            enqueue_input_back(&guard, &call, file(), Some(titled("Want You Bad")), None).await,
-        );
-        handles.push(enqueue_input_back(&guard, &call, file(), None, None).await);
+        queue_track_ready_front(&guard, &call, ready())
+            .await
+            .expect("queued next");
+        _queue_track_ready_back(&guard, &call, ready())
+            .await
+            .expect("queued back");
+        enqueue_input_back(&guard, &call, file(), Some(titled("Want You Bad")), None).await;
+        enqueue_input_back(&guard, &call, file(), None, None).await;
 
         let entries = crack_music::music::playing::queue_view(&call).await.entries;
         let _ = create_queue_embed(&entries, 0).await;

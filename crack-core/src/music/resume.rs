@@ -279,7 +279,19 @@ where
     let current =
         enqueue_resolved_tracks_back(&guard, call, vec![resolved(first)], http.clone()).await?;
     let position = Duration::from_millis(snapshot.position_ms.max(0) as u64);
-    if let Some(handle) = current.handles.first().cloned() {
+    // Still handles here: `seek` takes one. Found by the id the enqueue
+    // reported; a later task moves this file onto plain entries.
+    let handle = match current.entries.first() {
+        Some(entry) => call
+            .lock()
+            .await
+            .queue()
+            .current_queue()
+            .into_iter()
+            .find(|t| t.uuid() == entry.id),
+        None => None,
+    };
+    if let Some(handle) = handle {
         if position >= QUEUE_RESUME_MIN_SEEK {
             let to = position.saturating_sub(QUEUE_RESUME_REWIND);
             if seek(handle.clone(), to).await == SeekOutcome::Failed {

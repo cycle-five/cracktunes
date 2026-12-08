@@ -460,7 +460,7 @@ pub async fn queue_query(
     guild_id: GuildId,
     query: QueryType,
     call: Arc<Mutex<Call>>,
-) -> Result<TrackHandle, CrackedError> {
+) -> Result<QueueEntry, CrackedError> {
     // This is a singleton that holds a reqwest client for the music player.
     let client = crate::http_utils::get_client();
     // This call, this is what does all the work
@@ -483,7 +483,7 @@ async fn enqueue_resolved_autoplay(
     call: &Arc<Mutex<Call>>,
     source: SongbirdInput,
     metadata_vec: Vec<NewAuxMetadata>,
-) -> Result<TrackHandle, CrackedError> {
+) -> Result<QueueEntry, CrackedError> {
     let metadata = metadata_vec.into_iter().next().map(|meta| meta.0);
     // Supplied rather than derived: `enqueue_input` would read it back off the
     // input, which for a lazy source means spawning yt-dlp under the guard.
@@ -663,8 +663,7 @@ mod tests {
         .await
         .expect("queued");
 
-        let meta = get_track_handle_metadata(&track).await.expect("metadata");
-        assert_eq!(meta.title.as_deref(), Some("Want You Bad"));
+        assert_eq!(track.title(), Some("Want You Bad"));
     }
 
     /// A walk-on theme's end never reaches the queue's handling: alone, the

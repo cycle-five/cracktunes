@@ -34,21 +34,17 @@ use crate::{
     music::query::ListingShortfall,
     poise_ext::ContextExt,
     sources::youtube::build_query_aux_metadata,
-    utils::{get_requesting_user, get_track_handle_metadata},
     Context, Data, Error,
 };
 use ::serenity::all::CreateAutocompleteResponse;
 use ::serenity::all::{CommandInteraction, Message};
 use crack_model::{Card, Footer};
-use crack_music::music::playing::queue_view;
-use crack_music::music::view::{Playback, QueueEntry, Requester};
+use crack_music::music::playing::{playback, queue_view};
+use crack_music::music::view::{Playback, QueueEntry, QueueView};
 use crack_types::QueryType;
 use crack_types::{search_result_to_aux_metadata, Mode, NewAuxMetadata};
 use poise::{serenity_prelude as serenity, ReplyHandle};
-use songbird::{
-    tracks::{LoopState, PlayMode, TrackHandle},
-    Call,
-};
+use songbird::Call;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::{cmp::Ordering, sync::Arc, time::Duration};
@@ -221,7 +217,7 @@ pub async fn playfile(
 // pub async fn queue_track_ready_front(
 //     call: &Arc<Mutex<Call>>,
 //     ready_track: TrackReadyData,
-// ) -> Result<Vec<TrackHandle>, CrackedError> {
+// ) -> Result<Vec<..>, CrackedError> {
 //     let mut handler = call.lock().await;
 //     let track_handle = handler.enqueue_input(ready_track.source).await;
 //     let new_q = handler.queue().current_queue();
@@ -379,39 +375,13 @@ fn degraded_delivery(text: Option<&TextPerms>) -> Option<NoticeDelivery> {
 }
 
 /// The play reply for a track that is playing now.
-///
-/// Reads the handle into a plain entry and a bounded playback for the card;
-/// goes away when this file stops holding handles.
-async fn now_playing(track: &TrackHandle) -> CrackedMessage {
-    let entry = QueueEntry {
-        id: track.uuid(),
-        meta: get_track_handle_metadata(track).await.ok(),
-        requester: get_requesting_user(track)
-            .await
-            .ok()
-            .map(Requester::from_stored),
-    };
-    let playback = tokio::time::timeout(crate::music::ops::TRACK_INFO_TIMEOUT, track.get_info())
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .map(|state| Playback {
-            position: state.position,
-            play_time: state.play_time,
-            playing: state.playing == PlayMode::Play,
-            paused: state.playing == PlayMode::Pause,
-            looping: state.loops == LoopState::Infinite,
-        });
-    CrackedMessage::NowPlayingCard(Box::new(now_playing_card(&entry, playback)))
+fn now_playing(entry: &QueueEntry, playback: Option<Playback>) -> CrackedMessage {
+    CrackedMessage::NowPlayingCard(Box::new(now_playing_card(entry, playback)))
 }
 
 /// The play reply for `track`, just queued with `wait` ahead of it.
-async fn queued(
-    author: &'static str,
-    track: &TrackHandle,
-    wait: Option<Duration>,
-) -> CrackedMessage {
-    let metadata = get_track_handle_metadata(track).await.unwrap_or_default();
+fn queued(author: &'static str, track: &QueueEntry, wait: Option<Duration>) -> CrackedMessage {
+    let metadata = track.meta.clone().unwrap_or_default();
     CrackedMessage::Queued(Box::new(QueuedCard {
         author,
         label: TrackLabel::from_metadata(&metadata),
@@ -435,7 +405,8 @@ fn empty_queue_card() -> Card {
 /// What the play reply says: the track queued and when it plays, the
 /// playlist queued (in words, never its variant name), or what is playing.
 pub async fn build_play_message(
-    queue: &[TrackHandle],
+    queue: &QueueView,
+    playback: Option<Playback>,
     mode: Mode,
     query_type: NewQueryType,
 ) -> CrackedMessage {
@@ -448,16 +419,16 @@ pub async fn build_play_message(
                     Mode::Next,
                 ) => {
                     tracing::error!("QueryType::VideoLink|Keywords|NewYoutubeDl, mode: Mode::Next");
-                    let wait = calculate_time_until_play(queue, mode).await;
-                    queued(PLAY_TOP, &queue[1], wait).await
+                    let wait = calculate_time_until_play(queue, playback, mode).await;
+                    queued(PLAY_TOP, &queue.entries[1], wait)
                 },
                 (
                     QueryType::VideoLink(_) | QueryType::Keywords(_) | QueryType::NewYoutubeDl(_),
                     Mode::End,
                 ) => {
                     tracing::error!("QueryType::VideoLink|Keywords|NewYoutubeDl, mode: Mode::End");
-                    let wait = calculate_time_until_play(queue, mode).await;
-                    queued(PLAY_QUEUE, &queue[queue.len() - 1], wait).await
+                    let wait = calculate_time_until_play(queue, playback, mode).await;
+                    queued(PLAY_QUEUE, &queue.entries[queue.len() - 1], wait)
                 },
                 (QueryType::PlaylistLink(_) | QueryType::KeywordList(_), y) => {
                     tracing::error!(
@@ -468,21 +439,21 @@ pub async fn build_play_message(
                 },
                 (QueryType::File(_x_), y) => {
                     tracing::error!("QueryType::File, mode: {:?}", y);
-                    now_playing(&queue[0]).await
+                    now_playing(&queue.entries[0], playback)
                 },
                 (QueryType::YoutubeSearch(_x), y) => {
                     tracing::error!("QueryType::YoutubeSearch, mode: {:?}", y);
-                    now_playing(&queue[0]).await
+                    now_playing(&queue.entries[0], playback)
                 },
                 (x, y) => {
                     tracing::error!("{:?} {:?} {:?}", x, y, mode);
-                    now_playing(&queue[0]).await
+                    now_playing(&queue.entries[0], playback)
                 },
             }
         },
         Ordering::Equal => {
             tracing::warn!("Only one track in queue, just playing it.");
-            now_playing(&queue[0]).await
+            now_playing(&queue.entries[0], playback)
         },
         Ordering::Less => {
             tracing::warn!("No tracks in queue, this only happens when an interactive search is done with an empty queue.");
@@ -499,12 +470,13 @@ pub async fn build_play_message(
 /// never shows the embed; carrying both in one value means no caller can
 /// deliver the embed and drop the note.
 pub async fn build_play_reply(
-    queue: &[TrackHandle],
+    queue: &QueueView,
+    playback: Option<Playback>,
     mode: Mode,
     query_type: NewQueryType,
     text: Option<&TextPerms>,
 ) -> Rendered {
-    let msg = build_play_message(queue, mode, query_type).await;
+    let msg = build_play_message(queue, playback, mode, query_type).await;
     with_notice(render(&msg, &RenderCx::now()), degraded_delivery(text))
 }
 
@@ -582,10 +554,9 @@ async fn fill_search_reply(
     // that ended in that window would leave the new song under "Finished".
     // 🔑 The Call guard is a temporary, released at the end of the statement.
     let was_empty = {
-        let handler = call.lock().await;
-        let queue = handler.queue();
-        watch.before = Some(queue_ids(&queue.current_queue()));
-        queue.is_empty()
+        let before = queue_view(&call).await;
+        watch.before = Some(before.ids());
+        before.is_empty()
     };
 
     // FIXME: Super hacky, fix this shit.
@@ -606,7 +577,8 @@ async fn fill_search_reply(
     // let handler = call.lock().await;
     // let queue = handler.queue().current_queue();
     // drop(handler);
-    let queue = call.lock().await.queue().current_queue();
+    let queue = queue_view(&call).await;
+    let playing = playback(&call).await;
 
     let after_refetch_queue = std::time::Instant::now();
 
@@ -619,7 +591,7 @@ async fn fill_search_reply(
         crate::music::perms::resolve(ctx.cache(), gid, ctx.channel_id(), ctx.author().id)
             .map(|p| p.text)
     });
-    let reply = build_play_reply(&queue, mode, query_type, text_perms.as_ref()).await;
+    let reply = build_play_reply(&queue, playing, mode, query_type, text_perms.as_ref()).await;
 
     let after_embed = std::time::Instant::now();
 
@@ -630,7 +602,7 @@ async fn fill_search_reply(
         was_empty,
         outcome: queued_outcome(
             watch.before.as_ref().unwrap_or(&HashSet::new()),
-            &queue_ids(&queue),
+            &queue.ids(),
         ),
         queue_len: queue.len(),
         after_query_type,
@@ -645,11 +617,6 @@ async fn fill_search_reply(
 pub enum PlayOutcome {
     Queued,
     NothingQueued,
-}
-
-/// The ids of the tracks in a queue.
-fn queue_ids(queue: &[TrackHandle]) -> HashSet<Uuid> {
-    queue.iter().map(|t| t.uuid()).collect()
 }
 
 /// `Queued` when any track is in the queue now that was not in it before.
@@ -677,7 +644,7 @@ impl QueueWatch {
     async fn outcome(&self) -> PlayOutcome {
         match (&self.call, &self.before) {
             (Some(call), Some(before)) => {
-                let now = queue_ids(&call.lock().await.queue().current_queue());
+                let now = queue_view(call).await.ids();
                 queued_outcome(before, &now)
             },
             _ => PlayOutcome::NothingQueued,
@@ -1082,33 +1049,22 @@ async fn match_mode(
 /// playing, plus the length of each track between them. `None` when any of
 /// those lengths is unknown (a live stream, a track nothing measured), since
 /// an estimate built on a guess is worse than none.
-async fn calculate_time_until_play(queue: &[TrackHandle], mode: Mode) -> Option<Duration> {
-    let playing = queue.first()?;
-    // Bounded: a driver that does not answer reads as "just started".
-    let elapsed =
-        match tokio::time::timeout(crate::music::ops::TRACK_INFO_TIMEOUT, playing.get_info()).await
-        {
-            Ok(Ok(info)) => info.position,
-            _ => Duration::ZERO,
-        };
+async fn calculate_time_until_play(
+    queue: &QueueView,
+    playback: Option<Playback>,
+    mode: Mode,
+) -> Option<Duration> {
+    let playing = queue.current()?;
+    // `None`: a driver that does not answer reads as "just started".
+    let elapsed = playback.map_or(Duration::ZERO, |p| p.position);
     let between = match mode {
         // The new track is next: nothing is between them.
         Mode::Next => &[][..],
         // The new track is last: everything but the two ends is between.
-        _ => queue.get(1..queue.len() - 1).unwrap_or_default(),
+        _ => queue.entries.get(1..queue.len() - 1).unwrap_or_default(),
     };
-    let mut lengths = Vec::with_capacity(between.len());
-    for track in between {
-        lengths.push(length_of(track).await);
-    }
-    time_until_play(length_of(playing).await, elapsed, &lengths)
-}
-
-async fn length_of(track: &TrackHandle) -> Option<Duration> {
-    get_track_handle_metadata(track)
-        .await
-        .ok()
-        .and_then(|m| m.duration)
+    let lengths = between.iter().map(QueueEntry::duration).collect::<Vec<_>>();
+    time_until_play(playing.duration(), elapsed, &lengths)
 }
 
 /// The wait before a new track: the rest of the one playing (`elapsed` into
@@ -1296,11 +1252,12 @@ mod degraded_notice_wiring_tests {
     }
 
     /// Build the reply the play path would send. An empty queue takes the
-    /// `Ordering::Less` branch, which needs no `TrackHandle` and therefore no
+    /// `Ordering::Less` branch, which needs no track and therefore no
     /// Discord, no songbird and no network.
     async fn reply(text: Option<&TextPerms>) -> (String, Option<String>) {
         let out = build_play_reply(
-            &[],
+            &QueueView::default(),
+            None,
             Mode::End,
             NewQueryType(QueryType::Keywords("anything".to_string())),
             text,
@@ -1325,7 +1282,8 @@ mod degraded_notice_wiring_tests {
     #[tokio::test]
     async fn without_embed_links_the_notice_is_in_the_content_and_the_embed_is_kept() {
         let out = build_play_reply(
-            &[],
+            &QueueView::default(),
+            None,
             Mode::End,
             NewQueryType(QueryType::Keywords("anything".to_string())),
             Some(&perms(TEXT_REQUIRED - Permissions::EMBED_LINKS)),
@@ -1408,8 +1366,8 @@ mod time_until_play_tests {
     use songbird::input::AuxMetadata;
 
     /// An offline queue whose tracks have these lengths, in seconds. The call
-    /// is returned so it outlives the handles.
-    async fn queue_of(lengths: &[Option<u64>]) -> (Arc<Mutex<Call>>, Vec<TrackHandle>) {
+    /// is returned so it outlives its tracks.
+    async fn queue_of(lengths: &[Option<u64>]) -> (Arc<Mutex<Call>>, QueueView) {
         let data = Data(Arc::new(DataInner::default()));
         let call = offline_call();
         let guard = data
@@ -1425,18 +1383,18 @@ mod time_until_play_tests {
             let source = songbird::input::File::new(format!("/nonexistent/{i}.opus")).into();
             enqueue_input_back(&guard, &call, source, Some(metadata), None).await;
         }
-        let queue = call.lock().await.queue().current_queue();
+        let queue = queue_view(&call).await;
         (call, queue)
     }
 
     /// The wait for the last track of `lengths`, bounded: `get_info` never
     /// answers on an offline call, and the reply must not wait for it.
     async fn wait_for(lengths: &[Option<u64>], mode: Mode) -> Option<Duration> {
-        let (_call, queue) = queue_of(lengths).await;
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            calculate_time_until_play(&queue, mode),
-        )
+        let (call, queue) = queue_of(lengths).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let playing = playback(&call).await;
+            calculate_time_until_play(&queue, playing, mode).await
+        })
         .await
         .expect("calculate_time_until_play outlived its bound")
     }
@@ -1470,9 +1428,10 @@ mod time_until_play_tests {
     #[tokio::test(start_paused = true)]
     async fn a_queued_reply_says_the_new_tracks_length_and_its_wait() {
         let footer = |lengths: &'static [Option<u64>]| async move {
-            let (_call, queue) = queue_of(lengths).await;
+            let (call, queue) = queue_of(lengths).await;
             let out = build_play_reply(
                 &queue,
+                playback(&call).await,
                 Mode::End,
                 NewQueryType(QueryType::Keywords("anything".into())),
                 None,
@@ -1602,9 +1561,10 @@ mod tests {
     #[tokio::test]
     async fn a_queued_playlist_is_announced_in_words() {
         let (_data, call, _ids, _rx) = crate::music::ops::test_support::queue_of(2).await;
-        let queue = call.lock().await.queue().current_queue();
+        let queue = queue_view(&call).await;
         let out = build_play_reply(
             &queue,
+            playback(&call).await,
             Mode::End,
             NewQueryType(QueryType::PlaylistLink(
                 "https://www.youtube.com/playlist?list=x".into(),

@@ -26,8 +26,17 @@ pub async fn queue_view(call: &Arc<Mutex<Call>>) -> QueueView {
         let handler = call.lock().await;
         (handler.current_channel(), handler.queue().current_queue())
     };
+    view_of(channel, &handles).await
+}
+
+/// The view of `handles` on a channel. Reads only each track's own data, so it
+/// is safe to call with the `Call` lock held.
+pub(crate) async fn view_of(
+    channel: Option<songbird::id::ChannelId>,
+    handles: &[TrackHandle],
+) -> QueueView {
     let mut entries = Vec::with_capacity(handles.len());
-    for handle in &handles {
+    for handle in handles {
         entries.push(entry_of(handle).await);
     }
     QueueView {
