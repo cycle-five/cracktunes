@@ -8,6 +8,7 @@ pub mod disconnect;
 pub mod lease;
 pub mod ops;
 pub mod perms;
+pub mod player;
 pub mod playing;
 pub mod query;
 pub(crate) use query::NewQueryType;
