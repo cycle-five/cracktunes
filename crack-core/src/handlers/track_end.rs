@@ -15,7 +15,7 @@ use crate::{
     music::query::NewQueryType,
     music::queue::{enqueue_input_back, pause_queue, preload_from_metadata},
     music::PlaybackOwner,
-    utils::{calculate_num_pages, forget_queue_message, get_track_handle_metadata},
+    utils::{calculate_num_pages, forget_queue_message},
     Data, //, Error,
 };
 use ::serenity::{
@@ -25,10 +25,13 @@ use ::serenity::{
     model::id::GuildId,
 };
 use crack_metrics::EndOutcome;
-use crack_music::music::{playing::queue_view, view::QueueEntry};
+use crack_music::music::{
+    playing::{current_entry, queue_view, set_current_volume, QueueListener},
+    view::{EndKind, QueueEntry, TrackEnded},
+};
 use crack_types::NewAuxMetadata;
 use crack_types::QueryType;
-use songbird::{tracks::TrackHandle, Call, Event, EventContext, EventHandler};
+use songbird::Call;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -53,52 +56,15 @@ pub struct ModifyQueueHandler {
     pub call: Arc<Mutex<Call>>,
 }
 
-use songbird::tracks::PlayMode;
-use songbird::tracks::TrackState;
-type TrackStates<'a> = &'a [(&'a TrackState, &'a TrackHandle)];
-
-pub struct TrackStatesUnion {
-    pub playing: bool,
-    pub paused: bool,
-    pub stopped: bool,
-    pub errored: bool,
-    pub end: bool,
-}
-
-fn get_track_states_union(track_states: TrackStates) -> TrackStatesUnion {
-    let mut union = TrackStatesUnion {
-        playing: false,
-        paused: false,
-        stopped: false,
-        errored: false,
-        end: false,
-    };
-
-    for (state, _) in track_states.iter() {
-        match state.playing {
-            PlayMode::Play => union.playing = true,
-            PlayMode::Pause => union.paused = true,
-            PlayMode::Stop => union.stopped = true,
-            PlayMode::End => union.end = true,
-            PlayMode::Errored(_) => union.errored = true,
-            _ => (),
-        }
-    }
-
-    union
-}
-
 /// How a queue track ended, for the playback metrics.
 ///
-/// A skip or stop ends the track with [`PlayMode::Stop`] (songbird's
-/// `TrackQueue::skip` calls `stop_current`); a natural end is `End`.
-fn end_outcome(mode: &PlayMode) -> EndOutcome {
-    match mode {
-        PlayMode::Errored(_) => EndOutcome::Errored,
-        PlayMode::Stop => EndOutcome::Skipped,
-        // `End`, and anything still running or paused (songbird's enum is
-        // non-exhaustive): the track simply ran its course.
-        _ => EndOutcome::Finished,
+/// A skip or stop ends the track as [`EndKind::Stopped`] (songbird's
+/// `TrackQueue::skip` calls `stop_current`); a natural end is `Finished`.
+fn end_outcome(kind: &EndKind) -> EndOutcome {
+    match kind {
+        EndKind::Failed { .. } => EndOutcome::Errored,
+        EndKind::Stopped => EndOutcome::Skipped,
+        EndKind::Finished => EndOutcome::Finished,
     }
 }
 
@@ -106,7 +72,7 @@ fn end_outcome(mode: &PlayMode) -> EndOutcome {
 /// mixed over the queue, not part of it, so its end is not the queue moving
 /// on. Each theme track seen is forgotten (a track ends once) and left out.
 /// `None` when every track was a theme: the handler then does nothing.
-pub(crate) fn without_themes<T: Copy>(
+pub(crate) fn without_themes<T: Clone>(
     economy: &crate::economy::registry::EconomyRegistry,
     tracks: &[T],
     uuid: impl Fn(&T) -> uuid::Uuid,
@@ -114,7 +80,7 @@ pub(crate) fn without_themes<T: Copy>(
     let queue: Vec<T> = tracks
         .iter()
         .filter(|t| !economy.take_theme_track(uuid(t)))
-        .copied()
+        .cloned()
         .collect();
     let only_themes = queue.is_empty() && !tracks.is_empty();
     (!only_themes).then_some(queue)
@@ -146,26 +112,20 @@ pub fn track_end_status(gp_active: bool, next_exists: bool, autoplay: bool) -> T
     }
 }
 
-/// Event handler to handle the end of a track.
+/// Handle the end of a track.
 #[async_trait]
-impl EventHandler for TrackEndHandler {
-    async fn act(&self, event_ctx: &EventContext<'_>) -> Option<Event> {
+impl QueueListener for TrackEndHandler {
+    async fn tracks_ended(&self, ended: &[TrackEnded]) {
         // 🔑 First: a walk-on theme ending is not the queue moving on. Played
         // beside the queue, it ends here like any track, and would otherwise
         // forget the skip votes, autopause the music it was mixed over,
         // report a failure, start autoplay and redraw the status. Only the
         // queue's tracks go on from here.
-        let tracks = match event_ctx {
-            EventContext::Track(tracks) => {
-                match without_themes(&self.data.economy, tracks, |(_, handle)| handle.uuid()) {
-                    Some(queue_tracks) => queue_tracks,
-                    None => return None,
-                }
-            },
-            _ => Vec::new(),
+        let Some(tracks) = without_themes(&self.data.economy, ended, |t| t.entry.id) else {
+            return;
         };
-        for (state, _) in &tracks {
-            crack_metrics::track_ended(end_outcome(&state.playing));
+        for track in &tracks {
+            crack_metrics::track_ended(end_outcome(&track.ending.kind));
         }
         // 🪤 These five were ERROR (#512) -- leftover printf debugging, not
         // failures. The rest of this function already uses `trace!` for its
@@ -213,7 +173,7 @@ impl EventHandler for TrackEndHandler {
             if self.data.gp_remove_if_parked(self.guild_id) {
                 tracing::trace!("gp: collected the parked game in {}", self.guild_id);
             }
-            return None;
+            return;
         }
 
         if autopause {
@@ -254,7 +214,7 @@ impl EventHandler for TrackEndHandler {
 
         // A track that could not play says so, rather than leaving the
         // channel to wonder why the music stopped.
-        let failed = track_failed::failures(&tracks).await;
+        let failed = track_failed::failures(&tracks);
         if !failed.is_empty() {
             if let Some(channel) = self.notice_channel(music_channel).await {
                 let transport = DiscordTransport {
@@ -279,8 +239,11 @@ impl EventHandler for TrackEndHandler {
             // `debug!` rather than `trace!`: this one is genuinely useful when
             // debugging playback, being the whole track-state slice. It is
             // still not an error.
-            tracing::debug!("TrackEvent: {:?}", tracks);
-            if get_track_states_union(&tracks).errored {
+            tracing::debug!("tracks ended: {:?}", tracks);
+            if tracks
+                .iter()
+                .any(|t| matches!(t.ending.kind, EndKind::Failed { .. }))
+            {
                 self.data.set_autoplay(self.guild_id, false).await;
                 tracing::warn!("autoplay disabled for {}: track errored", self.guild_id);
                 // Speaks up only when a music channel is configured.
@@ -293,29 +256,29 @@ impl EventHandler for TrackEndHandler {
             }
         }
 
-        let next_exists = self.call.lock().await.queue().current().is_some();
+        let next_exists = current_entry(&self.call).await.is_some();
         match track_end_status(self.data.gp_is_active(self.guild_id), next_exists, autoplay) {
-            TrackEndStatus::Nothing => return None,
+            TrackEndStatus::Nothing => return,
             TrackEndStatus::NowPlaying => {
                 self.show_now_playing().await;
-                return None;
+                return;
             },
             TrackEndStatus::Finished => {
                 self.show_finished().await;
-                return None;
+                return;
             },
             TrackEndStatus::Autoplay => {},
         }
 
         // The track that just ended seeds the next recommendation. No database:
         // neither YouTube's Mix nor Deezer needs one, so autoplay works without one.
-        let ended: Option<TrackHandle> = tracks.first().map(|(_, handle)| (*handle).clone());
+        let ended: Option<QueueEntry> = tracks.first().map(|t| t.entry.clone());
 
         // Where "autoplay off" is announced. The status message resolves its
         // own channel.
         let Some(channel) = self.notice_channel(music_channel).await else {
             // Not connected any more: nowhere to announce, nothing to play into.
-            return None;
+            return;
         };
 
         // 🔴 This replaces a Spotify path that could never run: it needed client
@@ -329,7 +292,7 @@ impl EventHandler for TrackEndHandler {
             tracing::warn!("autoplay disabled for {}: no recommendation", self.guild_id);
             self.announce_autoplay_off(channel).await;
             self.show_finished_unless_playing().await;
-            return None;
+            return;
         };
         tracing::debug!(
             "autoplay in {}: `{} - {}` from {}",
@@ -351,7 +314,6 @@ impl EventHandler for TrackEndHandler {
                 self.show_finished_unless_playing().await;
             },
         }
-        None
     }
 }
 
@@ -402,7 +364,7 @@ impl TrackEndHandler {
     /// 🔑 The Call guard is a temporary, released at the end of the `let`,
     /// before `show_finished` takes the slot lock.
     async fn show_finished_unless_playing(&self) {
-        let nothing_current = self.call.lock().await.queue().current().is_none();
+        let nothing_current = current_entry(&self.call).await.is_none();
         if nothing_current {
             self.show_finished().await;
         }
@@ -412,7 +374,7 @@ impl TrackEndHandler {
     /// seeded from the track that just ended.
     async fn next_autoplay_track(
         &self,
-        ended: Option<TrackHandle>,
+        ended: Option<QueueEntry>,
     ) -> Option<crack_musicreco::Recommendation> {
         let reco = self.data.musicreco.clone()?;
         let guild_id = self.guild_id;
@@ -422,14 +384,9 @@ impl TrackEndHandler {
                 let Some(ended) = ended else {
                     return Vec::new();
                 };
-                let meta = match get_track_handle_metadata(&ended).await {
-                    Ok(meta) => meta,
-                    Err(e) => {
-                        tracing::debug!(
-                            "autoplay in {guild_id}: no metadata on the ended track: {e}"
-                        );
-                        return Vec::new();
-                    },
+                let Some(meta) = ended.meta else {
+                    tracing::debug!("autoplay in {guild_id}: no metadata on the ended track");
+                    return Vec::new();
                 };
                 let Some(raw) = autoplay::raw_track(&meta) else {
                     tracing::debug!("autoplay in {guild_id}: the ended track has no title");
@@ -452,7 +409,7 @@ use songbird::input::Input as SongbirdInput;
 /// one, so the guard cannot be supplied by the caller.
 ///
 /// [`PlaybackOwner::Free`] is what it locks as. Its only caller is the autoplay
-/// tail of [`TrackEndHandler::act`], which has already returned early for any
+/// tail of [`TrackEndHandler::tracks_ended`], which has already returned early for any
 /// guild a game owns, so nothing holds the lease by then -- and locking as
 /// `Game` would be refused for every ordinary guild.
 pub async fn queue_query(
@@ -500,24 +457,18 @@ async fn enqueue_resolved_autoplay(
     Ok(enqueue_input_back(&guard, call, source, metadata, preload).await)
 }
 
-/// Event handler to set the volume of the playing track to the volume
-/// set in the guild settings after a queue modification.
+/// Set the volume of the playing track to the volume set in the guild
+/// settings after a queue modification, and refresh the queue messages.
 #[async_trait]
-impl EventHandler for ModifyQueueHandler {
-    async fn act(&self, _ctx: &EventContext<'_>) -> Option<Event> {
-        let queue = {
-            let handler = self.call.lock().await;
-            handler.queue().current_queue()
-        };
+impl QueueListener for ModifyQueueHandler {
+    async fn tracks_ended(&self, _ended: &[TrackEnded]) {
         let vol = {
             let guild_settings = self.data.get_guild_settings(self.guild_id).await;
             guild_settings.map(|x| x.volume)
         };
 
-        if let (Some(vol), Some(track)) = (vol, queue.first()) {
-            // The track can end between the snapshot above and here. That is
-            // not worth a panic on songbird's event task.
-            let _ = track.set_volume(vol);
+        if let Some(vol) = vol {
+            set_current_volume(&self.call, vol).await;
         }
         let transport = DiscordTransport {
             http: self.http.clone(),
@@ -525,8 +476,6 @@ impl EventHandler for ModifyQueueHandler {
         };
         let view = queue_view(&self.call).await;
         update_queue_messages(&transport, self.data.clone(), &view.entries, self.guild_id).await;
-
-        None
     }
 }
 
@@ -613,15 +562,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn end_outcome_from_play_mode() {
-        let errored = PlayMode::Errored(songbird::tracks::PlayError::Create(Arc::new(
-            songbird::input::AudioStreamError::Unsupported,
-        )));
-        assert_eq!(end_outcome(&errored), EndOutcome::Errored);
-        assert_eq!(end_outcome(&PlayMode::End), EndOutcome::Finished);
+    fn end_outcome_from_end_kind() {
+        let failed = EndKind::Failed {
+            reason: crack_common::failure::FailReason::Format,
+            error: "unsupported".to_owned(),
+        };
+        assert_eq!(end_outcome(&failed), EndOutcome::Errored);
+        assert_eq!(end_outcome(&EndKind::Finished), EndOutcome::Finished);
         // `TrackQueue::skip` and `/stop` stop the track; that is the only
-        // way a track reaches `Stop`.
-        assert_eq!(end_outcome(&PlayMode::Stop), EndOutcome::Skipped);
+        // way a track reaches `Stopped`.
+        assert_eq!(end_outcome(&EndKind::Stopped), EndOutcome::Skipped);
     }
 
     /// The wording is the user's, exactly, so it is pinned against literals
@@ -696,13 +646,13 @@ mod tests {
         assert!(!reg.is_theme_track(other_theme));
     }
 
-    /// The guard is `act`'s first line: a theme ending alone leaves what the
-    /// queue owns alone. The skip votes are what `act` touches first, so they
+    /// The guard is `tracks_ended`'s first line: a theme ending alone leaves what the
+    /// queue owns alone. The skip votes are what `tracks_ended` touches first, so they
     /// show it; a queue track's end still forgets them.
     #[tokio::test]
     async fn a_theme_ending_leaves_the_queue_alone() {
+        use crack_music::music::view::Ending;
         use serenity::all::UserId;
-        use songbird::tracks::TrackState;
         let data = Data(Arc::new(crate::DataInner::default()));
         let guild_id = GuildId::new(1);
         let call = Arc::new(Mutex::new(
@@ -710,21 +660,20 @@ mod tests {
         ));
         let theme_id = uuid::Uuid::from_u128(7);
         data.economy.add_theme_track(theme_id);
-        let play = |id: uuid::Uuid| {
-            let call = call.clone();
-            async move {
-                let source = songbird::input::File::new("/nonexistent/clip.opus");
-                let mut h = call.lock().await;
-                crate::music::queue::play_beside_queue(
-                    &mut h,
-                    crate::music::queue::new_track(source.into(), None, None),
-                    id,
-                    1.0,
-                )
-            }
+        let ended = |id: uuid::Uuid| TrackEnded {
+            entry: QueueEntry {
+                id,
+                meta: None,
+                requester: None,
+            },
+            ending: Ending {
+                play_time: std::time::Duration::ZERO,
+                position: std::time::Duration::ZERO,
+                kind: EndKind::Finished,
+            },
         };
-        let theme = play(theme_id).await;
-        let other = play(uuid::Uuid::from_u128(8)).await;
+        let theme = ended(theme_id);
+        let other = ended(uuid::Uuid::from_u128(8));
         let vote = |data: Data| async move {
             data.guild_cache_map
                 .lock()
@@ -749,15 +698,13 @@ mod tests {
             http: Arc::new(Http::new(crack_types::get_valid_token())),
             call: call.clone(),
         };
-        let state = TrackState::default();
 
-        let ended = handler.act(&EventContext::Track(&[(&state, &theme)])).await;
-        assert!(ended.is_none());
+        handler.tracks_ended(&[theme]).await;
         assert_eq!(votes(data.clone()).await, 1, "the theme's end kept them");
         assert!(!data.economy.is_theme_track(theme_id), "forgotten");
 
         // The observation works: any other track's end forgets them.
-        handler.act(&EventContext::Track(&[(&state, &other)])).await;
+        handler.tracks_ended(&[other]).await;
         assert_eq!(votes(data.clone()).await, 0);
     }
 

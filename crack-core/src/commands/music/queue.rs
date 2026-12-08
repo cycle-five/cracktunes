@@ -17,8 +17,7 @@ use crate::{
 use ::serenity::builder::CreateInteractionResponse;
 use ::serenity::futures::StreamExt;
 use crack_model::Card;
-use crack_music::music::playing::queue_view;
-use songbird::{Event, TrackEvent};
+use crack_music::music::playing::{queue_view, watch_queue};
 use std::{cmp::min, ops::Add, sync::Arc, time::Duration};
 use tokio::sync::RwLock;
 
@@ -90,9 +89,8 @@ pub async fn queue_internal(ctx: Context<'_>) -> Result<(), Error> {
         .push((message.clone(), page.clone()));
 
     // refresh the queue interaction whenever a track ends
-    crate::handlers::add_global_handler(
+    watch_queue(
         &mut *call.lock().await,
-        Event::Track(TrackEvent::End),
         ModifyQueueHandler {
             http: ctx.serenity_context().http.clone(),
             cache: ctx.serenity_context().cache.clone(),

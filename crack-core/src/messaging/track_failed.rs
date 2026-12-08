@@ -12,10 +12,9 @@
 use crate::messaging::message::CrackedMessage;
 use crate::messaging::render::{render, RenderCx};
 use crate::messaging::transport::{Transport, TransportError};
-use crate::utils::get_track_handle_metadata;
 use crate::Data;
 use serenity::all::{GenericChannelId, GuildId, MessageId};
-use songbird::tracks::{PlayMode, TrackHandle, TrackState};
+use crack_music::music::view::{EndKind, TrackEnded};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -123,24 +122,21 @@ pub async fn report(
 }
 
 /// The tracks in an `End` event that ended in error, with their titles.
-pub async fn failures(tracks: &[(&TrackState, &TrackHandle)]) -> Vec<Failure> {
-    let mut out = Vec::new();
-    for (state, handle) in tracks {
-        let PlayMode::Errored(err) = &state.playing else {
-            continue;
-        };
-        let title = get_track_handle_metadata(handle)
-            .await
-            .ok()
-            .and_then(|meta| meta.title);
-        // The full error stays here, in the log.
-        tracing::info!("track {} failed: {err}", handle.uuid());
-        out.push(Failure {
-            title,
-            reason: FailReason::of(err),
-        });
-    }
-    out
+pub fn failures(ended: &[TrackEnded]) -> Vec<Failure> {
+    ended
+        .iter()
+        .filter_map(|t| {
+            let EndKind::Failed { reason, error } = &t.ending.kind else {
+                return None;
+            };
+            // The full error stays here, in the log.
+            tracing::info!("track {} failed: {error}", t.entry.id);
+            Some(Failure {
+                title: t.entry.title().map(str::to_owned),
+                reason: *reason,
+            })
+        })
+        .collect()
 }
 
 /// Tell `channel` about `failures` in `guild`. A `/gp` game reports its own
@@ -167,7 +163,6 @@ pub async fn notify(
 mod tests {
     use super::*;
     use crate::messaging::test_support::{FakeTransport, Op};
-    use songbird::tracks::PlayError;
 
     const GUILD: GuildId = GuildId::new(1);
 
@@ -401,27 +396,37 @@ mod tests {
         assert_eq!(fake.ops(), vec![]);
     }
 
-    /// An errored state is reported with the track's title; a track that
+    /// A failed ending is reported with the track's title; a track that
     /// ended normally in the same event is not.
-    #[tokio::test]
-    async fn only_errored_tracks_are_failures() {
-        use crate::music::ops::test_support::queue_of;
-        use songbird::tracks::{LoopState, ReadyState};
-        let (_data, call, _ids, _rx) = queue_of(2).await;
-        let handles = call.lock().await.queue().current_queue();
-        let state = |playing| TrackState {
-            playing,
-            volume: 1.0,
-            position: Duration::ZERO,
-            play_time: Duration::ZERO,
-            loops: LoopState::default(),
-            ready: ReadyState::Uninitialised,
+    #[test]
+    fn only_errored_tracks_are_failures() {
+        use crack_music::music::view::{Ending, QueueEntry};
+        let ended = |n: u128, kind| TrackEnded {
+            entry: QueueEntry {
+                id: uuid::Uuid::from_u128(n),
+                meta: Some(songbird::input::AuxMetadata {
+                    title: Some(format!("t{n}")),
+                    ..Default::default()
+                }),
+                requester: None,
+            },
+            ending: Ending {
+                play_time: Duration::ZERO,
+                position: Duration::ZERO,
+                kind,
+            },
         };
-        let errored = state(PlayMode::Errored(PlayError::Parse(Arc::new(
-            symphonia::core::errors::Error::Unsupported("adts"),
-        ))));
-        let ended = state(PlayMode::End);
-        let got = failures(&[(&errored, &handles[0]), (&ended, &handles[1])]).await;
+        let got = failures(&[
+            ended(
+                0,
+                EndKind::Failed {
+                    reason: FailReason::Format,
+                    error: "unsupported".to_owned(),
+                },
+            ),
+            ended(1, EndKind::Finished),
+            ended(2, EndKind::Stopped),
+        ]);
         assert_eq!(got, vec![failed("t0", FailReason::Format)]);
     }
 }

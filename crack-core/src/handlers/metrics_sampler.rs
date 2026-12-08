@@ -6,7 +6,8 @@ use crack_metrics::{
     set_voice_connections, GatewayEvent,
 };
 use poise::serenity_prelude::Context as SerenityContext;
-use songbird::{tracks::PlayMode, Songbird};
+use crack_music::music::playing::playback;
+use songbird::Songbird;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -26,9 +27,6 @@ type LatencyReader = Arc<dyn Fn() -> Option<Duration> + Send + Sync>;
 /// Reads the latency of the shard runner that most recently said `Ready`. serenity
 /// builds a new runner per restart, so this is replaced on every `Ready`.
 static LATENCY_SLOT: Mutex<Option<LatencyReader>> = Mutex::new(None);
-
-/// How long the sampler waits on one track's state before treating it as not playing.
-const TRACK_STATE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// What one voice call looks like to the sampler. Built from songbird by `observe`, by hand in tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,11 +131,6 @@ fn current_latency() -> Option<Duration> {
     reader()
 }
 
-/// A paused, stopped, ended or errored track is not playing.
-pub fn is_playing(mode: &PlayMode) -> bool {
-    matches!(mode, PlayMode::Play)
-}
-
 /// Reads every voice call songbird manages.
 pub async fn observe(songbird: &Songbird) -> Vec<CallSample> {
     let mut samples = Vec::new();
@@ -146,24 +139,16 @@ pub async fn observe(songbird: &Songbird) -> Vec<CallSample> {
     let calls: Vec<_> = songbird.iter().collect();
     for (guild_id, call) in calls {
         // Hold the call lock only long enough to copy what we need.
-        let (connected, queue) = {
+        let (connected, queued) = {
             let call = call.lock().await;
-            (call.current_connection().is_some(), call.queue().clone())
+            (call.current_connection().is_some(), call.queue().len())
         };
-        let playing = match queue.current() {
-            Some(handle) => {
-                match tokio::time::timeout(TRACK_STATE_TIMEOUT, handle.get_info()).await {
-                    Ok(Ok(state)) => is_playing(&state.playing),
-                    _ => false,
-                }
-            },
-            None => false,
-        };
+        let playing = playback(&call).await.is_some_and(|p| p.playing);
         samples.push(CallSample {
             guild_id: guild_id.get(),
             connected,
             playing,
-            queued: queue.len(),
+            queued,
         });
     }
     samples
@@ -252,18 +237,6 @@ mod tests {
         let ((), c) = capture(|| record(&samples, 0));
         assert_eq!(c.series().len(), 3, "only the three gauges");
         assert_eq!(c.gauge(names::QUEUED_TRACKS, &[]), Some(1.0));
-    }
-
-    #[test]
-    fn only_play_counts_as_playing() {
-        assert!(is_playing(&PlayMode::Play));
-        assert!(!is_playing(&PlayMode::Pause));
-        assert!(!is_playing(&PlayMode::Stop));
-        assert!(!is_playing(&PlayMode::End));
-        let err = symphonia::core::errors::Error::Unsupported("test");
-        assert!(!is_playing(&PlayMode::Errored(
-            songbird::tracks::PlayError::Seek(std::sync::Arc::new(err))
-        )));
     }
 
     #[test]
