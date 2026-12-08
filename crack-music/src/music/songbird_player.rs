@@ -246,9 +246,8 @@ fn theme_track(input: Input, uuid: Uuid, volume: f32) -> Track {
 /// Play `track` over `call`'s voice rather than in the queue: a walk-on theme,
 /// mixed with whatever the queue plays and gone when it ends. It is not
 /// queued: the queue's order, its audit log and `/queue` never see it. `uuid`
-/// is the track's id, chosen by the caller so it can be marked before the
-/// track exists (see `handlers::track_end::without_themes`). It plays at
-/// `volume`, the guild's music volume.
+/// is the track's id, chosen by the caller. It plays at `volume`, the guild's
+/// music volume.
 ///
 /// The input is built as the queue's player builds one: the track's warm
 /// input if it has one, else its link through [`input_for`], then the

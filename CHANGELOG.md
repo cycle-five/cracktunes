@@ -10,6 +10,15 @@ checks both.
 
 ## Unreleased
 
+## v0.51.0 (2026-12-08)
+
+### Internal
+- The bot keeps each server's queue itself and gives songbird one track at a
+  time, with the next one prepared. songbird's own queue is no longer used.
+  Second step toward #398; no change in behaviour is intended.
+- A track removed from the queue before it played no longer counts as an
+  ended track in the metrics.
+
 ## v0.50.0 (2026-12-08)
 
 ### Fixed

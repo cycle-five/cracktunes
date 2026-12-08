@@ -13,7 +13,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::time::Instant;
-use uuid::Uuid;
 
 #[derive(Debug, Clone, Default)]
 pub struct EconomyRegistry {
@@ -42,10 +41,6 @@ pub struct EconomyRegistry {
     /// Servers where a walk-on theme is playing: one at a time per server.
     /// Held by a [`ThemeGuard`], which lets go when dropped.
     theme_playing: Arc<DashSet<GuildId>>,
-    /// The tracks that are walk-on themes, mixed over a queue rather than in
-    /// it. A theme's end is not the queue moving on: the global track-end
-    /// handler leaves these alone.
-    theme_tracks: Arc<DashSet<Uuid>>,
     /// Where the CrackCoin token stands.
     #[cfg(feature = "crack-coin")]
     pub coin: crate::coin::registry::CoinRegistry,
@@ -247,22 +242,6 @@ impl EconomyRegistry {
         })
     }
 
-    /// Mark `track` as a walk-on theme, before it can play.
-    pub fn add_theme_track(&self, track: Uuid) {
-        self.theme_tracks.insert(track);
-    }
-
-    /// Whether `track` is a walk-on theme. If it is, it is forgotten: a
-    /// track ends once.
-    pub fn take_theme_track(&self, track: Uuid) -> bool {
-        self.theme_tracks.remove(&track).is_some()
-    }
-
-    /// Whether `track` is a walk-on theme still remembered.
-    pub fn is_theme_track(&self, track: Uuid) -> bool {
-        self.theme_tracks.contains(&track)
-    }
-
     pub fn set_one_opted_out(&self, g: GuildId, u: UserId, out: bool) {
         let mut set = self.opted_out.entry(g).or_default();
         if out {
@@ -393,19 +372,6 @@ mod tests {
         assert!(reg.try_theme_guard(other).is_none(), "still held");
         drop(elsewhere);
         assert!(reg.try_theme_guard(other).is_some());
-    }
-
-    #[test]
-    fn theme_tracks_are_remembered_until_taken() {
-        let reg = EconomyRegistry::default();
-        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
-        reg.add_theme_track(a);
-        assert!(reg.is_theme_track(a));
-        assert!(!reg.is_theme_track(b));
-        assert!(!reg.take_theme_track(b), "not a theme");
-        assert!(reg.take_theme_track(a));
-        assert!(!reg.is_theme_track(a), "taken once");
-        assert!(!reg.take_theme_track(a));
     }
 
     #[test]

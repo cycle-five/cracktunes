@@ -6,7 +6,6 @@ use crate::{
     poise_ext::ContextExt as _,
     Context, Error,
 };
-use crack_music::music::playing::current_entry;
 use sqlx::PgPool;
 
 /// Adds a song to a playlist
@@ -29,8 +28,10 @@ pub async fn add_to_playlist(
     let call = crate::commands::connected_call(&manager, guild_id, None)
         .await
         .ok_or(CrackedError::NotConnected)?;
-    let cur_track = current_entry(&call)
-        .await
+    let cur_track = ctx
+        .data()
+        .queue(guild_id)
+        .current()
         .ok_or(CrackedError::NothingPlaying)?;
     let metadata = match &cur_track.meta {
         Some(meta) => meta,
