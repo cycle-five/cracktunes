@@ -448,8 +448,8 @@ impl QueueListener for ModifyQueueHandler {
             http: self.http.clone(),
             cache: self.cache.clone(),
         };
-        let view = self.data.queue(self.guild_id).view().await;
-        update_queue_messages(&transport, self.data.clone(), &view.entries, self.guild_id).await;
+        let entries = self.data.queue(self.guild_id).entries();
+        update_queue_messages(&transport, self.data.clone(), &entries, self.guild_id).await;
     }
 }
 

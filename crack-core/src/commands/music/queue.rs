@@ -63,7 +63,7 @@ pub async fn queue_internal(ctx: Context<'_>) -> Result<(), Error> {
     let own_queue = ctx.data().queue(guild_id);
 
     // FIXME
-    let tracks = own_queue.view().await.entries;
+    let tracks = own_queue.entries();
     tracing::info!("tracks: {:?}", tracks.len());
 
     let num_pages = calculate_num_pages(&tracks);
@@ -106,7 +106,7 @@ pub async fn queue_internal(ctx: Context<'_>) -> Result<(), Error> {
         let btn_id = &mci.data.custom_id;
 
         // refetch the queue in case it changed
-        let tracks = own_queue.view().await.entries;
+        let tracks = own_queue.entries();
 
         let page_num = {
             let mut page_wlock = page.write().await;

@@ -1154,7 +1154,7 @@ pub async fn queue_aux_metadata(
         let _ = queue_track_back(ctx, &call, &query_type).await?;
     }
 
-    let queue = ctx.data().queue(guild_id).view().await.entries;
+    let queue = ctx.data().queue(guild_id).entries();
     update_queue_messages(
         &crate::messaging::transport::DiscordTransport::of(ctx.serenity_context()),
         ctx.data(),

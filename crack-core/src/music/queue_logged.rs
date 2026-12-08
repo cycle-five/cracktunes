@@ -401,7 +401,7 @@ pub async fn queue_resolved_list_back(
         std::iter::repeat_n(Source::Youtube, first.count()),
         guild_id,
     );
-    let snapshot = ctx.data().queue(guild_id).view().await.entries;
+    let snapshot = ctx.data().queue(guild_id).entries();
     drop(guard);
     update_queue_messages(
         &crate::messaging::transport::DiscordTransport::of(ctx.serenity_context()),
@@ -435,7 +435,7 @@ pub async fn queue_resolved_list_back(
             guild_id,
         );
         queued += inserted.count();
-        let snapshot = ctx.data().queue(guild_id).view().await.entries;
+        let snapshot = ctx.data().queue(guild_id).entries();
         drop(guard);
         update_queue_messages(
             &crate::messaging::transport::DiscordTransport::of(ctx.serenity_context()),
@@ -500,7 +500,7 @@ async fn enqueue_resolved_and_snapshot(
         .await?;
     // The whole queue, not what this call added -- `update_queue_messages`
     // redraws the whole queue message. See #333.
-    Ok(ctx.data().queue(guild_id).view().await.entries)
+    Ok(ctx.data().queue(guild_id).entries())
 }
 
 /// Queue a list of keywords to be played with an offset.
@@ -614,7 +614,7 @@ pub async fn queue_query_list_offset(
     let client = http_utils::get_client_old().clone();
     let inserted = enqueue_resolved_tracks_at(&guard, &call, tracks, client, offset).await;
     note_started(sources.iter().copied().take(inserted.count()), guild_id);
-    let cur_q = ctx.data().queue(guild_id).view().await.entries;
+    let cur_q = ctx.data().queue(guild_id).entries();
     drop(guard);
 
     update_queue_messages(

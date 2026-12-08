@@ -642,7 +642,7 @@ mod test {
         use std::time::Duration;
         let (data, _call, _ids, _rx) = crate::music::ops::test_support::queue_of(1).await;
         let queue = data.queues.get(crate::music::ops::test_support::GUILD);
-        let entry = queue.view().await.entries[0].clone();
+        let entry = queue.entries()[0].clone();
         let card = tokio::time::timeout(Duration::from_secs(5), async {
             now_playing_card(&entry, queue.playback().await)
         })
@@ -664,7 +664,7 @@ mod test {
         use std::time::Duration;
         let (data, _call, ids, _rx) = crate::music::ops::test_support::queue_of(1).await;
         let queue = data.queues.get(crate::music::ops::test_support::GUILD);
-        let entry = queue.view().await.entries[0].clone();
+        let entry = queue.entries()[0].clone();
         let guild = serenity::all::GuildId::new(1);
         let card = tokio::time::timeout(Duration::from_secs(5), async {
             now_playing_status_card(&entry, queue.playback().await, guild)
@@ -689,7 +689,7 @@ mod test {
         use std::time::Duration;
         let (data, _call, _ids, _rx) = crate::music::ops::test_support::queue_of(1).await;
         let queue = data.queues.get(crate::music::ops::test_support::GUILD);
-        let entry = queue.view().await.entries[0].clone();
+        let entry = queue.entries()[0].clone();
         let card = tokio::time::timeout(Duration::from_secs(5), async {
             now_playing_card(&entry, queue.playback().await)
         })
@@ -798,7 +798,7 @@ mod test {
             let track = new_track(source, Some(metadata), requester.map(UserId::new));
             enqueue_playing_back(&guard, &call, track, None).await;
         }
-        let queued = data.queue(guild).view().await.entries;
+        let queued = data.queue(guild).entries();
         (call, queued)
     }
 
@@ -1264,7 +1264,7 @@ mod test {
             enqueue_playing_back(&guard, &call, track, None).await;
         }
         let queue = data.queues.get(GUILD);
-        let queued = queue.view().await.entries;
+        let queued = queue.entries();
         let titled_track = &queued[1];
         assert_eq!(titled_track.title(), Some("Hit That"));
         assert_eq!(
@@ -1280,7 +1280,7 @@ mod test {
         enqueue_input_back(&guard, &call, file(), Some(titled("Want You Bad")), None).await;
         enqueue_input_back(&guard, &call, file(), None, None).await;
 
-        let entries = queue.view().await.entries;
+        let entries = queue.entries();
         let _ = create_queue_embed(&entries, 0).await;
         for track in &entries {
             // The embed reads the metadata and the requester first, then asks

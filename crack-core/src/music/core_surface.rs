@@ -30,7 +30,7 @@ impl Surface for CoreSurface {
     ) {
         match (settle, call) {
             (Settle::QueueMessages, Some(_)) => {
-                let queue = self.data.queue(cx.guild_id).view().await.entries;
+                let queue = self.data.queue(cx.guild_id).entries();
                 update_queue_messages(&cx.transport(), self.data.clone(), &queue, cx.guild_id)
                     .await;
             },

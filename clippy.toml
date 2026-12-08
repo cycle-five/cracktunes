@@ -40,14 +40,14 @@ disallowed-methods = [
     # blanket `From` and cannot be banned, which is why the queueing side has
     # to be closed completely -- a track built that way has nowhere to go.
     { path = "songbird::tracks::Track::new", reason = "a Track without TrackData panics its first reader; use queue::new_track" },
-    { path = "songbird::tracks::Track::new_with_uuid", reason = "a Track without TrackData panics its first reader; use queue::new_track" },
+    { path = "songbird::tracks::Track::new_with_uuid", reason = "a songbird Track is built only in crack-music's songbird player; build a queue track with queue::new_track" },
     { path = "songbird::tracks::Track::new_with_data", reason = "only queue::new_track may attach the data, so every Track carries TrackData; use queue::new_track" },
     { path = "songbird::tracks::Track::new_with_uuid_and_data", reason = "only queue::new_track may attach the data, so every Track carries TrackData; use queue::new_track" },
     { path = "songbird::driver::Driver::play", reason = "plays a bare Track outside the queue, which may carry no TrackData; use the functions in music::queue" },
     { path = "songbird::driver::Driver::play_input", reason = "plays an Input with no TrackData at all; use the functions in music::queue" },
     { path = "songbird::driver::Driver::play_only", reason = "plays a bare Track outside the queue, which may carry no TrackData; use the functions in music::queue" },
     { path = "songbird::driver::Driver::play_only_input", reason = "plays an Input with no TrackData at all; use the functions in music::queue" },
-    { path = "songbird::tracks::TrackHandle::data", reason = "panics on a track without TrackData; read it through music::playing (queue_view or current_entry)" },
+    { path = "songbird::tracks::TrackHandle::data", reason = "panics on a track without TrackData; read the queue through GuildQueue::view / entries (crack_music::music::guild_queue) and music::view" },
     # 🪤 Tests only (nothing in the bot builds a standalone call): songbird's
     # scheduler dies with the test runtime that first builds a call, so a later
     # test's call panics. See music::ops::test_support::standalone_call.
@@ -165,7 +165,7 @@ disallowed-types = [
     # PlayingTrack, so that a later step can route a track to another player
     # without touching its consumers.
     { path = "songbird::tracks::Track", reason = "only crack-music's queue modules name songbird tracks; read through music::playing and music::view" },
-    { path = "songbird::tracks::TrackHandle", reason = "read through music::playing (queue_view, current_entry, playback) and control through PlayingTrack" },
+    { path = "songbird::tracks::TrackHandle", reason = "read through GuildQueue::view / entries / playback and music::view, and control through PlayingTrack" },
     { path = "songbird::tracks::TrackState", reason = "read music::view::Playback or music::view::Ending" },
     { path = "songbird::tracks::PlayMode", reason = "read music::view::Playback or music::view::EndKind" },
     { path = "songbird::tracks::LoopState", reason = "read music::view::Playback::looping" },
