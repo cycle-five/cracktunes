@@ -5,6 +5,7 @@ pub mod autoplay;
 mod autoplay_probe;
 pub mod connected;
 pub mod disconnect;
+pub mod guild_queue;
 pub mod lease;
 pub mod ops;
 pub mod perms;
