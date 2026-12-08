@@ -19,7 +19,7 @@ checks both.
 
 ### Internal
 
-- Internal: the queue's readers and track-end handling no longer use
+- The queue's readers and track-end handling no longer use
   songbird's track types directly. First step toward a queue the bot owns
   (#398). No change in behaviour.
 

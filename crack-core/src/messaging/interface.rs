@@ -708,8 +708,9 @@ mod test {
     }
 
     /// Ruling R9: the card reads repeat from the same bounded `get_info`
-    /// answer as pause. A track looping forever or `n` more times has no end
-    /// time; `Finite(0)` is an ordinary track; pause wins over repeat.
+    /// answer as pause. A track looping forever has no end time; a finite
+    /// repeat count (`Finite(n)`) is an ordinary track, as the bot only ever
+    /// sets `Infinite` or `Finite(0)`; pause wins over repeat.
     #[test]
     fn the_card_reads_pause_and_repeat_from_the_track_state() {
         use super::progress_of;

@@ -121,7 +121,7 @@ pub async fn report(
     }
 }
 
-/// The tracks in an `End` event that ended in error, with their titles.
+/// The ended tracks that ended in error, with their titles.
 pub fn failures(ended: &[TrackEnded]) -> Vec<Failure> {
     ended
         .iter()

@@ -984,9 +984,9 @@ mod test {
 
     use super::*;
     use crate::music::audit::Actor;
-    use crate::music::playing::queued;
     use crate::music::audit::{AuditEvent, BotReason, TrackRef};
     use crate::music::ops::test_support::*;
+    use crate::music::playing::queued;
     use crate::music::track_data::get_requesting_user;
     use crate::music::{MusicData, PlaybackOwner};
 
@@ -1152,6 +1152,76 @@ mod test {
             }
         );
         assert!(rx.try_recv().is_err(), "one record, not three");
+    }
+
+    /// The tracks land at the offset, in the order given, and the audit log
+    /// gets one `Add` naming the index.
+    #[tokio::test]
+    async fn enqueueing_at_an_offset_inserts_in_order_and_records_one_add() {
+        let (data, call, _ids, mut rx) = queue_of(3).await;
+        let guard = data
+            .lock_queue(GUILD, PlaybackOwner::Free, actor())
+            .await
+            .unwrap();
+        let tracks = (0..2)
+            .map(|i| {
+                ResolvedTrack::new(QueryType::VideoLink(
+                    "http://127.0.0.1:9/unreachable".to_owned(),
+                ))
+                .with_metadata(titled(&format!("n{i}")))
+            })
+            .collect::<Vec<_>>();
+        let inserted =
+            enqueue_resolved_tracks_at(&guard, &call, tracks, reqwest::Client::new(), 1).await;
+        assert_eq!(inserted.entries.len(), 2);
+        let titles = crate::music::playing::queue_view(&call)
+            .await
+            .entries
+            .iter()
+            .map(|e| e.title().map(str::to_owned))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            titles,
+            ["t0", "n0", "n1", "t1", "t2"].map(|t| Some(t.to_owned()))
+        );
+        assert_eq!(
+            next(&mut rx),
+            Action::Add {
+                tracks: vec![
+                    TrackRef {
+                        title: Some("n0".into()),
+                        url: None
+                    },
+                    TrackRef {
+                        title: Some("n1".into()),
+                        url: None
+                    }
+                ],
+                at: AddAt::Index(1)
+            }
+        );
+        assert!(rx.try_recv().is_err(), "one record, not two");
+    }
+
+    #[tokio::test]
+    async fn removing_by_id_records_one_remove_and_an_unknown_id_records_nothing() {
+        let (data, call, ids, mut rx) = queue_of(3).await;
+        let guard = data
+            .lock_queue(GUILD, PlaybackOwner::Free, actor())
+            .await
+            .unwrap();
+        let h = call.lock().await;
+        assert!(remove_by_id(&guard, &h, ids[1]));
+        assert_eq!(
+            next(&mut rx),
+            Action::Remove {
+                track: t(1),
+                index: 1
+            }
+        );
+        assert!(!remove_by_id(&guard, &h, uuid::Uuid::new_v4()));
+        assert!(rx.try_recv().is_err(), "an unknown id records nothing");
+        assert_eq!(queued(&h), 2);
     }
 
     #[tokio::test]

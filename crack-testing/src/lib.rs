@@ -42,7 +42,6 @@ pub const DEFAULT_PLAYLIST_LIMIT: u64 = 50;
 /// into roughly `ceil(n / RESOLVE_CONCURRENCY)` round trips instead. Kept
 /// modest so we don't look like a scraper and trip YouTube's rate limiting.
 pub const RESOLVE_CONCURRENCY: usize = 8;
-pub const EMPTY_QUEUE: &str = "Queue is empty or display not built.";
 pub const NEW_FAILED: &str = "New failed";
 pub const REQ_CLIENT_STR: &str = "Reqwest client";
 pub const UNKNOWN_TITLE: &str = "Unknown title";
