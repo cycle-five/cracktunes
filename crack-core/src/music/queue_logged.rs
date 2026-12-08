@@ -20,6 +20,8 @@ use crate::{
     Context as CrackContext, Error,
 };
 use crack_metrics::{FailureReason, ResolveOutcome, Source};
+use crack_music::music::playing::queue_view;
+use crack_music::music::view::QueueEntry;
 use crack_testing::{CrackTrackClient, ResolvedTrack};
 use crack_types::{Mode, NewAuxMetadata, QueryType};
 use serenity::all::GuildId;
@@ -402,7 +404,7 @@ pub async fn queue_resolved_list_back(
         std::iter::repeat_n(Source::Youtube, first.count()),
         guild_id,
     );
-    let snapshot = call.lock().await.queue().current_queue();
+    let snapshot = queue_view(&call).await.entries;
     drop(guard);
     update_queue_messages(
         &crate::messaging::transport::DiscordTransport::of(ctx.serenity_context()),
@@ -436,7 +438,7 @@ pub async fn queue_resolved_list_back(
             guild_id,
         );
         queued += inserted.count();
-        let snapshot = call.lock().await.queue().current_queue();
+        let snapshot = queue_view(&call).await.entries;
         drop(guard);
         update_queue_messages(
             &crate::messaging::transport::DiscordTransport::of(ctx.serenity_context()),
@@ -490,7 +492,7 @@ async fn enqueue_resolved_and_snapshot(
     ctx: CrackContext<'_>,
     call: &Arc<Mutex<Call>>,
     resolved: Vec<ResolvedTrack<'static>>,
-) -> Result<Vec<TrackHandle>, CrackedError> {
+) -> Result<Vec<QueueEntry>, CrackedError> {
     let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
     debug_assert_eq!(
         guard.guild_id(),
@@ -501,7 +503,7 @@ async fn enqueue_resolved_and_snapshot(
         .await?;
     // The whole queue, not what this call added -- `update_queue_messages`
     // redraws the whole queue message. See #333.
-    Ok(call.lock().await.queue().current_queue())
+    Ok(queue_view(call).await.entries)
 }
 
 /// Queue a list of keywords to be played with an offset.
@@ -624,7 +626,7 @@ pub async fn queue_query_list_offset(
     // preload, which runs yt-dlp. `enqueue_with_preload` is what actually keeps
     // this loop lazy -- see [`preload_time`].
     let client = http_utils::get_client_old().clone();
-    let cur_q = {
+    {
         let mut handler = call.lock().await;
         let mut queued = Vec::new();
         for (idx, resolved) in tracks.into_iter().enumerate() {
@@ -644,8 +646,8 @@ pub async fn queue_query_list_offset(
         }
         record_add(&guard, &handler, &queued, AddAt::Index(offset));
         note_started(sources.iter().copied().take(queued.len()), guild_id);
-        handler.queue().current_queue()
-    };
+    }
+    let cur_q = queue_view(&call).await.entries;
     drop(guard);
 
     update_queue_messages(

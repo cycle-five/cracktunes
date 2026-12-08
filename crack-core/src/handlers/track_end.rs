@@ -25,6 +25,7 @@ use ::serenity::{
     model::id::GuildId,
 };
 use crack_metrics::EndOutcome;
+use crack_music::music::{playing::queue_view, view::QueueEntry};
 use crack_types::NewAuxMetadata;
 use crack_types::QueryType;
 use songbird::{tracks::TrackHandle, Call, Event, EventContext, EventHandler};
@@ -522,7 +523,8 @@ impl EventHandler for ModifyQueueHandler {
             http: self.http.clone(),
             cache: self.cache.clone(),
         };
-        update_queue_messages(&transport, self.data.clone(), &queue, self.guild_id).await;
+        let view = queue_view(&self.call).await;
+        update_queue_messages(&transport, self.data.clone(), &view.entries, self.guild_id).await;
 
         None
     }
@@ -533,7 +535,7 @@ impl EventHandler for ModifyQueueHandler {
 pub async fn update_queue_messages(
     transport: &dyn Transport,
     data: Arc<Data>,
-    tracks: &[TrackHandle],
+    tracks: &[QueueEntry],
     guild_id: GuildId,
 ) {
     let cache_map = data.guild_cache_map.lock().await.clone();

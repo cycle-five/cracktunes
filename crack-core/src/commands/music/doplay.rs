@@ -34,16 +34,21 @@ use crate::{
     music::query::ListingShortfall,
     poise_ext::ContextExt,
     sources::youtube::build_query_aux_metadata,
-    utils::get_track_handle_metadata,
+    utils::{get_requesting_user, get_track_handle_metadata},
     Context, Data, Error,
 };
 use ::serenity::all::CreateAutocompleteResponse;
 use ::serenity::all::{CommandInteraction, Message};
 use crack_model::{Card, Footer};
+use crack_music::music::playing::queue_view;
+use crack_music::music::view::{Playback, QueueEntry, Requester};
 use crack_types::QueryType;
 use crack_types::{search_result_to_aux_metadata, Mode, NewAuxMetadata};
 use poise::{serenity_prelude as serenity, ReplyHandle};
-use songbird::{tracks::TrackHandle, Call};
+use songbird::{
+    tracks::{LoopState, PlayMode, TrackHandle},
+    Call,
+};
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::{cmp::Ordering, sync::Arc, time::Duration};
@@ -374,8 +379,30 @@ fn degraded_delivery(text: Option<&TextPerms>) -> Option<NoticeDelivery> {
 }
 
 /// The play reply for a track that is playing now.
+///
+/// Reads the handle into a plain entry and a bounded playback for the card;
+/// goes away when this file stops holding handles.
 async fn now_playing(track: &TrackHandle) -> CrackedMessage {
-    CrackedMessage::NowPlayingCard(Box::new(now_playing_card(track).await))
+    let entry = QueueEntry {
+        id: track.uuid(),
+        meta: get_track_handle_metadata(track).await.ok(),
+        requester: get_requesting_user(track)
+            .await
+            .ok()
+            .map(Requester::from_stored),
+    };
+    let playback = tokio::time::timeout(crate::music::ops::TRACK_INFO_TIMEOUT, track.get_info())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(|state| Playback {
+            position: state.position,
+            play_time: state.play_time,
+            playing: state.playing == PlayMode::Play,
+            paused: state.playing == PlayMode::Pause,
+            looping: state.loops == LoopState::Infinite,
+        });
+    CrackedMessage::NowPlayingCard(Box::new(now_playing_card(&entry, playback)))
 }
 
 /// The play reply for `track`, just queued with `wait` ahead of it.
@@ -1157,7 +1184,7 @@ pub async fn queue_aux_metadata(
         let _ = queue_track_back(ctx, &call, &query_type).await?;
     }
 
-    let queue = call.lock().await.queue().current_queue();
+    let queue = queue_view(&call).await.entries;
     update_queue_messages(
         &crate::messaging::transport::DiscordTransport::of(ctx.serenity_context()),
         ctx.data(),

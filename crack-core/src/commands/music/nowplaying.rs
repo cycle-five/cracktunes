@@ -7,12 +7,12 @@ use crate::messaging::status::{
     show_now_playing_after,
 };
 use crate::poise_ext::{ContextExt, PoiseContextExt};
-use crate::utils::get_track_handle_metadata;
 use crate::{
     commands::{cmd_check_music, help},
     errors::CrackedError,
     Context, Error,
 };
+use crack_music::music::playing::current_entry;
 use serenity::all::MessageLink;
 use songbird::input::AuxMetadata;
 
@@ -70,18 +70,18 @@ pub async fn nowplaying_internal(ctx: Context<'_>) -> Result<(), Error> {
     let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
     // 🔑 The Call lock is released at the end of this statement: the status
     // update below takes it.
-    let track = call
-        .lock()
+    let track = current_entry(&call)
         .await
-        .queue()
-        .current()
         .ok_or(CrackedError::NothingPlaying)?;
     // A track without metadata still gets a pointer, just an untitled one --
     // but not silently.
-    let meta = match get_track_handle_metadata(&track).await {
-        Ok(meta) => meta,
-        Err(err) => {
-            tracing::warn!("nowplaying: no metadata for the current track in {guild_id}: {err}");
+    let meta = match track.meta {
+        Some(meta) => meta,
+        None => {
+            tracing::warn!(
+                "nowplaying: no metadata for the current track in {guild_id}: {}",
+                CrackedError::NoMetadata
+            );
             AuxMetadata::default()
         },
     };

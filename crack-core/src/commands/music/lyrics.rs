@@ -8,6 +8,7 @@
     reason = "poise::command generates an Err(Infallible) arm for a #[rest] String"
 )]
 
+use crack_music::music::playing::current_entry;
 use std::sync::LazyLock;
 
 use crate::{
@@ -62,15 +63,11 @@ pub async fn query_or_title(ctx: Context<'_>, query: Option<String>) -> Result<S
         Some(query) => Ok(query),
         None => {
             let call = ctx.get_call().await?;
-            let handler = call.lock().await;
-            let track_handle = handler
-                .queue()
-                .current()
+            let entry = current_entry(&call)
+                .await
                 .ok_or(CrackedError::NothingPlaying)?;
 
-            let metadata = crate::utils::get_track_handle_metadata(&track_handle)
-                .await
-                .unwrap_or_default();
+            let metadata = entry.meta.unwrap_or_default();
             tracing::info!("metadata: {:?}", metadata);
             metadata
                 .track

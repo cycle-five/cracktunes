@@ -7,6 +7,7 @@ use crate::messaging::render::{render, RenderCx};
 use crate::messaging::status::DiscordTransport;
 use crate::poise_ext::ContextExt;
 use crate::{Context, CrackedMessage, Error};
+use crack_music::music::playing::{current_entry, playback};
 
 /// Send the current tack to your DMs.
 #[poise::command(
@@ -33,9 +34,13 @@ async fn grab_internal(ctx: Context<'_>) -> Result<(), Error> {
     let chan_id = ctx.author().create_dm_channel(&ctx).await?.id.widen();
     let call = ctx.get_call().await?;
 
-    let current = call.lock().await.queue().current();
-    let track = current.ok_or(CrackedError::NothingPlaying)?;
-    let msg = CrackedMessage::NowPlayingCard(Box::new(interface::now_playing_card(&track).await));
+    let track = current_entry(&call)
+        .await
+        .ok_or(CrackedError::NothingPlaying)?;
+    let msg = CrackedMessage::NowPlayingCard(Box::new(interface::now_playing_card(
+        &track,
+        playback(&call).await,
+    )));
     let transport = DiscordTransport {
         http: ctx.serenity_context().http.clone(),
         cache: ctx.serenity_context().cache.clone(),

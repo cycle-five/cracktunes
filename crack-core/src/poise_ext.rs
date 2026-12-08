@@ -10,13 +10,14 @@ use crate::{
 };
 use core::panic;
 use crack_model::Card;
+use crack_music::music::playing::{playback, queue_view};
+use crack_music::music::view::QueueView;
 use crack_testing::ResolvedTrack;
 use crack_types::NewAuxMetadata;
 use poise::serenity_prelude as serenity;
 use poise::ReplyHandle;
 use serenity::all::{GenericChannelId, GuildId, Message, UserId};
 use songbird::input::AuxMetadata;
-use songbird::tracks::{PlayMode, TrackQueue};
 use songbird::Call;
 use std::{future::Future, sync::Arc};
 use tokio::sync::Mutex;
@@ -66,7 +67,7 @@ pub trait ContextExt<'ctx> {
         self,
     ) -> impl Future<Output = Result<(Arc<Mutex<Call>>, GuildId), CrackedError>>;
     /// Return the queue owned.
-    fn get_queue(self) -> impl Future<Output = Result<TrackQueue, CrackedError>>;
+    fn get_queue(self) -> impl Future<Output = Result<QueueView, CrackedError>>;
     /// Return the db pool for database operations.
     fn get_db_pool(self) -> Result<sqlx::PgPool, CrackedError>;
     /// Gets the channel id that the bot is currently playing in for a given guild.
@@ -237,10 +238,9 @@ impl<'ctx> ContextExt<'ctx> for crate::Context<'ctx> {
     }
 
     /// Get the queue owned.
-    async fn get_queue(self) -> Result<TrackQueue, CrackedError> {
-        let lock = self.get_call().await?;
-        let call = lock.lock().await;
-        Ok(call.queue().clone())
+    async fn get_queue(self) -> Result<QueueView, CrackedError> {
+        let call = self.get_call().await?;
+        Ok(queue_view(&call).await)
     }
 
     /// Get the database pool
@@ -305,13 +305,7 @@ impl<'ctx> ContextExt<'ctx> for crate::Context<'ctx> {
     // -------------- Music related functions -------------- //
     async fn is_paused(&self) -> CrackedResult<bool> {
         let call = self.get_call().await?;
-        let handler = call.lock().await;
-        let topt = handler.queue().current();
-        if let Some(t) = topt {
-            Ok(t.get_info().await?.playing == PlayMode::Pause)
-        } else {
-            Ok(false)
-        }
+        Ok(playback(&call).await.is_some_and(|p| p.paused))
     }
 
     async fn push_latest_msg(self, mor: MessageOrReplyHandle) -> CrackedResult<()> {
