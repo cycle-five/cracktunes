@@ -257,7 +257,7 @@ pub async fn playytplaylist(
     #[description = "Playlist URL."]
     query: String,
 ) -> Result<(), Error> {
-    let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
+    ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
     // Refused before joining voice: only a YouTube playlist link is fetched.
     let query =
         crack_types::canonical_youtube_playlist_url(&query).ok_or(CrackedError::InvalidPlaylist)?;
@@ -270,12 +270,8 @@ pub async fn playytplaylist(
     // At this point we should have enough information to determine if any of the tracks
     // aren't allowed or able to be played (possibly?) and display the who list of them.
     let _tracks = crack_client.resolve_playlist(&query).await?;
-    let queued = crack_client.get_queue(guild_id).await;
-    let yt_playlist_str = playlist_display(
-        queued
-            .iter()
-            .map(|t| (t.get_title(), t.get_url(), t.duration())),
-    );
+    // Nothing ever filled the client's internal queue, so this list was always empty.
+    let yt_playlist_str = playlist_display(std::iter::empty());
     tracing::warn!("yt_playlist_str: {}", yt_playlist_str);
     courier::reply(ctx, CrackedMessage::Other(yt_playlist_str)).await?;
     // This enqueues the tracks into the internal queue for the bot.

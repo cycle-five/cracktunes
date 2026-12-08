@@ -1,5 +1,3 @@
-pub mod queue;
-pub use queue::CrackTrackQueue;
 pub mod resolve;
 pub use resolve::ResolvedTrack;
 pub mod suggested;
@@ -17,22 +15,19 @@ use crack_types::{parse_url, video_info_to_aux_metadata};
 // External library imports
 //------------------------------------
 use clap::{Parser, Subcommand};
-use dashmap::DashMap;
 use futures::stream::FuturesUnordered;
 use futures::StreamExt;
 use once_cell::sync::Lazy;
 use rusty_ytdl::{search, search::YouTube};
 use rusty_ytdl::{RequestOptions, VideoOptions};
-use serenity::all::{AutocompleteChoice, GuildId};
+use serenity::all::AutocompleteChoice;
 use std::borrow::Cow;
 //------------------------------------
 // Standard library imports
 //------------------------------------
-use std::collections::VecDeque;
 use std::fmt::{self, Display};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 
 //------------------------------------
 // Constants
@@ -99,7 +94,8 @@ pub fn build_configured_reqwest_client() -> reqwest::Client {
 pub struct CrackTrackClient<'a> {
     pub req_client: reqwest::Client,
     yt_client: rusty_ytdl::search::YouTube,
-    q: Arc<DashMap<GuildId, CrackTrackQueue<'a>>>,
+    /// Ties the client to the lifetime of the tracks it resolves.
+    _tracks: std::marker::PhantomData<&'a ()>,
 }
 
 /// Implement [Default] for [CrackTrackClient].
@@ -110,7 +106,7 @@ impl Default for CrackTrackClient<'_> {
         CrackTrackClient {
             req_client,
             yt_client,
-            q: Arc::new(DashMap::new()),
+            _tracks: std::marker::PhantomData,
         }
     }
 }
@@ -135,7 +131,7 @@ impl<'a> CrackTrackClient<'a> {
         CrackTrackClient {
             req_client,
             yt_client,
-            q: Arc::new(DashMap::new()),
+            _tracks: std::marker::PhantomData,
         }
     }
 
@@ -150,7 +146,7 @@ impl<'a> CrackTrackClient<'a> {
         CrackTrackClient {
             req_client,
             yt_client,
-            q: Arc::new(DashMap::new()),
+            _tracks: std::marker::PhantomData,
         }
     }
 
@@ -479,67 +475,6 @@ impl<'a> CrackTrackClient<'a> {
     pub async fn suggestion(&self, query: &str) -> Result<Vec<String>, Error> {
         suggestion_yt(self.yt_client.clone(), query).await
     }
-
-    pub fn ensure_queue(&self, guild: GuildId) -> CrackTrackQueue<'a> {
-        if let Some(q) = self.q.get(&guild) {
-            q.clone()
-        } else {
-            let q: &mut CrackTrackQueue<'a> = Box::leak(Box::new(CrackTrackQueue::new()));
-            //let q = *q;
-            self.q.insert(guild, q.clone());
-            q.clone()
-        }
-    }
-
-    /// Resolve a track from a query and enqueue it.
-    pub async fn enqueue_query(
-        &mut self,
-        guild: GuildId,
-        query: QueryType,
-    ) -> Result<ResolvedTrack<'a>, Error> {
-        let track = self.resolve_track(query).await?;
-        let _ = self.ensure_queue(guild).push_back(track.clone()).await;
-        Ok(track)
-    }
-
-    /// Enqueue a track internally.
-    pub async fn enqueue_track(
-        &mut self,
-        guild: GuildId,
-        track: ResolvedTrack<'a>,
-    ) -> Result<ResolvedTrack<'a>, Error> {
-        let _ = self.ensure_queue(guild).push_back(track.clone()).await;
-        Ok(track)
-    }
-
-    /// Append vec of tracks to the queue.
-    pub async fn append_queue(
-        &mut self,
-        guild: GuildId,
-        tracks: Vec<ResolvedTrack<'a>>,
-    ) -> Result<(), Error> {
-        for track in tracks {
-            let _ = self.ensure_queue(guild).push_back(track).await;
-        }
-        Ok(())
-    }
-
-    /// Build the display string for the queue.
-    /// This is separate because it needs to be used non-async,
-    /// but must be created async.
-    pub async fn build_display(&mut self, guild: GuildId) -> Result<(), Error> {
-        self.ensure_queue(guild).build_display().await
-    }
-
-    /// Get the display string for the queue.
-    pub fn get_display(&self, guild: GuildId) -> String {
-        self.ensure_queue(guild).get_display()
-    }
-
-    /// Get the queue.
-    pub async fn get_queue(&self, guild: GuildId) -> VecDeque<ResolvedTrack<'a>> {
-        self.ensure_queue(guild).get_queue().await
-    }
 }
 
 /// Turn a playlist page entry into a queueable track.
@@ -638,7 +573,6 @@ async fn yt_url_type(url: &url::Url) -> Result<QueryType, Error> {
 /// Match the CLI command and run the appropriate function.
 #[tracing::instrument]
 async fn match_cli(cli: Cli) -> Result<(), Error> {
-    let guild = GuildId::new(1);
     let client = Box::leak(Box::new(CrackTrackClient::new()));
     match cli.command {
         Commands::Suggest { query } => {
@@ -663,14 +597,15 @@ async fn match_cli(cli: Cli) -> Result<(), Error> {
                     Vec::new()
                 },
             };
-            client.append_queue(guild, tracks).await?;
+            for track in tracks {
+                println!("Resolved: {}", track);
+            }
         },
         Commands::Query { query } => {
             let queries = query.split(",");
             for query in queries {
                 let res = client.resolve_search_one(query).await?;
                 println!("Resolved: {}", res);
-                let _ = client.enqueue_track(guild, res).await;
             }
         },
     }
