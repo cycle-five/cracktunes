@@ -172,10 +172,11 @@ disallowed-types = [
     { path = "serenity::builder::CreateComponent", reason = "build crack_model::Card/Row; convert in messaging::discord" },
     # 🔒 The queue is being taken over (#398; docs/superpowers/specs/2026-12-08-own-queue-design.md).
     # Everything outside "the songbird player" -- crack-music's music::queue,
-    # music::track_data, music::playing and music::ops -- reads the queue
+    # music::track_data, music::playing and music::ops, and the new
+    # music::songbird_player -- reads the queue
     # through plain types (music::view) and acts through PlayingTrack, so that
     # a later step can route a track to another player without touching its
-    # consumers. Those four modules carry a module-level reasoned #[expect].
+    # consumers. Those modules carry a module-level reasoned #[expect].
     { path = "songbird::tracks::Track", reason = "only crack-music's queue modules name songbird tracks; read through music::playing and music::view" },
     { path = "songbird::tracks::TrackHandle", reason = "read through music::playing (queue_view, current_entry, playback) and control through PlayingTrack" },
     { path = "songbird::tracks::TrackQueue", reason = "read through music::playing::queue_view; change through music::ops" },

@@ -16,6 +16,7 @@ pub(crate) use query::NewQueryType;
 pub mod queue;
 pub mod remote;
 pub mod search;
+pub mod songbird_player;
 pub mod surface;
 pub mod track_data;
 pub mod view;
