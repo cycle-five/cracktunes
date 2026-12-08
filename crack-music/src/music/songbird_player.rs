@@ -308,6 +308,22 @@ struct Flags {
     /// track is readied before it plays, and its `Playable` is held back
     /// until `play` promotes it.
     playable: AtomicBool,
+    /// This track's end has been told to the queue, or the player has chosen
+    /// to rebuild it instead. Exactly one of the two happens, so a dead handle's
+    /// late `End` cannot advance the queue past a track that was rebuilt.
+    reported: AtomicBool,
+}
+
+/// A promoted prepared track failed to start. True if the player may build it
+/// again; false if its `End` was already told (the queue advances, so a
+/// second copy would play in no slot). Claims the track either way.
+fn may_rebuild_after_failed_start(flags: &Flags) -> bool {
+    !flags.reported.swap(true, Ordering::SeqCst)
+}
+
+/// The track's `End` should be told now: it was played, and not told before.
+fn claim_end_report(flags: &Flags) -> bool {
+    flags.played.load(Ordering::SeqCst) && !flags.reported.swap(true, Ordering::SeqCst)
 }
 
 type SharedSlots = Arc<Mutex<Slots>>;
@@ -602,7 +618,7 @@ impl EventHandler for EndHandler {
                 slots.prepared_played = None;
             }
         }
-        if self.played.played.load(Ordering::SeqCst) {
+        if claim_end_report(&self.played) {
             let _ = self.events.send(PlayerEvent::Ended(id, ending_of(state)));
         }
         None
@@ -682,6 +698,7 @@ impl Player for SongbirdPlayer {
         let id = req.id;
         let volume = req.volume;
         let mut announce_playable = false;
+        let mut promoted_flags = None;
         let promoted = {
             let mut slots = lock(&self.slots);
             if slots.prepared.as_ref().is_some_and(|(held, _)| *held == id) {
@@ -691,6 +708,7 @@ impl Player for SongbirdPlayer {
                 if let Some(played) = &slots.current_played {
                     played.played.store(true, Ordering::SeqCst);
                     announce_playable = played.playable.load(Ordering::SeqCst);
+                    promoted_flags = Some(played.clone());
                 }
                 slots.mark_passed = false;
                 prepared.map(|(_, h)| h)
@@ -709,6 +727,14 @@ impl Player for SongbirdPlayer {
                 return;
             }
             // The prepared track died before its turn (it failed to open).
+            if promoted_flags
+                .as_deref()
+                .is_some_and(|flags| !may_rebuild_after_failed_start(flags))
+            {
+                // Its end was already told; the queue advances from that.
+                tracing::debug!(%id, "the prepared track ended before its turn");
+                return;
+            }
             tracing::debug!(%id, "the prepared track is gone; building it again");
             let mut slots = lock(&self.slots);
             if slots.current.as_ref().is_some_and(|(held, _)| *held == id) {
@@ -1117,6 +1143,48 @@ mod tests {
         assert!(rx.try_recv().is_err());
         player.play(request(b)).await;
         assert_eq!(rx.try_recv().ok(), Some(PlayerEvent::Playable(b)));
+    }
+
+    #[tokio::test]
+    async fn a_promoted_track_that_ended_first_is_not_rebuilt() {
+        let (player, mut rx, _call) = player();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        player.play(request(a)).await;
+        player.prepare(request(b)).await;
+        player.play(request(b)).await;
+        let handle = player.current_handle().unwrap();
+        let flags = lock(&player.slots).current_played.clone().unwrap();
+        let end = end_adapter(&player, true);
+        let state = TrackState {
+            playing: PlayMode::Stop,
+            ..TrackState::default()
+        };
+        end.act(&EventContext::Track(&[(&state, &handle)])).await;
+        assert!(matches!(rx.try_recv().ok(), Some(PlayerEvent::Ended(id, _)) if id == b));
+        assert!(
+            !may_rebuild_after_failed_start(&flags),
+            "the end was told; the queue advances, so no second copy may start"
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_promoted_track_rebuilt_first_keeps_its_old_end_silent() {
+        let (player, mut rx, _call) = player();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        player.play(request(a)).await;
+        player.prepare(request(b)).await;
+        player.play(request(b)).await;
+        let handle = player.current_handle().unwrap();
+        let flags = lock(&player.slots).current_played.clone().unwrap();
+        let end = end_adapter(&player, true);
+        assert!(may_rebuild_after_failed_start(&flags));
+        let state = TrackState {
+            playing: PlayMode::Stop,
+            ..TrackState::default()
+        };
+        end.act(&EventContext::Track(&[(&state, &handle)])).await;
+        assert!(rx.try_recv().is_err(), "the dead handle must stay silent");
     }
 
     #[tokio::test]

@@ -1168,6 +1168,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_watcher_on_a_skipped_entry_still_hears_its_end() {
+        let (q, fake) = queue();
+        fake.auto_end_on_stop(false);
+        let heard = Arc::new(Heard::default());
+        q.add_listener(heard.clone());
+        let v = push(&q, &["a", "b"]);
+        q.settled().await;
+        let w = Signals::new(Watch::Keep);
+        q.watch(v[0], &[SignalKind::Ended], w.clone())
+            .expect("a is current");
+        assert_eq!(q.skip_current().map(|e| e.id), Some(v[0]));
+        q.settled().await;
+        assert!(w.heard().is_empty(), "the skip alone is not the end");
+        fake.finish(v[0], SECS(2));
+        q.settled().await;
+        let told = w.heard();
+        assert_eq!(told.len(), 1);
+        assert!(matches!(told[0], TrackSignal::Ended(_)));
+        assert_eq!(heard.ids(), vec![v[0]]);
+    }
+
+    #[tokio::test]
     async fn a_cancelled_watcher_hears_no_more() {
         let (q, fake) = queue();
         let v = push(&q, &["a"]);
