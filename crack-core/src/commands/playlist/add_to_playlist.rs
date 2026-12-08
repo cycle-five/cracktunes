@@ -6,7 +6,7 @@ use crate::{
     poise_ext::ContextExt as _,
     Context, Error,
 };
-use crack_types::NewAuxMetadata;
+use crack_music::music::playing::current_entry;
 use sqlx::PgPool;
 
 /// Adds a song to a playlist
@@ -29,11 +29,11 @@ pub async fn add_to_playlist(
     let call = crate::commands::connected_call(&manager, guild_id, None)
         .await
         .ok_or(CrackedError::NotConnected)?;
-    let queue = call.lock().await.queue().clone();
-    let cur_track = queue.current().ok_or(CrackedError::NothingPlaying)?;
-    let typemap = cur_track.typemap().read().await;
-    let metadata = match typemap.get::<NewAuxMetadata>() {
-        Some(NewAuxMetadata(meta)) => meta,
+    let cur_track = current_entry(&call)
+        .await
+        .ok_or(CrackedError::NothingPlaying)?;
+    let metadata = match &cur_track.meta {
+        Some(meta) => meta,
         None => {
             return Err(CrackedError::Other("Failed to get metadata for track.").into());
         },

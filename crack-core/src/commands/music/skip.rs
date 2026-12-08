@@ -12,9 +12,9 @@ use crate::{
     },
     music::ops::{self, OpCx, OpRefused},
     poise_ext::PoiseContextExt,
-    utils::get_track_handle_metadata,
     Context, Error,
 };
+use crack_music::music::playing::current_entry;
 use serenity::all::Message;
 
 /// Skip the current track, or a number of tracks.
@@ -96,13 +96,11 @@ pub async fn downvote(ctx: Context<'_>) -> Result<(), Error> {
     // skip carries the id it read: if the track moved on in between, the op
     // refuses `Stale` and nothing else is skipped.
     let (current_id, source_url) = {
-        let handler = call.lock().await;
-        let current = handler
-            .queue()
-            .current()
+        let current = current_entry(&call)
+            .await
             .ok_or(CrackedError::NothingPlaying)?;
-        let metadata = get_track_handle_metadata(&current).await?;
-        (current.uuid(), metadata.source_url)
+        let metadata = current.meta.ok_or(CrackedError::NoMetadata)?;
+        (current.id, metadata.source_url)
     };
     // Autoplay picks are never logged, and a track may have no source URL, so
     // there may be nothing to downvote. Neither must stop the skip; every

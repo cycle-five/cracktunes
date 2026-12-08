@@ -3,8 +3,8 @@
 //! primitives they call stay in `queue.rs`, which re-exports this file.
 
 use super::queue::{
-    _queue_track_ready_back, build_track, enqueue, enqueue_resolved_tracks_back, preload_time,
-    queue_resolved_track_back, queue_track_ready_front, record_add, TrackReadyData,
+    _queue_track_ready_back, enqueue_resolved_tracks_at, enqueue_resolved_tracks_back,
+    queue_resolved_track_back, queue_track_ready_front, TrackReadyData,
 };
 use crate::music::from_ctx::ActorFromCtx;
 use crate::{
@@ -12,19 +12,18 @@ use crate::{
     handlers::track_end::update_queue_messages,
     http_utils::{self, CacheHttpExt},
     messaging::{courier, message::CrackedMessage, transport::DiscordTransport},
-    music::{
-        audit::{Actor, AddAt},
-        NewQueryType, PlaybackOwner, QueueGuard,
-    },
+    music::{audit::Actor, NewQueryType, PlaybackOwner, QueueGuard},
     poise_ext::ContextExt,
     Context as CrackContext, Error,
 };
 use crack_metrics::{FailureReason, ResolveOutcome, Source};
+use crack_music::music::playing::{queue_view, queued};
+use crack_music::music::view::{QueueEntry, QueueView};
 use crack_testing::{CrackTrackClient, ResolvedTrack};
 use crack_types::{Mode, NewAuxMetadata, QueryType};
 use serenity::all::GuildId;
 use serenity::all::Message;
-use songbird::{input::Input as SongbirdInput, tracks::TrackHandle, Call};
+use songbird::{input::Input as SongbirdInput, Call};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -164,7 +163,7 @@ pub async fn queue_track_front(
     ctx: CrackContext<'_>,
     call: &Arc<Mutex<Call>>,
     query_type: &QueryType,
-) -> Result<Vec<TrackHandle>, CrackedError> {
+) -> Result<QueueView, CrackedError> {
     let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
     // A user queued something, so autoplay's buffered picks -- chosen from
     // what played before -- no longer apply (Ruling 49).
@@ -202,7 +201,7 @@ pub async fn queue_track_back(
     ctx: CrackContext<'_>,
     call: &Arc<Mutex<Call>>,
     query_type: &QueryType,
-) -> Result<Vec<TrackHandle>, CrackedError> {
+) -> Result<QueueView, CrackedError> {
     let user_id = ctx.author().id;
     let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
     // A user queued something, so autoplay's buffered picks -- chosen from
@@ -402,7 +401,7 @@ pub async fn queue_resolved_list_back(
         std::iter::repeat_n(Source::Youtube, first.count()),
         guild_id,
     );
-    let snapshot = call.lock().await.queue().current_queue();
+    let snapshot = queue_view(&call).await.entries;
     drop(guard);
     update_queue_messages(
         &crate::messaging::transport::DiscordTransport::of(ctx.serenity_context()),
@@ -436,7 +435,7 @@ pub async fn queue_resolved_list_back(
             guild_id,
         );
         queued += inserted.count();
-        let snapshot = call.lock().await.queue().current_queue();
+        let snapshot = queue_view(&call).await.entries;
         drop(guard);
         update_queue_messages(
             &crate::messaging::transport::DiscordTransport::of(ctx.serenity_context()),
@@ -490,7 +489,7 @@ async fn enqueue_resolved_and_snapshot(
     ctx: CrackContext<'_>,
     call: &Arc<Mutex<Call>>,
     resolved: Vec<ResolvedTrack<'static>>,
-) -> Result<Vec<TrackHandle>, CrackedError> {
+) -> Result<Vec<QueueEntry>, CrackedError> {
     let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
     debug_assert_eq!(
         guard.guild_id(),
@@ -501,7 +500,7 @@ async fn enqueue_resolved_and_snapshot(
         .await?;
     // The whole queue, not what this call added -- `update_queue_messages`
     // redraws the whole queue message. See #333.
-    Ok(call.lock().await.queue().current_queue())
+    Ok(queue_view(call).await.entries)
 }
 
 /// Queue a list of keywords to be played with an offset.
@@ -560,10 +559,6 @@ pub async fn queue_vec_query_type(
 /// that one guard, so the length cannot go stale between the check and the
 /// insert -- it used to be read before resolving and acted on afterward,
 /// against whatever the queue had become in between.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "an audited primitive: records below; see clippy.toml"
-)]
 pub async fn queue_query_list_offset(
     ctx: CrackContext<'_>,
     call: Arc<Mutex<Call>>,
@@ -593,7 +588,7 @@ pub async fn queue_query_list_offset(
         .await?;
     let queue_size = {
         let handler = call.lock().await;
-        handler.queue().len()
+        queued(&handler)
     };
 
     if queue_size <= 1 {
@@ -619,33 +614,10 @@ pub async fn queue_query_list_offset(
         CrackedError::NotInRange("index", offset as isize, 1, queue_size as isize),
     )?;
 
-    // One lock for the whole insert. The `Compose` per track is lazy, but
-    // `enqueue` is not: it reads the duration back off the input to schedule
-    // preload, which runs yt-dlp. `enqueue_with_preload` is what actually keeps
-    // this loop lazy -- see [`preload_time`].
     let client = http_utils::get_client_old().clone();
-    let cur_q = {
-        let mut handler = call.lock().await;
-        let mut queued = Vec::new();
-        for (idx, resolved) in tracks.into_iter().enumerate() {
-            let track = match build_track(&resolved, &client) {
-                Ok(track) => track,
-                Err(e) => {
-                    tracing::warn!("Failed to build track {}: {e}", resolved.get_url());
-                    continue;
-                },
-            };
-            queued.push(enqueue(&mut handler, track, preload_time(&resolved)));
-            handler.queue().modify_queue(|q| {
-                if let Some(back) = q.pop_back() {
-                    q.insert((idx + offset).min(q.len()), back);
-                }
-            });
-        }
-        record_add(&guard, &handler, &queued, AddAt::Index(offset));
-        note_started(sources.iter().copied().take(queued.len()), guild_id);
-        handler.queue().current_queue()
-    };
+    let inserted = enqueue_resolved_tracks_at(&guard, &call, tracks, client, offset).await;
+    note_started(sources.iter().copied().take(inserted.count()), guild_id);
+    let cur_q = queue_view(&call).await.entries;
     drop(guard);
 
     update_queue_messages(
@@ -748,11 +720,15 @@ mod play_history_wiring_tests {
             ),
         ),
         (
+            "enqueue_resolved_tracks_at",
+            Primitive("caller: queue_query_list_offset"),
+        ),
+        (
             "enqueue_resolved_track_next",
             Primitive("caller: ops::add, which sends its own play-log message"),
         ),
         (
-            "enqueue_track_back",
+            "enqueue_playing_back",
             Primitive("caller: gp.rs, which keeps submissions out of history before the reveal"),
         ),
         (

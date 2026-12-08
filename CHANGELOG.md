@@ -10,6 +10,19 @@ checks both.
 
 ## Unreleased
 
+## v0.50.0 (2026-12-08)
+
+### Fixed
+
+- `/addto` works again: it read the current track's details from a place
+  nothing filled, so it always answered "Failed to get metadata".
+
+### Internal
+
+- The queue's readers and track-end handling no longer use
+  songbird's track types directly. First step toward a queue the bot owns
+  (#398). No change in behaviour.
+
 ## v0.49.0 (2026-12-01)
 
 ### Added

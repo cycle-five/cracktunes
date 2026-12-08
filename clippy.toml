@@ -53,7 +53,7 @@ disallowed-methods = [
     { path = "songbird::tracks::TrackQueue::add", reason = "queues a bare Track, which may carry no TrackData; use the functions in music::queue" },
     { path = "songbird::tracks::TrackQueue::add_source", reason = "queues an Input with no TrackData at all; use the functions in music::queue" },
     { path = "songbird::tracks::TrackQueue::add_with_preload", reason = "queues a bare Track, which may carry no TrackData; use the functions in music::queue" },
-    { path = "songbird::tracks::TrackHandle::data", reason = "panics on a track without TrackData; use utils::get_track_handle_metadata or utils::get_requesting_user" },
+    { path = "songbird::tracks::TrackHandle::data", reason = "panics on a track without TrackData; read it through music::playing (queue_view or current_entry)" },
     # 🪤 Tests only (nothing in the bot builds a standalone call): songbird's
     # scheduler dies with the test runtime that first builds a call, so a later
     # test's call panics. See music::ops::test_support::standalone_call.
@@ -64,8 +64,8 @@ disallowed-methods = [
     # with nothing logged -- what the autoplay panic above actually did.
     # `handlers::guarded` catches a handler's panic at its boundary.
     { path = "songbird::driver::Driver::add_global_event", reason = "a panicking handler takes the call's event task, and its queue, down with it; use handlers::add_global_handler" },
-    { path = "songbird::tracks::TrackHandle::add_event", reason = "a panicking handler takes the call's event task, and its queue, down with it; use handlers::add_track_handler" },
-    { path = "songbird::events::EventStore::add_event", reason = "registers a handler with no panic guard; use handlers::add_global_handler or handlers::add_track_handler" },
+    { path = "songbird::tracks::TrackHandle::add_event", reason = "a panicking handler takes the call's event task, and its queue, down with it; use PlayingTrack::watch (music::playing)" },
+    { path = "songbird::events::EventStore::add_event", reason = "registers a handler with no panic guard; use handlers::add_global_handler, or PlayingTrack::watch for one track" },
     # 🪤 rusty_ytdl finds videos but cannot play them. The googlevideo URL its
     # stream fetches 403s (`c=ANDROID`), songbird gets an empty stream, and
     # symphonia reports "no suitable format reader found" -- which reads like a
@@ -93,6 +93,8 @@ disallowed-methods = [
     { path = "songbird::tracks::TrackHandle::stop", reason = "stopping the current track is a skip, made without an audit record; use music::queue::force_skip_top_track" },
     { path = "songbird::tracks::TrackHandle::pause", reason = "pausing the current track is a pause, made without an audit record; use music::queue::pause_queue" },
     { path = "songbird::tracks::TrackHandle::play", reason = "playing the current track is a resume, made without an audit record; use music::queue::resume_queue" },
+    { path = "songbird::driver::Driver::queue", reason = "read songbird's queue through music::playing (queued, has_current, queue_view, ...); crack-music's own code uses queue::songbird_queue" },
+    { path = "crack_music::music::playing::PlayingTrack::stop", reason = "stopping a queue track is an unaudited skip; only a theme or a /gp clip stops its own track, each with a reasoned #[expect]" },
     { path = "songbird::driver::Driver::stop", reason = "stops the whole queue without an audit record; use music::queue::stop_queue" },
     # 🔒 songbird hands `YoutubeDl::new`'s string to yt-dlp as a bare positional
     # argument, with no `--` in front of it, so a string starting with `-` is read
@@ -168,4 +170,17 @@ disallowed-types = [
     { path = "serenity::builder::CreateSelectMenuOption", reason = "build crack_model::Card/Row; convert in messaging::discord" },
     { path = "serenity::builder::CreateActionRow", reason = "build crack_model::Card/Row; convert in messaging::discord" },
     { path = "serenity::builder::CreateComponent", reason = "build crack_model::Card/Row; convert in messaging::discord" },
+    # 🔒 The queue is being taken over (#398; docs/superpowers/specs/2026-12-08-own-queue-design.md).
+    # Everything outside "the songbird player" -- crack-music's music::queue,
+    # music::track_data, music::playing and music::ops -- reads the queue
+    # through plain types (music::view) and acts through PlayingTrack, so that
+    # a later step can route a track to another player without touching its
+    # consumers. Those four modules carry a module-level reasoned #[expect].
+    { path = "songbird::tracks::Track", reason = "only crack-music's queue modules name songbird tracks; read through music::playing and music::view" },
+    { path = "songbird::tracks::TrackHandle", reason = "read through music::playing (queue_view, current_entry, playback) and control through PlayingTrack" },
+    { path = "songbird::tracks::TrackQueue", reason = "read through music::playing::queue_view; change through music::ops" },
+    { path = "songbird::tracks::TrackState", reason = "read music::view::Playback or music::view::Ending" },
+    { path = "songbird::tracks::PlayMode", reason = "read music::view::Playback or music::view::EndKind" },
+    { path = "songbird::tracks::LoopState", reason = "read music::view::Playback::looping" },
+    { path = "songbird::events::TrackEvent", reason = "listen through music::playing::watch_queue or PlayingTrack::watch" },
 ]

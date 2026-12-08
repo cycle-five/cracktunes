@@ -5,32 +5,25 @@
 //! `Songbird::get`, no `TrackHandle::data`). crack-web only sees the plain
 //! types below.
 
-use crate::music::{audit::Actor, ops, MusicData, PlaybackOwner, QueueGuard};
-use crate::{
-    music::connected::connected_call,
-    music::track_data::{get_requesting_user, get_track_handle_metadata},
+use crate::music::connected::connected_call;
+use crate::music::{
+    audit::Actor,
+    ops,
+    playing::{playback, view_and_playback},
+    view::{Playback, QueueEntry},
+    MusicData, PlaybackOwner, QueueGuard,
 };
 use crack_common::cards::{EchoLine, Via};
 use crack_common::message::CrackedMessage;
 use crack_common::render::RenderCx;
 use crack_common::transport::DiscordTransport;
 use serenity::all::{Cache, ChannelId, GuildId, Http, UserId};
-use songbird::{
-    input::AuxMetadata,
-    tracks::{LoopState, PlayMode, TrackHandle, TrackState},
-    Call,
-};
+use songbird::Call;
 use std::{future::Future, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-/// Who queued a track.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Requester {
-    /// Autoplay picked it (stored as user id 1, see `requesting_user_to_string`).
-    Auto,
-    User(UserId),
-}
+pub use crate::music::view::Requester;
 
 /// One queued track, as the dashboard shows it.
 #[derive(Debug, Clone)]
@@ -94,16 +87,13 @@ async fn unless_a_game(
 /// The queue on one call. The call lock is held only to clone the handles;
 /// metadata is read after it is released.
 pub(crate) async fn state_of_call(call: &Arc<Mutex<Call>>) -> QueueState {
-    let (channel, handles) = {
-        let handler = call.lock().await;
-        (handler.current_channel(), handler.queue().current_queue())
-    };
-    match channel {
-        Some(channel) if !handles.is_empty() => {
-            let (paused, looping) = read_flags(&handles).await;
+    let (view, info) = view_and_playback(call).await;
+    match view.channel {
+        Some(bot_channel) if !view.is_empty() => {
+            let (paused, looping) = flags_of_playback(info.as_ref());
             QueueState::Playing {
-                bot_channel: ChannelId::new(channel.get()),
-                tracks: summarize(&handles).await,
+                bot_channel,
+                tracks: view.entries.iter().map(TrackSummary::from).collect(),
                 paused,
                 looping,
             }
@@ -112,56 +102,24 @@ pub(crate) async fn state_of_call(call: &Arc<Mutex<Call>>) -> QueueState {
     }
 }
 
-/// `(paused, looping)` for a track's state; `None` (unknown) is `(false, false)`.
-pub fn playback_flags(info: Option<&TrackState>) -> (bool, bool) {
-    match info {
-        Some(i) => (i.playing == PlayMode::Pause, i.loops == LoopState::Infinite),
-        None => (false, false),
-    }
-}
-
-/// The flags of the first handle. A stalled driver never answers `get_info`,
-/// so the read is bounded and reads as `(false, false)`.
-pub(crate) async fn read_flags(handles: &[TrackHandle]) -> (bool, bool) {
-    let info = match handles.first() {
-        Some(h) => tokio::time::timeout(ops::TRACK_INFO_TIMEOUT, h.get_info())
-            .await
-            .ok()
-            .and_then(Result::ok),
-        None => None,
-    };
-    playback_flags(info.as_ref())
-}
-
-/// Read what the dashboard shows from each handle.
-pub(crate) async fn summarize(handles: &[TrackHandle]) -> Vec<TrackSummary> {
-    let mut out = Vec::with_capacity(handles.len());
-    for handle in handles {
-        // No metadata is a blank row, not an error: `/queue` does the same.
-        let meta = get_track_handle_metadata(handle).await.unwrap_or_default();
-        out.push(summary_of(handle, meta).await);
-    }
-    out
-}
-
-/// One handle's summary from metadata already read. Infallible: a missing
-/// requester is `None`, as missing metadata is a blank row.
-pub(crate) async fn summary_of(handle: &TrackHandle, meta: AuxMetadata) -> TrackSummary {
-    let requester = get_requesting_user(handle).await.ok().map(|u| {
-        if u.get() == 1 {
-            Requester::Auto
-        } else {
-            Requester::User(u)
+impl From<&QueueEntry> for TrackSummary {
+    fn from(entry: &QueueEntry) -> Self {
+        let meta = entry.meta.as_ref();
+        Self {
+            id: entry.id,
+            title: meta.and_then(|m| m.title.clone()),
+            artist: meta.and_then(|m| m.artist.clone()),
+            url: meta.and_then(|m| m.source_url.clone()),
+            duration: meta.and_then(|m| m.duration),
+            requester: entry.requester,
         }
-    });
-    TrackSummary {
-        id: handle.uuid(),
-        title: meta.title,
-        artist: meta.artist,
-        url: meta.source_url,
-        duration: meta.duration,
-        requester,
     }
+}
+
+/// `(paused, looping)` for a [`Playback`]; `None` (unknown) is `(false, false)`.
+/// A stalled driver never answers, so `playback` is bounded and reads as `None`.
+pub fn flags_of_playback(info: Option<&Playback>) -> (bool, bool) {
+    info.map_or((false, false), |p| (p.paused, p.looping))
 }
 
 /// The voice channel the bot is connected to in `guild_id`, if any.
@@ -314,12 +272,8 @@ pub(crate) fn changes(c: Control, before: Option<(bool, bool)>) -> bool {
 /// the driver does not answer within the bound. The Call lock is held only to
 /// clone the handle.
 pub(crate) async fn flags_before(call: &Arc<Mutex<Call>>) -> Option<(bool, bool)> {
-    let current = call.lock().await.queue().current()?;
-    let info = tokio::time::timeout(ops::TRACK_INFO_TIMEOUT, current.get_info())
-        .await
-        .ok()?
-        .ok()?;
-    Some(playback_flags(Some(&info)))
+    let info = playback(call).await?;
+    Some(flags_of_playback(Some(&info)))
 }
 
 /// Run a control for `user`, from the dashboard or a button. On success the
@@ -631,16 +585,17 @@ mod test {
     }
 
     #[test]
-    fn flags_read_pause_and_infinite_loop_and_default_to_false() {
-        use songbird::tracks::{LoopState, PlayMode, TrackState};
-        let mut s = TrackState::default();
-        assert_eq!(playback_flags(None), (false, false));
-        s.playing = PlayMode::Pause;
-        s.loops = LoopState::Infinite;
-        assert_eq!(playback_flags(Some(&s)), (true, true));
-        s.playing = PlayMode::Play;
-        s.loops = LoopState::Finite(Default::default());
-        assert_eq!(playback_flags(Some(&s)), (false, false));
+    fn flags_read_pause_and_loop_and_default_to_false() {
+        let pb = |paused: bool, looping: bool| Playback {
+            position: Duration::ZERO,
+            play_time: Duration::ZERO,
+            playing: !paused,
+            paused,
+            looping,
+        };
+        assert_eq!(flags_of_playback(None), (false, false));
+        assert_eq!(flags_of_playback(Some(&pb(true, true))), (true, true));
+        assert_eq!(flags_of_playback(Some(&pb(false, false))), (false, false));
     }
 
     #[tokio::test]
@@ -648,12 +603,11 @@ mod test {
         // An offline Call::standalone never answers get_info. The outer guard
         // makes a missing timeout fail the test instead of hanging it.
         let (_data, call, _ids, _rx) = crate::music::ops::test_support::queue_of(1).await;
-        let handles = call.lock().await.queue().current_queue();
-        let got = tokio::time::timeout(Duration::from_secs(5), read_flags(&handles))
+        let got = tokio::time::timeout(Duration::from_secs(5), playback(&call))
             .await
-            .expect("read_flags outlived TRACK_INFO_TIMEOUT");
-        assert_eq!(got, (false, false));
-        assert_eq!(read_flags(&[]).await, (false, false));
+            .expect("playback outlived TRACK_INFO_TIMEOUT");
+        assert_eq!(flags_of_playback(got.as_ref()), (false, false));
+        assert_eq!(flags_of_playback(None), (false, false));
     }
 
     #[test]

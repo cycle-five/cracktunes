@@ -1,11 +1,11 @@
 //! Skips: what plays changes, so they settle `NowPlaying`.
 use super::{begin, Arc, Call, Done, Failure, Mutex, OpCx, OpRefused, QueueGuard, Settle};
-use crate::music::track_data::get_track_handle_metadata;
 use crate::{
     music::connected::get_voice_channel_for_user,
     music::{
+        playing::{entry_of, queued},
         queue::{drain_after_current, force_skip_top_track},
-        remote::{summarize, summary_of, TrackSummary},
+        remote::TrackSummary,
     },
 };
 use crack_common::format::TrackLabel;
@@ -85,17 +85,11 @@ pub(crate) async fn skip_on(
             .map_err(|_| OpRefused::Failed(Failure::Skip))?;
         (was, handler.queue().current(), count)
     };
-    // 🔑 The Call lock is released: `summarize` reads track metadata.
+    // 🔑 The Call lock is released: `entry_of` reads track metadata.
     let (was, next, count) = next;
-    let skipped = Some(
-        summary_of(
-            &was,
-            get_track_handle_metadata(&was).await.unwrap_or_default(),
-        )
-        .await,
-    );
+    let skipped = Some(TrackSummary::from(&entry_of(&was).await));
     let now = match next {
-        Some(h) => summarize(std::slice::from_ref(&h)).await.pop(),
+        Some(h) => Some(TrackSummary::from(&entry_of(&h).await)),
         None => None,
     };
     Ok(Done {
@@ -145,7 +139,7 @@ pub async fn voteskip(cx: &OpCx, voter: UserId) -> Result<Done<Vote>, OpRefused>
             .count()
     };
     let (g, call) = begin(cx).await?;
-    if call.lock().await.queue().is_empty() {
+    if queued(&*call.lock().await) == 0 {
         return Err(OpRefused::NothingPlaying);
     }
     match cast_vote(&cx.data, cx.guild_id, voter, skip_threshold(in_channel)).await {

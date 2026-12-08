@@ -21,12 +21,12 @@ use crate::{
 };
 use ::serenity::all::{Attachment, CreateAttachment, CreateMessage};
 use crack_music::intake::{classify, resolve, Limits};
+use crack_music::music::view::QueueView;
 use crack_types::{ytdl_for_url, QueryType};
 use poise::ReplyHandle;
 use rusty_ytdl::search::Playlist;
 use songbird::{
     input::{Compose as _, YoutubeDl},
-    tracks::TrackHandle,
     Call,
 };
 use std::{path::Path, sync::Arc};
@@ -46,14 +46,14 @@ pub trait QueryModes {
         &self,
         ctx: Context<'_>,
         call: Arc<Mutex<Call>>,
-    ) -> impl std::future::Future<Output = Result<Vec<TrackHandle>, CrackedError>>;
+    ) -> impl std::future::Future<Output = Result<QueueView, CrackedError>>;
 
     fn mode_search_keywords(
         &self,
         ctx: Context<'_>,
         call: Arc<Mutex<Call>>,
         keywords: String,
-    ) -> impl std::future::Future<Output = Result<Vec<TrackHandle>, CrackedError>>;
+    ) -> impl std::future::Future<Output = Result<QueueView, CrackedError>>;
 
     fn mode_next(
         &self,
@@ -115,7 +115,7 @@ impl QueryModes for NewQueryType {
         &self,
         ctx: Context<'_>,
         call: Arc<Mutex<Call>>,
-    ) -> Result<Vec<TrackHandle>, CrackedError> {
+    ) -> Result<QueueView, CrackedError> {
         let NewQueryType(qt) = self;
         match qt.clone() {
             QueryType::Keywords(keywords) => {
@@ -124,7 +124,7 @@ impl QueryModes for NewQueryType {
             QueryType::YoutubeSearch(query) => {
                 self.mode_search_keywords(ctx, call, query.clone()).await
             },
-            _ => send_search_failed(&ctx).await.map(|_| vec![]),
+            _ => send_search_failed(&ctx).await.map(|_| QueueView::default()),
         }
     }
 
@@ -133,7 +133,7 @@ impl QueryModes for NewQueryType {
         ctx: Context<'_>,
         call: Arc<Mutex<Call>>,
         keywords: String,
-    ) -> Result<Vec<TrackHandle>, CrackedError> {
+    ) -> Result<QueueView, CrackedError> {
         //let reqwest_client = ctx.data().http_client.clone();
         let search_results = YoutubeDl::new_search(http_utils::get_client_old().clone(), keywords)
             .search(None)

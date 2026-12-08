@@ -3,10 +3,11 @@ use crate::messaging::message::CrackedMessage;
 use crate::poise_ext::{ContextExt, PoiseContextExt};
 use crate::{Context, Error};
 use chrono::Duration;
+use crack_music::music::playing::view_and_playback;
+use crack_music::music::view::Playback;
 use poise::serenity_prelude as serenity;
 use serenity::GenericChannelId;
 use serenity::Mentionable;
-use songbird::tracks::PlayMode;
 use std::borrow::Cow;
 use std::fmt;
 
@@ -14,11 +15,21 @@ use std::fmt;
 #[derive(Debug, Clone, Default)]
 pub struct BotStatus<'ctx> {
     pub name: Cow<'ctx, str>,
-    pub play_mode: PlayMode,
+    pub playback: Option<Playback>,
     pub queue_len: usize,
     pub current_channel: Option<GenericChannelId>,
     pub uptime: Duration,
     pub calling_user: String,
+}
+
+/// The words the debug text has always used for a play mode. No playback
+/// (nothing playing, or no answer) reads as songbird's default, `Play`.
+fn play_mode_text(playback: Option<&Playback>) -> &'static str {
+    match playback {
+        Some(p) if p.paused => "Pause",
+        Some(p) if !p.playing => "Stop",
+        _ => "Play",
+    }
 }
 
 impl fmt::Display for BotStatus<'_> {
@@ -28,12 +39,16 @@ impl fmt::Display for BotStatus<'_> {
             r#"
             BotStatus {{
               name: {},
-              play_mode: {:?},
+              play_mode: {},
               queue_len: {},
               current_channel: {:?},
               uptime: {:?}
             }}"#,
-            self.name, self.play_mode, self.queue_len, self.current_channel, self.uptime
+            self.name,
+            play_mode_text(self.playback.as_ref()),
+            self.queue_len,
+            self.current_channel,
+            self.uptime
         )
     }
 }
@@ -66,20 +81,18 @@ pub async fn debug_internal(ctx: Context<'_>) -> Result<(), Error> {
     let call = manager.get(guild_id);
     let mut vc_status = match call {
         Some(call) => {
-            let handler = call.lock().await;
-            let channel_id = handler.current_channel();
-            let _is_connected = handler.current_connection().is_some();
-            let queue = handler.queue();
-            let track = queue.current().clone();
+            let channel_id = call.lock().await.current_channel();
+            let (view, playback) = view_and_playback(&call).await;
 
-            match track {
-                Some(track) => BotStatus {
-                    play_mode: track.get_info().await.unwrap_or_default().playing,
+            if view.is_empty() {
+                Default::default()
+            } else {
+                BotStatus {
+                    playback,
                     current_channel: channel_id.map(|id| serenity::GenericChannelId::new(id.get())),
-                    queue_len: queue.clone().len(),
+                    queue_len: view.len(),
                     ..Default::default()
-                },
-                None => Default::default(),
+                }
             }
         },
         _ => Default::default(),
@@ -106,7 +119,7 @@ mod test {
     async fn test_print_bot_status() {
         let bot_status = BotStatus {
             name: Cow::Owned("bot".to_string()),
-            play_mode: PlayMode::Play,
+            playback: None,
             queue_len: 1,
             current_channel: Some(GenericChannelId::new(1)),
             uptime: Duration::seconds(1),

@@ -31,7 +31,7 @@ use poise::{
     ReplyHandle,
 };
 #[allow(deprecated)]
-use songbird::{input::AuxMetadata, tracks::TrackHandle};
+use songbird::input::AuxMetadata;
 use std::sync::Arc;
 use std::{
     cmp::{max, min},
@@ -315,30 +315,7 @@ pub async fn edit_embed_response2(
     Ok(())
 }
 
-pub(crate) use crate::music::track_data::track_data;
-pub use crate::music::track_data::{get_requesting_user, get_track_handle_metadata, TrackData};
-
-/// Sets the metadata for a track.
-pub async fn set_track_handle_metadata(
-    track: &mut TrackHandle,
-    metadata: AuxMetadata,
-) -> Result<(), CrackedError> {
-    let data = track_data(track);
-    let mut lock = data.aux_metadata.write().await;
-    *lock = Some(metadata);
-    Ok(())
-}
-
-/// Sets the requesting user for a track.
-pub async fn set_track_handle_requesting_user(
-    track: &mut TrackHandle,
-    user_id: serenity::UserId,
-) -> Result<(), CrackedError> {
-    let data = track_data(track);
-    let mut lock = data.user_id.write().await;
-    *lock = Some(user_id);
-    Ok(())
-}
+pub use crate::music::track_data::TrackData;
 
 /// Creates an embed for the first N metadata in the queue.
 async fn build_queue_page_metadata(metadata: &[NewAuxMetadata], page: usize) -> String {

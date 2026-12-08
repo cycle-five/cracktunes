@@ -9,7 +9,7 @@ use crate::{
         render::RenderCx,
         transport::{DiscordPress, Press, Transport},
     },
-    music::queue::{build_track, enqueue_track_back, preload_time, stop_queue},
+    music::queue::{build_track, enqueue_playing_back, preload_time, stop_queue},
     music::PlaybackOwner,
     CrackedResult, Data, Error,
 };
@@ -25,9 +25,12 @@ use crack_gp::gp::{
     GpClip, GpComponent, GpGuessOutcome, GpLikeOutcome, GpNext, GpPlayed, GpTrackStart,
     GpWindowClosed, GpWindowOpened, GP_DEAD_LINK, GP_REVEAL_PAUSE_SECS, GP_WARNING_SECS,
 };
+use crack_music::music::{
+    playing::{PlayingTrack, TrackListener},
+    view::{EndKind, Ending, SignalKind, TrackSignal, Watch},
+};
 use poise::serenity_prelude::Context as SerenityContext;
-use songbird::tracks::{PlayMode, TrackHandle, TrackState};
-use songbird::{Call, Event, EventContext, EventHandler, TrackEvent};
+use songbird::Call;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 
@@ -60,14 +63,14 @@ pub struct GpTrackEndHandler {
 /// -> `Errored` without mixing a frame. Only an `Errored` track can fall short;
 /// one that ended any other way was heard, whatever its play time.
 pub(in crate::commands::music::gp) fn gp_played(
-    state: &TrackState,
+    ending: &Ending,
     intended: Option<Duration>,
 ) -> GpPlayed {
-    if !matches!(state.playing, PlayMode::Errored(_)) {
+    if !matches!(ending.kind, EndKind::Failed { .. }) {
         GpPlayed::Heard
-    } else if state.play_time < GP_DEAD_LINK {
+    } else if ending.play_time < GP_DEAD_LINK {
         GpPlayed::Never
-    } else if state.play_time < gp_min_played(intended) {
+    } else if ending.play_time < gp_min_played(intended) {
         GpPlayed::CutShort
     } else {
         GpPlayed::Heard
@@ -79,40 +82,40 @@ pub(in crate::commands::music::gp) fn gp_played(
 /// room whatever the stream did afterwards. Without this a song that played,
 /// got voted up, and then dropped its stream would be revealed as one that
 /// never played, and everyone who guessed it would go unpaid. Otherwise the
-/// least heard of the event's states stands.
+/// least heard of the event's endings stands.
 pub(in crate::commands::music::gp) fn gp_played_at_end<'a>(
     heard_by_vote: bool,
-    states: impl IntoIterator<Item = &'a TrackState>,
+    endings: impl IntoIterator<Item = &'a Ending>,
     intended: Option<Duration>,
 ) -> GpPlayed {
     if heard_by_vote {
         return GpPlayed::Heard;
     }
-    states
+    endings
         .into_iter()
-        .map(|state| gp_played(state, intended))
+        .map(|ending| gp_played(ending, intended))
         .max()
         .unwrap_or(GpPlayed::Heard)
 }
 
 #[async_trait]
-impl EventHandler for GpTrackEndHandler {
-    async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
-        // Registered for `End` and `Error`, which always carry the track's
-        // state; anything else has nothing to say against it having played.
-        let states = match ctx {
-            EventContext::Track(states) => *states,
-            _ => &[],
+impl TrackListener for GpTrackEndHandler {
+    async fn signal(&self, signal: &TrackSignal) -> Watch {
+        // Armed for `Ended` and `Errored`, which always carry the track's
+        // ending; anything else has nothing to say against it having played.
+        let ending = match signal {
+            TrackSignal::Ended(ending) | TrackSignal::Errored(ending) => Some(ending),
+            TrackSignal::Playable => None,
         };
         let voted = self
             .pb
             .data
             .gp_heard_by_vote(self.pb.guild_id, self.round_idx, self.track_idx);
-        let played = gp_played_at_end(voted, states.iter().map(|(s, _)| *s), self.intended);
+        let played = gp_played_at_end(voted, ending, self.intended);
         // Do the reveal off the driver's event task: it edits messages, sleeps,
         // and takes the call lock to enqueue the next song.
         gp_spawn_advance(self.pb.clone(), self.round_idx, self.track_idx, played);
-        Some(Event::Cancel)
+        Watch::Cancel
     }
 }
 
@@ -443,7 +446,7 @@ pub async fn gp_play_track(pb: &GpPlayback, start: GpTrackStart) -> Result<(), E
         // The preload time is computed from metadata already in hand rather
         // than derived by songbird, which would spawn yt-dlp here, under the
         // guard -- see `preload_time`.
-        enqueue_track_back(&guard, &pb.call, songbird_track, preload_time(&start.track)).await
+        enqueue_playing_back(&guard, &pb.call, songbird_track, preload_time(&start.track)).await
         // The guard drops with this block, before the seek below. Both are slow
         // legs -- the enqueue above no longer is, now that it does not run
         // yt-dlp -- and `lease.rs` forbids holding exclusion across either.
@@ -455,26 +458,23 @@ pub async fn gp_play_track(pb: &GpPlayback, start: GpTrackStart) -> Result<(), E
     // stream, which is when `Playable` fires and, if creation fails, when the
     // track is removed. Registering afterwards would race the first and find a
     // dead command channel after the second.
-    for event in [TrackEvent::End, TrackEvent::Error] {
-        if let Err(e) = crate::handlers::add_track_handler(
-            &handle,
-            Event::Track(event),
-            GpTrackEndHandler {
-                pb: pb.clone(),
-                round_idx: start.round_idx,
-                track_idx: start.track_idx,
-                intended: start.clip.map(|c| c.length),
-            },
-        ) {
-            // Unarmed, this song would play out and the round would never advance.
-            gp_abort(
-                pb,
-                start.text_channel,
-                &format!("arming the {event:?} handler failed: {e}"),
-            )
-            .await;
-            return Ok(());
-        }
+    if let Err(e) = handle.watch(
+        &[SignalKind::Ended, SignalKind::Errored],
+        Arc::new(GpTrackEndHandler {
+            pb: pb.clone(),
+            round_idx: start.round_idx,
+            track_idx: start.track_idx,
+            intended: start.clip.map(|c| c.length),
+        }),
+    ) {
+        // Unarmed, this song would play out and the round would never advance.
+        gp_abort(
+            pb,
+            start.text_channel,
+            &format!("arming the track handlers failed: {e}"),
+        )
+        .await;
+        return Ok(());
     }
 
     if let Some(clip) = start.clip {
@@ -487,17 +487,16 @@ pub async fn gp_play_track(pb: &GpPlayback, start: GpTrackStart) -> Result<(), E
         //
         // `TrackEvent::Playable`, not `Play`: `Play` explicitly does not fire when
         // a track first starts, only on a later pause -> play.
-        if let Err(e) = crate::handlers::add_track_handler(
-            &handle,
-            Event::Track(TrackEvent::Playable),
-            GpClipStartHandler {
+        if let Err(e) = handle.watch(
+            &[SignalKind::Playable],
+            Arc::new(GpClipStartHandler {
                 pb: pb.clone(),
                 handle: handle.clone(),
                 clip,
                 round_idx: start.round_idx,
                 track_idx: start.track_idx,
                 generation: start.generation,
-            },
+            }),
         ) {
             gp_abort(
                 pb,
@@ -509,7 +508,7 @@ pub async fn gp_play_track(pb: &GpPlayback, start: GpTrackStart) -> Result<(), E
         }
 
         if !clip.start.is_zero() {
-            if let Err(e) = handle.seek(clip.start).result_async().await {
+            if let Err(e) = handle.seek(clip.start).await {
                 // Not a fallback to playing from the top: songbird documents a
                 // failed seek as fatal and *removes the track*, so there is no
                 // song left and no `End` coming for it. Drive the same path a
@@ -544,7 +543,7 @@ pub async fn gp_play_track(pb: &GpPlayback, start: GpTrackStart) -> Result<(), E
 )]
 fn gp_spawn_clip_timer(
     pb: GpPlayback,
-    handle: TrackHandle,
+    handle: PlayingTrack,
     clip: GpClip,
     round_idx: usize,
     track_idx: usize,
@@ -574,7 +573,7 @@ fn gp_spawn_clip_timer(
 /// cancels itself once the timer is armed.
 pub struct GpClipStartHandler {
     pub pb: GpPlayback,
-    pub handle: TrackHandle,
+    pub handle: PlayingTrack,
     pub clip: GpClip,
     pub round_idx: usize,
     pub track_idx: usize,
@@ -582,8 +581,8 @@ pub struct GpClipStartHandler {
 }
 
 #[async_trait]
-impl EventHandler for GpClipStartHandler {
-    async fn act(&self, _ctx: &EventContext<'_>) -> Option<Event> {
+impl TrackListener for GpClipStartHandler {
+    async fn signal(&self, _signal: &TrackSignal) -> Watch {
         gp_spawn_clip_timer(
             self.pb.clone(),
             self.handle.clone(),
@@ -592,7 +591,7 @@ impl EventHandler for GpClipStartHandler {
             self.track_idx,
             self.generation,
         );
-        Some(Event::Cancel)
+        Watch::Cancel
     }
 }
 

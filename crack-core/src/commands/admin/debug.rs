@@ -4,7 +4,8 @@ use crate::utils::send_embed_response_poise;
 use crate::Context;
 use crate::Error;
 use crack_model::Card;
-use songbird::tracks::TrackQueue;
+use crack_music::music::playing::queue_view;
+use crack_music::music::view::QueueView;
 
 /// Print some debug info.
 #[poise::command(category = "Admin", prefix_command, owners_only, ephemeral)]
@@ -40,10 +41,9 @@ pub async fn debugold(ctx: Context<'_>) -> Result<(), Error> {
             return Ok(());
         },
     };
-    let handler = call.lock().await;
-    let queue = handler.queue();
+    let queue = queue_view(&call).await;
 
-    let queue_str = queue_to_str(queue);
+    let queue_str = queue_to_str(&queue);
     // let global_handlers = get_global_handlers(ctx);
 
     let card = Card::described(format!(
@@ -55,11 +55,10 @@ pub async fn debugold(ctx: Context<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-/// Simple helper to convert a `[TrackQueue]' to a `[String]`.
-pub fn queue_to_str(queue: &TrackQueue) -> String {
-    let tracks = queue.current_queue();
+/// Simple helper to convert a `[QueueView]' to a `[String]`.
+pub fn queue_to_str(queue: &QueueView) -> String {
     let mut buf = String::new();
-    for track in tracks {
+    for track in &queue.entries {
         buf.push_str(&format!("track: {:?}", track));
     }
 

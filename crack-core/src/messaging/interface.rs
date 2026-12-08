@@ -18,12 +18,9 @@ use crate::{
     guild::settings::DEFAULT_LYRICS_PAGE_SIZE,
     utils::{create_paged_embed, PagedStyle},
 };
-use crate::{
-    messaging::message::CrackedMessage,
-    utils::{get_requesting_user, get_track_handle_metadata},
-    Context as CrackContext, Error,
-};
+use crate::{messaging::message::CrackedMessage, Context as CrackContext, Error};
 use crack_model::{Author, Button, ButtonStyle, Card, Field, Footer, Row};
+use crack_music::music::view::{Playback, QueueEntry};
 use crack_types::discord::ToRef;
 /// Contains functions for creating embeds and other messages which are used
 /// to communicate with the user.
@@ -36,7 +33,6 @@ use serenity::{
     all::{CreateMessage, Message},
 };
 use songbird::input::AuxMetadata;
-use songbird::tracks::{LoopState, PlayMode, TrackHandle, TrackState};
 use std::time::Duration;
 
 //###########################################################################//
@@ -143,7 +139,7 @@ pub async fn send_log_embed_thumb(
 pub use crate::messaging::cards::requesting_user_to_string;
 
 /// Creates a page of the queue's "Up next": the tracks after the one playing.
-async fn create_queue_page(tracks: &[TrackHandle], page: usize) -> String {
+async fn create_queue_page(tracks: &[QueueEntry], page: usize) -> String {
     let start_idx = EMBED_PAGE_SIZE * page;
     // `+ 1`: the first track is the one playing, shown above as "Now playing",
     // and `calculate_num_pages` counts only what comes after it. Without it a
@@ -154,9 +150,9 @@ async fn create_queue_page(tracks: &[TrackHandle], page: usize) -> String {
     for (i, t) in queue.enumerate() {
         // A track can have no metadata (a pick nothing resolved a title for).
         // It gets a blank line here, not a panic that kills `/queue`.
-        let metadata = get_track_handle_metadata(t).await.unwrap_or_default();
-        let requester = get_requesting_user(t).await.unwrap_or(UserId::new(1));
-        entries.push(QueueEntry {
+        let metadata = t.meta.clone().unwrap_or_default();
+        let requester = t.requester_id().unwrap_or(UserId::new(1));
+        entries.push(QueueLine {
             number: i + start_idx + 1,
             label: TrackLabel::from_metadata(&metadata),
             requester,
@@ -172,13 +168,13 @@ async fn create_queue_page(tracks: &[TrackHandle], page: usize) -> String {
 }
 
 /// One line of "Up next", before it is rendered.
-struct QueueEntry {
+struct QueueLine {
     number: usize,
     label: TrackLabel,
     requester: UserId,
 }
 
-impl QueueEntry {
+impl QueueLine {
     /// `3. [**title**](url) • 4:33 • <@id>`, or the title alone when
     /// `linked` is false. No brackets around the requester: autoplay's is
     /// already "(auto)".
@@ -208,7 +204,7 @@ impl QueueEntry {
 /// the page is still listed, by title; a cut line would be a cut link. A page
 /// of title-only lines always fits (six at the 60-character title cap, fully
 /// escaped, are about 1000), so dropping whole lines is only a last resort.
-fn fit_page(entries: &[QueueEntry]) -> String {
+fn fit_page(entries: &[QueueLine]) -> String {
     let mut linked = vec![true; entries.len()];
     let render = |linked: &[bool]| -> String {
         entries
@@ -249,9 +245,9 @@ fn track_text(label: &TrackLabel) -> String {
 }
 
 /// Creates a queue embed.
-pub async fn create_queue_embed(tracks: &[TrackHandle], page: usize) -> Card {
+pub async fn create_queue_embed(tracks: &[QueueEntry], page: usize) -> Card {
     let (description, thumbnail) = if let Some(first) = tracks.first() {
-        let metadata = get_track_handle_metadata(first).await.unwrap_or_default();
+        let metadata = first.meta.clone().unwrap_or_default();
         // Only a web URL: an empty or relative one is left out, not logged.
         let thumbnail = http_url(metadata.thumbnail.as_deref());
         let label = TrackLabel::from_metadata(&metadata);
@@ -297,18 +293,14 @@ pub async fn create_queue_embed(tracks: &[TrackHandle], page: usize) -> Card {
 // This is probably the message that the user sees //
 // the most from the bot.                         //
 
-/// The card, and the track's `(paused, looping)` read from the same bounded
-/// `get_info` (`(false, false)` when it does not answer).
-async fn read_card(track: &TrackHandle) -> (NowPlayingCard, (bool, bool)) {
-    let metadata = get_track_handle_metadata(track).await.unwrap_or_default();
-    let requester = get_requesting_user(track).await.ok().map(|u| u.to_ref());
+/// The card, and the track's `(paused, looping)` read from the same
+/// `playback` (`(false, false)` when it did not answer).
+fn read_card(track: &QueueEntry, playback: Option<Playback>) -> (NowPlayingCard, (bool, bool)) {
+    let metadata = track.meta.clone().unwrap_or_default();
+    let requester = track.requester_id().map(|u| u.to_ref());
     let label = TrackLabel::from_metadata(&metadata);
-    let info = tokio::time::timeout(crate::music::ops::TRACK_INFO_TIMEOUT, track.get_info())
-        .await
-        .ok()
-        .and_then(Result::ok);
-    let progress = progress_of(info.as_ref(), label.duration);
-    let flags = crate::music::remote::playback_flags(info.as_ref());
+    let progress = progress_of(playback.as_ref(), label.duration);
+    let flags = crate::music::remote::flags_of_playback(playback.as_ref());
     (
         NowPlayingCard {
             label,
@@ -323,19 +315,23 @@ async fn read_card(track: &TrackHandle) -> (NowPlayingCard, (bool, bool)) {
 
 /// Read everything the now-playing card shows from a track, for a reply or a
 /// DM (no buttons). Nothing here panics or hangs: missing metadata is an empty
-/// card, and a driver that does not answer within `TRACK_INFO_TIMEOUT` (an
-/// offline call, a dying driver) reads as "just started".
-pub async fn now_playing_card(track: &TrackHandle) -> NowPlayingCard {
-    read_card(track).await.0
+/// card, and a `playback` of `None` (an offline call, a dying driver that did
+/// not answer in time) reads as "just started".
+pub fn now_playing_card(track: &QueueEntry, playback: Option<Playback>) -> NowPlayingCard {
+    read_card(track, playback).0
 }
 
-/// The status message's card: the same, with the buttons for `guild`. On a
-/// driver that does not answer, they show their defaults (Pause, repeat off).
-pub async fn now_playing_status_card(track: &TrackHandle, guild: GuildId) -> NowPlayingCard {
-    let (mut card, (paused, looping)) = read_card(track).await;
+/// The status message's card: the same, with the buttons for `guild`. With no
+/// `playback`, they show their defaults (Pause, repeat off).
+pub fn now_playing_status_card(
+    track: &QueueEntry,
+    playback: Option<Playback>,
+    guild: GuildId,
+) -> NowPlayingCard {
+    let (mut card, (paused, looping)) = read_card(track, playback);
     card.rows = crate::messaging::buttons::Controls {
         guild: guild.to_ref(),
-        track: track.uuid(),
+        track: track.id,
         paused,
         looping,
     }
@@ -343,15 +339,15 @@ pub async fn now_playing_status_card(track: &TrackHandle, guild: GuildId) -> Now
     card
 }
 
-/// Where a track is, from its `get_info` answer; `None` (no answer within
-/// the bound) reads as "just started". Paused wins over repeat: a paused track
-/// shows where it stopped either way.
-fn progress_of(info: Option<&TrackState>, duration: Option<Duration>) -> Progress {
+/// Where a track is, from its playback; `None` (no answer within the bound)
+/// reads as "just started". Paused wins over repeat: a paused track shows
+/// where it stopped either way.
+fn progress_of(info: Option<&Playback>, duration: Option<Duration>) -> Progress {
     match info {
-        Some(i) if i.playing == PlayMode::Pause => Progress::Paused {
+        Some(i) if i.paused => Progress::Paused {
             position: Some(i.position),
         },
-        Some(i) if on_repeat(i.loops) => Progress::Repeating { duration },
+        Some(i) if i.looping => Progress::Repeating { duration },
         Some(i) => Progress::Playing {
             position: i.position,
             duration,
@@ -360,15 +356,6 @@ fn progress_of(info: Option<&TrackState>, duration: Option<Duration>) -> Progres
             position: Duration::ZERO,
             duration,
         },
-    }
-}
-
-/// Whether the track starts over when it ends: forever, or `n` more times.
-/// `Finite(0)`, songbird's default, is a track that ends.
-fn on_repeat(loops: LoopState) -> bool {
-    match loops {
-        LoopState::Infinite => true,
-        LoopState::Finite(n) => n.get() > 0,
     }
 }
 
@@ -612,8 +599,8 @@ mod test {
     use crate::music::audit::{Actor, BotReason};
     use crate::music::ops::test_support::*;
     use crate::music::queue::*;
-    use crate::music::track_data::{get_requesting_user, get_track_handle_metadata};
     use crate::music::PlaybackOwner;
+    use crack_music::music::view::Requester;
     use crack_testing::ResolvedTrack;
     use crack_types::{NewAuxMetadata, QueryType};
     use serenity::all::UserId;
@@ -651,12 +638,15 @@ mod test {
     async fn a_driver_that_never_answers_does_not_hang_the_card() {
         use super::now_playing_card;
         use crate::messaging::format::Progress;
+        use crack_music::music::playing::{playback, queue_view};
         use std::time::Duration;
         let (_data, call, _ids, _rx) = crate::music::ops::test_support::queue_of(1).await;
-        let handle = call.lock().await.queue().current_queue()[0].clone();
-        let card = tokio::time::timeout(Duration::from_secs(5), now_playing_card(&handle))
-            .await
-            .expect("now_playing_card outlived its bound");
+        let entry = queue_view(&call).await.entries[0].clone();
+        let card = tokio::time::timeout(Duration::from_secs(5), async {
+            now_playing_card(&entry, playback(&call).await)
+        })
+        .await
+        .expect("now_playing_card outlived its bound");
         assert_eq!(card.label.title.as_deref(), Some("t0"));
         assert!(
             matches!(card.progress, Progress::Playing { position, .. } if position == Duration::ZERO)
@@ -669,15 +659,15 @@ mod test {
     async fn the_status_card_of_a_stalled_driver_has_default_controls() {
         use super::now_playing_status_card;
         use crate::messaging::buttons::Controls;
+        use crack_music::music::playing::{playback, queue_view};
         use crack_types::discord::ToRef;
         use std::time::Duration;
         let (_data, call, ids, _rx) = crate::music::ops::test_support::queue_of(1).await;
-        let handle = call.lock().await.queue().current_queue()[0].clone();
+        let entry = queue_view(&call).await.entries[0].clone();
         let guild = serenity::all::GuildId::new(1);
-        let card = tokio::time::timeout(
-            Duration::from_secs(5),
-            now_playing_status_card(&handle, guild),
-        )
+        let card = tokio::time::timeout(Duration::from_secs(5), async {
+            now_playing_status_card(&entry, playback(&call).await, guild)
+        })
         .await
         .expect("now_playing_status_card outlived its bound");
         assert_eq!(
@@ -695,57 +685,52 @@ mod test {
     #[tokio::test]
     async fn a_reply_card_has_no_controls() {
         use super::now_playing_card;
+        use crack_music::music::playing::{playback, queue_view};
         use std::time::Duration;
         let (_data, call, _ids, _rx) = crate::music::ops::test_support::queue_of(1).await;
-        let handle = call.lock().await.queue().current_queue()[0].clone();
-        let card = tokio::time::timeout(Duration::from_secs(5), now_playing_card(&handle))
-            .await
-            .expect("bounded");
+        let entry = queue_view(&call).await.entries[0].clone();
+        let card = tokio::time::timeout(Duration::from_secs(5), async {
+            now_playing_card(&entry, playback(&call).await)
+        })
+        .await
+        .expect("bounded");
         assert_eq!(card.rows, Vec::new());
     }
 
-    fn state(
-        playing: songbird::tracks::PlayMode,
-        loops: songbird::tracks::LoopState,
-    ) -> songbird::tracks::TrackState {
-        songbird::tracks::TrackState {
-            playing,
-            loops,
+    fn state(paused: bool, looping: bool) -> crack_music::music::view::Playback {
+        crack_music::music::view::Playback {
             position: std::time::Duration::from_secs(72),
-            ..Default::default()
+            play_time: std::time::Duration::ZERO,
+            playing: !paused,
+            paused,
+            looping,
         }
     }
 
     /// Ruling R9: the card reads repeat from the same bounded `get_info`
-    /// answer as pause. A track looping forever or `n` more times has no end
-    /// time; `Finite(0)` is an ordinary track; pause wins over repeat.
+    /// answer as pause. A track looping forever has no end time; a finite
+    /// repeat count (`Finite(n)`) is an ordinary track, as the bot only ever
+    /// sets `Infinite` or `Finite(0)`; pause wins over repeat.
     #[test]
     fn the_card_reads_pause_and_repeat_from_the_track_state() {
         use super::progress_of;
         use crate::messaging::format::Progress;
-        use serenity::nonmax::NonMaxU32;
-        use songbird::tracks::{LoopState, PlayMode};
         use std::time::Duration;
         let len = Some(Duration::from_secs(273));
-        let three = LoopState::Finite(NonMaxU32::new(3).unwrap());
-        let once = LoopState::Finite(NonMaxU32::ZERO);
 
-        for loops in [LoopState::Infinite, three] {
-            assert_eq!(
-                progress_of(Some(&state(PlayMode::Play, loops)), len),
-                Progress::Repeating { duration: len },
-                "{loops:?}"
-            );
-        }
         assert_eq!(
-            progress_of(Some(&state(PlayMode::Play, once)), len),
+            progress_of(Some(&state(false, true)), len),
+            Progress::Repeating { duration: len },
+        );
+        assert_eq!(
+            progress_of(Some(&state(false, false)), len),
             Progress::Playing {
                 position: Duration::from_secs(72),
                 duration: len
             }
         );
         assert_eq!(
-            progress_of(Some(&state(PlayMode::Pause, LoopState::Infinite)), len),
+            progress_of(Some(&state(true, true)), len),
             Progress::Paused {
                 position: Some(Duration::from_secs(72))
             }
@@ -766,7 +751,7 @@ mod test {
         tracks: &[(&str, Option<u64>)],
     ) -> (
         std::sync::Arc<tokio::sync::Mutex<songbird::Call>>,
-        Vec<songbird::tracks::TrackHandle>,
+        Vec<crack_music::music::view::QueueEntry>,
     ) {
         let tracks: Vec<_> = tracks
             .iter()
@@ -786,9 +771,9 @@ mod test {
         tracks: Vec<(songbird::input::AuxMetadata, Option<u64>)>,
     ) -> (
         std::sync::Arc<tokio::sync::Mutex<songbird::Call>>,
-        Vec<songbird::tracks::TrackHandle>,
+        Vec<crack_music::music::view::QueueEntry>,
     ) {
-        use crate::music::queue::{enqueue_track_back, new_track};
+        use crate::music::queue::{enqueue_playing_back, new_track};
         use crate::music::PlaybackOwner;
         use crate::{Data, DataInner};
         use serenity::model::id::{GuildId, UserId};
@@ -809,9 +794,9 @@ mod test {
         for (metadata, requester) in tracks {
             let source = songbird::input::File::new("/nonexistent/queued.opus").into();
             let track = new_track(source, Some(metadata), requester.map(UserId::new));
-            enqueue_track_back(&guard, &call, track, None).await;
+            enqueue_playing_back(&guard, &call, track, None).await;
         }
-        let queued = call.lock().await.queue().current_queue();
+        let queued = crack_music::music::playing::queue_view(&call).await.entries;
         (call, queued)
     }
 
@@ -1265,7 +1250,6 @@ mod test {
             username: None,
         };
 
-        let mut handles = Vec::new();
         // The untitled track first: the queue embed takes its thumbnail from
         // the first track, and that read has to survive no metadata too.
         for resolved in [
@@ -1275,40 +1259,36 @@ mod test {
                 .with_user_id(UserId::new(9)),
         ] {
             let track = build_track(&resolved, &client).expect("built");
-            handles.push(enqueue_track_back(&guard, &call, track, None).await);
+            enqueue_playing_back(&guard, &call, track, None).await;
         }
-        let titled_track = &handles[1];
-        let meta = get_track_handle_metadata(titled_track)
-            .await
-            .expect("metadata");
-        assert_eq!(meta.title.as_deref(), Some("Hit That"));
+        let queued = crack_music::music::playing::queue_view(&call).await.entries;
+        let titled_track = &queued[1];
+        assert_eq!(titled_track.title(), Some("Hit That"));
         assert_eq!(
-            get_requesting_user(titled_track).await.unwrap(),
-            UserId::new(9)
+            titled_track.requester,
+            Some(Requester::User(UserId::new(9)))
         );
-        handles.extend(
-            queue_track_ready_front(&guard, &call, ready())
-                .await
-                .expect("queued next"),
-        );
-        handles.extend(
-            _queue_track_ready_back(&guard, &call, ready())
-                .await
-                .expect("queued back"),
-        );
-        handles.push(
-            enqueue_input_back(&guard, &call, file(), Some(titled("Want You Bad")), None).await,
-        );
-        handles.push(enqueue_input_back(&guard, &call, file(), None, None).await);
+        queue_track_ready_front(&guard, &call, ready())
+            .await
+            .expect("queued next");
+        _queue_track_ready_back(&guard, &call, ready())
+            .await
+            .expect("queued back");
+        enqueue_input_back(&guard, &call, file(), Some(titled("Want You Bad")), None).await;
+        enqueue_input_back(&guard, &call, file(), None, None).await;
 
-        let _ = create_queue_embed(&handles, 0).await;
-        for track in &handles {
+        let entries = crack_music::music::playing::queue_view(&call).await.entries;
+        let _ = create_queue_embed(&entries, 0).await;
+        for track in &entries {
             // The embed reads the metadata and the requester first, then asks
             // the driver for the play position, which an offline driver never
             // answers. A panic in the readers still fails this test; the wait
             // after them is cut short and ignored.
-            let _ = tokio::time::timeout(Duration::from_millis(200), now_playing_card(track)).await;
-            get_requesting_user(track).await.expect("a requester");
+            let _ = tokio::time::timeout(Duration::from_millis(200), async {
+                now_playing_card(track, crack_music::music::playing::playback(&call).await)
+            })
+            .await;
+            track.requester.expect("a requester");
         }
     }
 }

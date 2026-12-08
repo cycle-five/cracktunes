@@ -1,6 +1,7 @@
 use self::serenity::async_trait;
+use crack_music::music::playing::any_track_playing;
 use poise::serenity_prelude as serenity;
-use songbird::{tracks::PlayMode, Event, EventContext, EventHandler};
+use songbird::{Event, EventContext, EventHandler};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
@@ -48,7 +49,7 @@ impl EventHandler for IdleHandler {
     async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
         let data = self.serenity_ctx.data::<crate::Data>();
         let manager = &data.songbird;
-        let EventContext::Track(track_list) = ctx else {
+        let EventContext::Track(_) = ctx else {
             return None;
         };
 
@@ -68,11 +69,8 @@ impl EventHandler for IdleHandler {
         //     None => return Some(Event::Cancel),
         // };
 
-        // looks like the track list isn't ordered here, so the first track in the list isn't
-        // guaranteed to be the first track in the actual queue, so search the entire list
-        let bot_is_playing = track_list
-            .iter()
-            .any(|&(track_state, _track_handle)| matches!(track_state.playing, PlayMode::Play));
+        // Any playing track counts, whether in the queue or beside it.
+        let bot_is_playing = any_track_playing(ctx);
 
         // if there's a track playing, then reset the counter
         if bot_is_playing {

@@ -6,7 +6,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serenity::all::{ChannelId, GenericChannelId, GuildId, UserId};
-use songbird::tracks::TrackHandle;
 use std::borrow::Cow;
 use tokio::sync::mpsc;
 
@@ -246,23 +245,13 @@ pub struct AuditEvent {
     pub action: Action,
 }
 
-/// Title and URL of a queued track, read without waiting.
-///
-/// The primitives run inside `modify_queue`'s synchronous closure, so this
-/// uses `try_read`. The metadata lock is written once, as the track is built,
-/// so contention is not expected; if it happens, the track is recorded without
-/// a title rather than the queue waiting.
+/// Title and URL of a queued track, from an entry already read.
 #[must_use]
-pub fn track_ref(track: &TrackHandle) -> TrackRef {
-    let data = crate::music::track_data::track_data(track);
-    let (title, url) = match data.aux_metadata.try_read() {
-        Ok(meta) => (
-            meta.as_ref().and_then(|m| m.title.clone()),
-            meta.as_ref().and_then(|m| m.source_url.clone()),
-        ),
-        Err(_) => (None, None),
-    };
-    TrackRef { title, url }
+pub fn track_ref_of(entry: &crate::music::view::QueueEntry) -> TrackRef {
+    TrackRef {
+        title: entry.title().map(str::to_owned),
+        url: entry.url().map(str::to_owned),
+    }
 }
 
 /// Hand an event to the writer. Never waits and never fails: a full channel

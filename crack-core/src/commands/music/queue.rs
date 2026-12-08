@@ -17,7 +17,7 @@ use crate::{
 use ::serenity::builder::CreateInteractionResponse;
 use ::serenity::futures::StreamExt;
 use crack_model::Card;
-use songbird::{Event, TrackEvent};
+use crack_music::music::playing::{queue_view, watch_queue};
 use std::{cmp::min, ops::Add, sync::Arc, time::Duration};
 use tokio::sync::RwLock;
 
@@ -63,9 +63,7 @@ pub async fn queue_internal(ctx: Context<'_>) -> Result<(), Error> {
         .ok_or(CrackedError::NotConnected)?;
 
     // FIXME
-    let handler = call.lock().await;
-    let tracks = handler.queue().current_queue();
-    drop(handler);
+    let tracks = queue_view(&call).await.entries;
     tracing::info!("tracks: {:?}", tracks.len());
 
     let num_pages = calculate_num_pages(&tracks);
@@ -91,9 +89,8 @@ pub async fn queue_internal(ctx: Context<'_>) -> Result<(), Error> {
         .push((message.clone(), page.clone()));
 
     // refresh the queue interaction whenever a track ends
-    crate::handlers::add_global_handler(
+    watch_queue(
         &mut *call.lock().await,
-        Event::Track(TrackEvent::End),
         ModifyQueueHandler {
             http: ctx.serenity_context().http.clone(),
             cache: ctx.serenity_context().cache.clone(),
@@ -113,7 +110,7 @@ pub async fn queue_internal(ctx: Context<'_>) -> Result<(), Error> {
         let btn_id = &mci.data.custom_id;
 
         // refetch the queue in case it changed
-        let tracks = call.lock().await.queue().current_queue();
+        let tracks = queue_view(&call).await.entries;
 
         let page_num = {
             let mut page_wlock = page.write().await;

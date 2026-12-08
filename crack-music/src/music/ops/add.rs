@@ -142,6 +142,7 @@ mod test {
     use super::super::test_support::{guard, ids_of, queue_of, recorded, GUILD};
     use super::*;
     use crate::music::audit::{Action, AddAt};
+    use crate::music::playing::queue_view;
     use crate::music::MusicData;
     use serenity::all::UserId;
 
@@ -155,18 +156,11 @@ mod test {
     }
 
     async fn requester_of(call: &Arc<Mutex<Call>>, at: usize) -> UserId {
-        let h = call.lock().await.queue().current_queue()[at].clone();
-        crate::music::track_data::get_requesting_user(&h)
-            .await
-            .unwrap()
+        queue_view(call).await.entries[at].requester_id().unwrap()
     }
 
     async fn url_of(call: &Arc<Mutex<Call>>, at: usize) -> Option<String> {
-        let h = call.lock().await.queue().current_queue()[at].clone();
-        crate::music::track_data::get_track_handle_metadata(&h)
-            .await
-            .ok()?
-            .source_url
+        queue_view(call).await.entries[at].url().map(str::to_owned)
     }
 
     #[tokio::test]

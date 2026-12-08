@@ -9,9 +9,10 @@ use crate::CrackedError;
 use crate::{Context, Data, Error};
 use crack_types::discord::ToRef;
 // use crack_testing::ReplyHandleWrapper;
+use crack_music::music::playing::watch_queue;
 use poise::serenity_prelude::Context as SerenityContext;
 use serenity::all::{ChannelId, GenericChannelId, GuildId};
-use songbird::{error::JoinError, Call, Event, TrackEvent};
+use songbird::{error::JoinError, Call, Event};
 use std::{
     sync::{atomic::AtomicBool, Arc},
     time::Duration,
@@ -70,9 +71,8 @@ pub async fn set_global_handlers_with(
         );
     }
 
-    crate::handlers::add_global_handler(
+    watch_queue(
         &mut handler,
-        Event::Track(TrackEvent::End),
         TrackEndHandler {
             guild_id,
             cache: serenity_ctx.cache.clone(),

@@ -17,19 +17,17 @@ use crate::messaging::render::RenderCx;
 use crate::messaging::status::{note_command_channel, show_now_playing_after};
 use crate::messaging::transport::{DiscordTransport, Transport};
 use crate::music::audit::{Actor, BotReason};
-use crate::music::ops::TRACK_INFO_TIMEOUT;
-use crate::music::ops::{pause_on, repeat_on, SEEK_TIMEOUT};
+use crate::music::ops::{pause_on, repeat_on};
 use crate::music::perms::ensure_can_join;
 use crate::music::queue::{self, enqueue_resolved_tracks_back};
 use crate::music::PlaybackOwner;
-use crate::utils::{get_requesting_user, get_track_handle_metadata};
 use crate::Data;
+use crack_music::music::playing::{seek_current, view_and_playback};
+use crack_music::music::view::{Playback, QueueEntry, SeekOutcome};
 use crack_testing::ResolvedTrack;
 use crack_types::SavedTrack;
 use poise::serenity_prelude::Context as SerenityContext;
 use serenity::all::{ChannelId, GenericChannelId, Guild, GuildId, MessageId, UserId};
-use songbird::tracks::TrackHandle;
-use songbird::tracks::{LoopState, PlayMode, TrackState};
 use songbird::Call;
 use std::future::Future;
 use std::sync::Arc;
@@ -38,13 +36,9 @@ use tokio::sync::Mutex;
 
 /// (position, paused, looping) of the current track; a driver that did not
 /// answer reads as just started, playing, not on repeat.
-pub(crate) fn read_state(info: Option<&TrackState>) -> (Duration, bool, bool) {
+pub(crate) fn read_state(info: Option<Playback>) -> (Duration, bool, bool) {
     match info {
-        Some(i) => (
-            i.position,
-            i.playing == PlayMode::Pause,
-            i.loops == LoopState::Infinite,
-        ),
+        Some(i) => (i.position, i.paused, i.looping),
         None => (Duration::ZERO, false, false),
     }
 }
@@ -64,13 +58,11 @@ pub(crate) fn current_state(
     }
 }
 
-/// One handle's row, or `None` when a resume could not play it: no metadata,
+/// One entry's row, or `None` when a resume could not play it: no metadata,
 /// or no source URL (a local file, an attachment that never resolved).
-pub(crate) fn keep(
-    meta: Option<songbird::input::AuxMetadata>,
-    requester: Option<i64>,
-) -> Option<SnapshotTrack> {
-    let meta = meta?;
+pub(crate) fn keep(entry: QueueEntry) -> Option<SnapshotTrack> {
+    let requester = entry.requester_id().map(|u| u.get() as i64);
+    let meta = entry.meta?;
     let url = meta.source_url.filter(|u| !u.is_empty())?;
     Some(SnapshotTrack {
         url,
@@ -101,24 +93,18 @@ pub(crate) async fn snapshot_call(
     if data.gp_is_active(guild) {
         return None;
     }
-    // 🔑 Clone the handles and let go of the call before any await on them.
-    let handles = call.lock().await.queue().current_queue();
-    let first = handles.first()?.clone();
-    let mut per_handle = Vec::with_capacity(handles.len());
-    for h in &handles {
-        let meta = get_track_handle_metadata(h).await.ok();
-        let requester = get_requesting_user(h).await.ok().map(|u| u.get() as i64);
-        per_handle.push(keep(meta, requester));
+    // One read of the call (never called under its lock): the position is the
+    // first entry's own, not whatever a skip made current in between.
+    let (view, info) = view_and_playback(call).await;
+    if view.is_empty() {
+        return None;
     }
-    let (tracks, first_kept) = gather(per_handle);
+    let per_entry: Vec<_> = view.entries.into_iter().map(keep).collect();
+    let (tracks, first_kept) = gather(per_entry);
     if tracks.is_empty() {
         return None;
     }
-    let info = tokio::time::timeout(TRACK_INFO_TIMEOUT, first.get_info())
-        .await
-        .ok()
-        .and_then(Result::ok);
-    let (position, paused, looping) = current_state(first_kept, read_state(info.as_ref()));
+    let (position, paused, looping) = current_state(first_kept, read_state(info));
     let (status, last_command) = {
         let slot = data.status_slot(guild);
         let slot = slot.lock().await;
@@ -212,26 +198,6 @@ pub(crate) fn plan(age_secs: i64, listeners: usize, game_running: bool) -> Resum
     }
 }
 
-/// How a seek of the current track went.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SeekOutcome {
-    Done,
-    /// songbird documents a failed seek as fatal: it removes the track.
-    Failed,
-    TimedOut,
-}
-
-pub(crate) async fn seek_for_real(track: TrackHandle, to: Duration) -> SeekOutcome {
-    match tokio::time::timeout(SEEK_TIMEOUT, track.seek(to).result_async()).await {
-        Ok(Ok(_)) => SeekOutcome::Done,
-        Ok(Err(e)) => {
-            tracing::warn!("queue: resuming at {to:?} failed ({e}); playing from the top");
-            SeekOutcome::Failed
-        },
-        Err(_) => SeekOutcome::TimedOut,
-    }
-}
-
 fn resolved(t: &SnapshotTrack) -> ResolvedTrack<'static> {
     let saved = SavedTrack::from_secs(
         t.url.clone(),
@@ -254,10 +220,6 @@ fn resolved(t: &SnapshotTrack) -> ResolvedTrack<'static> {
 /// just before where it was (a failed seek has removed it, so it goes back in
 /// fresh and plays from the top), then the rest, then repeat and paused.
 /// Autoplay last, after the guard, so a refill cannot race the rebuild.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the restore removes its own dead handle under its guard; ops::remove_on refuses the playing track"
-)]
 pub(crate) async fn restore<F, Fut>(
     data: &Data,
     guild: GuildId,
@@ -266,7 +228,7 @@ pub(crate) async fn restore<F, Fut>(
     seek: F,
 ) -> Result<(), CrackedError>
 where
-    F: FnOnce(TrackHandle, Duration) -> Fut,
+    F: FnOnce(uuid::Uuid, Duration) -> Fut,
     Fut: Future<Output = SeekOutcome>,
 {
     let Some((first, rest)) = snapshot.tracks.split_first() else {
@@ -279,21 +241,17 @@ where
     let current =
         enqueue_resolved_tracks_back(&guard, call, vec![resolved(first)], http.clone()).await?;
     let position = Duration::from_millis(snapshot.position_ms.max(0) as u64);
-    if let Some(handle) = current.handles.first().cloned() {
+    if let Some(entry) = current.entries.first() {
+        let id = entry.id;
         if position >= QUEUE_RESUME_MIN_SEEK {
             let to = position.saturating_sub(QUEUE_RESUME_REWIND);
-            if seek(handle.clone(), to).await == SeekOutcome::Failed {
+            if seek(id, to).await == SeekOutcome::Failed {
+                tracing::warn!("queue: resuming at {to:?} failed; playing from the top");
                 // songbird may not have removed it yet; either way, it goes.
                 {
                     let handler = call.lock().await;
-                    let at = handler
-                        .queue()
-                        .current_queue()
-                        .iter()
-                        .position(|t| t.uuid() == handle.uuid());
-                    if let Some(at) = at {
-                        queue::remove_at(&guard, &handler, at);
-                    }
+                    // `false`: songbird already dropped it, which is as good.
+                    queue::remove_by_id(&guard, &handler, id);
                 }
                 enqueue_resolved_tracks_back(&guard, call, vec![resolved(first)], http.clone())
                     .await?;
@@ -410,7 +368,11 @@ pub async fn queue_resume_guild(data: &Data, ctx: &SerenityContext, guild: &Guil
     // The rebuild waits on a seek; the guild-create handler does not.
     let (data, http, cache) = (data.clone(), ctx.http.clone(), ctx.cache.clone());
     tokio::spawn(async move {
-        if let Err(e) = restore(&data, guild_id, &call, &snapshot, seek_for_real).await {
+        if let Err(e) = restore(&data, guild_id, &call, &snapshot, |id, to| {
+            seek_current(&call, id, to)
+        })
+        .await
+        {
             tracing::warn!("queue: rebuilding the queue in {guild_id}: {e}");
             return;
         }
@@ -427,8 +389,9 @@ mod tests {
         audit::{Actor, BotReason},
         queue, PlaybackOwner,
     };
+    use crack_music::music::playing::queue_view;
+    use crack_music::music::view::Requester;
     use serenity::all::{GenericChannelId, MessageId, UserId};
-    use songbird::tracks::{LoopState, PlayMode, TrackState};
 
     const VC: ChannelId = ChannelId::new(10);
 
@@ -521,48 +484,39 @@ mod tests {
                 Some(meta(i, *url)),
                 who.map(UserId::new),
             );
-            queue::enqueue_track_back(&guard, &call, t, None).await;
+            queue::enqueue_playing_back(&guard, &call, t, None).await;
         }
         (data, call)
     }
 
+    fn pb(position_secs: u64, paused: bool, looping: bool) -> Playback {
+        Playback {
+            position: Duration::from_secs(position_secs),
+            play_time: Duration::ZERO,
+            playing: !paused,
+            paused,
+            looping,
+        }
+    }
+
     #[test]
     fn state_reads_position_paused_and_repeat() {
-        let paused = TrackState {
-            playing: PlayMode::Pause,
-            position: Duration::from_secs(61),
-            loops: LoopState::Infinite,
-            ..Default::default()
-        };
         assert_eq!(
-            read_state(Some(&paused)),
+            read_state(Some(pb(61, true, true))),
             (Duration::from_secs(61), true, true)
         );
-        let playing = TrackState {
-            playing: PlayMode::Play,
-            position: Duration::from_secs(5),
-            ..Default::default()
-        };
         assert_eq!(
-            read_state(Some(&playing)),
+            read_state(Some(pb(5, false, false))),
             (Duration::from_secs(5), false, false)
         );
         assert_eq!(read_state(None), (Duration::ZERO, false, false));
         // Each flag alone, so swapping the two cannot pass.
-        let only_paused = TrackState {
-            playing: PlayMode::Pause,
-            ..Default::default()
-        };
         assert_eq!(
-            read_state(Some(&only_paused)),
+            read_state(Some(pb(0, true, false))),
             (Duration::ZERO, true, false)
         );
-        let only_looping = TrackState {
-            loops: LoopState::Infinite,
-            ..Default::default()
-        };
         assert_eq!(
-            read_state(Some(&only_looping)),
+            read_state(Some(pb(0, false, true))),
             (Duration::ZERO, false, true)
         );
     }
@@ -607,7 +561,7 @@ mod tests {
             );
         })
         .await
-        .expect("get_info is bounded");
+        .expect("the playback read is bounded");
     }
 
     /// Review Focus 2.
@@ -631,7 +585,7 @@ mod tests {
             );
         })
         .await
-        .expect("get_info is bounded");
+        .expect("the playback read is bounded");
     }
 
     #[tokio::test]
@@ -665,7 +619,7 @@ mod tests {
             );
         })
         .await
-        .expect("get_info is bounded");
+        .expect("the playback read is bounded");
     }
 
     /// A `/gp` game owns the guild: its queue is not this module's to write.
@@ -701,7 +655,7 @@ mod tests {
             assert!(snapshot_call(&data, GUILD, VC, &call).await.is_none());
         })
         .await
-        .expect("get_info is bounded");
+        .expect("the playback read is bounded");
     }
 
     #[tokio::test]
@@ -722,7 +676,7 @@ mod tests {
             assert_eq!(s.status_channel_id, Some(30));
         })
         .await
-        .expect("get_info is bounded");
+        .expect("the playback read is bounded");
     }
 
     #[test]
@@ -741,12 +695,12 @@ mod tests {
             ])
             .await;
             let s = snapshot_call(&data, GUILD, VC, &call).await.unwrap();
-            // Offline `get_info` reads defaults, so position is pinned by the
+            // An offline call reads no playback, so position is pinned by the
             // pure `current_state` and `gather` tests, not here.
             assert_eq!(s.tracks.len(), 1);
         })
         .await
-        .expect("get_info is bounded");
+        .expect("the playback read is bounded");
     }
 
     fn row(n: usize) -> SnapshotTrack {
@@ -770,13 +724,25 @@ mod tests {
         assert_eq!(gather(vec![]), (vec![], false));
     }
 
+    fn entry(meta: Option<songbird::input::AuxMetadata>, who: Option<Requester>) -> QueueEntry {
+        QueueEntry {
+            id: uuid::Uuid::nil(),
+            meta,
+            requester: who,
+        }
+    }
+
+    fn by(id: u64) -> Option<Requester> {
+        Some(Requester::from_stored(UserId::new(id)))
+    }
+
     #[test]
     fn keep_needs_a_source_url() {
-        assert_eq!(keep(None, Some(1)), None, "no metadata");
-        assert_eq!(keep(Some(meta(0, None)), Some(1)), None);
-        assert_eq!(keep(Some(meta(0, Some(""))), Some(1)), None);
+        assert_eq!(keep(entry(None, by(1))), None, "no metadata");
+        assert_eq!(keep(entry(Some(meta(0, None)), by(1))), None);
+        assert_eq!(keep(entry(Some(meta(0, Some(""))), by(1))), None);
         assert_eq!(
-            keep(Some(meta(3, Some("https://x/y"))), Some(7)),
+            keep(entry(Some(meta(3, Some("https://x/y"))), by(7))),
             Some(SnapshotTrack {
                 url: "https://x/y".into(),
                 title: Some("t3".into()),
@@ -788,12 +754,23 @@ mod tests {
         );
     }
 
+    /// Autoplay is stored as user 1; an unreadable requester as none.
+    #[test]
+    fn keep_stores_autoplay_as_one_and_unreadable_as_none() {
+        let m = || Some(meta(0, Some("https://x/y")));
+        assert_eq!(
+            keep(entry(m(), Some(Requester::Auto))).unwrap().requester,
+            Some(1)
+        );
+        assert_eq!(keep(entry(m(), None)).unwrap().requester, None);
+    }
+
     #[test]
     fn keep_carries_the_thumbnail() {
         let mut m = meta(1, Some("https://x/y"));
         m.thumbnail = Some("https://img/1.jpg".into());
         assert_eq!(
-            keep(Some(m), None).and_then(|t| t.thumbnail),
+            keep(entry(Some(m), None)).and_then(|t| t.thumbnail),
             Some("https://img/1.jpg".to_string())
         );
     }
@@ -878,14 +855,17 @@ mod tests {
 
     /// What is queued now: (title, requester) in order.
     async fn now_queued(call: &Arc<Mutex<Call>>) -> Vec<(String, u64)> {
-        let handles = call.lock().await.queue().current_queue();
-        let mut out = Vec::new();
-        for h in &handles {
-            let title = get_track_handle_metadata(h).await.unwrap().title.unwrap();
-            let who = get_requesting_user(h).await.unwrap().get();
-            out.push((title, who));
-        }
-        out
+        queue_view(call)
+            .await
+            .entries
+            .iter()
+            .map(|e| {
+                (
+                    e.title().unwrap().to_string(),
+                    e.requester_id().unwrap().get(),
+                )
+            })
+            .collect()
     }
 
     fn data_with_audit() -> (
@@ -994,20 +974,18 @@ mod tests {
             GUILD,
             &call,
             &snap(61_000, false, false, false),
-            |h, _| {
-                *dead.lock().unwrap() = Some(h.uuid());
+            |id, _| {
+                *dead.lock().unwrap() = Some(id);
                 async { SeekOutcome::Failed }
             },
         )
         .await
         .unwrap();
-        let ids: Vec<_> = call
-            .lock()
+        let ids: Vec<_> = queue_view(&call)
             .await
-            .queue()
-            .current_queue()
+            .entries
             .iter()
-            .map(|h| h.uuid())
+            .map(|e| e.id)
             .collect();
         assert_eq!(ids.len(), 3, "the dead handle is gone, nothing doubled");
         assert_ne!(Some(ids[0]), *dead.lock().unwrap(), "a fresh track");
@@ -1027,20 +1005,18 @@ mod tests {
             GUILD,
             &call,
             &snap(61_000, false, false, false),
-            |h, _| {
-                *first.lock().unwrap() = Some(h.uuid());
+            |id, _| {
+                *first.lock().unwrap() = Some(id);
                 async { SeekOutcome::TimedOut }
             },
         )
         .await
         .unwrap();
-        let ids: Vec<_> = call
-            .lock()
+        let ids: Vec<_> = queue_view(&call)
             .await
-            .queue()
-            .current_queue()
+            .entries
             .iter()
-            .map(|h| h.uuid())
+            .map(|e| e.id)
             .collect();
         assert_eq!(Some(ids[0]), *first.lock().unwrap());
         assert_eq!(ids.len(), 3);

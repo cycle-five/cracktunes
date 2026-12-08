@@ -2,7 +2,7 @@
 use super::{OpCx, Settle};
 use crate::music::{
     audit::{Action, Actor, AuditEvent, BotReason},
-    queue::enqueue_input_back,
+    queue::{enqueue_input_back, songbird_queue},
     PlaybackOwner,
 };
 use crate::music::{surface::Surface, MusicData};
@@ -98,7 +98,7 @@ pub async fn queue_on(data: &MusicData, n: usize) -> (Arc<Mutex<Call>>, Vec<uuid
             None,
         )
         .await;
-        ids.push(h.uuid());
+        ids.push(h.id);
     }
     drop(guard);
     (call, ids)
@@ -146,9 +146,7 @@ pub fn recorded(rx: &mut mpsc::Receiver<AuditEvent>) -> Vec<Action> {
 
 /// The queued ids, in order.
 pub async fn ids_of(call: &Arc<Mutex<Call>>) -> Vec<uuid::Uuid> {
-    call.lock()
-        .await
-        .queue()
+    songbird_queue(&*call.lock().await)
         .current_queue()
         .iter()
         .map(|h| h.uuid())

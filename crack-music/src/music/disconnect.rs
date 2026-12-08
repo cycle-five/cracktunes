@@ -3,6 +3,7 @@
 //! the discard is recorded like any other queue change. See `music::audit`.
 
 use crate::music::audit::{emit, Action, Actor, AuditEvent};
+use crate::music::playing::queued;
 use crate::music::MusicData;
 use serenity::all::{ChannelId, GuildId};
 use songbird::Songbird;
@@ -25,7 +26,7 @@ pub async fn disconnect(
     let seen = match manager.get(guild_id) {
         Some(call) => {
             let h = call.lock().await;
-            Some((h.queue().len(), h.current_channel()))
+            Some((queued(&h), h.current_channel()))
         },
         None => None,
     };

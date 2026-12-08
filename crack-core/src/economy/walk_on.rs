@@ -17,11 +17,14 @@ use crate::music::audit::{Actor, BotReason};
 use crate::Data;
 use ::serenity::async_trait;
 use chrono::Utc;
+use crack_music::music::{
+    playing::{queued, PlayingTrack, TrackListener},
+    view::{SignalKind, TrackSignal, Watch},
+};
 use serenity::all::{
     ChannelId, Context as SerenityContext, GenericChannelId, GuildId, UserId, VoiceState,
 };
-use songbird::tracks::TrackHandle;
-use songbird::{Call, Event, EventContext, EventHandler, TrackEvent};
+use songbird::Call;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, Mutex};
@@ -234,7 +237,7 @@ async fn play(
     data.economy.add_theme_track(id);
     let handle = {
         let mut call = call.lock().await;
-        crate::music::queue::play_beside_queue(
+        crate::music::queue::play_theme_beside_queue(
             &mut call,
             crate::music::queue::new_track(input, None, Some(row.buyer)),
             id,
@@ -244,21 +247,20 @@ async fn play(
     // Armed before anything is awaited: the seek below is what opens the
     // stream, and so what fires `Playable` (as `/gp`'s clip does).
     let (tx, mut events) = mpsc::unbounded_channel();
-    for (event, signal) in [
-        (TrackEvent::Playable, ClipEvent::Playable),
-        (TrackEvent::Error, ClipEvent::Errored),
-        (TrackEvent::End, ClipEvent::Ended),
+    for (kind, signal) in [
+        (SignalKind::Playable, ClipEvent::Playable),
+        (SignalKind::Errored, ClipEvent::Errored),
+        (SignalKind::Ended, ClipEvent::Ended),
     ] {
-        let armed = crate::handlers::add_track_handler(
-            &handle,
-            Event::Track(event),
-            ClipSignal {
+        let armed = handle.watch(
+            &[kind],
+            Arc::new(ClipSignal {
                 tx: tx.clone(),
                 event: signal,
-            },
+            }),
         );
         if let Err(err) = armed {
-            unplayable(&format!("arming its {event:?} handler failed: {err}"));
+            unplayable(&format!("arming its {kind:?} handler failed: {err}"));
             stop_theme(&handle, guild);
             refund_unplayable(pool, row.id).await;
             return Some(id);
@@ -266,11 +268,7 @@ async fn play(
     }
     // Only the handlers hold a sender now: when the track goes, so do they.
     drop(tx);
-    let seek = (*start_secs > 0).then(|| {
-        handle
-            .seek(Duration::from_secs(u64::from(*start_secs)))
-            .result_async()
-    });
+    let seek = (*start_secs > 0).then(|| handle.seek(Duration::from_secs(u64::from(*start_secs))));
     if let Err(why) = audible(seek, &mut events, THEME_READY_WITHIN).await {
         unplayable(&format!("{why:?}"));
         stop_theme(&handle, guild);
@@ -350,10 +348,10 @@ async fn post_card(
 async fn leave_if_idle(data: &Data, guild: GuildId, call: &Arc<Mutex<Call>>, joined: ChannelId) {
     let turn = data.economy.try_theme_guard(guild);
     let (empty, here) = {
-        let call = call.lock().await;
+        let handler = call.lock().await;
         (
-            call.queue().is_empty(),
-            call.current_channel().map(|c| ChannelId::new(c.get())),
+            queued(&handler) == 0,
+            handler.current_channel().map(|c| ChannelId::new(c.get())),
         )
     };
     if !leave_after_theme(
@@ -383,7 +381,7 @@ async fn leave_if_idle(data: &Data, guild: GuildId, call: &Arc<Mutex<Call>>, joi
     clippy::disallowed_methods,
     reason = "a walk-on theme ending its own clip: it is mixed over the queue, not in it, so this is no skip"
 )]
-fn stop_theme(handle: &TrackHandle, guild: GuildId) {
+fn stop_theme(handle: &PlayingTrack, guild: GuildId) {
     if let Err(err) = handle.stop() {
         tracing::debug!("economy: the theme in {guild} had already stopped: {err}");
     }
@@ -396,10 +394,10 @@ struct ClipSignal {
 }
 
 #[async_trait]
-impl EventHandler for ClipSignal {
-    async fn act(&self, _ctx: &EventContext<'_>) -> Option<Event> {
+impl TrackListener for ClipSignal {
+    async fn signal(&self, _signal: &TrackSignal) -> Watch {
         // The player may have given up and gone: nobody left to tell.
         let _ = self.tx.send(self.event);
-        None
+        Watch::Keep
     }
 }
