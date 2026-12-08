@@ -91,7 +91,16 @@ struct Slots {
 /// by when the next track may already be current, so a track's report cannot
 /// depend on the slot: it depends on this flag, which belongs to the track
 /// (not its id, so a stale `End` of a discarded track cannot end a later one).
-type Played = Arc<AtomicBool>;
+type Played = Arc<Flags>;
+
+#[derive(Default)]
+struct Flags {
+    played: AtomicBool,
+    /// Songbird has said the track is ready, reported or not: a prepared
+    /// track is readied before it plays, and its `Playable` is held back
+    /// until `play` promotes it.
+    playable: AtomicBool,
+}
 
 type SharedSlots = Arc<Mutex<Slots>>;
 
@@ -385,7 +394,7 @@ impl EventHandler for EndHandler {
                 slots.prepared_played = None;
             }
         }
-        if self.played.load(Ordering::SeqCst) {
+        if self.played.played.load(Ordering::SeqCst) {
             let _ = self.events.send(PlayerEvent::Ended(id, ending_of(state)));
         }
         None
@@ -404,7 +413,7 @@ impl EventHandler for ErrorHandler {
             return None;
         };
         let (state, handle) = tracks.first()?;
-        if self.played.load(Ordering::SeqCst) {
+        if self.played.played.load(Ordering::SeqCst) {
             let _ = self
                 .events
                 .send(PlayerEvent::Errored(handle.uuid(), ending_of(state)));
@@ -425,7 +434,8 @@ impl EventHandler for PlayableHandler {
             return None;
         };
         let (_, handle) = tracks.first()?;
-        if self.played.load(Ordering::SeqCst) {
+        self.played.playable.store(true, Ordering::SeqCst);
+        if self.played.played.load(Ordering::SeqCst) {
             let _ = self.events.send(PlayerEvent::Playable(handle.uuid()));
         }
         None
@@ -463,6 +473,7 @@ impl Player for SongbirdPlayer {
     async fn play(&self, req: PlayRequest) {
         let id = req.id;
         let volume = req.volume;
+        let mut announce_playable = false;
         let promoted = {
             let mut slots = lock(&self.slots);
             if slots.prepared.as_ref().is_some_and(|(held, _)| *held == id) {
@@ -470,7 +481,8 @@ impl Player for SongbirdPlayer {
                 slots.current.clone_from(&prepared);
                 slots.current_played = slots.prepared_played.take();
                 if let Some(played) = &slots.current_played {
-                    played.store(true, Ordering::SeqCst);
+                    played.played.store(true, Ordering::SeqCst);
+                    announce_playable = played.playable.load(Ordering::SeqCst);
                 }
                 slots.mark_passed = false;
                 prepared.map(|(_, h)| h)
@@ -481,6 +493,9 @@ impl Player for SongbirdPlayer {
         if let Some(handle) = promoted {
             if let Some(volume) = volume {
                 let _ = handle.set_volume(volume);
+            }
+            if announce_playable {
+                self.send(PlayerEvent::Playable(id));
             }
             if Self::start(&handle) {
                 return;
@@ -497,7 +512,7 @@ impl Player for SongbirdPlayer {
             Ok((handle, played)) => {
                 {
                     let mut slots = lock(&self.slots);
-                    played.store(true, Ordering::SeqCst);
+                    played.played.store(true, Ordering::SeqCst);
                     slots.current = Some((id, handle.clone()));
                     slots.current_played = Some(played);
                     slots.mark_passed = false;
@@ -875,6 +890,26 @@ mod tests {
         assert!(rx.try_recv().is_err());
         assert_eq!(prepared_id(&player), None);
         assert_eq!(current_id(&player), Some(a));
+    }
+
+    #[tokio::test]
+    async fn a_preloaded_track_reports_playable_when_it_starts() {
+        let (player, mut rx, _call) = player();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        player.play(request(a)).await;
+        player.prepare(request(b)).await;
+        let handle = lock(&player.slots).prepared.as_ref().unwrap().1.clone();
+        let playable = PlayableHandler {
+            played: lock(&player.slots).prepared_played.clone().unwrap(),
+            events: player.events.clone(),
+        };
+        let state = TrackState::default();
+        playable
+            .act(&EventContext::Track(&[(&state, &handle)]))
+            .await;
+        assert!(rx.try_recv().is_err());
+        player.play(request(b)).await;
+        assert_eq!(rx.try_recv().ok(), Some(PlayerEvent::Playable(b)));
     }
 
     #[tokio::test]
