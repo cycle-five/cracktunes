@@ -180,9 +180,16 @@ impl PlayingTrack {
 
     /// Arm `listener` for each of `on`, guarded.
     ///
+    /// [`Watch::Cancel`] disarms only the signal kind just delivered, not the
+    /// listener's other kinds. Kinds are armed one by one, so an
+    /// `Err(TrackGone)` may leave earlier kinds armed on a track that has ended.
+    ///
     /// # Errors
     /// The track has already ended.
-    #[allow(clippy::disallowed_methods)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the guard: the handler is registered wrapped in Guarded"
+    )]
     pub fn watch(
         &self,
         on: &[SignalKind],
