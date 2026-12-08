@@ -110,6 +110,18 @@ pub(crate) fn ending_of(state: &TrackState) -> Ending {
     }
 }
 
+/// Whether a periodic driver event lists any track that is playing --
+/// queue tracks and tracks mixed beside the queue alike.
+#[must_use]
+pub fn any_track_playing(ctx: &EventContext<'_>) -> bool {
+    let EventContext::Track(tracks) = ctx else {
+        return false;
+    };
+    tracks
+        .iter()
+        .any(|(state, _)| matches!(state.playing, PlayMode::Play))
+}
+
 /// Hears every track that ends on a call.
 #[async_trait]
 pub trait QueueListener: Send + Sync + 'static {
@@ -693,6 +705,30 @@ mod test {
         adapter.act(&EventContext::Track(&[(&st, &handle)])).await;
         let seen = l.seen.lock().unwrap().clone();
         seen
+    }
+
+    #[tokio::test]
+    async fn any_track_playing_reads_the_event_list() {
+        let (_call, handle) = offline_track("x", 1).await;
+        let (play, pause, stop) = (
+            state(PlayMode::Play),
+            state(PlayMode::Pause),
+            state(PlayMode::Stop),
+        );
+        assert!(any_track_playing(&EventContext::Track(&[
+            (&pause, &handle),
+            (&play, &handle)
+        ])));
+        assert!(!any_track_playing(&EventContext::Track(&[
+            (&pause, &handle),
+            (&stop, &handle)
+        ])));
+        assert!(!any_track_playing(&EventContext::Track(&[])));
+        assert!(!any_track_playing(&EventContext::ClientDisconnect(
+            songbird::model::payload::ClientDisconnect {
+                user_id: songbird::model::id::UserId(1)
+            }
+        )));
     }
 
     #[tokio::test]

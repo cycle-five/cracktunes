@@ -1,5 +1,5 @@
 use self::serenity::async_trait;
-use crack_music::music::playing::playback;
+use crack_music::music::playing::any_track_playing;
 use poise::serenity_prelude as serenity;
 use songbird::{Event, EventContext, EventHandler};
 use std::sync::{
@@ -46,9 +46,12 @@ fn after_alert(posted: Option<(serenity::GenericChannelId, serenity::MessageId)>
 /// Implement handler for the idle event.
 #[async_trait]
 impl EventHandler for IdleHandler {
-    async fn act(&self, _ctx: &EventContext<'_>) -> Option<Event> {
+    async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
         let data = self.serenity_ctx.data::<crate::Data>();
         let manager = &data.songbird;
+        let EventContext::Track(_) = ctx else {
+            return None;
+        };
 
         // A `/gp` game is silent on purpose between songs: a submission window can
         // run for ten minutes with nothing playing, which otherwise reads as an
@@ -66,12 +69,8 @@ impl EventHandler for IdleHandler {
         //     None => return Some(Event::Cancel),
         // };
 
-        // Only the queue's current track can be playing; no call, no track.
-        let bot_is_playing =
-            match crate::music::connected::connected_call(manager, self.guild_id, None).await {
-                Some(call) => playback(&call).await.is_some_and(|p| p.playing),
-                None => false,
-            };
+        // Any playing track counts, whether in the queue or beside it.
+        let bot_is_playing = any_track_playing(ctx);
 
         // if there's a track playing, then reset the counter
         if bot_is_playing {
