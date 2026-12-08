@@ -862,6 +862,9 @@ mod test {
             move_track(&guard, &handler, 2, 1);
             pause_queue(&guard, &handler).unwrap();
             resume_queue(&guard, &handler).unwrap();
+            drain_after_current(&guard, &handler, 1);
+            clear_from(&guard, &handler, 1);
+            force_skip_top_track(&guard, &handler).await.unwrap();
             stop_queue(&guard, &handler);
         })
         .await

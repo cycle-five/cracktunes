@@ -231,14 +231,16 @@ pub async fn volume_now(cx: &OpCx) -> Result<VolumeNow, OpRefused> {
         .await
         .ok_or(OpRefused::NotConnected)?;
     let setting = cx.data.guild.get_volume(cx.guild_id).await.0;
-    let track = cx
-        .data
-        .queues
-        .get(cx.guild_id)
+    let track = track_volume(&cx.data.queues.get(cx.guild_id)).await;
+    Ok(VolumeNow { setting, track })
+}
+
+/// The playing track's volume as the player reports it, else the fallback.
+async fn track_volume(queue: &crate::music::guild_queue::GuildQueue) -> f32 {
+    queue
         .progress()
         .await
-        .map_or(FALLBACK_TRACK_VOLUME, |p| p.volume);
-    Ok(VolumeNow { setting, track })
+        .map_or(FALLBACK_TRACK_VOLUME, |p| p.volume)
 }
 
 #[cfg(test)]
@@ -503,15 +505,20 @@ mod test {
             volume_now(&cx).await,
             Err(OpRefused::NotConnected)
         ));
-        // The player's own answer is what `volume_now` reads once connected.
-        fake_player(&data).set_progress(Some(crate::music::player::Progress {
+        let queue = data.queues.get(GUILD);
+        let player = fake_player(&data);
+        player.set_progress(Some(crate::music::player::Progress {
             position: Duration::ZERO,
             play_time: Duration::ZERO,
             volume: 0.42,
         }));
+        assert_eq!(track_volume(&queue).await, 0.42);
+        player.set_progress(None);
+        assert_eq!(track_volume(&queue).await, FALLBACK_TRACK_VOLUME);
+        let (empty, _call, _, _rx) = queue_of(0).await;
         assert_eq!(
-            data.queues.get(GUILD).progress().await.map(|p| p.volume),
-            Some(0.42)
+            track_volume(&empty.queues.get(GUILD)).await,
+            FALLBACK_TRACK_VOLUME
         );
     }
 
