@@ -9,7 +9,7 @@ use crate::music::connected::connected_call;
 use crate::music::{
     audit::Actor,
     ops,
-    playing::{playback, queue_view},
+    playing::{playback, view_and_playback},
     view::{Playback, QueueEntry},
     MusicData, PlaybackOwner, QueueGuard,
 };
@@ -87,10 +87,10 @@ async fn unless_a_game(
 /// The queue on one call. The call lock is held only to clone the handles;
 /// metadata is read after it is released.
 pub(crate) async fn state_of_call(call: &Arc<Mutex<Call>>) -> QueueState {
-    let view = queue_view(call).await;
+    let (view, info) = view_and_playback(call).await;
     match view.channel {
         Some(bot_channel) if !view.is_empty() => {
-            let (paused, looping) = flags_of_playback(playback(call).await.as_ref());
+            let (paused, looping) = flags_of_playback(info.as_ref());
             QueueState::Playing {
                 bot_channel,
                 tracks: view.entries.iter().map(TrackSummary::from).collect(),

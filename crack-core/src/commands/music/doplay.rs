@@ -39,7 +39,7 @@ use crate::{
 use ::serenity::all::CreateAutocompleteResponse;
 use ::serenity::all::{CommandInteraction, Message};
 use crack_model::{Card, Footer};
-use crack_music::music::playing::{playback, queue_view};
+use crack_music::music::playing::{playback_of_entry, queue_view};
 use crack_music::music::view::{Playback, QueueEntry, QueueView};
 use crack_types::QueryType;
 use crack_types::{search_result_to_aux_metadata, Mode, NewAuxMetadata};
@@ -404,9 +404,12 @@ fn empty_queue_card() -> Card {
 
 /// What the play reply says: the track queued and when it plays, the
 /// playlist queued (in words, never its variant name), or what is playing.
+///
+/// `playback` is asked only by the branches that use it: a playlist or empty
+/// queue reply must not wait on the driver.
 pub async fn build_play_message(
     queue: &QueueView,
-    playback: Option<Playback>,
+    playback: impl AsyncFnOnce() -> Option<Playback>,
     mode: Mode,
     query_type: NewQueryType,
 ) -> CrackedMessage {
@@ -419,7 +422,7 @@ pub async fn build_play_message(
                     Mode::Next,
                 ) => {
                     tracing::error!("QueryType::VideoLink|Keywords|NewYoutubeDl, mode: Mode::Next");
-                    let wait = calculate_time_until_play(queue, playback, mode).await;
+                    let wait = calculate_time_until_play(queue, playback().await, mode).await;
                     queued(PLAY_TOP, &queue.entries[1], wait)
                 },
                 (
@@ -427,7 +430,7 @@ pub async fn build_play_message(
                     Mode::End,
                 ) => {
                     tracing::error!("QueryType::VideoLink|Keywords|NewYoutubeDl, mode: Mode::End");
-                    let wait = calculate_time_until_play(queue, playback, mode).await;
+                    let wait = calculate_time_until_play(queue, playback().await, mode).await;
                     queued(PLAY_QUEUE, &queue.entries[queue.len() - 1], wait)
                 },
                 (QueryType::PlaylistLink(_) | QueryType::KeywordList(_), y) => {
@@ -439,21 +442,21 @@ pub async fn build_play_message(
                 },
                 (QueryType::File(_x_), y) => {
                     tracing::error!("QueryType::File, mode: {:?}", y);
-                    now_playing(&queue.entries[0], playback)
+                    now_playing(&queue.entries[0], playback().await)
                 },
                 (QueryType::YoutubeSearch(_x), y) => {
                     tracing::error!("QueryType::YoutubeSearch, mode: {:?}", y);
-                    now_playing(&queue.entries[0], playback)
+                    now_playing(&queue.entries[0], playback().await)
                 },
                 (x, y) => {
                     tracing::error!("{:?} {:?} {:?}", x, y, mode);
-                    now_playing(&queue.entries[0], playback)
+                    now_playing(&queue.entries[0], playback().await)
                 },
             }
         },
         Ordering::Equal => {
             tracing::warn!("Only one track in queue, just playing it.");
-            now_playing(&queue.entries[0], playback)
+            now_playing(&queue.entries[0], playback().await)
         },
         Ordering::Less => {
             tracing::warn!("No tracks in queue, this only happens when an interactive search is done with an empty queue.");
@@ -471,7 +474,7 @@ pub async fn build_play_message(
 /// deliver the embed and drop the note.
 pub async fn build_play_reply(
     queue: &QueueView,
-    playback: Option<Playback>,
+    playback: impl AsyncFnOnce() -> Option<Playback>,
     mode: Mode,
     query_type: NewQueryType,
     text: Option<&TextPerms>,
@@ -578,7 +581,6 @@ async fn fill_search_reply(
     // let queue = handler.queue().current_queue();
     // drop(handler);
     let queue = queue_view(&call).await;
-    let playing = playback(&call).await;
 
     let after_refetch_queue = std::time::Instant::now();
 
@@ -591,7 +593,18 @@ async fn fill_search_reply(
         crate::music::perms::resolve(ctx.cache(), gid, ctx.channel_id(), ctx.author().id)
             .map(|p| p.text)
     });
-    let reply = build_play_reply(&queue, playing, mode, query_type, text_perms.as_ref()).await;
+    let reply = build_play_reply(
+        &queue,
+        async || match queue.entries.first() {
+            // The first entry's own state, even if a skip has since moved on.
+            Some(first) => playback_of_entry(&call, first.id).await,
+            None => None,
+        },
+        mode,
+        query_type,
+        text_perms.as_ref(),
+    )
+    .await;
 
     let after_embed = std::time::Instant::now();
 
@@ -1257,7 +1270,7 @@ mod degraded_notice_wiring_tests {
     async fn reply(text: Option<&TextPerms>) -> (String, Option<String>) {
         let out = build_play_reply(
             &QueueView::default(),
-            None,
+            async || None,
             Mode::End,
             NewQueryType(QueryType::Keywords("anything".to_string())),
             text,
@@ -1283,7 +1296,7 @@ mod degraded_notice_wiring_tests {
     async fn without_embed_links_the_notice_is_in_the_content_and_the_embed_is_kept() {
         let out = build_play_reply(
             &QueueView::default(),
-            None,
+            async || None,
             Mode::End,
             NewQueryType(QueryType::Keywords("anything".to_string())),
             Some(&perms(TEXT_REQUIRED - Permissions::EMBED_LINKS)),
@@ -1363,6 +1376,7 @@ mod time_until_play_tests {
     use crate::music::queue::enqueue_input_back;
     use crate::music::PlaybackOwner;
     use crate::{Data, DataInner};
+    use crack_music::music::playing::playback;
     use songbird::input::AuxMetadata;
 
     /// An offline queue whose tracks have these lengths, in seconds. The call
@@ -1431,7 +1445,7 @@ mod time_until_play_tests {
             let (call, queue) = queue_of(lengths).await;
             let out = build_play_reply(
                 &queue,
-                playback(&call).await,
+                async || playback(&call).await,
                 Mode::End,
                 NewQueryType(QueryType::Keywords("anything".into())),
                 None,
@@ -1487,6 +1501,7 @@ mod tests {
     use super::*;
     use crate::messaging::messages::PLAY_PLAYLIST;
     use crate::messaging::render::description;
+    use crack_music::music::playing::playback;
 
     #[test]
     fn the_queuing_line_escapes_the_query() {
@@ -1564,7 +1579,7 @@ mod tests {
         let queue = queue_view(&call).await;
         let out = build_play_reply(
             &queue,
-            playback(&call).await,
+            async || playback(&call).await,
             Mode::End,
             NewQueryType(QueryType::PlaylistLink(
                 "https://www.youtube.com/playlist?list=x".into(),

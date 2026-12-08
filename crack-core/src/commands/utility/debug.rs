@@ -3,7 +3,7 @@ use crate::messaging::message::CrackedMessage;
 use crate::poise_ext::{ContextExt, PoiseContextExt};
 use crate::{Context, Error};
 use chrono::Duration;
-use crack_music::music::playing::{current_entry, playback, queue_len};
+use crack_music::music::playing::view_and_playback;
 use crack_music::music::view::Playback;
 use poise::serenity_prelude as serenity;
 use serenity::GenericChannelId;
@@ -82,16 +82,17 @@ pub async fn debug_internal(ctx: Context<'_>) -> Result<(), Error> {
     let mut vc_status = match call {
         Some(call) => {
             let channel_id = call.lock().await.current_channel();
-            let track = current_entry(&call).await;
+            let (view, playback) = view_and_playback(&call).await;
 
-            match track {
-                Some(_) => BotStatus {
-                    playback: playback(&call).await,
+            if view.is_empty() {
+                Default::default()
+            } else {
+                BotStatus {
+                    playback,
                     current_channel: channel_id.map(|id| serenity::GenericChannelId::new(id.get())),
-                    queue_len: queue_len(&call).await,
+                    queue_len: view.len(),
                     ..Default::default()
-                },
-                None => Default::default(),
+                }
             }
         },
         _ => Default::default(),

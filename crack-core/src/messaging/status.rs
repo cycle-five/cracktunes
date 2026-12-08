@@ -10,7 +10,7 @@ use crate::messaging::messages::NOW_PLAYING_POINTER;
 use crate::messaging::render::RenderCx;
 use crate::messaging::render::Rendered;
 use crate::Data;
-use crack_music::music::playing::{current_entry, playback};
+use crack_music::music::playing::current_and_playback;
 use serenity::all::{Cache, GenericChannelId, GuildId, Http, MessageId, MessageLink};
 use songbird::Call;
 use std::sync::Arc;
@@ -316,8 +316,8 @@ pub(crate) async fn show_now_playing_on(
     if data.gp_is_active(guild) {
         return None;
     }
-    let track = current_entry(call).await?;
-    let mut card = now_playing_status_card(&track, playback(call).await, guild);
+    let (track, playback) = current_and_playback(call).await?;
+    let mut card = now_playing_status_card(&track, playback, guild);
     // A server can turn the buttons off (`/buttons`).
     if !data.get_now_playing_buttons(guild).await {
         card.rows = Vec::new();

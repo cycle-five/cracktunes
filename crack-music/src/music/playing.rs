@@ -83,7 +83,51 @@ pub fn has_current(call: &Call) -> bool {
 /// did not answer within [`TRACK_INFO_TIMEOUT`].
 pub async fn playback(call: &Arc<Mutex<Call>>) -> Option<Playback> {
     let current = songbird_queue(&*call.lock().await).current()?;
-    let state = tokio::time::timeout(TRACK_INFO_TIMEOUT, current.get_info())
+    playback_of_handle(&current).await
+}
+
+/// What track `id` is doing, if it is still the current track. A track that
+/// has since been skipped reads as `None`, never as its successor's state.
+pub async fn playback_of_entry(call: &Arc<Mutex<Call>>, id: uuid::Uuid) -> Option<Playback> {
+    let current = songbird_queue(&*call.lock().await)
+        .current()
+        .filter(|t| t.uuid() == id)?;
+    playback_of_handle(&current).await
+}
+
+/// The queue and what its first track is doing, from one read of the call:
+/// the handles are cloned under one lock, and the playback comes from the very
+/// handle that became `entries[0]`. `None` playback: the queue is empty, or the
+/// driver did not answer within [`TRACK_INFO_TIMEOUT`].
+pub async fn view_and_playback(call: &Arc<Mutex<Call>>) -> (QueueView, Option<Playback>) {
+    let (channel, handles) = {
+        let handler = call.lock().await;
+        (
+            handler.current_channel(),
+            songbird_queue(&handler).current_queue(),
+        )
+    };
+    let view = view_of(channel, &handles).await;
+    let playback = match handles.first() {
+        Some(first) => playback_of_handle(first).await,
+        None => None,
+    };
+    (view, playback)
+}
+
+/// The playing track and what it is doing, from one handle. `None`: nothing is
+/// current. The playback is `None` when the driver did not answer within
+/// [`TRACK_INFO_TIMEOUT`].
+pub async fn current_and_playback(
+    call: &Arc<Mutex<Call>>,
+) -> Option<(QueueEntry, Option<Playback>)> {
+    let current = songbird_queue(&*call.lock().await).current()?;
+    let entry = entry_of(&current).await;
+    Some((entry, playback_of_handle(&current).await))
+}
+
+async fn playback_of_handle(handle: &TrackHandle) -> Option<Playback> {
+    let state = tokio::time::timeout(TRACK_INFO_TIMEOUT, handle.get_info())
         .await
         .ok()?
         .ok()?;
@@ -224,9 +268,13 @@ impl PlayingTrack {
 
     /// Arm `listener` for each of `on`, guarded.
     ///
-    /// [`Watch::Cancel`] disarms only the signal kind just delivered, not the
-    /// listener's other kinds. Kinds are armed one by one, so an
-    /// `Err(TrackGone)` may leave earlier kinds armed on a track that has ended.
+    /// [`Watch::Cancel`] is answered to songbird with `Event::Cancel` for the
+    /// signal kind just delivered, and for no other kind of the listener's. That
+    /// is what the adapter returns; whether songbird then drops the handler is
+    /// its own business (its untimed track events appear to keep it), so a
+    /// listener must not rely on a `Cancel` to stop hearing signals. Kinds are
+    /// armed one by one, so an `Err(TrackGone)` may leave earlier kinds armed on
+    /// a track that has ended.
     ///
     /// # Errors
     /// The track has already ended.
@@ -292,7 +340,10 @@ pub async fn seek_current(call: &Arc<Mutex<Call>>, id: uuid::Uuid, to: Duration)
     };
     match tokio::time::timeout(SEEK_TIMEOUT, current.seek(to).result_async()).await {
         Ok(Ok(_)) => SeekOutcome::Done,
-        Ok(Err(_)) => SeekOutcome::Failed,
+        Ok(Err(e)) => {
+            tracing::warn!("seek: the driver refused: {e}");
+            SeekOutcome::Failed
+        },
         Err(_) => SeekOutcome::TimedOut,
     }
 }
@@ -461,6 +512,102 @@ mod test {
                 looping: true,
             }
         );
+    }
+
+    #[test]
+    fn playback_reads_play_as_playing() {
+        let got = playback_of(&state(PlayMode::Play));
+        assert!(got.playing && !got.paused && !got.looping);
+        assert_eq!(got.position, Duration::from_secs(3));
+        assert_eq!(got.play_time, Duration::from_secs(4));
+    }
+
+    #[test]
+    fn a_stopped_ended_or_errored_track_is_neither_playing_nor_paused() {
+        for mode in [
+            PlayMode::Stop,
+            PlayMode::End,
+            PlayMode::Errored(parse_failure()),
+        ] {
+            let got = playback_of(&state(mode));
+            assert!(!got.playing && !got.paused);
+        }
+    }
+
+    /// `Playback::looping` means looping forever: a finite repeat count is not it.
+    /// (The bot only ever sets `Infinite` or `Finite(0)`.)
+    #[test]
+    fn a_finite_loop_count_is_not_looping() {
+        use serenity::nonmax::NonMaxU32;
+        for n in [0, 3] {
+            let loops = LoopState::Finite(NonMaxU32::new(n).unwrap());
+            let st = TrackState {
+                loops,
+                ..TrackState::default()
+            };
+            assert!(!playback_of(&st).looping);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_sync_readers_count_a_locked_call() {
+        let call = offline_call();
+        {
+            let handler = call.lock().await;
+            assert_eq!(queued(&handler), 0);
+            assert!(!has_current(&handler));
+        }
+        for _ in 0..2 {
+            enqueue(
+                &mut *call.lock().await,
+                new_track(source(), None, None),
+                None,
+            );
+        }
+        let handler = call.lock().await;
+        assert_eq!(queued(&handler), 2);
+        assert!(has_current(&handler));
+    }
+
+    #[tokio::test]
+    async fn the_combined_readers_agree_with_the_queue() {
+        let call = offline_call();
+        let (view, info) = view_and_playback(&call).await;
+        assert!(view.is_empty() && info.is_none());
+        assert!(current_and_playback(&call).await.is_none());
+
+        let a = enqueue(
+            &mut *call.lock().await,
+            new_track(source(), Some(titled("a")), None),
+            None,
+        );
+        let b = enqueue(
+            &mut *call.lock().await,
+            new_track(source(), Some(titled("b")), None),
+            None,
+        );
+        let (view, _) = view_and_playback(&call).await;
+        assert_eq!(
+            view.entries.iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![a.uuid(), b.uuid()]
+        );
+        let (entry, _) = current_and_playback(&call).await.unwrap();
+        assert_eq!(entry.id, a.uuid());
+    }
+
+    /// A track that is no longer current is never answered with its
+    /// successor's state.
+    #[tokio::test]
+    async fn the_playback_of_an_entry_is_none_once_it_is_not_current() {
+        let call = offline_call();
+        enqueue(
+            &mut *call.lock().await,
+            new_track(source(), None, None),
+            None,
+        );
+        assert!(playback_of_entry(&call, uuid::Uuid::new_v4())
+            .await
+            .is_none());
     }
 
     // ---- the panic guard ----
@@ -755,7 +902,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn a_track_listener_is_told_the_signal_it_armed_for() {
+    async fn the_adapter_builds_the_signal_of_the_kind_it_was_armed_for() {
         assert_eq!(
             told(SignalKind::Playable, PlayMode::Play).await,
             vec![TrackSignal::Playable]
@@ -779,7 +926,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn watch_cancel_disarms() {
+    async fn watch_cancel_is_answered_with_event_cancel() {
         let (_call, handle) = offline_track("x", 1).await;
         let st = state(PlayMode::End);
         for (answer, expected) in [(Watch::Keep, None), (Watch::Cancel, Some(()))] {

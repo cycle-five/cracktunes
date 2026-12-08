@@ -22,7 +22,7 @@ use crate::music::perms::ensure_can_join;
 use crate::music::queue::{self, enqueue_resolved_tracks_back};
 use crate::music::PlaybackOwner;
 use crate::Data;
-use crack_music::music::playing::{playback, queue_view, seek_current};
+use crack_music::music::playing::{seek_current, view_and_playback};
 use crack_music::music::view::{Playback, QueueEntry, SeekOutcome};
 use crack_testing::ResolvedTrack;
 use crack_types::SavedTrack;
@@ -93,8 +93,9 @@ pub(crate) async fn snapshot_call(
     if data.gp_is_active(guild) {
         return None;
     }
-    // Both read the call themselves; neither is called under its lock.
-    let view = queue_view(call).await;
+    // One read of the call (never called under its lock): the position is the
+    // first entry's own, not whatever a skip made current in between.
+    let (view, info) = view_and_playback(call).await;
     if view.is_empty() {
         return None;
     }
@@ -103,7 +104,6 @@ pub(crate) async fn snapshot_call(
     if tracks.is_empty() {
         return None;
     }
-    let info = playback(call).await;
     let (position, paused, looping) = current_state(first_kept, read_state(info));
     let (status, last_command) = {
         let slot = data.status_slot(guild);
@@ -250,6 +250,7 @@ where
                 // songbird may not have removed it yet; either way, it goes.
                 {
                     let handler = call.lock().await;
+                    // `false`: songbird already dropped it, which is as good.
                     queue::remove_by_id(&guard, &handler, id);
                 }
                 enqueue_resolved_tracks_back(&guard, call, vec![resolved(first)], http.clone())
@@ -388,6 +389,7 @@ mod tests {
         audit::{Actor, BotReason},
         queue, PlaybackOwner,
     };
+    use crack_music::music::playing::queue_view;
     use crack_music::music::view::Requester;
     use serenity::all::{GenericChannelId, MessageId, UserId};
 
