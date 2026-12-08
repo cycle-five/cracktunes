@@ -11,8 +11,10 @@ use crate::commands::music::gp_prompts::GpCategory;
 use crate::messaging::message::CrackedMessage;
 use crate::{errors::CrackedError, Data, DataInner};
 use ::serenity::all::{GuildId, UserId};
+use crack_common::failure::FailReason;
 use crack_gp::gp::test_support as game_tests;
 use crack_gp::gp::GP_STALLING_COMMANDS;
+use crack_music::music::view::{EndKind, Ending};
 use std::{sync::Arc, time::Duration};
 
 pub(super) use crack_gp::gp::test_support::{A, B, G, NOW, TC};
@@ -61,14 +63,22 @@ pub(super) fn playing_with_title(data: &Data, title: &str, reveal: GpReveal) -> 
     game_tests::playing_with_title(&data.gp_data(), title, reveal)
 }
 
-fn errored(play_time: Duration) -> songbird::tracks::TrackState {
-    use songbird::tracks::{PlayMode, TrackState};
-    TrackState {
-        playing: PlayMode::Errored(songbird::tracks::PlayError::Create(Arc::new(
-            songbird::input::AudioStreamError::Unsupported,
-        ))),
+fn errored(play_time: Duration) -> Ending {
+    Ending {
         play_time,
-        ..Default::default()
+        position: Duration::ZERO,
+        kind: EndKind::Failed {
+            reason: FailReason::Open,
+            error: "unsupported".to_string(),
+        },
+    }
+}
+
+fn finished(play_time: Duration) -> Ending {
+    Ending {
+        play_time,
+        position: Duration::ZERO,
+        kind: EndKind::Finished,
     }
 }
 
@@ -78,7 +88,6 @@ fn errored(play_time: Duration) -> songbird::tracks::TrackState {
 /// could have placed it, so it fools nobody.
 #[test]
 fn how_much_of_a_song_was_heard() {
-    use songbird::tracks::{PlayMode, TrackState};
     use GpPlayed::{CutShort, Heard, Never};
     // Preparing -> Errored without mixing a frame: nobody heard it.
     assert_eq!(gp_played(&errored(Duration::ZERO), None), Never);
@@ -113,13 +122,9 @@ fn how_much_of_a_song_was_heard() {
     // The dead-link line does not scale: a clip that never opened is still dead.
     assert_eq!(gp_played(&errored(Duration::ZERO), clip45), Never);
     // A song that simply finished is heard at any play time.
-    let ended = TrackState {
-        playing: PlayMode::End,
-        play_time: Duration::ZERO,
-        ..Default::default()
-    };
+    let ended = finished(Duration::ZERO);
     assert_eq!(gp_played(&ended, None), Heard);
-    assert_eq!(gp_played(&TrackState::default(), None), Heard);
+    assert_eq!(gp_played(&finished(Duration::from_secs(5)), None), Heard);
 }
 
 /// What the track-end handler decides: a vote for more of the song outranks
@@ -129,7 +134,7 @@ fn the_end_handler_weighs_votes_then_the_least_heard_state() {
     use GpPlayed::{CutShort, Heard, Never};
     let dead = errored(Duration::ZERO);
     let short = errored(Duration::from_secs(10));
-    let fine = songbird::tracks::TrackState::default();
+    let fine = finished(Duration::ZERO);
     assert_eq!(gp_played_at_end(false, [&dead], None), Never);
     assert_eq!(gp_played_at_end(false, [&short], None), CutShort);
     assert_eq!(gp_played_at_end(false, [&fine], None), Heard);
