@@ -1,4 +1,7 @@
-use crate::music::track_data::MUSIC_SEARCH_SUFFIX;
+use crate::music::{
+    player::{PlayLink, PlaySource},
+    songbird_player::warm_input,
+};
 use crate::sources::lyra::{resolve_lyra, LyraResolution};
 use crate::sources::proxy_fallback::with_proxy_fallback;
 use crate::sources::youtube::search_query_to_source_and_metadata;
@@ -10,7 +13,7 @@ use crack_common::{
     CrackedResult,
 };
 use crack_types::metadata::{search_result_to_aux_metadata, video_info_to_aux_metadata};
-use crack_types::{ytdl_for_url, NewAuxMetadata, QueryType};
+use crack_types::{ytdl_for_url, NewAuxMetadata, QueryType, MUSIC_SEARCH_SUFFIX};
 use itertools::Itertools;
 use rusty_ytdl::search::{Playlist, SearchOptions, SearchType, YouTube};
 use rusty_ytdl::{RequestOptions, Video, VideoOptions};
@@ -375,11 +378,13 @@ impl NewQueryType {
         }
     }
 
-    /// Get the source and metadata for a given query type. This is the expensive part.
+    /// Get what to play and the metadata for a given query type. This is the
+    /// expensive part: the already-resolved input rides along in the
+    /// [`PlaySource`] as its warm input.
     pub async fn get_track_source_and_metadata(
         &self,
         client: Option<reqwest::Client>,
-    ) -> CrackedResult<(SongbirdInput, Vec<NewAuxMetadata>)> {
+    ) -> CrackedResult<(PlaySource, Vec<NewAuxMetadata>)> {
         use colored::Colorize;
         let client = client.unwrap_or_else(|| http_utils::get_client().clone());
         let client_old = http_utils::get_client_old().clone();
@@ -397,7 +402,7 @@ impl NewQueryType {
                 }
                 let input: SongbirdInput = ytdl.into();
                 let input = wrap_with_top_source_url(input, &res);
-                Ok((input, res))
+                Ok((warmed_source(input, &res, query), res))
             },
             QueryType::VideoLink(url) => {
                 tracing::warn!("In VideoLink");
@@ -420,7 +425,10 @@ impl NewQueryType {
                 //     .await
                 //     .map_err(CrackedError::AuxMetadataError)?;
                 let my_metadata = NewAuxMetadata(metadata);
-                Ok((input, vec![my_metadata]))
+                Ok((
+                    PlaySource::warmed(PlayLink::Url(url.clone()), warm_input(input)),
+                    vec![my_metadata],
+                ))
             },
             QueryType::Keywords(query) => {
                 tracing::warn!("In Keywords");
@@ -428,10 +436,9 @@ impl NewQueryType {
                 // must not depend on rusty_ytdl alone: it asks yt-dlp when rusty_ytdl
                 // can't answer. It once searched with rusty_ytdl only, and a rusty_ytdl
                 // failure failed both paths.
-                let (input, metadata) =
+                let (source, metadata) =
                     search_query_to_source_and_metadata(client.clone(), query.clone()).await?;
-                let input = wrap_with_top_source_url(input, &metadata);
-                Ok((input, metadata))
+                Ok((wrap_source_with_top_url(source, &metadata), metadata))
                 // let mut ytdl = YoutubeDl::new_search(client, query.clone());
                 // let metadata = ytdl.aux_metadata().await?;
                 // let my_metadata = NewAuxMetadata(metadata);
@@ -440,13 +447,15 @@ impl NewQueryType {
             QueryType::File(file) => {
                 tracing::warn!("In File");
                 Ok((
-                    HttpRequest::new(client_old, file.url.to_string()).into(),
+                    PlaySource::direct(file.url.to_string()),
                     vec![NewAuxMetadata::default()],
                 ))
             },
             QueryType::NewYoutubeDl(data) => {
                 let (ytdl, aux_metadata) = data.clone();
-                Ok((ytdl.into(), vec![NewAuxMetadata(aux_metadata)]))
+                let metadata = vec![NewAuxMetadata(aux_metadata)];
+                let title = metadata[0].0.title.clone().unwrap_or_default();
+                Ok((warmed_source(ytdl.into(), &metadata, &title), metadata))
             },
             QueryType::PlaylistLink(url) => {
                 tracing::warn!("In PlaylistLink");
@@ -468,7 +477,10 @@ impl NewQueryType {
                 }
                 // yt-dlp plays it, never rusty_ytdl: see `source_for_search_hit`.
                 let input = ytdl_for_url(client_old, url)?.into();
-                Ok((input, metadata))
+                Ok((
+                    PlaySource::warmed(PlayLink::Url(url.clone()), warm_input(input)),
+                    metadata,
+                ))
             },
             QueryType::KeywordList(keywords_list) => {
                 tracing::warn!("In KeywordList");
@@ -481,8 +493,11 @@ impl NewQueryType {
                         return Err(CrackedError::AudioStream(e));
                     },
                 };
-                let my_metadata = NewAuxMetadata(metdata);
-                Ok((ytdl.into(), vec![my_metadata]))
+                let metadata = vec![NewAuxMetadata(metdata)];
+                Ok((
+                    warmed_source(ytdl.into(), &metadata, &keywords_list.join(" ")),
+                    metadata,
+                ))
             },
             QueryType::None => unimplemented!(),
         }
@@ -685,6 +700,27 @@ fn wrap_with_top_source_url(input: SongbirdInput, metas: &[NewAuxMetadata]) -> S
         Some(url) => with_proxy_fallback(input, url),
         None => input,
     }
+}
+
+/// What to play for an input already resolved from `metas`: the top hit's
+/// link when it has one, else the search text, with the input riding along as
+/// the warm input.
+fn warmed_source(input: SongbirdInput, metas: &[NewAuxMetadata], search_text: &str) -> PlaySource {
+    let link = match metas.first().and_then(|m| m.0.source_url.clone()) {
+        Some(url) => PlayLink::Url(url),
+        None => PlayLink::Search(search_text.to_owned()),
+    };
+    PlaySource::warmed(link, warm_input(input))
+}
+
+/// [`wrap_with_top_source_url`] on a source's warm input.
+fn wrap_source_with_top_url(source: PlaySource, metas: &[NewAuxMetadata]) -> PlaySource {
+    let PlaySource { link, warm } = source;
+    let warm = warm.map(|warm| match warm.take::<SongbirdInput>() {
+        Ok(input) => warm_input(wrap_with_top_source_url(input, metas)),
+        Err(other) => other,
+    });
+    PlaySource { link, warm }
 }
 
 #[cfg(test)]

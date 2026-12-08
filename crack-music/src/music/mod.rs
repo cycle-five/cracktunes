@@ -18,7 +18,6 @@ pub mod remote;
 pub mod search;
 pub mod songbird_player;
 pub mod surface;
-pub mod track_data;
 pub mod view;
 
 pub use lease::{PlaybackOwner, QueueGuard};
@@ -47,6 +46,8 @@ pub struct MusicData {
     >,
     pub guild: crack_guild::operations::GuildData,
     pub surface: std::sync::Arc<dyn surface::Surface>,
+    /// Every guild's own queue.
+    pub queues: guild_queue::Queues,
 }
 
 impl std::fmt::Debug for MusicData {

@@ -105,6 +105,8 @@ pub struct QueueGuard {
     guild_id: GuildId,
     /// Who holds this guard; every change made under it is recorded as them.
     actor: crate::music::audit::Actor,
+    /// The guild's queue, taken when the guard was.
+    queue: Arc<crate::music::guild_queue::GuildQueue>,
     /// A clone of `Data::audit_tx`.
     audit_tx: Option<tokio::sync::mpsc::Sender<crate::music::audit::AuditEvent>>,
     /// Dropping this releases the per-guild mutex. Never read.
@@ -116,6 +118,12 @@ impl QueueGuard {
     #[must_use]
     pub fn guild_id(&self) -> GuildId {
         self.guild_id
+    }
+
+    /// The guild's queue, which this guard permits changing.
+    #[must_use]
+    pub fn queue(&self) -> &Arc<crate::music::guild_queue::GuildQueue> {
+        &self.queue
     }
 
     /// Who this guard acts for.
@@ -223,6 +231,7 @@ impl crate::music::MusicData {
         Ok(QueueGuard {
             guild_id,
             actor,
+            queue: self.queues.get(guild_id),
             audit_tx: self.audit_tx.clone(),
             _exclusion: lock.lock_owned().await,
         })

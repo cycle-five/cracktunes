@@ -91,7 +91,8 @@ pub enum OpRefused {
     /// A bad argument, with the words the command always used.
     Invalid(&'static str),
     Failed(Failure),
-    SeekFailed(songbird::tracks::ControlError),
+    /// The player did not take the seek; the text says why.
+    SeekFailed(String),
     /// The driver did not confirm the seek within [`SEEK_TIMEOUT`].
     SeekTimedOut,
     /// Leaving voice failed for a reason other than there being no call.
@@ -307,7 +308,7 @@ mod test {
             FAIL_LOOP, FAIL_SEEK_OP, FAIL_SEEK_TIMED_OUT, FAIL_SKIP, OP_TRACK_ABSENT,
             OP_TRACK_PLAYING, OP_TRACK_STALE,
         };
-        use songbird::{error::JoinError, tracks::ControlError};
+        use songbird::error::JoinError;
         let cases: Vec<(OpRefused, String)> = vec![
             (
                 OpRefused::NotConnected,
@@ -351,7 +352,7 @@ mod test {
                 CrackedError::Other(OP_TRACK_STALE).to_string(),
             ),
             (
-                OpRefused::SeekFailed(ControlError::Finished),
+                OpRefused::SeekFailed("the track finished".to_owned()),
                 CrackedError::Other(FAIL_SEEK_OP).to_string(),
             ),
             (

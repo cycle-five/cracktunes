@@ -3,7 +3,6 @@ use super::{begin, Arc, Call, Done, Failure, Mutex, OpCx, OpRefused, QueueGuard,
 use crate::{
     music::connected::get_voice_channel_for_user,
     music::{
-        playing::{entry_of, queued},
         queue::{drain_after_current, force_skip_top_track},
         remote::TrackSummary,
     },
@@ -68,30 +67,23 @@ pub(crate) async fn skip_on(
     count: usize,
     expect: Option<uuid::Uuid>,
 ) -> Result<Done<Skipped>, OpRefused> {
-    let next = {
+    let queue = g.queue();
+    let (was, now, count) = {
         let handler = call.lock().await;
-        let queue = handler.queue();
-        let current = queue.current().ok_or(OpRefused::NothingPlaying)?;
-        let was = current.clone();
-        if expect.is_some_and(|id| id != current.uuid()) {
+        let was = queue.current().ok_or(OpRefused::NothingPlaying)?;
+        if expect.is_some_and(|id| id != was.id) {
             return Err(OpRefused::Stale);
         }
         let count = count.max(1).min(queue.len());
         drain_after_current(g, &handler, count - 1);
-        // `force_skip_top_track` has no `Err` path today; a failure would be
-        // songbird refusing the skip.
+        // `force_skip_top_track` has no `Err` path today.
         force_skip_top_track(g, &handler)
             .await
             .map_err(|_| OpRefused::Failed(Failure::Skip))?;
-        (was, handler.queue().current(), count)
+        (was, queue.current(), count)
     };
-    // 🔑 The Call lock is released: `entry_of` reads track metadata.
-    let (was, next, count) = next;
-    let skipped = Some(TrackSummary::from(&entry_of(&was).await));
-    let now = match next {
-        Some(h) => Some(TrackSummary::from(&entry_of(&h).await)),
-        None => None,
-    };
+    let skipped = Some(TrackSummary::from(&was));
+    let now = now.as_ref().map(TrackSummary::from);
     Ok(Done {
         outcome: Skipped {
             skipped,
@@ -139,7 +131,7 @@ pub async fn voteskip(cx: &OpCx, voter: UserId) -> Result<Done<Vote>, OpRefused>
             .count()
     };
     let (g, call) = begin(cx).await?;
-    if queued(&*call.lock().await) == 0 {
+    if g.queue().is_empty() {
         return Err(OpRefused::NothingPlaying);
     }
     match cast_vote(&cx.data, cx.guild_id, voter, skip_threshold(in_channel)).await {
@@ -164,7 +156,7 @@ mod test {
         let done = skip_on(&g, &call, 1, None).await.unwrap();
         assert_eq!(*done.settle(), Settle::NowPlaying);
         assert_eq!(done.outcome().now.as_ref().map(|t| t.id), Some(ids[1]));
-        assert_eq!(ids_of(&call).await, ids[1..].to_vec());
+        assert_eq!(ids_of(&data).await, ids[1..].to_vec());
         assert!(matches!(
             recorded(&mut rx).as_slice(),
             [Action::Skip { track: Some(_) }]
@@ -176,7 +168,7 @@ mod test {
         let (data, call, ids, _) = queue_of(5).await;
         let g = guard(&data).await;
         let _ = skip_on(&g, &call, 3, None).await.unwrap();
-        assert_eq!(ids_of(&call).await, ids[3..].to_vec());
+        assert_eq!(ids_of(&data).await, ids[3..].to_vec());
     }
 
     #[tokio::test]
@@ -184,7 +176,7 @@ mod test {
         let (data, call, _, _) = queue_of(2).await;
         let g = guard(&data).await;
         let done = skip_on(&g, &call, 9, None).await.unwrap();
-        assert!(ids_of(&call).await.is_empty());
+        assert!(ids_of(&data).await.is_empty());
         assert_eq!(done.outcome().count, 2);
         assert!(done.outcome().now.is_none());
     }
@@ -196,7 +188,7 @@ mod test {
         let done = skip_on(&g, &call, 0, None).await.unwrap();
         assert_eq!(done.outcome().count, 1);
         assert_eq!(done.outcome().now.as_ref().map(|t| t.id), Some(ids[1]));
-        assert_eq!(ids_of(&call).await, ids[1..].to_vec());
+        assert_eq!(ids_of(&data).await, ids[1..].to_vec());
     }
 
     #[tokio::test]
@@ -205,7 +197,7 @@ mod test {
         let g = guard(&data).await;
         let got = skip_on(&g, &call, 1, Some(ids[1])).await;
         assert!(matches!(got, Err(OpRefused::Stale)));
-        assert_eq!(ids_of(&call).await, ids);
+        assert_eq!(ids_of(&data).await, ids);
         assert!(recorded(&mut rx).is_empty());
     }
 
@@ -214,7 +206,7 @@ mod test {
         let (data, call, ids, _) = queue_of(2).await;
         let g = guard(&data).await;
         let _ = skip_on(&g, &call, 1, Some(ids[0])).await.unwrap();
-        assert_eq!(ids_of(&call).await, vec![ids[1]]);
+        assert_eq!(ids_of(&data).await, vec![ids[1]]);
     }
 
     #[tokio::test]

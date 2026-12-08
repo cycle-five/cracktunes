@@ -142,7 +142,6 @@ mod test {
     use super::super::test_support::{guard, ids_of, queue_of, recorded, GUILD};
     use super::*;
     use crate::music::audit::{Action, AddAt};
-    use crate::music::playing::queue_view;
     use crate::music::MusicData;
     use serenity::all::UserId;
 
@@ -155,12 +154,14 @@ mod test {
         }
     }
 
-    async fn requester_of(call: &Arc<Mutex<Call>>, at: usize) -> UserId {
-        queue_view(call).await.entries[at].requester_id().unwrap()
+    async fn requester_of(data: &MusicData, at: usize) -> UserId {
+        data.queues.get(GUILD).entries()[at].requester_id().unwrap()
     }
 
-    async fn url_of(call: &Arc<Mutex<Call>>, at: usize) -> Option<String> {
-        queue_view(call).await.entries[at].url().map(str::to_owned)
+    async fn url_of(data: &MusicData, at: usize) -> Option<String> {
+        data.queues.get(GUILD).entries()[at]
+            .url()
+            .map(str::to_owned)
     }
 
     #[tokio::test]
@@ -176,13 +177,13 @@ mod test {
                 title: Some("Song 7".into())
             }
         );
-        let now = ids_of(&call).await;
+        let now = ids_of(&data).await;
         assert_eq!((now.len(), &now[..3]), (4, &ids[..]));
         assert_eq!(
-            url_of(&call, 3).await.as_deref(),
+            url_of(&data, 3).await.as_deref(),
             Some("https://www.youtube.com/watch?v=song7")
         );
-        assert_eq!(requester_of(&call, 3).await, UserId::new(42));
+        assert_eq!(requester_of(&data, 3).await, UserId::new(42));
         assert!(
             matches!(&recorded(&mut rx)[..], [Action::Add { at: AddAt::Back, tracks }] if tracks.len() == 1)
         );
@@ -195,10 +196,10 @@ mod test {
         add_on(&g, &call, &song(8), At::Next, UserId::new(42))
             .await
             .unwrap();
-        let now = ids_of(&call).await;
+        let now = ids_of(&data).await;
         assert_eq!((now[0], now[2], now[3]), (ids[0], ids[1], ids[2]));
         assert_eq!(
-            url_of(&call, 1).await.as_deref(),
+            url_of(&data, 1).await.as_deref(),
             Some("https://www.youtube.com/watch?v=song8")
         );
         assert!(matches!(
@@ -218,14 +219,14 @@ mod test {
             add_on(&g, &call, &song(9), At::Next, UserId::new(42))
                 .await
                 .unwrap();
-            let now = ids_of(&call).await;
+            let now = ids_of(&data).await;
             assert_eq!(
                 (now.len(), &now[..n]),
                 (n + 1, &ids[..]),
                 "{n} queued before"
             );
             assert_eq!(
-                url_of(&call, n).await.as_deref(),
+                url_of(&data, n).await.as_deref(),
                 Some("https://www.youtube.com/watch?v=song9")
             );
         }

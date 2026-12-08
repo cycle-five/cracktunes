@@ -1,21 +1,25 @@
 use crate::http_utils;
-use crate::music::query::NewQueryType;
+use crate::music::{
+    player::{PlayLink, PlaySource},
+    query::NewQueryType,
+    songbird_player::warm_input,
+};
 use crack_common::errors::CrackedError;
 use crack_types::QueryType;
 
-use crate::music::track_data::MUSIC_SEARCH_SUFFIX;
 use crack_types::metadata::search_result_to_aux_metadata;
 use crack_types::NewAuxMetadata;
+use crack_types::MUSIC_SEARCH_SUFFIX;
 use crack_types::{or_ask_ytdlp, ytdl_for_url};
 use rusty_ytdl::RequestOptions;
-use songbird::input::{AuxMetadata, Input as SongbirdInput, YoutubeDl};
+use songbird::input::{AuxMetadata, YoutubeDl};
 
-/// Search youtube for a query and return the source (playable)
-/// and metadata.
+/// Search youtube for a query and return what to play (the hit's link, with
+/// its already-resolved input) and metadata.
 pub async fn search_query_to_source_and_metadata(
     client: reqwest::Client,
     query: String,
-) -> Result<(SongbirdInput, Vec<NewAuxMetadata>), CrackedError> {
+) -> Result<(PlaySource, Vec<NewAuxMetadata>), CrackedError> {
     tracing::warn!("search_query_to_source_and_metadata: {:?}", query);
 
     // let query = format!("{} {}", query, MUSIC_SEARCH_SUFFIX);
@@ -51,12 +55,12 @@ async fn ytdlp_search_hit(query: &str) -> Result<AuxMetadata, CrackedError> {
         .ok_or(CrackedError::EmptySearchResult)
 }
 
-/// Search youtube for a query and return the source (playable)
-/// and metadata.
+/// Search youtube for a query and return what to play (the hit's link, with
+/// its already-resolved input) and metadata.
 pub async fn search_query_to_source_and_metadata_rusty(
     client: reqwest::Client,
     query: QueryType,
-) -> Result<(SongbirdInput, Vec<NewAuxMetadata>), CrackedError> {
+) -> Result<(PlaySource, Vec<NewAuxMetadata>), CrackedError> {
     tracing::warn!("search_query_to_source_and_metadata_rusty: {:?}", query);
     let request_options = RequestOptions {
         client: Some(client.clone()),
@@ -94,12 +98,15 @@ pub async fn search_query_to_source_and_metadata_rusty(
 /// v0.12.1: the track resolved, queued, and was dropped the moment it started.
 pub(crate) fn source_for_search_hit(
     metadata: AuxMetadata,
-) -> Result<(SongbirdInput, Vec<NewAuxMetadata>), CrackedError> {
+) -> Result<(PlaySource, Vec<NewAuxMetadata>), CrackedError> {
     let url = metadata.source_url.clone().ok_or(CrackedError::Other(
         "a search hit with no URL has nothing to play",
     ))?;
-    let source = ytdl_for_url(http_utils::get_client_old().clone(), &url)?;
-    Ok((source.into(), vec![NewAuxMetadata(metadata)]))
+    let input = ytdl_for_url(http_utils::get_client_old().clone(), &url)?.into();
+    Ok((
+        PlaySource::warmed(PlayLink::Url(url), warm_input(input)),
+        vec![NewAuxMetadata(metadata)],
+    ))
 }
 
 /// Build a query from AuxMetadata.
@@ -124,6 +131,7 @@ pub fn build_query_lyric_aux_metadata(aux_metadata: &AuxMetadata) -> String {
 #[cfg(test)]
 mod test {
     use super::*;
+    use songbird::input::Input as SongbirdInput;
 
     /// Nothing listens on port 9, so whatever opens a source pointing here
     /// fails at once, without the network.
@@ -146,7 +154,9 @@ mod test {
 
         assert_eq!(metadata.len(), 1);
         assert_eq!(metadata[0].0.source_url.as_deref(), Some(UNREACHABLE));
-        let SongbirdInput::Lazy(mut source) = source else {
+        assert_eq!(source.link, PlayLink::Url(UNREACHABLE.to_owned()));
+        let warm = source.warm.expect("the resolved input rides along");
+        let Ok(SongbirdInput::Lazy(mut source)) = warm.take::<SongbirdInput>() else {
             panic!("a hit's source is opened when it plays, not while it is queued");
         };
         let Err(err) = source.create_async().await else {

@@ -1,10 +1,3 @@
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "nothing in the bot uses the queue until the bot is switched over"
-    )
-)]
 //! A guild's queue: our own list of tracks, deciding what plays next, with a
 //! [`Player`] underneath that only plays what it is told.
 //!
@@ -101,6 +94,14 @@ pub struct GuildQueue {
     player: Arc<dyn Player>,
     cmds: mpsc::UnboundedSender<Cmd>,
     announce: mpsc::UnboundedSender<Announce>,
+}
+
+impl std::fmt::Debug for GuildQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuildQueue")
+            .field("len", &self.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl GuildQueue {
@@ -698,7 +699,7 @@ async fn guarded<T>(what: &str, fut: impl std::future::Future<Output = T>) -> Op
     }
 }
 
-fn panic_message(panic: &(dyn Any + Send)) -> &str {
+pub(crate) fn panic_message(panic: &(dyn Any + Send)) -> &str {
     if let Some(message) = panic.downcast_ref::<&'static str>() {
         message
     } else if let Some(message) = panic.downcast_ref::<String>() {
@@ -1364,5 +1365,23 @@ mod tests {
         queues.get(a).settled().await;
         assert_eq!(fa.calls().len(), 1);
         assert!(queues.fake_player(b).calls().is_empty());
+    }
+
+    #[test]
+    fn test_fisher_yates() {
+        let mut values = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+        fisher_yates(&mut values, &mut rand::rng());
+        assert_ne!(values, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    }
+
+    #[test]
+    fn a_panic_message_is_read_from_either_payload() {
+        let literal: Box<dyn Any + Send> = Box::new("literal");
+        let formatted: Box<dyn Any + Send> = Box::new(String::from("formatted"));
+        let neither: Box<dyn Any + Send> = Box::new(7_u8);
+
+        assert_eq!(panic_message(literal.as_ref()), "literal");
+        assert_eq!(panic_message(formatted.as_ref()), "formatted");
+        assert_eq!(panic_message(neither.as_ref()), "a panic with no message");
     }
 }
