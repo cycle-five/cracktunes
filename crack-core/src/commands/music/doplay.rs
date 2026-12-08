@@ -39,7 +39,7 @@ use crate::{
 use ::serenity::all::CreateAutocompleteResponse;
 use ::serenity::all::{CommandInteraction, Message};
 use crack_model::{Card, Footer};
-use crack_music::music::playing::{playback_of_entry, queue_view};
+use crack_music::music::guild_queue::GuildQueue;
 use crack_music::music::view::{Playback, QueueEntry, QueueView};
 use crack_types::QueryType;
 use crack_types::{search_result_to_aux_metadata, Mode, NewAuxMetadata};
@@ -555,9 +555,11 @@ async fn fill_search_reply(
     // having started a song -- not just a `/play` that queued exactly one.
     // And no earlier: resolving the query above takes seconds, and a track
     // that ended in that window would leave the new song under "Finished".
-    // 🔑 The Call guard is a temporary, released at the end of the statement.
+    let queue = ctx
+        .data()
+        .queue(ctx.guild_id().ok_or(CrackedError::NoGuildId)?);
     let was_empty = {
-        let before = queue_view(&call).await;
+        let before = queue.view().await;
         watch.before = Some(before.ids());
         before.is_empty()
     };
@@ -580,7 +582,7 @@ async fn fill_search_reply(
     // let handler = call.lock().await;
     // let queue = handler.queue().current_queue();
     // drop(handler);
-    let queue = queue_view(&call).await;
+    let queue_now = queue.view().await;
 
     let after_refetch_queue = std::time::Instant::now();
 
@@ -594,10 +596,10 @@ async fn fill_search_reply(
             .map(|p| p.text)
     });
     let reply = build_play_reply(
-        &queue,
-        async || match queue.entries.first() {
+        &queue_now,
+        async || match queue_now.entries.first() {
             // The first entry's own state, even if a skip has since moved on.
-            Some(first) => playback_of_entry(&call, first.id).await,
+            Some(first) => queue.playback_of(first.id).await,
             None => None,
         },
         mode,
@@ -615,9 +617,9 @@ async fn fill_search_reply(
         was_empty,
         outcome: queued_outcome(
             watch.before.as_ref().unwrap_or(&HashSet::new()),
-            &queue.ids(),
+            &queue_now.ids(),
         ),
-        queue_len: queue.len(),
+        queue_len: queue_now.len(),
         after_query_type,
         after_move_on,
         after_refetch_queue,
@@ -647,7 +649,7 @@ pub fn queued_outcome(before: &HashSet<Uuid>, after: &HashSet<Uuid>) -> PlayOutc
 /// can still say whether anything was queued.
 #[derive(Default)]
 pub struct QueueWatch {
-    call: Option<Arc<Mutex<Call>>>,
+    queue: Option<Arc<GuildQueue>>,
     /// The track ids just before `match_mode` ran.
     before: Option<HashSet<Uuid>>,
 }
@@ -655,9 +657,9 @@ pub struct QueueWatch {
 impl QueueWatch {
     /// Whether the queue holds a track it did not hold before `match_mode`.
     async fn outcome(&self) -> PlayOutcome {
-        match (&self.call, &self.before) {
-            (Some(call), Some(before)) => {
-                let now = queue_view(call).await.ids();
+        match (&self.queue, &self.before) {
+            (Some(queue), Some(before)) => {
+                let now = queue.view().await.ids();
                 queued_outcome(before, &now)
             },
             _ => PlayOutcome::NothingQueued,
@@ -784,7 +786,7 @@ async fn play_body(
     tracing::warn!(target: "PLAY", "url: {}", url);
 
     let call = get_call_or_join_author(ctx).await?;
-    watch.call = Some(call.clone());
+    watch.queue = Some(ctx.data().queue(guild_id));
 
     let _after_call = std::time::Instant::now();
 
@@ -852,7 +854,6 @@ async fn play_body(
             serenity_ctx.http.clone(),
             serenity_ctx.cache.clone(),
             guild_id,
-            &call,
             after,
         )
         .await;
@@ -1153,7 +1154,7 @@ pub async fn queue_aux_metadata(
         let _ = queue_track_back(ctx, &call, &query_type).await?;
     }
 
-    let queue = queue_view(&call).await.entries;
+    let queue = ctx.data().queue(guild_id).view().await.entries;
     update_queue_messages(
         &crate::messaging::transport::DiscordTransport::of(ctx.serenity_context()),
         ctx.data(),
@@ -1376,12 +1377,11 @@ mod time_until_play_tests {
     use crate::music::queue::enqueue_input_back;
     use crate::music::PlaybackOwner;
     use crate::{Data, DataInner};
-    use crack_music::music::playing::playback;
+    use crack_music::music::player::PlaySource;
     use songbird::input::AuxMetadata;
 
-    /// An offline queue whose tracks have these lengths, in seconds. The call
-    /// is returned so it outlives its tracks.
-    async fn queue_of(lengths: &[Option<u64>]) -> (Arc<Mutex<Call>>, QueueView) {
+    /// An offline queue whose tracks have these lengths, in seconds.
+    async fn queue_of(lengths: &[Option<u64>]) -> (Arc<GuildQueue>, QueueView) {
         let data = Data(Arc::new(DataInner::default()));
         let call = offline_call();
         let guard = data
@@ -1394,19 +1394,20 @@ mod time_until_play_tests {
                 duration: length.map(Duration::from_secs),
                 ..Default::default()
             };
-            let source = songbird::input::File::new(format!("/nonexistent/{i}.opus")).into();
+            let source = PlaySource::url(format!("https://example.invalid/{i}"));
             enqueue_input_back(&guard, &call, source, Some(metadata), None).await;
         }
-        let queue = queue_view(&call).await;
-        (call, queue)
+        let own = data.queue(GUILD);
+        let view = own.view().await;
+        (own, view)
     }
 
     /// The wait for the last track of `lengths`, bounded: `get_info` never
     /// answers on an offline call, and the reply must not wait for it.
     async fn wait_for(lengths: &[Option<u64>], mode: Mode) -> Option<Duration> {
-        let (call, queue) = queue_of(lengths).await;
+        let (own, queue) = queue_of(lengths).await;
         tokio::time::timeout(Duration::from_secs(5), async {
-            let playing = playback(&call).await;
+            let playing = own.playback().await;
             calculate_time_until_play(&queue, playing, mode).await
         })
         .await
@@ -1442,10 +1443,10 @@ mod time_until_play_tests {
     #[tokio::test(start_paused = true)]
     async fn a_queued_reply_says_the_new_tracks_length_and_its_wait() {
         let footer = |lengths: &'static [Option<u64>]| async move {
-            let (call, queue) = queue_of(lengths).await;
+            let (own, queue) = queue_of(lengths).await;
             let out = build_play_reply(
                 &queue,
-                async || playback(&call).await,
+                async || own.playback().await,
                 Mode::End,
                 NewQueryType(QueryType::Keywords("anything".into())),
                 None,
@@ -1501,7 +1502,6 @@ mod tests {
     use super::*;
     use crate::messaging::messages::PLAY_PLAYLIST;
     use crate::messaging::render::description;
-    use crack_music::music::playing::playback;
 
     #[test]
     fn the_queuing_line_escapes_the_query() {
@@ -1575,11 +1575,12 @@ mod tests {
     /// text "PlaylistQueued", `{:?}` of the message instead of its text.
     #[tokio::test]
     async fn a_queued_playlist_is_announced_in_words() {
-        let (_data, call, _ids, _rx) = crate::music::ops::test_support::queue_of(2).await;
-        let queue = queue_view(&call).await;
+        let (data, _call, _ids, _rx) = crate::music::ops::test_support::queue_of(2).await;
+        let own = data.queues.get(crate::music::ops::test_support::GUILD);
+        let queue = own.view().await;
         let out = build_play_reply(
             &queue,
-            async || playback(&call).await,
+            async || own.playback().await,
             Mode::End,
             NewQueryType(QueryType::PlaylistLink(
                 "https://www.youtube.com/playlist?list=x".into(),

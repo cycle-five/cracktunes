@@ -9,7 +9,6 @@ use crate::CrackedError;
 use crate::{Context, Data, Error};
 use crack_types::discord::ToRef;
 // use crack_testing::ReplyHandleWrapper;
-use crack_music::music::playing::watch_queue;
 use poise::serenity_prelude::Context as SerenityContext;
 use serenity::all::{ChannelId, GenericChannelId, GuildId};
 use songbird::{error::JoinError, Call, Event};
@@ -71,16 +70,15 @@ pub async fn set_global_handlers_with(
         );
     }
 
-    watch_queue(
-        &mut handler,
-        TrackEndHandler {
-            guild_id,
-            cache: serenity_ctx.cache.clone(),
-            http: serenity_ctx.http.clone(),
-            call: call.clone(),
-            data,
-        },
-    );
+    let queue = data.queue(guild_id);
+    queue.clear_listeners();
+    queue.add_listener(Arc::new(TrackEndHandler {
+        guild_id,
+        cache: serenity_ctx.cache.clone(),
+        http: serenity_ctx.http.clone(),
+        call: call.clone(),
+        data,
+    }));
 
     //drop(handler);
 }

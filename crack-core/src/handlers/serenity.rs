@@ -430,7 +430,11 @@ impl SerenityHandler {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
-            metrics_sampler::spawn(ctx.clone(), self.data.songbird.clone());
+            metrics_sampler::spawn(
+                ctx.clone(),
+                self.data.songbird.clone(),
+                self.data.queues.clone(),
+            );
         }
         if !self.is_loop_running.load(Ordering::Relaxed) {
             let interval = self.data.bot_settings.get_video_status_poll_interval();

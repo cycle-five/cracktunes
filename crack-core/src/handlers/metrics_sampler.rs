@@ -5,7 +5,7 @@ use crack_metrics::{
     set_gateway_connected, set_gateway_latency, set_guilds, set_queued_tracks, set_tracks_playing,
     set_voice_connections, GatewayEvent,
 };
-use crack_music::music::playing::{playback, queued};
+use crack_music::music::guild_queue::Queues;
 use poise::serenity_prelude::Context as SerenityContext;
 use songbird::Songbird;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -132,18 +132,18 @@ fn current_latency() -> Option<Duration> {
 }
 
 /// Reads every voice call songbird manages.
-pub async fn observe(songbird: &Songbird) -> Vec<CallSample> {
+pub async fn observe(songbird: &Songbird, queues: &Queues) -> Vec<CallSample> {
     let mut samples = Vec::new();
     // Collect first: `iter()` is a dashmap iterator that holds a shard read lock while
     // it lives, and joins/leaves need the write lock. Never keep it across an await.
     let calls: Vec<_> = songbird.iter().collect();
     for (guild_id, call) in calls {
         // Hold the call lock only long enough to copy what we need.
-        let (connected, queued) = {
-            let call = call.lock().await;
-            (call.current_connection().is_some(), queued(&call))
-        };
-        let playing = playback(&call).await.is_some_and(|p| p.playing);
+        let connected = call.lock().await.current_connection().is_some();
+        // The call lock is released: the queue's reads take it themselves.
+        let queue = queues.get(serenity::all::GuildId::new(guild_id.get()));
+        let queued = queue.len();
+        let playing = queue.playback().await.is_some_and(|p| p.playing);
         samples.push(CallSample {
             guild_id: guild_id.get(),
             connected,
@@ -155,7 +155,7 @@ pub async fn observe(songbird: &Songbird) -> Vec<CallSample> {
 }
 
 /// Starts the sampler. Call once per process. A supervising task logs if the loop dies.
-pub fn spawn(ctx: SerenityContext, songbird: Arc<Songbird>) {
+pub fn spawn(ctx: SerenityContext, songbird: Arc<Songbird>, queues: Queues) {
     let sampler = tokio::spawn(async move {
         let mut every = tokio::time::interval(SAMPLE_EVERY);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -175,7 +175,7 @@ pub fn spawn(ctx: SerenityContext, songbird: Arc<Songbird>) {
                 LAST_GATEWAY_EVENT.load(Ordering::Relaxed),
                 unix_seconds(SystemTime::now()),
             );
-            record(&observe(&songbird).await, whole);
+            record(&observe(&songbird, &queues).await, whole);
         }
     });
     tokio::spawn(async move {

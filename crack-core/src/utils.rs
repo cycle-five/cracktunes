@@ -43,7 +43,7 @@ use std::{
 use tokio::sync::RwLock;
 
 pub const EMBED_PAGE_SIZE: usize = 6;
-pub use crate::music::track_data::MUSIC_SEARCH_SUFFIX;
+pub use crack_types::MUSIC_SEARCH_SUFFIX;
 
 /// FIXME: What is "cold"? And mustrify it.
 #[cold]
@@ -314,8 +314,6 @@ pub async fn edit_embed_response2(
     courier::edit_rendered(ctx, &msg, out).await?;
     Ok(())
 }
-
-pub use crate::music::track_data::TrackData;
 
 /// Creates an embed for the first N metadata in the queue.
 async fn build_queue_page_metadata(metadata: &[NewAuxMetadata], page: usize) -> String {

@@ -13,7 +13,7 @@ use crate::{
     },
     music::autoplay,
     music::query::NewQueryType,
-    music::queue::{enqueue_input_back, pause_queue, preload_from_metadata},
+    music::queue::{enqueue_input_back, pause_queue, preload_from_metadata, set_current_volume},
     music::PlaybackOwner,
     utils::{calculate_num_pages, forget_queue_message},
     Data, //, Error,
@@ -26,7 +26,8 @@ use ::serenity::{
 };
 use crack_metrics::EndOutcome;
 use crack_music::music::{
-    playing::{current_entry, queue_view, set_current_volume, QueueListener},
+    player::PlaySource,
+    playing::QueueListener,
     view::{EndKind, QueueEntry, TrackEnded},
 };
 use crack_types::NewAuxMetadata;
@@ -53,7 +54,6 @@ pub struct ModifyQueueHandler {
     pub data: Arc<Data>,
     pub http: Arc<Http>,
     pub cache: Arc<Cache>,
-    pub call: Arc<Mutex<Call>>,
 }
 
 /// How a queue track ended, for the playback metrics.
@@ -66,24 +66,6 @@ fn end_outcome(kind: &EndKind) -> EndOutcome {
         EndKind::Stopped => EndOutcome::Skipped,
         EndKind::Finished => EndOutcome::Finished,
     }
-}
-
-/// The tracks a track end is about, less any walk-on theme. A theme is
-/// mixed over the queue, not part of it, so its end is not the queue moving
-/// on. Each theme track seen is forgotten (a track ends once) and left out.
-/// `None` when every track was a theme: the handler then does nothing.
-pub(crate) fn without_themes<T: Clone>(
-    economy: &crate::economy::registry::EconomyRegistry,
-    tracks: &[T],
-    uuid: impl Fn(&T) -> uuid::Uuid,
-) -> Option<Vec<T>> {
-    let queue: Vec<T> = tracks
-        .iter()
-        .filter(|t| !economy.take_theme_track(uuid(t)))
-        .cloned()
-        .collect();
-    let only_themes = queue.is_empty() && !tracks.is_empty();
-    (!only_themes).then_some(queue)
 }
 
 /// What the status message shows after a track ends.
@@ -115,16 +97,10 @@ pub fn track_end_status(gp_active: bool, next_exists: bool, autoplay: bool) -> T
 /// Handle the end of a track.
 #[async_trait]
 impl QueueListener for TrackEndHandler {
-    async fn tracks_ended(&self, ended: &[TrackEnded]) {
-        // 🔑 First: a walk-on theme ending is not the queue moving on. Played
-        // beside the queue, it ends here like any track, and would otherwise
-        // forget the skip votes, autopause the music it was mixed over,
-        // report a failure, start autoplay and redraw the status. Only the
-        // queue's tracks go on from here.
-        let Some(tracks) = without_themes(&self.data.economy, ended, |t| t.entry.id) else {
-            return;
-        };
-        for track in &tracks {
+    async fn tracks_ended(&self, tracks: &[TrackEnded]) {
+        // A walk-on theme is played beside the queue and never reaches this
+        // listener: only the queue's own tracks end here.
+        for track in tracks {
             crack_metrics::track_ended(end_outcome(&track.ending.kind));
         }
         // 🪤 These five were ERROR (#512) -- leftover printf debugging, not
@@ -214,7 +190,7 @@ impl QueueListener for TrackEndHandler {
 
         // A track that could not play says so, rather than leaving the
         // channel to wonder why the music stopped.
-        let failed = track_failed::failures(&tracks);
+        let failed = track_failed::failures(tracks);
         if !failed.is_empty() {
             if let Some(channel) = self.notice_channel(music_channel).await {
                 let transport = DiscordTransport {
@@ -256,7 +232,7 @@ impl QueueListener for TrackEndHandler {
             }
         }
 
-        let next_exists = current_entry(&self.call).await.is_some();
+        let next_exists = self.data.queue(self.guild_id).has_current();
         match track_end_status(self.data.gp_is_active(self.guild_id), next_exists, autoplay) {
             TrackEndStatus::Nothing => return,
             TrackEndStatus::NowPlaying => {
@@ -340,7 +316,6 @@ impl TrackEndHandler {
             self.http.clone(),
             self.cache.clone(),
             self.guild_id,
-            &self.call,
         )
         .await;
     }
@@ -364,7 +339,7 @@ impl TrackEndHandler {
     /// 🔑 The Call guard is a temporary, released at the end of the `let`,
     /// before `show_finished` takes the slot lock.
     async fn show_finished_unless_playing(&self) {
-        let nothing_current = current_entry(&self.call).await.is_none();
+        let nothing_current = !self.data.queue(self.guild_id).has_current();
         if nothing_current {
             self.show_finished().await;
         }
@@ -400,7 +375,6 @@ impl TrackEndHandler {
     }
 }
 
-use songbird::input::Input as SongbirdInput;
 /// Queues a query and returns the track handle.
 ///
 /// Resolves first, *then* acquires the [`QueueGuard`], the same shape as
@@ -426,7 +400,7 @@ pub async fn queue_query(
     // let track = call.as_ref().lock().await.enqueue_input(input).await;
     // add_metadata_to_track(&track, metadata).await;
     let qt = NewQueryType(query);
-    let (source, metadata_vec): (SongbirdInput, Vec<NewAuxMetadata>) = qt
+    let (source, metadata_vec): (PlaySource, Vec<NewAuxMetadata>) = qt
         .get_track_source_and_metadata(Some(client.clone()))
         .await?;
     enqueue_resolved_autoplay(data, guild_id, &call, source, metadata_vec).await
@@ -438,7 +412,7 @@ async fn enqueue_resolved_autoplay(
     data: &Data,
     guild_id: GuildId,
     call: &Arc<Mutex<Call>>,
-    source: SongbirdInput,
+    source: PlaySource,
     metadata_vec: Vec<NewAuxMetadata>,
 ) -> Result<QueueEntry, CrackedError> {
     let metadata = metadata_vec.into_iter().next().map(|meta| meta.0);
@@ -468,13 +442,13 @@ impl QueueListener for ModifyQueueHandler {
         };
 
         if let Some(vol) = vol {
-            set_current_volume(&self.call, vol).await;
+            set_current_volume(&self.data.queue(self.guild_id), vol);
         }
         let transport = DiscordTransport {
             http: self.http.clone(),
             cache: self.cache.clone(),
         };
-        let view = queue_view(&self.call).await;
+        let view = self.data.queue(self.guild_id).view().await;
         update_queue_messages(&transport, self.data.clone(), &view.entries, self.guild_id).await;
     }
 }
@@ -607,7 +581,7 @@ mod tests {
             &data,
             guild_id,
             &call,
-            songbird::input::File::new("/nonexistent/pick.opus").into(),
+            PlaySource::url("https://example.invalid/pick"),
             resolved,
         )
         .await
@@ -616,96 +590,48 @@ mod tests {
         assert_eq!(track.title(), Some("Want You Bad"));
     }
 
-    /// A walk-on theme's end never reaches the queue's handling: alone, the
-    /// handler does nothing; beside queue tracks, only they go on. Each
-    /// theme is forgotten as it is seen.
-    #[test]
-    fn track_end_ignores_theme_tracks() {
-        use crate::economy::registry::EconomyRegistry;
-        use uuid::Uuid;
-        let reg = EconomyRegistry::default();
-        let (theme, other_theme, q1, q2) = (
-            Uuid::from_u128(1),
-            Uuid::from_u128(2),
-            Uuid::from_u128(3),
-            Uuid::from_u128(4),
-        );
-        reg.add_theme_track(theme);
-        reg.add_theme_track(other_theme);
-        let id = |u: &Uuid| *u;
-
-        assert_eq!(without_themes(&reg, &[q1], id), Some(vec![q1]));
-        assert_eq!(without_themes(&reg, &[] as &[Uuid], id), Some(vec![]));
-        assert_eq!(without_themes(&reg, &[theme], id), None, "a theme alone");
-        assert!(!reg.is_theme_track(theme), "forgotten once seen");
-        assert_eq!(
-            without_themes(&reg, &[q1, other_theme, q2], id),
-            Some(vec![q1, q2]),
-            "mixed: the queue's tracks only"
-        );
-        assert!(!reg.is_theme_track(other_theme));
-    }
-
-    /// The guard is `tracks_ended`'s first line: a theme ending alone leaves what the
-    /// queue owns alone. The skip votes are what `tracks_ended` touches first, so they
-    /// show it; a queue track's end still forgets them.
+    /// A track that ends in the queue reaches the handler by way of the
+    /// queue's own listener: the skip votes are forgotten, and the next
+    /// track is the queue's current one.
     #[tokio::test]
-    async fn a_theme_ending_leaves_the_queue_alone() {
-        use crack_music::music::view::Ending;
+    async fn an_ended_track_reaches_the_handler_through_the_queue() {
+        use crate::music::ops::test_support::{fake_player, queue_on, GUILD};
         use serenity::all::UserId;
         let data = Data(Arc::new(crate::DataInner::default()));
-        let guild_id = GuildId::new(1);
-        let call = Arc::new(Mutex::new(
-            crate::music::ops::test_support::standalone_call(guild_id, UserId::new(2)),
-        ));
-        let theme_id = uuid::Uuid::from_u128(7);
-        data.economy.add_theme_track(theme_id);
-        let ended = |id: uuid::Uuid| TrackEnded {
-            entry: QueueEntry {
-                id,
-                meta: None,
-                requester: None,
-            },
-            ending: Ending {
-                play_time: std::time::Duration::ZERO,
-                position: std::time::Duration::ZERO,
-                kind: EndKind::Finished,
-            },
-        };
-        let theme = ended(theme_id);
-        let other = ended(uuid::Uuid::from_u128(8));
-        let vote = |data: Data| async move {
-            data.guild_cache_map
-                .lock()
-                .await
-                .entry(guild_id)
-                .or_default()
-                .current_skip_votes
-                .insert(UserId::new(5));
-        };
-        let votes = |data: Data| async move {
-            data.guild_cache_map
-                .lock()
-                .await
-                .get(&guild_id)
-                .map_or(0, |c| c.current_skip_votes.len())
-        };
-        vote(data.clone()).await;
-        let handler = TrackEndHandler {
-            guild_id,
+        let music = data.music_data();
+        let (call, ids) = queue_on(&music, 2).await;
+        let queue = data.queue(GUILD);
+        queue.add_listener(Arc::new(TrackEndHandler {
+            guild_id: GUILD,
             data: Arc::new(data.clone()),
             cache: Arc::new(Cache::default()),
             http: Arc::new(Http::new(crack_types::get_valid_token())),
             call: call.clone(),
-        };
+        }));
+        data.guild_cache_map
+            .lock()
+            .await
+            .entry(GUILD)
+            .or_default()
+            .current_skip_votes
+            .insert(UserId::new(5));
+        queue.settled().await;
 
-        handler.tracks_ended(&[theme]).await;
-        assert_eq!(votes(data.clone()).await, 1, "the theme's end kept them");
-        assert!(!data.economy.is_theme_track(theme_id), "forgotten");
+        fake_player(&music).finish(ids[0], std::time::Duration::from_secs(1));
+        queue.settled().await;
 
-        // The observation works: any other track's end forgets them.
-        handler.tracks_ended(&[other]).await;
-        assert_eq!(votes(data.clone()).await, 0);
+        let votes = data
+            .guild_cache_map
+            .lock()
+            .await
+            .get(&GUILD)
+            .map_or(0, |c| c.current_skip_votes.len());
+        assert_eq!(votes, 0, "the end forgot the skip votes");
+        assert_eq!(
+            queue.current().map(|e| e.id),
+            Some(ids[1]),
+            "the second track is current"
+        );
     }
 
     /// Every track end decides what the status shows. Until v0.13.0 anything

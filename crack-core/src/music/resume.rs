@@ -22,7 +22,6 @@ use crate::music::perms::ensure_can_join;
 use crate::music::queue::{self, enqueue_resolved_tracks_back};
 use crate::music::PlaybackOwner;
 use crate::Data;
-use crack_music::music::playing::{seek_current, view_and_playback};
 use crack_music::music::view::{Playback, QueueEntry, SeekOutcome};
 use crack_testing::ResolvedTrack;
 use crack_types::SavedTrack;
@@ -88,14 +87,13 @@ pub(crate) async fn snapshot_call(
     data: &Data,
     guild: GuildId,
     voice: ChannelId,
-    call: &Arc<Mutex<Call>>,
 ) -> Option<QueueSnapshot> {
     if data.gp_is_active(guild) {
         return None;
     }
-    // One read of the call (never called under its lock): the position is the
-    // first entry's own, not whatever a skip made current in between.
-    let (view, info) = view_and_playback(call).await;
+    // One read of the queue (never called under the call's lock): the position
+    // is the first entry's own, not whatever a skip made current in between.
+    let (view, info) = data.queue(guild).view_and_playback().await;
     if view.is_empty() {
         return None;
     }
@@ -150,7 +148,7 @@ pub async fn queue_shutdown(data: &Data, budget: Duration) {
             let Some(voice) = voice else { continue };
             let guild = GuildId::new(guild.get());
             let voice = ChannelId::new(voice.get());
-            pending.push(async move { snapshot_call(data, guild, voice, &call).await });
+            pending.push(async move { snapshot_call(data, guild, voice).await });
         }
         let snapshots: Vec<QueueSnapshot> = futures::future::join_all(pending)
             .await
@@ -368,8 +366,10 @@ pub async fn queue_resume_guild(data: &Data, ctx: &SerenityContext, guild: &Guil
     // The rebuild waits on a seek; the guild-create handler does not.
     let (data, http, cache) = (data.clone(), ctx.http.clone(), ctx.cache.clone());
     tokio::spawn(async move {
+        let own_queue = data.queue(guild_id);
         if let Err(e) = restore(&data, guild_id, &call, &snapshot, |id, to| {
-            seek_current(&call, id, to)
+            let own_queue = own_queue.clone();
+            async move { queue::seek_current(&own_queue, id, to).await }
         })
         .await
         {
@@ -377,7 +377,7 @@ pub async fn queue_resume_guild(data: &Data, ctx: &SerenityContext, guild: &Guil
             return;
         }
         let anchor = announce_resumed(&data, &*transport, guild_id, &snapshot).await;
-        show_now_playing_after(&data, http, cache, guild_id, &call, anchor).await;
+        show_now_playing_after(&data, http, cache, guild_id, anchor).await;
     });
 }
 
@@ -389,7 +389,6 @@ mod tests {
         audit::{Actor, BotReason},
         queue, PlaybackOwner,
     };
-    use crack_music::music::playing::queue_view;
     use crack_music::music::view::Requester;
     use serenity::all::{GenericChannelId, MessageId, UserId};
 
@@ -480,7 +479,7 @@ mod tests {
             .unwrap();
         for (i, (url, who)) in tracks.iter().enumerate() {
             let t = queue::new_track(
-                songbird::input::File::new(format!("/nonexistent/{i}.opus")).into(),
+                crack_music::music::player::PlaySource::url(format!("https://example.invalid/{i}")),
                 Some(meta(i, *url)),
                 who.map(UserId::new),
             );
@@ -524,16 +523,14 @@ mod tests {
     #[tokio::test]
     async fn a_snapshot_holds_the_queue_in_order_with_requesters() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (data, call) = queued(&[
+            let (data, _call) = queued(&[
                 (Some("https://www.youtube.com/watch?v=a"), Some(100)),
                 (Some("https://www.youtube.com/watch?v=b"), None),
             ])
             .await;
             crate::messaging::status::note_command_channel(&data, GUILD, GenericChannelId::new(20))
                 .await;
-            let s = snapshot_call(&data, GUILD, VC, &call)
-                .await
-                .expect("a queue");
+            let s = snapshot_call(&data, GUILD, VC).await.expect("a queue");
             assert_eq!(s.guild_id, GUILD.get() as i64);
             assert_eq!(s.voice_channel_id, VC.get() as i64);
             assert_eq!(s.text_channel_id, Some(20));
@@ -568,19 +565,17 @@ mod tests {
     #[tokio::test]
     async fn a_track_without_a_source_url_is_left_out() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (data, call) = queued(&[
+            let (data, _call) = queued(&[
                 (None, Some(100)),
                 (Some("https://www.youtube.com/watch?v=b"), Some(200)),
             ])
             .await;
-            let s = snapshot_call(&data, GUILD, VC, &call)
-                .await
-                .expect("one left");
+            let s = snapshot_call(&data, GUILD, VC).await.expect("one left");
             assert_eq!(s.tracks.len(), 1);
             assert_eq!(s.tracks[0].requester, Some(200));
-            let (data, call) = queued(&[(None, Some(100))]).await;
+            let (data, _call) = queued(&[(None, Some(100))]).await;
             assert!(
-                snapshot_call(&data, GUILD, VC, &call).await.is_none(),
+                snapshot_call(&data, GUILD, VC).await.is_none(),
                 "nothing playable"
             );
         })
@@ -591,15 +586,13 @@ mod tests {
     #[tokio::test]
     async fn an_empty_queue_has_no_snapshot() {
         let data = Data::default();
-        assert!(snapshot_call(&data, GUILD, VC, &offline_call())
-            .await
-            .is_none());
+        assert!(snapshot_call(&data, GUILD, VC).await.is_none());
     }
 
     #[tokio::test]
     async fn the_status_message_on_screen_is_written_down() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (data, call) =
+            let (data, _call) =
                 queued(&[(Some("https://www.youtube.com/watch?v=a"), Some(100))]).await;
             data.status_slot(GUILD).lock().await.message =
                 Some(crate::messaging::status::StatusMessage {
@@ -607,7 +600,7 @@ mod tests {
                     id: MessageId::new(500),
                     phase: crate::messaging::status::Phase::Playing,
                 });
-            let s = snapshot_call(&data, GUILD, VC, &call).await.unwrap();
+            let s = snapshot_call(&data, GUILD, VC).await.unwrap();
             assert_eq!(
                 (s.status_channel_id, s.status_message_id),
                 (Some(30), Some(500))
@@ -627,10 +620,10 @@ mod tests {
     async fn a_guild_with_a_gp_game_is_not_snapshotted() {
         use crate::commands::music::gp_prompts::{GpCategories, GpCategory, GpPrompt};
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (data, call) =
+            let (data, _call) =
                 queued(&[(Some("https://www.youtube.com/watch?v=a"), Some(100))]).await;
             assert!(
-                snapshot_call(&data, GUILD, VC, &call).await.is_some(),
+                snapshot_call(&data, GUILD, VC).await.is_some(),
                 "control: no game"
             );
             data.gp_start(
@@ -652,7 +645,7 @@ mod tests {
             )
             .unwrap();
             assert!(data.gp_is_active(GUILD));
-            assert!(snapshot_call(&data, GUILD, VC, &call).await.is_none());
+            assert!(snapshot_call(&data, GUILD, VC).await.is_none());
         })
         .await
         .expect("the playback read is bounded");
@@ -661,7 +654,7 @@ mod tests {
     #[tokio::test]
     async fn the_command_channel_beats_the_status_channel_for_text() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (data, call) =
+            let (data, _call) =
                 queued(&[(Some("https://www.youtube.com/watch?v=a"), Some(100))]).await;
             crate::messaging::status::note_command_channel(&data, GUILD, GenericChannelId::new(20))
                 .await;
@@ -671,7 +664,7 @@ mod tests {
                     id: MessageId::new(500),
                     phase: crate::messaging::status::Phase::Playing,
                 });
-            let s = snapshot_call(&data, GUILD, VC, &call).await.unwrap();
+            let s = snapshot_call(&data, GUILD, VC).await.unwrap();
             assert_eq!(s.text_channel_id, Some(20));
             assert_eq!(s.status_channel_id, Some(30));
         })
@@ -689,12 +682,12 @@ mod tests {
     #[tokio::test]
     async fn a_snapshot_whose_current_track_was_dropped_keeps_the_rest() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (data, call) = queued(&[
+            let (data, _call) = queued(&[
                 (None, Some(100)),
                 (Some("https://www.youtube.com/watch?v=b"), Some(200)),
             ])
             .await;
-            let s = snapshot_call(&data, GUILD, VC, &call).await.unwrap();
+            let s = snapshot_call(&data, GUILD, VC).await.unwrap();
             // An offline call reads no playback, so position is pinned by the
             // pure `current_state` and `gather` tests, not here.
             assert_eq!(s.tracks.len(), 1);
@@ -854,8 +847,9 @@ mod tests {
     }
 
     /// What is queued now: (title, requester) in order.
-    async fn now_queued(call: &Arc<Mutex<Call>>) -> Vec<(String, u64)> {
-        queue_view(call)
+    async fn now_queued(data: &Data) -> Vec<(String, u64)> {
+        data.queue(GUILD)
+            .view()
             .await
             .entries
             .iter()
@@ -896,7 +890,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            now_queued(&call).await,
+            now_queued(&data).await,
             vec![("s0".into(), 100), ("s1".into(), 200), ("s2".into(), 1)]
         );
     }
@@ -981,7 +975,9 @@ mod tests {
         )
         .await
         .unwrap();
-        let ids: Vec<_> = queue_view(&call)
+        let ids: Vec<_> = data
+            .queue(GUILD)
+            .view()
             .await
             .entries
             .iter()
@@ -990,7 +986,7 @@ mod tests {
         assert_eq!(ids.len(), 3, "the dead handle is gone, nothing doubled");
         assert_ne!(Some(ids[0]), *dead.lock().unwrap(), "a fresh track");
         assert_eq!(
-            now_queued(&call).await,
+            now_queued(&data).await,
             vec![("s0".into(), 100), ("s1".into(), 200), ("s2".into(), 1)]
         );
     }
@@ -1012,7 +1008,9 @@ mod tests {
         )
         .await
         .unwrap();
-        let ids: Vec<_> = queue_view(&call)
+        let ids: Vec<_> = data
+            .queue(GUILD)
+            .view()
             .await
             .entries
             .iter()

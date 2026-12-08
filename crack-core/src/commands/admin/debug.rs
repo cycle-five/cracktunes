@@ -4,7 +4,6 @@ use crate::utils::send_embed_response_poise;
 use crate::Context;
 use crate::Error;
 use crack_model::Card;
-use crack_music::music::playing::queue_view;
 use crack_music::music::view::QueueView;
 
 /// Print some debug info.
@@ -33,15 +32,13 @@ pub async fn debugold(ctx: Context<'_>) -> Result<(), Error> {
     // holds. A Call stranded by a failed join is exactly what someone debugging
     // needs to see, not have filtered out.
     #[allow(clippy::disallowed_methods)]
-    let call = match manager.get(guild.id) {
-        Some(call) => call,
-        None => {
-            let card = Card::described(format!("{}", CrackedError::NotConnected));
-            send_embed_response_poise(ctx, card).await?;
-            return Ok(());
-        },
-    };
-    let queue = queue_view(&call).await;
+    let connected = manager.get(guild.id).is_some();
+    if !connected {
+        let card = Card::described(format!("{}", CrackedError::NotConnected));
+        send_embed_response_poise(ctx, card).await?;
+        return Ok(());
+    }
+    let queue = data.queue(guild.id).view().await;
 
     let queue_str = queue_to_str(&queue);
     // let global_handlers = get_global_handlers(ctx);

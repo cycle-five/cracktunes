@@ -18,7 +18,8 @@ use crate::Data;
 use ::serenity::async_trait;
 use chrono::Utc;
 use crack_music::music::{
-    playing::{queued, PlayingTrack, TrackListener},
+    player::PlaySource,
+    playing::{PlayingTrack, TrackListener},
     view::{SignalKind, TrackSignal, Watch},
 };
 use serenity::all::{
@@ -221,8 +222,8 @@ async fn play(
         return None;
     };
     // The link's only way to yt-dlp.
-    let input = match crack_types::ytdl_for_url(crate::http_utils::get_client_old().clone(), url) {
-        Ok(ytdl) => ytdl.into(),
+    let source = match crack_types::ytdl_for_url(crate::http_utils::get_client_old().clone(), url) {
+        Ok(_) => PlaySource::url(url.clone()),
         Err(err) => {
             unplayable(&format!("its link was refused: {err}"));
             refund_unplayable(pool, row.id).await;
@@ -239,7 +240,7 @@ async fn play(
         let mut call = call.lock().await;
         crate::music::queue::play_theme_beside_queue(
             &mut call,
-            crate::music::queue::new_track(input, None, Some(row.buyer)),
+            crate::music::queue::new_track(source, None, Some(row.buyer)),
             id,
             volume,
         )
@@ -347,13 +348,12 @@ async fn post_card(
 /// while leaving, so no theme starts into a call being dropped.
 async fn leave_if_idle(data: &Data, guild: GuildId, call: &Arc<Mutex<Call>>, joined: ChannelId) {
     let turn = data.economy.try_theme_guard(guild);
-    let (empty, here) = {
-        let handler = call.lock().await;
-        (
-            queued(&handler) == 0,
-            handler.current_channel().map(|c| ChannelId::new(c.get())),
-        )
-    };
+    let empty = data.queue(guild).is_empty();
+    let here = call
+        .lock()
+        .await
+        .current_channel()
+        .map(|c| ChannelId::new(c.get()));
     if !leave_after_theme(
         empty,
         here,

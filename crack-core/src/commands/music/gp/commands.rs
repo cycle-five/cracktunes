@@ -30,7 +30,6 @@ use crack_gp::gp::{
     GP_PARK_GRACE_SECS, GP_PICK_CANCEL_ID, GP_PICK_START_ID, GP_PICK_TIMEOUT_SECS,
 };
 use crack_music::intake::{classify, resolve_one};
-use crack_music::music::playing::queued;
 use poise::serenity_prelude::CollectComponentInteractions;
 use songbird::Call;
 use std::{sync::Arc, time::Duration};
@@ -462,7 +461,7 @@ pub async fn gp_start(
         .await?;
     let cleared_queue = {
         let handler = call.lock().await;
-        let non_empty = queued(&handler) != 0;
+        let non_empty = !data.queue(guild_id).is_empty();
         if non_empty {
             #[expect(
                 clippy::disallowed_methods,
@@ -717,7 +716,7 @@ pub async fn gp_skip(ctx: Context<'_>) -> Result<(), Error> {
             )
             .await?;
         let handler = call.lock().await;
-        if queued(&handler) == 0 {
+        if data.queue(guild_id).is_empty() {
             return Err(CrackedError::NothingPlaying.into());
         }
         // stop() fires TrackEvent::End, which is what advances the game.
@@ -855,7 +854,7 @@ async fn gp_voteskip_internal(ctx: Context<'_>) -> CrackedResult<GpVoteAnswer> {
             )
             .await?;
         let handler = call.lock().await;
-        if queued(&handler) == 0 {
+        if data.queue(guild_id).is_empty() {
             return Err(CrackedError::NothingPlaying);
         }
         // stop() fires TrackEvent::End, which is what advances the game.
@@ -975,7 +974,7 @@ pub async fn gp_end(ctx: Context<'_>) -> Result<(), Error> {
                 )
                 .await?;
             let handler = call.lock().await;
-            let playing = queued(&handler) != 0;
+            let playing = !data.queue(guild_id).is_empty();
             stop_queue(&guard, &handler);
             playing
             // Both locks drop with this arm, before the replies below.
