@@ -436,20 +436,22 @@ impl GuildQueue {
             }
             self.send(Cmd::Barrier(tx));
         }
-        if rx.await.is_err() {
-            return SeekOutcome::Failed;
-        }
-        let seek = self.player.seek(id, to);
-        let result = match limit {
-            Some(limit) => match tokio::time::timeout(limit, seek).await {
-                Ok(result) => result,
-                Err(_) => return SeekOutcome::TimedOut,
-            },
-            None => seek.await,
+        // 🔑 The barrier wait is inside the limit: a hung player stalls the
+        // driver, and so the barrier, and the caller's limit must still hold.
+        let run = async {
+            if rx.await.is_err() {
+                return SeekOutcome::Failed;
+            }
+            match self.player.seek(id, to).await {
+                Ok(()) => SeekOutcome::Done,
+                Err(_) => SeekOutcome::Failed,
+            }
         };
-        match result {
-            Ok(()) => SeekOutcome::Done,
-            Err(_) => SeekOutcome::Failed,
+        match limit {
+            Some(limit) => tokio::time::timeout(limit, run)
+                .await
+                .unwrap_or(SeekOutcome::TimedOut),
+            None => run.await,
         }
     }
 
@@ -1031,41 +1033,50 @@ mod tests {
         let (q, fake) = queue();
         push(&q, &["a", "b", "c", "d"]);
         q.settled().await;
-        let check = |label: &str, q: &GuildQueue, fake: &FakePlayer, before: usize| {
+        type Change = Box<dyn Fn(&GuildQueue)>;
+        let steps: [(&str, Change); 4] = [
+            (
+                "move",
+                Box::new(|q| {
+                    q.move_entry(3, 1);
+                }),
+            ),
+            (
+                "remove",
+                Box::new(|q| {
+                    q.remove_at(1);
+                }),
+            ),
+            (
+                "insert",
+                Box::new(|q| {
+                    q.insert_at(1, vec![entry("e")]);
+                }),
+            ),
+            (
+                "shuffle",
+                Box::new(|q| {
+                    q.shuffle_upcoming();
+                }),
+            ),
+        ];
+        for (label, change) in steps {
+            let before = ids(&q)[1];
+            fake.clear_calls();
+            change(&q);
+            q.settled().await;
+            let after = ids(&q)[1];
             let calls = fake.calls();
-            let last = calls
-                .iter()
-                .rposition(|c| matches!(c, FakeCall::Prepare { .. }))
-                .expect("a prepare was sent");
-            assert_eq!(
-                calls[last],
-                FakeCall::Prepare {
-                    id: q.entries()[1].id
-                },
-                "{label}"
-            );
-            let _ = before;
-        };
-        q.move_entry(3, 1);
-        q.settled().await;
-        check("move", &q, &fake, 0);
-        let prepared_before = ids(&q)[1];
-        q.remove_at(1);
-        q.settled().await;
-        check("remove", &q, &fake, 0);
-        assert_ne!(ids(&q)[1], prepared_before);
-        let calls = fake.calls();
-        let last = calls
-            .iter()
-            .rposition(|c| matches!(c, FakeCall::Prepare { .. }))
-            .unwrap();
-        assert_eq!(calls[last - 1], FakeCall::ForgetPrepared);
-        q.insert_at(1, vec![entry("e")]);
-        q.settled().await;
-        check("insert", &q, &fake, 0);
-        q.shuffle_upcoming();
-        q.settled().await;
-        check("shuffle", &q, &fake, 0);
+            if after == before {
+                assert!(calls.is_empty(), "{label}: {calls:?}");
+            } else {
+                assert_eq!(
+                    calls,
+                    vec![FakeCall::ForgetPrepared, FakeCall::Prepare { id: after }],
+                    "{label}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -1291,6 +1302,17 @@ mod tests {
         assert_eq!(ids(&q), vec![v[1], v[2]]);
         assert_eq!(q.stop_all(), 2);
         assert!(q.entries().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_seek_times_out_when_the_player_hangs() {
+        let factory: PlayerFactory = Arc::new(|_guild, _events| Arc::new(PendingPlayer));
+        let q = GuildQueue::new(G, &factory);
+        let v = push(&q, &["a"]);
+        assert_eq!(
+            q.seek(v[0], SECS(5), Some(Duration::from_millis(50))).await,
+            SeekOutcome::TimedOut
+        );
     }
 
     #[tokio::test]
