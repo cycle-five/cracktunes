@@ -1,11 +1,11 @@
 //! Skips: what plays changes, so they settle `NowPlaying`.
 use super::{begin, Arc, Call, Done, Failure, Mutex, OpCx, OpRefused, QueueGuard, Settle};
-use crate::music::track_data::get_track_handle_metadata;
 use crate::{
     music::connected::get_voice_channel_for_user,
     music::{
+        playing::entry_of,
         queue::{drain_after_current, force_skip_top_track},
-        remote::{summarize, summary_of, TrackSummary},
+        remote::{summarize, TrackSummary},
     },
 };
 use crack_common::format::TrackLabel;
@@ -87,13 +87,7 @@ pub(crate) async fn skip_on(
     };
     // 🔑 The Call lock is released: `summarize` reads track metadata.
     let (was, next, count) = next;
-    let skipped = Some(
-        summary_of(
-            &was,
-            get_track_handle_metadata(&was).await.unwrap_or_default(),
-        )
-        .await,
-    );
+    let skipped = Some(TrackSummary::from(&entry_of(&was).await));
     let now = match next {
         Some(h) => summarize(std::slice::from_ref(&h)).await.pop(),
         None => None,

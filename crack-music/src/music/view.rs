@@ -14,6 +14,18 @@ pub enum Requester {
     User(UserId),
 }
 
+impl Requester {
+    /// From the user id as stored on a track: id 1 is autoplay.
+    #[must_use]
+    pub fn from_stored(user: UserId) -> Self {
+        if user.get() == 1 {
+            Self::Auto
+        } else {
+            Self::User(user)
+        }
+    }
+}
+
 /// One queued track.
 #[derive(Debug, Clone)]
 pub struct QueueEntry {

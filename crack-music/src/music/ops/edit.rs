@@ -1,11 +1,11 @@
 //! Queue edits: remove, shuffle, move, clear. Each changes what the queue
 //! messages show, so each settles `QueueMessages`.
 use super::{begin, Arc, Call, Done, Mutex, OpCx, OpRefused, QueueGuard, Settle, Target};
-use crate::music::track_data::get_track_handle_metadata;
 use crate::music::{
     audit::TrackRef,
+    playing::entry_of,
     queue::{clear_from, remove_at, shuffle_behind_current},
-    remote::{summary_of, MoveRefused, TrackSummary},
+    remote::{MoveRefused, TrackSummary},
 };
 use crack_common::{
     format::{http_url, INLINE_TITLE_MAX},
@@ -135,9 +135,9 @@ pub async fn remove_on(
     // 🔑 The Call lock is released: reading metadata awaits. Removing a
     // track does not drop its metadata. Nothing below may fail: the removal
     // is done and recorded, so it is reported, metadata or not.
-    let meta = get_track_handle_metadata(&first).await.unwrap_or_default();
-    let thumbnail = meta.thumbnail.clone();
-    let first = summary_of(&first, meta).await;
+    let entry = entry_of(&first).await;
+    let thumbnail = entry.meta.as_ref().and_then(|m| m.thumbnail.clone());
+    let first = TrackSummary::from(&entry);
     Ok(Done {
         outcome: Removed {
             first,

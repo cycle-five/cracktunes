@@ -5,6 +5,7 @@
 //! `Songbird::get`, no `TrackHandle::data`). crack-web only sees the plain
 //! types below.
 
+use crate::music::connected::connected_call;
 use crate::music::{
     audit::Actor,
     ops,
@@ -12,14 +13,12 @@ use crate::music::{
     view::{Playback, QueueEntry},
     MusicData, PlaybackOwner, QueueGuard,
 };
-use crate::{music::connected::connected_call, music::track_data::get_requesting_user};
 use crack_common::cards::{EchoLine, Via};
 use crack_common::message::CrackedMessage;
 use crack_common::render::RenderCx;
 use crack_common::transport::DiscordTransport;
 use serenity::all::{Cache, ChannelId, GuildId, Http, UserId};
 use songbird::{
-    input::AuxMetadata,
     tracks::{LoopState, PlayMode, TrackHandle, TrackState},
     Call,
 };
@@ -142,26 +141,6 @@ pub(crate) async fn summarize(handles: &[TrackHandle]) -> Vec<TrackSummary> {
         out.push(TrackSummary::from(&entry_of(handle).await));
     }
     out
-}
-
-/// One handle's summary from metadata already read. Infallible: a missing
-/// requester is `None`, as missing metadata is a blank row.
-pub(crate) async fn summary_of(handle: &TrackHandle, meta: AuxMetadata) -> TrackSummary {
-    let requester = get_requesting_user(handle).await.ok().map(|u| {
-        if u.get() == 1 {
-            Requester::Auto
-        } else {
-            Requester::User(u)
-        }
-    });
-    TrackSummary {
-        id: handle.uuid(),
-        title: meta.title,
-        artist: meta.artist,
-        url: meta.source_url,
-        duration: meta.duration,
-        requester,
-    }
 }
 
 /// The voice channel the bot is connected to in `guild_id`, if any.

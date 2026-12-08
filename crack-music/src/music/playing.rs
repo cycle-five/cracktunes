@@ -57,13 +57,10 @@ pub async fn playback(call: &Arc<Mutex<Call>>) -> Option<Playback> {
 /// unreadable requester is `None`.
 pub(crate) async fn entry_of(handle: &TrackHandle) -> QueueEntry {
     let meta = get_track_handle_metadata(handle).await.ok();
-    let requester = get_requesting_user(handle).await.ok().map(|u| {
-        if u.get() == 1 {
-            Requester::Auto
-        } else {
-            Requester::User(u)
-        }
-    });
+    let requester = get_requesting_user(handle)
+        .await
+        .ok()
+        .map(Requester::from_stored);
     QueueEntry {
         id: handle.uuid(),
         meta,
