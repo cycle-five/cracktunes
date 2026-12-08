@@ -756,6 +756,13 @@ mod play_history_wiring_tests {
             Primitive("caller: gp.rs, which keeps submissions out of history before the reveal"),
         ),
         (
+            "enqueue_playing_back",
+            Primitive(
+                "enqueue_track_back returning a PlayingTrack; same caller: gp.rs, \
+                 which keeps submissions out of history before the reveal",
+            ),
+        ),
+        (
             "enqueue_input_back",
             Primitive(
                 "caller: track_end.rs autoplay. ⚠️ KNOWN GAP: an autoplayed track \

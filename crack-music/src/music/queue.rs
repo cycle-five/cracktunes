@@ -1,4 +1,5 @@
 use crate::{
+    music::playing::PlayingTrack,
     music::track_data::TrackData,
     music::{
         audit::{track_ref, Action, AddAt},
@@ -296,6 +297,17 @@ pub fn play_beside_queue(
     volume: f32,
 ) -> TrackHandle {
     call.play(beside_queue(track, uuid, volume))
+}
+
+/// [`play_beside_queue`], returning the [`PlayingTrack`] and not songbird's
+/// handle.
+pub fn play_theme_beside_queue(
+    call: &mut Call,
+    track: QueuedTrack,
+    uuid: uuid::Uuid,
+    volume: f32,
+) -> PlayingTrack {
+    PlayingTrack::new(play_beside_queue(call, track, uuid, volume))
 }
 
 /// Record one `Add` for everything a single entry-point call queued. Nothing
@@ -661,6 +673,17 @@ pub async fn enqueue_track_back(
     let handle = enqueue(&mut handler, track, preload);
     record_add(guard, &handler, std::slice::from_ref(&handle), AddAt::Back);
     handle
+}
+
+/// [`enqueue_track_back`], returning the [`PlayingTrack`] and not songbird's
+/// handle. The same audit row.
+pub async fn enqueue_playing_back(
+    guard: &QueueGuard,
+    call: &Arc<Mutex<Call>>,
+    track: QueuedTrack,
+    preload: Option<Duration>,
+) -> PlayingTrack {
+    PlayingTrack::new(enqueue_track_back(guard, call, track, preload).await)
 }
 
 /// Enqueue an already-resolved songbird [`Input`](SongbirdInput) at the back of

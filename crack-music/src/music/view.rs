@@ -1,6 +1,7 @@
 //! What the rest of the bot reads of a guild's queue, as plain types. Nothing
 //! here names a songbird track type; `music::playing` is where they are read.
 
+use crack_common::failure::FailReason;
 use serenity::all::{ChannelId, UserId};
 use songbird::input::AuxMetadata;
 use std::{collections::HashSet, time::Duration};
@@ -108,4 +109,76 @@ impl QueueView {
     pub fn ids(&self) -> HashSet<Uuid> {
         self.entries.iter().map(|e| e.id).collect()
     }
+}
+
+/// How a track's life ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EndKind {
+    /// It ran its course, or was still running when it was reported.
+    Finished,
+    /// A skip or stop.
+    Stopped,
+    /// It could not play. `error` is the raw text: it can carry a tool's
+    /// stderr, so it belongs in the log, not the channel.
+    Failed { reason: FailReason, error: String },
+}
+
+/// What a track had done by the time it ended.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ending {
+    /// How long it actually played.
+    pub play_time: Duration,
+    /// Where in the track it stopped.
+    pub position: Duration,
+    pub kind: EndKind,
+}
+
+/// One track that ended, with what it was.
+#[derive(Debug, Clone)]
+pub struct TrackEnded {
+    pub entry: QueueEntry,
+    pub ending: Ending,
+}
+
+/// The moments of one track a listener can ask to hear about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignalKind {
+    Playable,
+    Errored,
+    Ended,
+}
+
+/// One such moment.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TrackSignal {
+    Playable,
+    Errored(Ending),
+    Ended(Ending),
+}
+
+/// A track listener's answer: keep listening, or stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Watch {
+    Keep,
+    Cancel,
+}
+
+/// The track has ended, so it can no longer be told anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackGone(pub String);
+
+impl std::fmt::Display for TrackGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the track is gone: {}", self.0)
+    }
+}
+
+impl std::error::Error for TrackGone {}
+
+/// How a seek of the current track went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeekOutcome {
+    Done,
+    Failed,
+    TimedOut,
 }

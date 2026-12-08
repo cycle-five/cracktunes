@@ -3,16 +3,21 @@
 //! the driver are read after it is released.
 
 use crate::music::{
-    ops::TRACK_INFO_TIMEOUT,
+    ops::{SEEK_TIMEOUT, TRACK_INFO_TIMEOUT},
     track_data::{get_requesting_user, get_track_handle_metadata},
-    view::{Playback, QueueEntry, QueueView, Requester},
+    view::{
+        EndKind, Ending, Playback, QueueEntry, QueueView, Requester, SeekOutcome, SignalKind,
+        TrackEnded, TrackGone, TrackSignal, Watch,
+    },
 };
-use serenity::all::ChannelId;
+use crack_common::failure::FailReason;
+use futures::FutureExt;
+use serenity::{all::ChannelId, async_trait};
 use songbird::{
     tracks::{LoopState, PlayMode, TrackHandle, TrackState},
-    Call,
+    Call, Event, EventContext, EventHandler, TrackEvent,
 };
-use std::sync::Arc;
+use std::{any::Any, panic::AssertUnwindSafe, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 
 /// The queue on `call`. No driver round trip.
@@ -75,6 +80,229 @@ pub(crate) fn playback_of(state: &TrackState) -> Playback {
         playing: state.playing == PlayMode::Play,
         paused: state.playing == PlayMode::Pause,
         looping: state.loops == LoopState::Infinite,
+    }
+}
+
+pub(crate) fn ending_of(state: &TrackState) -> Ending {
+    let kind = match &state.playing {
+        PlayMode::Stop => EndKind::Stopped,
+        PlayMode::Errored(e) => EndKind::Failed {
+            reason: FailReason::of(e),
+            error: e.to_string(),
+        },
+        // `End`, and anything still running or paused (songbird's enum is
+        // non-exhaustive): the track simply ran its course.
+        _ => EndKind::Finished,
+    };
+    Ending {
+        play_time: state.play_time,
+        position: state.position,
+        kind,
+    }
+}
+
+/// Hears every track that ends on a call.
+#[async_trait]
+pub trait QueueListener: Send + Sync + 'static {
+    /// Every track in one songbird `End` event, in songbird's order.
+    async fn tracks_ended(&self, ended: &[TrackEnded]);
+}
+
+struct QueueAdapter<L>(L);
+
+#[async_trait]
+impl<L: QueueListener> EventHandler for QueueAdapter<L> {
+    async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
+        let EventContext::Track(tracks) = ctx else {
+            return None;
+        };
+        let mut ended = Vec::with_capacity(tracks.len());
+        for (state, handle) in *tracks {
+            ended.push(TrackEnded {
+                entry: entry_of(handle).await,
+                ending: ending_of(state),
+            });
+        }
+        self.0.tracks_ended(&ended).await;
+        None
+    }
+}
+
+/// Register `listener` for every track end on `call`, guarded against its panics.
+pub fn watch_queue(call: &mut Call, listener: impl QueueListener) {
+    add_guarded_global(call, Event::Track(TrackEvent::End), QueueAdapter(listener));
+}
+
+/// Hears the moments of one track it armed itself for.
+#[async_trait]
+pub trait TrackListener: Send + Sync + 'static {
+    async fn signal(&self, signal: &TrackSignal) -> Watch;
+}
+
+struct TrackAdapter {
+    kind: SignalKind,
+    listener: Arc<dyn TrackListener>,
+}
+
+#[async_trait]
+impl EventHandler for TrackAdapter {
+    async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
+        let EventContext::Track(tracks) = ctx else {
+            return None;
+        };
+        let (state, _) = tracks.first()?;
+        let signal = match self.kind {
+            SignalKind::Playable => TrackSignal::Playable,
+            SignalKind::Errored => TrackSignal::Errored(ending_of(state)),
+            SignalKind::Ended => TrackSignal::Ended(ending_of(state)),
+        };
+        match self.listener.signal(&signal).await {
+            Watch::Keep => None,
+            Watch::Cancel => Some(Event::Cancel),
+        }
+    }
+}
+
+/// A track that is playing or queued, as far as anything outside this module
+/// may touch it.
+#[derive(Clone)]
+pub struct PlayingTrack(TrackHandle);
+
+impl PlayingTrack {
+    pub(crate) fn new(handle: TrackHandle) -> Self {
+        Self(handle)
+    }
+
+    #[must_use]
+    pub fn id(&self) -> uuid::Uuid {
+        self.0.uuid()
+    }
+
+    /// Arm `listener` for each of `on`, guarded.
+    ///
+    /// # Errors
+    /// The track has already ended.
+    #[allow(clippy::disallowed_methods)]
+    pub fn watch(
+        &self,
+        on: &[SignalKind],
+        listener: Arc<dyn TrackListener>,
+    ) -> Result<(), TrackGone> {
+        for &kind in on {
+            let event = Event::Track(match kind {
+                SignalKind::Playable => TrackEvent::Playable,
+                SignalKind::Errored => TrackEvent::Error,
+                SignalKind::Ended => TrackEvent::End,
+            });
+            let adapter = TrackAdapter {
+                kind,
+                listener: listener.clone(),
+            };
+            self.0
+                .add_event(event, Guarded(adapter))
+                .map_err(|e| TrackGone(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// songbird's seek, awaited with no timeout (as /gp and themes do today).
+    ///
+    /// # Errors
+    /// The track is gone, or the seek failed.
+    pub async fn seek(&self, to: Duration) -> Result<(), TrackGone> {
+        self.0
+            .seek(to)
+            .result_async()
+            .await
+            .map(|_| ())
+            .map_err(|e| TrackGone(e.to_string()))
+    }
+
+    /// Stop the track. Audited nowhere, as today.
+    ///
+    /// # Errors
+    /// The track has already ended.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unaudited by design, as every caller of this is today: a theme or clip, not a queue skip"
+    )]
+    pub fn stop(&self) -> Result<(), TrackGone> {
+        self.0.stop().map_err(|e| TrackGone(e.to_string()))
+    }
+}
+
+/// Seek the current track, bounded by [`SEEK_TIMEOUT`]. `id` must still be
+/// current, else [`SeekOutcome::Failed`]. The call lock is not held while
+/// waiting on the driver.
+pub async fn seek_current(call: &Arc<Mutex<Call>>, id: uuid::Uuid, to: Duration) -> SeekOutcome {
+    let current = call.lock().await.queue().current();
+    let Some(current) = current.filter(|t| t.uuid() == id) else {
+        return SeekOutcome::Failed;
+    };
+    match tokio::time::timeout(SEEK_TIMEOUT, current.seek(to).result_async()).await {
+        Ok(Ok(_)) => SeekOutcome::Done,
+        Ok(Err(_)) => SeekOutcome::Failed,
+        Err(_) => SeekOutcome::TimedOut,
+    }
+}
+
+/// Set the current track's volume; a track that has just ended is not an error.
+pub async fn set_current_volume(call: &Arc<Mutex<Call>>, volume: f32) {
+    let current = call.lock().await.queue().current();
+    if let Some(track) = current {
+        if let Err(e) = track.set_volume(volume) {
+            tracing::debug!("could not set the track volume: {e}");
+        }
+    }
+}
+
+/// The panic guard, for crack-core's non-track handlers.
+pub fn add_guarded_global<H: EventHandler + 'static>(call: &mut Call, event: Event, handler: H) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the guard: this is the one place a global handler is registered"
+    )]
+    call.add_global_event(event, Guarded(handler));
+}
+
+/// A songbird [`EventHandler`] whose panics are logged and swallowed instead of
+/// taking the call's event task down.
+///
+/// 🔑 songbird runs every handler's `act` inline, on the call's one event task,
+/// and that task keeps the call's global handlers, every track's event store and
+/// every track's state as plain locals (`driver/tasks/events.rs`). A panic in
+/// any handler unwinds the task and drops all of it: the queue stops advancing,
+/// because its own `End` handler is gone; autoplay, idle-disconnect and the
+/// queue-message refresh go quiet; and nothing but the panic is ever logged.
+/// v0.12.0's autoplay did exactly that on TuneTitan. `clippy.toml` bans
+/// songbird's own registration methods everywhere else.
+pub struct Guarded<H>(pub H);
+
+#[async_trait]
+impl<H: EventHandler> EventHandler for Guarded<H> {
+    async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
+        match AssertUnwindSafe(self.0.act(ctx)).catch_unwind().await {
+            Ok(next) => next,
+            Err(panic) => {
+                tracing::error!(
+                    "songbird event handler {} panicked; the call's event task survives: {}",
+                    std::any::type_name::<H>(),
+                    panic_message(panic.as_ref())
+                );
+                None
+            },
+        }
+    }
+}
+
+/// The text of a panic, from either payload `panic!` produces.
+fn panic_message(panic: &(dyn Any + Send)) -> &str {
+    if let Some(message) = panic.downcast_ref::<&'static str>() {
+        message
+    } else if let Some(message) = panic.downcast_ref::<String>() {
+        message
+    } else {
+        "a panic with no message"
     }
 }
 
@@ -181,6 +409,365 @@ mod test {
                 paused: true,
                 looping: true,
             }
+        );
+    }
+
+    // ---- the panic guard ----
+
+    struct Panics;
+
+    #[async_trait]
+    impl EventHandler for Panics {
+        async fn act(&self, _ctx: &EventContext<'_>) -> Option<Event> {
+            panic!("TrackHandle::data generic does not match type set in TrackHandle::set_data")
+        }
+    }
+
+    struct Cancels;
+
+    #[async_trait]
+    impl EventHandler for Cancels {
+        async fn act(&self, _ctx: &EventContext<'_>) -> Option<Event> {
+            Some(Event::Cancel)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_panicking_handler_answers_none_instead_of_unwinding() {
+        assert!(Guarded(Panics)
+            .act(&EventContext::Track(&[]))
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn a_handler_that_returns_is_passed_straight_through() {
+        assert!(matches!(
+            Guarded(Cancels).act(&EventContext::Track(&[])).await,
+            Some(Event::Cancel)
+        ));
+    }
+
+    struct Counts(Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait]
+    impl EventHandler for Counts {
+        async fn act(&self, _ctx: &EventContext<'_>) -> Option<Event> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            None
+        }
+    }
+
+    /// Runs a real, unconnected songbird call with a handler that panics on
+    /// every tick beside one that counts ticks, and reports whether the counter
+    /// was still counting after the first panics.
+    // The unguarded case registers through songbird directly: showing what
+    // `add_guarded_global` prevents is the point of it.
+    #[allow(clippy::disallowed_methods)]
+    async fn counter_survives(guard_the_panic: bool) -> bool {
+        use std::sync::atomic::Ordering;
+
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut call = standalone_call(GUILD, UserId::new(2));
+        let every_tick = || Event::Periodic(Duration::from_millis(20), None);
+        if guard_the_panic {
+            add_guarded_global(&mut call, every_tick(), Panics);
+        } else {
+            call.add_global_event(every_tick(), Panics);
+        }
+        add_guarded_global(&mut call, every_tick(), Counts(ticks.clone()));
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let before = ticks.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let after = ticks.load(Ordering::SeqCst);
+        drop(call);
+        after > before
+    }
+
+    /// The premise, pinned against songbird itself: one unguarded panic stops
+    /// every other handler on the call. If songbird ever isolates handlers,
+    /// this fails and the guard can go.
+    #[tokio::test]
+    async fn an_unguarded_panic_stops_the_calls_other_handlers() {
+        assert!(!counter_survives(false).await);
+    }
+
+    #[tokio::test]
+    async fn a_guarded_panic_leaves_the_calls_other_handlers_running() {
+        assert!(counter_survives(true).await);
+    }
+
+    #[test]
+    fn a_panic_message_is_read_from_either_payload() {
+        let literal: Box<dyn Any + Send> = Box::new("literal");
+        let formatted: Box<dyn Any + Send> = Box::new(String::from("formatted"));
+        let neither: Box<dyn Any + Send> = Box::new(7_u8);
+
+        assert_eq!(panic_message(literal.as_ref()), "literal");
+        assert_eq!(panic_message(formatted.as_ref()), "formatted");
+        assert_eq!(panic_message(neither.as_ref()), "a panic with no message");
+    }
+
+    // ---- endings, queue listener, track listener ----
+
+    fn state(playing: PlayMode) -> TrackState {
+        TrackState {
+            playing,
+            position: Duration::from_secs(3),
+            play_time: Duration::from_secs(4),
+            ..TrackState::default()
+        }
+    }
+
+    #[test]
+    fn an_ending_maps_songbird_modes() {
+        use songbird::tracks::PlayError;
+        use symphonia::core::errors::Error as SymphoniaError;
+
+        let end = ending_of(&state(PlayMode::End));
+        assert_eq!(end.kind, EndKind::Finished);
+        assert_eq!(end.play_time, Duration::from_secs(4));
+        assert_eq!(end.position, Duration::from_secs(3));
+        assert_eq!(ending_of(&state(PlayMode::Stop)).kind, EndKind::Stopped);
+        let err = PlayError::Parse(Arc::new(SymphoniaError::Unsupported("nope")));
+        let text = err.to_string();
+        assert_eq!(
+            ending_of(&state(PlayMode::Errored(err))).kind,
+            EndKind::Failed {
+                reason: FailReason::Format,
+                error: text
+            }
+        );
+        assert_eq!(ending_of(&state(PlayMode::Play)).kind, EndKind::Finished);
+    }
+
+    // 🪤 songbird plays nothing on an unconnected `Call` (its mixer only runs
+    // with a voice connection, and the test-only config that skips one is not
+    // public), so no track ever starts or ends here. The adapters are driven
+    // through `act` with the context songbird would build; what songbird does
+    // with a registration is songbird's own tested business.
+
+    /// A track on an offline call, and the call (a track lives only as long as
+    /// its call).
+    async fn offline_track(title: &str, requester: u64) -> (Arc<Mutex<Call>>, TrackHandle) {
+        let call = offline_call();
+        let handle = enqueue(&mut *call.lock().await, boom(title, requester), None);
+        (call, handle)
+    }
+
+    fn boom(title: &str, requester: u64) -> crate::music::queue::QueuedTrack {
+        new_track(source(), Some(titled(title)), Some(UserId::new(requester)))
+    }
+
+    fn parse_failure() -> songbird::tracks::PlayError {
+        use symphonia::core::errors::Error as SymphoniaError;
+        songbird::tracks::PlayError::Parse(Arc::new(SymphoniaError::Unsupported("nope")))
+    }
+
+    struct Sends(tokio::sync::mpsc::UnboundedSender<Vec<TrackEnded>>);
+
+    #[async_trait]
+    impl QueueListener for Sends {
+        async fn tracks_ended(&self, ended: &[TrackEnded]) {
+            let _ = self.0.send(ended.to_vec());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_queue_listener_hears_a_track_end_with_its_entry() {
+        let (_call, a) = offline_track("boom", 7).await;
+        let (_call_b, b) = offline_track("fine", 1).await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let failed = state(PlayMode::Errored(parse_failure()));
+        let finished = state(PlayMode::End);
+        let tracks = [(&failed, &a), (&finished, &b)];
+
+        let next = QueueAdapter(Sends(tx))
+            .act(&EventContext::Track(&tracks))
+            .await;
+
+        assert!(next.is_none());
+        let ended = rx.recv().await.unwrap();
+        assert_eq!(ended.len(), 2, "one event, every track in it, in order");
+        assert_eq!(ended[0].entry.id, a.uuid());
+        assert_eq!(ended[0].entry.title(), Some("boom"));
+        assert_eq!(
+            ended[0].entry.requester,
+            Some(Requester::User(UserId::new(7)))
+        );
+        assert!(matches!(ended[0].ending.kind, EndKind::Failed { .. }));
+        assert_eq!(ended[1].entry.title(), Some("fine"));
+        assert_eq!(ended[1].entry.requester, Some(Requester::Auto));
+        assert_eq!(ended[1].ending.kind, EndKind::Finished);
+    }
+
+    struct PanicsOnce(
+        std::sync::atomic::AtomicUsize,
+        Arc<std::sync::atomic::AtomicUsize>,
+    );
+
+    #[async_trait]
+    impl QueueListener for PanicsOnce {
+        async fn tracks_ended(&self, _ended: &[TrackEnded]) {
+            use std::sync::atomic::Ordering;
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("first one");
+            }
+            self.1.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_panicking_queue_listener_does_not_stop_the_next_event() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_call, handle) = offline_track("a", 1).await;
+        let counted = Arc::new(AtomicUsize::new(0));
+        // Registered the way `watch_queue` registers it: behind the guard.
+        let guarded = Guarded(QueueAdapter(PanicsOnce(
+            AtomicUsize::new(0),
+            counted.clone(),
+        )));
+        let ended = state(PlayMode::End);
+        let tracks = [(&ended, &handle)];
+        let ctx = EventContext::Track(&tracks);
+
+        assert!(guarded.act(&ctx).await.is_none(), "the panic is swallowed");
+        assert_eq!(counted.load(Ordering::SeqCst), 0);
+        assert!(guarded.act(&ctx).await.is_none());
+        assert_eq!(counted.load(Ordering::SeqCst), 1, "the next event is heard");
+    }
+
+    #[tokio::test]
+    async fn watch_queue_registers_on_a_call() {
+        let call = offline_call();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        watch_queue(&mut *call.lock().await, Sends(tx));
+    }
+
+    struct Records {
+        seen: std::sync::Mutex<Vec<TrackSignal>>,
+        answer: Watch,
+    }
+
+    #[async_trait]
+    impl TrackListener for Records {
+        async fn signal(&self, signal: &TrackSignal) -> Watch {
+            self.seen.lock().unwrap().push(signal.clone());
+            self.answer
+        }
+    }
+
+    fn records(answer: Watch) -> Arc<Records> {
+        Arc::new(Records {
+            seen: std::sync::Mutex::default(),
+            answer,
+        })
+    }
+
+    /// What a listener armed for `kind` is told when songbird reports `playing`.
+    async fn told(kind: SignalKind, playing: PlayMode) -> Vec<TrackSignal> {
+        let (_call, handle) = offline_track("x", 1).await;
+        let l = records(Watch::Keep);
+        let adapter = TrackAdapter {
+            kind,
+            listener: l.clone(),
+        };
+        let st = state(playing);
+        adapter.act(&EventContext::Track(&[(&st, &handle)])).await;
+        let seen = l.seen.lock().unwrap().clone();
+        seen
+    }
+
+    #[tokio::test]
+    async fn a_track_listener_is_told_the_signal_it_armed_for() {
+        assert_eq!(
+            told(SignalKind::Playable, PlayMode::Play).await,
+            vec![TrackSignal::Playable]
+        );
+        let ended = told(SignalKind::Ended, PlayMode::Stop).await;
+        assert_eq!(
+            ended,
+            vec![TrackSignal::Ended(ending_of(&state(PlayMode::Stop)))]
+        );
+        let errored = told(SignalKind::Errored, PlayMode::Errored(parse_failure())).await;
+        assert!(matches!(
+            errored.as_slice(),
+            [TrackSignal::Errored(Ending {
+                kind: EndKind::Failed {
+                    reason: FailReason::Format,
+                    ..
+                },
+                ..
+            })]
+        ));
+    }
+
+    #[tokio::test]
+    async fn watch_cancel_disarms() {
+        let (_call, handle) = offline_track("x", 1).await;
+        let st = state(PlayMode::End);
+        for (answer, expected) in [(Watch::Keep, None), (Watch::Cancel, Some(()))] {
+            let adapter = TrackAdapter {
+                kind: SignalKind::Ended,
+                listener: records(answer),
+            };
+            let next = adapter.act(&EventContext::Track(&[(&st, &handle)])).await;
+            assert_eq!(matches!(next, Some(Event::Cancel)).then_some(()), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn watching_a_live_track_arms_it() {
+        let (_call, handle) = offline_track("x", 1).await;
+        let track = PlayingTrack::new(handle);
+        assert_eq!(
+            track.watch(
+                &[SignalKind::Ended, SignalKind::Errored],
+                records(Watch::Keep)
+            ),
+            Ok(())
+        );
+    }
+
+    #[tokio::test]
+    async fn watching_an_ended_track_is_track_gone() {
+        let (call, handle) = offline_track("x", 1).await;
+        let track = PlayingTrack::new(handle);
+        let l = records(Watch::Keep);
+        // A track ends with its driver: dropping the call is the one way to end
+        // one offline. The driver takes a moment to wind down.
+        drop(call);
+        let mut gone = false;
+        for _ in 0..100 {
+            if track.stop().is_err() {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(gone, "stop() never reported the track gone");
+        assert!(matches!(
+            track.watch(&[SignalKind::Ended], l),
+            Err(TrackGone(_))
+        ));
+        assert!(matches!(
+            track.seek(Duration::from_secs(1)).await,
+            Err(TrackGone(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn seek_current_refuses_an_id_that_is_not_current() {
+        let call = offline_call();
+        assert_eq!(
+            seek_current(&call, uuid::Uuid::new_v4(), Duration::from_secs(5)).await,
+            SeekOutcome::Failed
+        );
+        enqueue(&mut *call.lock().await, boom("x", 1), None);
+        assert_eq!(
+            seek_current(&call, uuid::Uuid::new_v4(), Duration::from_secs(5)).await,
+            SeekOutcome::Failed
         );
     }
 }
