@@ -20,7 +20,7 @@ pub mod queue {
         enqueue_resolved_tracks_at, enqueue_resolved_tracks_back, enqueue_track_back,
         force_skip_top_track, get_mode, get_msg, new_track, pause_queue, play_beside_queue,
         preload_from_metadata, preload_time, queue_resolved_track_back, queue_track_ready_front,
-        record_add, remove_at, stop_queue, QueuedTrack, TrackReadyData,
+        record_add, remove_at, remove_by_id, stop_queue, QueuedTrack, TrackReadyData,
     };
 }
 pub mod query {

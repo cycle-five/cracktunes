@@ -626,6 +626,35 @@ pub fn remove_at(guard: &QueueGuard, handler: &Call, index: usize) {
     }
 }
 
+/// Remove the track with `id`, wherever it is (the playing one included), if it
+/// is still queued. Looks the index up and removes under one hold of the
+/// queue, so a track songbird drops meanwhile cannot shift the removal onto a
+/// neighbour. Returns whether anything was removed.
+///
+/// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
+/// guild.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "an audited primitive: records below; see clippy.toml"
+)]
+pub fn remove_by_id(guard: &QueueGuard, handler: &Call, id: uuid::Uuid) -> bool {
+    let removed = handler.queue().modify_queue(|v| {
+        let index = v.iter().position(|t| t.uuid() == id)?;
+        v.remove(index).map(|track| {
+            let gone = track_ref(&track.handle());
+            let _ = track.stop();
+            (gone, index)
+        })
+    });
+    match removed {
+        Some((track, index)) => {
+            guard.record(handler.current_channel(), Action::Remove { track, index });
+            true
+        },
+        None => false,
+    }
+}
+
 /// Stop everything in the queue. Used by `/gp start`, `/gp end` and the abort
 /// path.
 ///
