@@ -34,7 +34,10 @@ use songbird::{
     Call, Event, EventContext, EventHandler, Songbird, TrackEvent,
 };
 use std::{
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard,
+    },
     time::Duration,
 };
 use tokio::sync::{mpsc::UnboundedSender, Mutex as AsyncMutex};
@@ -77,8 +80,18 @@ enum Source {
 struct Slots {
     current: Option<(Uuid, TrackHandle)>,
     prepared: Option<(Uuid, TrackHandle)>,
+    /// The `played` flag of the track in `current`, and in `prepared`.
+    current_played: Option<Played>,
+    prepared_played: Option<Played>,
     mark_passed: bool,
 }
+
+/// Per track, shared with its event handlers: set once the track has been
+/// made `current`. Songbird reports a track's `End` some time after `stop`,
+/// by when the next track may already be current, so a track's report cannot
+/// depend on the slot: it depends on this flag, which belongs to the track
+/// (not its id, so a stale `End` of a discarded track cannot end a later one).
+type Played = Arc<AtomicBool>;
 
 type SharedSlots = Arc<Mutex<Slots>>;
 
@@ -189,7 +202,7 @@ impl SongbirdPlayer {
         clippy::disallowed_methods,
         reason = "the songbird player is the one place a Track is built and armed: it attaches the end, error, playable and preload handlers itself, each Guarded"
     )]
-    fn build(&self, req: PlayRequest) -> Result<Track, CrackedError> {
+    fn build(&self, req: PlayRequest) -> Result<(Track, Played), CrackedError> {
         let PlayRequest {
             id,
             link,
@@ -218,10 +231,12 @@ impl SongbirdPlayer {
         let error = Event::Track(TrackEvent::Error);
         let playable = Event::Track(TrackEvent::Playable);
         let slots = &self.slots;
+        let played = Played::default();
         track.events.add_event(
             EventData::new(
                 end,
                 Guarded(EndHandler {
+                    played: played.clone(),
                     slots: slots.clone(),
                     events: self.events.clone(),
                 }),
@@ -232,6 +247,7 @@ impl SongbirdPlayer {
             EventData::new(
                 error,
                 Guarded(ErrorHandler {
+                    played: played.clone(),
                     events: self.events.clone(),
                 }),
             ),
@@ -241,6 +257,7 @@ impl SongbirdPlayer {
             EventData::new(
                 playable,
                 Guarded(PlayableHandler {
+                    played: played.clone(),
                     events: self.events.clone(),
                 }),
             ),
@@ -258,7 +275,7 @@ impl SongbirdPlayer {
                 Duration::ZERO,
             );
         }
-        Ok(track)
+        Ok((track, played))
     }
 
     /// Hand a built track to the call. It stays paused.
@@ -275,11 +292,13 @@ impl SongbirdPlayer {
         Some(handle)
     }
 
-    async fn build_and_hand_over(&self, req: PlayRequest) -> Result<TrackHandle, String> {
-        let track = self.build(req).map_err(|e| e.to_string())?;
-        self.hand_over(track)
+    async fn build_and_hand_over(&self, req: PlayRequest) -> Result<(TrackHandle, Played), String> {
+        let (track, played) = self.build(req).map_err(|e| e.to_string())?;
+        let handle = self
+            .hand_over(track)
             .await
-            .ok_or_else(|| "no voice call is registered".to_owned())
+            .ok_or_else(|| "no voice call is registered".to_owned())?;
+        Ok((handle, played))
     }
 
     #[expect(
@@ -330,9 +349,11 @@ fn lock_any<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// `End`: tell the queue, and free the slot. A track that never played (a
-/// prepared one that was stopped) reports nothing.
+/// `End`: tell the queue, if the track was ever made current, and free
+/// whichever slot still holds this very track. A prepared track that was
+/// forgotten or replaced before it played reports nothing.
 struct EndHandler {
+    played: Played,
     slots: SharedSlots,
     events: UnboundedSender<PlayerEvent>,
 }
@@ -345,18 +366,26 @@ impl EventHandler for EndHandler {
         };
         let (state, handle) = tracks.first()?;
         let id = handle.uuid();
-        let was_current = {
+        {
             let mut slots = lock(&self.slots);
-            let was_current = slots.current.as_ref().is_some_and(|(held, _)| *held == id);
-            if was_current {
+            if slots
+                .current_played
+                .as_ref()
+                .is_some_and(|p| Arc::ptr_eq(p, &self.played))
+            {
                 slots.current = None;
+                slots.current_played = None;
             }
-            if slots.prepared.as_ref().is_some_and(|(held, _)| *held == id) {
+            if slots
+                .prepared_played
+                .as_ref()
+                .is_some_and(|p| Arc::ptr_eq(p, &self.played))
+            {
                 slots.prepared = None;
+                slots.prepared_played = None;
             }
-            was_current
-        };
-        if was_current {
+        }
+        if self.played.load(Ordering::SeqCst) {
             let _ = self.events.send(PlayerEvent::Ended(id, ending_of(state)));
         }
         None
@@ -364,6 +393,7 @@ impl EventHandler for EndHandler {
 }
 
 struct ErrorHandler {
+    played: Played,
     events: UnboundedSender<PlayerEvent>,
 }
 
@@ -374,14 +404,17 @@ impl EventHandler for ErrorHandler {
             return None;
         };
         let (state, handle) = tracks.first()?;
-        let _ = self
-            .events
-            .send(PlayerEvent::Errored(handle.uuid(), ending_of(state)));
+        if self.played.load(Ordering::SeqCst) {
+            let _ = self
+                .events
+                .send(PlayerEvent::Errored(handle.uuid(), ending_of(state)));
+        }
         None
     }
 }
 
 struct PlayableHandler {
+    played: Played,
     events: UnboundedSender<PlayerEvent>,
 }
 
@@ -392,7 +425,9 @@ impl EventHandler for PlayableHandler {
             return None;
         };
         let (_, handle) = tracks.first()?;
-        let _ = self.events.send(PlayerEvent::Playable(handle.uuid()));
+        if self.played.load(Ordering::SeqCst) {
+            let _ = self.events.send(PlayerEvent::Playable(handle.uuid()));
+        }
         None
     }
 }
@@ -433,6 +468,10 @@ impl Player for SongbirdPlayer {
             if slots.prepared.as_ref().is_some_and(|(held, _)| *held == id) {
                 let prepared = slots.prepared.take();
                 slots.current.clone_from(&prepared);
+                slots.current_played = slots.prepared_played.take();
+                if let Some(played) = &slots.current_played {
+                    played.store(true, Ordering::SeqCst);
+                }
                 slots.mark_passed = false;
                 prepared.map(|(_, h)| h)
             } else {
@@ -451,13 +490,16 @@ impl Player for SongbirdPlayer {
             let mut slots = lock(&self.slots);
             if slots.current.as_ref().is_some_and(|(held, _)| *held == id) {
                 slots.current = None;
+                slots.current_played = None;
             }
         }
         match self.build_and_hand_over(req).await {
-            Ok(handle) => {
+            Ok((handle, played)) => {
                 {
                     let mut slots = lock(&self.slots);
+                    played.store(true, Ordering::SeqCst);
                     slots.current = Some((id, handle.clone()));
+                    slots.current_played = Some(played);
                     slots.mark_passed = false;
                 }
                 if !Self::start(&handle) {
@@ -474,7 +516,10 @@ impl Player for SongbirdPlayer {
             let mut slots = lock(&self.slots);
             match &slots.prepared {
                 Some((held, _)) if *held == id => return,
-                Some(_) => slots.prepared.take(),
+                Some(_) => {
+                    slots.prepared_played = None;
+                    slots.prepared.take()
+                },
                 None => None,
             }
         };
@@ -482,9 +527,10 @@ impl Player for SongbirdPlayer {
             self.halt(stale_id, &handle);
         }
         match self.build_and_hand_over(req).await {
-            Ok(handle) => {
+            Ok((handle, played)) => {
                 let mut slots = lock(&self.slots);
                 slots.prepared = Some((id, handle.clone()));
+                slots.prepared_played = Some(played);
                 if slots.mark_passed {
                     drop(handle.make_playable());
                 }
@@ -494,7 +540,11 @@ impl Player for SongbirdPlayer {
     }
 
     async fn forget_prepared(&self) {
-        let prepared = lock(&self.slots).prepared.take();
+        let prepared = {
+            let mut slots = lock(&self.slots);
+            slots.prepared_played = None;
+            slots.prepared.take()
+        };
         if let Some((id, handle)) = prepared {
             self.halt(id, &handle);
         }
@@ -509,6 +559,7 @@ impl Player for SongbirdPlayer {
             let mut slots = lock(&self.slots);
             if slots.prepared.as_ref().is_some_and(|(held, _)| *held == id) {
                 slots.prepared = None;
+                slots.prepared_played = None;
             }
         }
         self.halt(id, &handle);
@@ -645,7 +696,7 @@ mod tests {
         let (inner, calls) = crate::sources::retry::refuses_once();
         let mut req = request(Uuid::new_v4());
         req.warm = Some(warm_input(Input::Lazy(inner)));
-        let track = player.build(req).expect("a warm input needs no link");
+        let (track, _) = player.build(req).expect("a warm input needs no link");
         let Input::Lazy(mut source) = track.input else {
             panic!("a lazy input stays lazy");
         };
@@ -794,10 +845,7 @@ mod tests {
             playing: PlayMode::Stop,
             ..TrackState::default()
         };
-        let handler = EndHandler {
-            slots: player.slots.clone(),
-            events: player.events.clone(),
-        };
+        let handler = end_adapter(&player, true);
         handler
             .act(&EventContext::Track(&[(&state, &handle)]))
             .await;
@@ -809,19 +857,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_prepared_track_that_ends_unplayed_reports_nothing() {
+    async fn a_forgotten_prepared_track_reports_nothing() {
         let (player, mut rx, _call) = player();
         let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
         player.play(request(a)).await;
         player.prepare(request(b)).await;
         let handle = lock(&player.slots).prepared.as_ref().unwrap().1.clone();
+        let handler = end_adapter(&player, false);
+        player.forget_prepared().await;
         let state = TrackState {
             playing: PlayMode::Stop,
             ..TrackState::default()
-        };
-        let handler = EndHandler {
-            slots: player.slots.clone(),
-            events: player.events.clone(),
         };
         handler
             .act(&EventContext::Track(&[(&state, &handle)]))
@@ -829,6 +875,44 @@ mod tests {
         assert!(rx.try_recv().is_err());
         assert_eq!(prepared_id(&player), None);
         assert_eq!(current_id(&player), Some(a));
+    }
+
+    #[tokio::test]
+    async fn a_stopped_track_still_reports_after_the_next_one_started() {
+        let (player, mut rx, _call) = player();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        player.play(request(a)).await;
+        let a_handle = player.current_handle().unwrap();
+        let a_end = end_adapter(&player, true);
+        player.stop(a).await;
+        player.play(request(b)).await;
+        let state = TrackState {
+            playing: PlayMode::Stop,
+            ..TrackState::default()
+        };
+        a_end
+            .act(&EventContext::Track(&[(&state, &a_handle)]))
+            .await;
+        assert!(matches!(
+            rx.try_recv().ok(),
+            Some(PlayerEvent::Ended(id, Ending { kind: EndKind::Stopped, .. })) if id == a
+        ));
+        assert_eq!(current_id(&player), Some(b));
+    }
+
+    /// The `End` adapter of the track now in `current` (or in `prepared`).
+    fn end_adapter(player: &SongbirdPlayer, current: bool) -> EndHandler {
+        let slots = lock(&player.slots);
+        let played = if current {
+            slots.current_played.clone()
+        } else {
+            slots.prepared_played.clone()
+        };
+        EndHandler {
+            played: played.expect("the slot is filled"),
+            slots: player.slots.clone(),
+            events: player.events.clone(),
+        }
     }
 
     #[tokio::test]
