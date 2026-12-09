@@ -8,8 +8,16 @@ use super::registration::CommandRegistration;
 use crate::messaging::discord;
 use crate::messaging::messages::REGISTER_OWNER_ONLY;
 use crack_model::{Button, ButtonStyle, Row};
+use futures::StreamExt;
 use poise::serenity_prelude as serenity;
-use serenity::CollectComponentInteractions;
+use std::time::Duration;
+
+/// How long `/register` waits for a button press before it gives up.
+const REGISTER_PRESS_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// What the message says once the wait is over and nothing was pressed.
+const REGISTER_TIMED_OUT: &str =
+    ":warning: You didn't interact in time - please run the command again.";
 
 /// Collects all commands into a [`Vec<serenity::CreateCommand>`] builder, which can be used
 /// to register the commands on Discord
@@ -85,6 +93,12 @@ impl RegisterButton {
         }
     }
 
+    /// The id this invocation's button carries: [`Self::custom_id`], then the
+    /// invocation, so a press names the one `/register` message it came from.
+    pub fn custom_id_for(self, invocation: u64) -> String {
+        format!("{}:{invocation}", self.custom_id())
+    }
+
     pub fn from_custom_id(id: &str) -> Option<Self> {
         [
             Self::RegisterGuild,
@@ -96,7 +110,7 @@ impl RegisterButton {
         .find(|b| b.custom_id() == id)
     }
 
-    pub fn button(self) -> Button {
+    pub fn button(self, invocation: u64) -> Button {
         let (label, style, emoji) = match self {
             Self::RegisterGuild => ("Register in guild", ButtonStyle::Primary, "📋"),
             Self::UnregisterGuild => ("Delete in guild", ButtonStyle::Danger, "🗑"),
@@ -104,7 +118,7 @@ impl RegisterButton {
             Self::UnregisterGlobal => ("Unregister globally", ButtonStyle::Danger, "🗑"),
         };
         Button {
-            id: self.custom_id().to_owned(),
+            id: self.custom_id_for(invocation),
             label: Some(label.to_owned()),
             emoji: Some(emoji.to_owned()),
             style,
@@ -114,8 +128,17 @@ impl RegisterButton {
 }
 
 /// The one row `/register` shows its buttons in.
-fn button_rows(offered: &[RegisterButton]) -> Vec<Row> {
-    vec![Row::Buttons(offered.iter().map(|b| b.button()).collect())]
+fn button_rows(offered: &[RegisterButton], invocation: u64) -> Vec<Row> {
+    vec![Row::Buttons(
+        offered.iter().map(|b| b.button(invocation)).collect(),
+    )]
+}
+
+/// The button id inside a pressed component's id, if the press belongs to
+/// this invocation of `/register`.
+pub fn own_press(invocation: u64, custom_id: &str) -> Option<&str> {
+    let (button, pressed_for) = custom_id.rsplit_once(':')?;
+    (pressed_for.parse() == Ok(invocation)).then_some(button)
 }
 
 /// The buttons `/register` offers. The bot owner gets all four. In `Manual`
@@ -145,9 +168,10 @@ pub enum Press {
     Act(RegisterButton),
 }
 
-/// Decide what a press does. Only buttons in `offered` may act.
-pub fn resolve_press(offered: &[RegisterButton], custom_id: &str) -> Press {
-    match RegisterButton::from_custom_id(custom_id) {
+/// Decide what a press does. Only this invocation's buttons, and of those
+/// only the ones in `offered`, may act.
+pub fn resolve_press(offered: &[RegisterButton], invocation: u64, custom_id: &str) -> Press {
+    match own_press(invocation, custom_id).and_then(RegisterButton::from_custom_id) {
         None => Press::Unknown,
         Some(button) if offered.contains(&button) => Press::Act(button),
         Some(_) => Press::Refused,
@@ -195,41 +219,54 @@ pub async fn register_application_commands_buttons_cracked<U: Sync + Send + 'sta
         return Ok(());
     }
 
+    // The invocation's own id goes into each button id, and the listener is
+    // open before the buttons are sent. The listener used to be keyed on the
+    // reply's message id, which a slash command has to fetch from Discord
+    // first: a press that arrived before that fetch returned was never heard,
+    // and with no timeout the command then waited for good (TuneTitan,
+    // 2026-12-09).
+    let invocation = ctx.id();
+    let mut presses = serenity::ComponentInteractionCollector::new(ctx.serenity_context())
+        .author_id(ctx.author().id)
+        .filter(move |press| own_press(invocation, &press.data.custom_id).is_some())
+        .timeout(REGISTER_PRESS_TIMEOUT)
+        .stream();
+
     let builder = poise::CreateReply::default()
         .content("Choose what to do with the commands:")
-        .components(discord::action_rows(&button_rows(&offered)));
+        .components(discord::action_rows(&button_rows(&offered, invocation)));
 
     let reply = ctx.send(builder).await?;
 
-    let interaction = reply
-        .message()
-        .await?
-        .into_owned()
-        .id
-        .collect_component_interactions(ctx.serenity_context())
-        .author_id(ctx.author().id)
-        .await;
-
-    reply
-        .edit(
-            ctx,
-            poise::CreateReply::default()
-                .components(vec![])
-                .content("Processing... Please wait."),
-        )
-        .await?; // remove buttons after button press and edit message
-    let pressed_button_id = match &interaction {
-        Some(m) => &m.data.custom_id,
-        None => {
-            ctx.say(":warning: You didn't interact in time - please run the command again.")
-                .await?;
-            return Ok(());
-        },
+    let Some(press) = presses.next().await else {
+        reply
+            .edit(
+                ctx,
+                poise::CreateReply::default()
+                    .components(vec![])
+                    .content(REGISTER_TIMED_OUT),
+            )
+            .await?;
+        return Ok(());
     };
+    drop(presses);
 
-    let pressed = match resolve_press(&offered, pressed_button_id.as_str()) {
+    // Answer the press itself: that acknowledges it (Discord otherwise shows
+    // "didn't respond in time" on the button) and removes the buttons in one call.
+    press
+        .create_response(
+            ctx.http(),
+            serenity::CreateInteractionResponse::UpdateMessage(
+                serenity::CreateInteractionResponseMessage::new()
+                    .content("Processing... Please wait.")
+                    .components(vec![]),
+            ),
+        )
+        .await?;
+
+    let pressed = match resolve_press(&offered, invocation, press.data.custom_id.as_str()) {
         Press::Unknown => {
-            tracing::warn!("unknown register button ID: {:?}", pressed_button_id);
+            tracing::warn!("unknown register button ID: {:?}", press.data.custom_id);
             return Ok(());
         },
         Press::Refused => {
@@ -320,16 +357,19 @@ mod test {
     }
 
     #[test]
-    fn the_register_buttons_render_as_before() {
-        let row = discord::action_rows(&button_rows(&[
-            RegisterGuild,
-            UnregisterGuild,
-            RegisterGlobal,
-            UnregisterGlobal,
-        ]));
+    fn the_register_buttons_carry_their_invocation() {
+        let row = discord::action_rows(&button_rows(
+            &[
+                RegisterGuild,
+                UnregisterGuild,
+                RegisterGlobal,
+                UnregisterGlobal,
+            ],
+            7,
+        ));
         assert_eq!(
             serde_json::to_string(&row).unwrap(),
-            r#"[{"type":1,"components":[{"style":1,"type":2,"custom_id":"register.guild","label":"Register in guild","emoji":{"name":"📋"},"disabled":false},{"style":4,"type":2,"custom_id":"unregister.guild","label":"Delete in guild","emoji":{"name":"🗑"},"disabled":false},{"style":1,"type":2,"custom_id":"register.global","label":"Register globally","emoji":{"name":"📋"},"disabled":false},{"style":4,"type":2,"custom_id":"unregister.global","label":"Unregister globally","emoji":{"name":"🗑"},"disabled":false}]}]"#
+            r#"[{"type":1,"components":[{"style":1,"type":2,"custom_id":"register.guild:7","label":"Register in guild","emoji":{"name":"📋"},"disabled":false},{"style":4,"type":2,"custom_id":"unregister.guild:7","label":"Delete in guild","emoji":{"name":"🗑"},"disabled":false},{"style":1,"type":2,"custom_id":"register.global:7","label":"Register globally","emoji":{"name":"📋"},"disabled":false},{"style":4,"type":2,"custom_id":"unregister.global:7","label":"Unregister globally","emoji":{"name":"🗑"},"disabled":false}]}]"#
         );
     }
 
@@ -342,21 +382,45 @@ mod test {
             UnregisterGlobal,
         ] {
             assert_eq!(RegisterButton::from_custom_id(b.custom_id()), Some(b));
+            assert_eq!(
+                own_press(42, &b.custom_id_for(42)),
+                Some(b.custom_id()),
+                "{b:?}"
+            );
         }
         assert_eq!(RegisterButton::from_custom_id("nope"), None);
+    }
+
+    /// Two `/register` messages can be open at once (the one that hung on
+    /// TuneTitan stayed open for good). A press belongs to exactly one.
+    #[test]
+    fn a_press_on_another_invocations_button_is_not_ours() {
+        let id = RegisterGuild.custom_id_for(42);
+        assert_eq!(own_press(42, &id), Some("register.guild"));
+        assert_eq!(own_press(43, &id), None);
+        // 4 is a suffix of 42's digits, not the invocation.
+        assert_eq!(own_press(2, &id), None);
+        assert_eq!(own_press(42, "register.guild"), None);
+        assert_eq!(own_press(42, "<<"), None);
+        let all = offered_buttons(Global, true);
+        assert_eq!(resolve_press(&all, 43, &id), Press::Unknown);
+        assert_eq!(resolve_press(&all, 42, &id), Press::Act(RegisterGuild));
     }
 
     #[test]
     fn a_press_that_was_not_offered_is_refused() {
         let mods = offered_buttons(Manual, false);
-        assert_eq!(resolve_press(&mods, "register.global"), Press::Refused);
-        assert_eq!(resolve_press(&mods, "unregister.global"), Press::Refused);
+        assert_eq!(resolve_press(&mods, 9, "register.global:9"), Press::Refused);
         assert_eq!(
-            resolve_press(&mods, "register.guild"),
+            resolve_press(&mods, 9, "unregister.global:9"),
+            Press::Refused
+        );
+        assert_eq!(
+            resolve_press(&mods, 9, "register.guild:9"),
             Press::Act(RegisterGuild)
         );
         assert_eq!(
-            resolve_press(&offered_buttons(Global, true), "nope"),
+            resolve_press(&offered_buttons(Global, true), 9, "nope:9"),
             Press::Unknown
         );
     }

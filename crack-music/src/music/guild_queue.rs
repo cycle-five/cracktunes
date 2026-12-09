@@ -900,7 +900,7 @@ mod tests {
                     link: PlayLink::Url("https://example.invalid/a".into()),
                     warm: false,
                     volume: None,
-                    preload_at: Some(SECS(195)),
+                    preload_at: Some(SECS(190)),
                 },
                 FakeCall::Prepare { id: v[1] },
             ]

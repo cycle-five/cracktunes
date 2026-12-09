@@ -119,25 +119,32 @@ pub fn build_track(
     ))
 }
 
+/// How long before a track ends the next one starts loading.
+///
+/// songbird's own queue used five seconds (`TrackQueue::get_preload_time`).
+/// On TuneTitan a YouTube track took 3.6 to 5.3 s to become playable, so five
+/// was not always enough: one of the first two song changes on v0.51.0 had
+/// 0.7 s of silence. Ten leaves room for the slow case.
+pub const PRELOAD_LEAD: Duration = Duration::from_secs(10);
+
 /// When to start loading the *next* track, given what we already know about this
-/// one: its duration minus five seconds, as songbird's own queue did.
+/// one: its duration minus [`PRELOAD_LEAD`].
 ///
 /// The queue derives this itself from an entry's metadata; this stays for the
 /// callers that hold a [`ResolvedTrack`].
 ///
 /// `None` (no metadata, or metadata with no duration) disables preload for that
-/// track: it is readied when the previous one ends instead of five seconds
-/// early. That is a small gap, not a failure.
+/// track: it is readied when the previous one ends instead of ahead of time.
+/// That is a small gap, not a failure.
 pub fn preload_time(resolved: &ResolvedTrack<'_>) -> Option<Duration> {
     preload_from_metadata(resolved.metadata.as_ref())
 }
 
 /// [`preload_time`] for the paths that hold [`AuxMetadata`] rather than a
-/// [`ResolvedTrack`]. The five seconds is songbird's own figure, from
-/// `TrackQueue::get_preload_time`.
+/// [`ResolvedTrack`]. A track shorter than the lead loads the next one at once.
 pub fn preload_from_metadata(meta: Option<&AuxMetadata>) -> Option<Duration> {
     meta.and_then(|meta| meta.duration)
-        .map(|d| d.saturating_sub(Duration::from_secs(5)))
+        .map(|d| d.saturating_sub(PRELOAD_LEAD))
 }
 
 /// What one enqueue call put into the queue.
@@ -768,6 +775,26 @@ mod test {
     use crate::music::player::{FakeCall, PlayLink, Player, PlayerFactory};
     use crate::music::songbird_player::SongbirdPlayer;
     use crate::music::{MusicData, PlaybackOwner};
+
+    #[test]
+    fn the_next_track_loads_ten_seconds_before_the_end() {
+        let lasting = |secs| AuxMetadata {
+            duration: Some(Duration::from_secs(secs)),
+            ..AuxMetadata::default()
+        };
+        assert_eq!(
+            preload_from_metadata(Some(&lasting(200))),
+            Some(Duration::from_secs(190))
+        );
+        // Shorter than the lead: load the next one at once.
+        assert_eq!(
+            preload_from_metadata(Some(&lasting(4))),
+            Some(Duration::ZERO)
+        );
+        // No duration known: no preload mark.
+        assert_eq!(preload_from_metadata(Some(&AuxMetadata::default())), None);
+        assert_eq!(preload_from_metadata(None), None);
+    }
 
     #[test]
     fn a_built_track_carries_its_link_and_no_warm_input() {
