@@ -10,6 +10,21 @@ checks both.
 
 ## Unreleased
 
+## v0.51.1 (2026-12-09)
+
+### Fixed
+
+- `/register` no longer hangs when its button is pressed quickly. The slash
+  form could miss the press and then wait for good, while Discord showed
+  "didn't respond in time". It now listens before it shows the buttons,
+  answers the press itself, and gives up after two minutes with a message.
+
+### Changed
+
+- The next song starts loading ten seconds before the current one ends,
+  up from five. Five was sometimes too short for a YouTube track, which left
+  a moment of silence between songs.
+
 ## v0.51.0 (2026-12-08)
 
 ### Internal
