@@ -681,6 +681,16 @@ pub fn get_mode(
     }
 }
 
+/// Whether a play command was given no query: none at all, or only blanks.
+///
+/// Ask this, not whether [`get_msg`] returned `None`: for a prefix command
+/// `get_msg` includes the mode word, so its answer is not empty when the
+/// query is.
+#[must_use]
+pub fn query_is_blank(query_or_url: Option<&str>) -> bool {
+    query_or_url.is_none_or(|q| q.replace("query_or_url:", "").trim().is_empty())
+}
+
 /// Parses the msg variable from the parameters to the play command.
 /// Due to the way that the way the poise library works with auto filling them
 /// based on types, it could be kind of mangled if the prefix version of the
@@ -1498,6 +1508,25 @@ mod test {
         let mode = None;
 
         assert_eq!(get_mode(is_prefix, msg, mode), (Mode::End, x));
+    }
+
+    #[test]
+    fn a_query_is_blank_when_absent_or_only_spaces() {
+        assert!(query_is_blank(None));
+        assert!(query_is_blank(Some("")));
+        assert!(query_is_blank(Some("   ")));
+        assert!(query_is_blank(Some("query_or_url:")));
+        assert!(!query_is_blank(Some("next")));
+        assert!(!query_is_blank(Some(" a song ")));
+    }
+
+    /// The trap `query_is_blank` exists for: a prefix command with a mode and
+    /// no query still gets a message, the mode word alone.
+    #[test]
+    fn a_prefix_mode_with_no_query_still_yields_a_message() {
+        let msg = get_msg(Some("next".to_string()), None, true);
+        assert_eq!(msg, Some("next".to_string()));
+        assert!(query_is_blank(None));
     }
 
     #[test]

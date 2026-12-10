@@ -19,8 +19,9 @@ pub mod queue {
         _queue_track_ready_back, build_track, enqueue_input_back, enqueue_playing_back,
         enqueue_resolved_tracks_at, enqueue_resolved_tracks_back, force_skip_top_track, get_mode,
         get_msg, new_track, pause_queue, play_theme_beside_queue, preload_from_metadata,
-        preload_time, queue_resolved_track_back, queue_track_ready_front, remove_at, remove_by_id,
-        seek_current, set_current_volume, stop_queue, QueuedTrack, TrackReadyData,
+        preload_time, query_is_blank, queue_resolved_track_back, queue_track_ready_front,
+        remove_at, remove_by_id, seek_current, set_current_volume, stop_queue, QueuedTrack,
+        TrackReadyData,
     };
 }
 pub mod query {

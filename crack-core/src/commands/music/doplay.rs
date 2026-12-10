@@ -12,7 +12,7 @@ use crate::commands::voice_or_join_author;
 use crate::commands::{cmd_check_music, help};
 use crate::music::query::{query_type_from_url, ResolvedQuery};
 use crate::music::query_modes::QueryModes;
-use crate::music::queue::{get_mode, get_msg, queue_track_back};
+use crate::music::queue::{get_mode, get_msg, query_is_blank, queue_track_back};
 use crate::music::NewQueryType;
 use crate::CrackedResult;
 use crate::{
@@ -86,9 +86,12 @@ pub async fn playnext(
     ctx: Context<'_>,
     #[rest]
     #[description = "song link or search query."]
-    query_or_url: Option<String>,
+    query_or_url: String,
 ) -> Result<(), Error> {
-    play_internal(ctx, Some("next".to_string()), None, query_or_url).await
+    // Required since v0.52.1. It was optional only while this command also
+    // took a file (dropped in v0.3.2); an empty `/playnext` did nothing but
+    // resume a paused track, which `/resume` does.
+    play_internal(ctx, Some("next".to_string()), None, Some(query_or_url)).await
 }
 
 /// Search interactively for a song
@@ -747,9 +750,14 @@ async fn play_body(
         ctx.defer_ephemeral().await?;
     }
 
+    // 🪤 Asked of the query itself, not of `msg`. For a prefix command
+    // `get_msg` glues the mode word onto the query, so `msg` is never empty
+    // when a mode is given: a bare prefix `playnext` came out as "next" and
+    // was searched for and played.
+    let no_query = query_is_blank(query_or_url.as_deref());
     let msg = get_msg(mode.clone(), query_or_url, is_prefix).map(to_fixed);
 
-    if msg.is_none() && file.is_none() {
+    if no_query && file.is_none() {
         if ctx.is_paused().await.unwrap_or_default() {
             resume_internal(ctx).await?;
             return Ok(PlayOutcome::NothingQueued);
@@ -1489,6 +1497,14 @@ mod tests {
     use super::*;
     use crate::messaging::messages::PLAY_PLAYLIST;
     use crate::messaging::render::description;
+
+    /// Discord refuses an empty `/playnext` before it reaches us.
+    #[test]
+    fn playnext_requires_its_query() {
+        let cmd = playnext();
+        assert_eq!(cmd.parameters.len(), 1);
+        assert!(cmd.parameters[0].required);
+    }
 
     #[test]
     fn the_queuing_line_escapes_the_query() {
