@@ -54,7 +54,7 @@ pub(crate) async fn stop_on(g: &QueueGuard) -> Result<Done<Stopped>, OpRefused> 
 /// Leaves voice. Takes no lease, as `/leave` never did: it must work during a
 /// `/gp` game. `disconnect` records the discard itself. Settles `Finished`.
 pub async fn leave(cx: &OpCx) -> Result<Done<Left>, OpRefused> {
-    match disconnect(&cx.data, &cx.data.songbird, cx.guild_id, cx.actor.clone()).await {
+    match disconnect(&cx.data, cx.guild_id, cx.actor.clone()).await {
         Ok(()) => {
             tracing::info!("Driver successfully removed.");
             Ok(Done {

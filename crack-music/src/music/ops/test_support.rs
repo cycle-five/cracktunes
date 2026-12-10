@@ -1,4 +1,4 @@
-//! Offline queues for op tests: tracks queue on a `Call::standalone`, nothing plays.
+//! Offline queues for op tests: tracks queue over `Voices::offline()`, nothing plays.
 use super::{OpCx, Settle};
 use crate::music::{
     audit::{Action, Actor, AuditEvent, BotReason},
@@ -10,51 +10,11 @@ use crate::music::{
 use crate::music::{surface::Surface, MusicData};
 use crack_common::{message::CrackedMessage, render::RenderCx, transport::Transport};
 use serenity::all::{Cache, GenericChannelId, GuildId, Http, MessageId, UserId};
-use songbird::{input::AuxMetadata, Call};
+use songbird::input::AuxMetadata;
 use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex};
 
 pub const GUILD: GuildId = GuildId::new(1);
-
-pub fn offline_call() -> Arc<Mutex<Call>> {
-    Arc::new(Mutex::new(standalone_call(GUILD, UserId::new(2))))
-}
-
-/// Create songbird's process-wide mixer scheduler on a runtime that outlives
-/// every test. Call it before building any `Call`.
-///
-/// 🪤 songbird keeps one process-wide mixer scheduler, and the task behind it
-/// is `tokio::spawn`ed onto whichever runtime first builds a call. Every
-/// `#[tokio::test]` has its own runtime, so when the test that happened to
-/// create the scheduler finished, the scheduler died with it, and the next
-/// test to build a call panicked in `Scheduler::new_mixer` with `SendError`.
-/// Which test that was depended on ordering: it failed CI once on ct#586 and
-/// every time under `--test-threads=1`. The scheduler is now created first,
-/// on a runtime that lives as long as the test process.
-pub fn lasting_scheduler() {
-    static LASTING: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
-    let runtime = LASTING.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .thread_name("songbird-test-scheduler")
-            .enable_all()
-            .build()
-            .expect("a runtime for songbird's test scheduler")
-    });
-    let _inside = runtime.enter();
-    songbird::driver::get_default_scheduler();
-}
-
-/// A `Call::standalone` that cannot be orphaned by another test: it creates
-/// the scheduler first, see [`lasting_scheduler`] for the trap.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the one sanctioned test constructor; see lasting_scheduler"
-)]
-pub fn standalone_call(guild: GuildId, user: UserId) -> Call {
-    lasting_scheduler();
-    Call::standalone(guild, user)
-}
 
 pub fn titled(title: &str) -> AuxMetadata {
     AuxMetadata {
@@ -73,6 +33,13 @@ pub fn test_music_data() -> MusicData {
 /// queue views name it.
 pub fn test_music_data_in(channel: serenity::all::ChannelId) -> MusicData {
     music_data_over(crate::music::voice::Voices::offline_in(channel))
+}
+
+/// [`test_music_data`] over `voices`: a test about a REGISTERED call builds
+/// its `Voices::new(..)`, registers the guild, and gets queues over the same
+/// connections.
+pub fn test_music_data_on(voices: crate::music::voice::Voices) -> MusicData {
+    music_data_over(voices)
 }
 
 /// A manager nothing reads: the field still exists until Task 6.

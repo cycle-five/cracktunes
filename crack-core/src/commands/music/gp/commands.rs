@@ -2,8 +2,8 @@ use super::playback::{gp_after_close, gp_open_round, GpPlayback};
 use crate::music::from_ctx::ActorFromCtx;
 use crate::{
     commands::cmd_check_music,
-    commands::get_call_or_join_author,
     commands::music::gp_prompts::{draw_prompts, GpCategories, GpCategory},
+    commands::voice_or_join_author,
     errors::CrackedError,
     http_utils::SendMessageParams,
     messaging::message::CrackedMessage,
@@ -389,7 +389,7 @@ pub async fn gp_start(
     let host_name = author_display_name(ctx).await;
 
     // Join (or reuse) the call, and make sure it is the host's channel.
-    get_call_or_join_author(ctx).await?;
+    voice_or_join_author(ctx).await?;
     if let Some(chan) = ctx.data().voices.of(guild_id).channel().await {
         if chan.get() != vc.get() {
             return Err(CrackedError::WrongVoiceChannel.into());

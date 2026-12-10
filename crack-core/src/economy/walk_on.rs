@@ -9,7 +9,7 @@ use super::theme::{
     ClipEvent, ClipOutcome, Settled, ThemePlan, THEME_READY_WITHIN,
 };
 use super::wallet::{ActionPayload, ActionState};
-use crate::commands::music_utils::{connected_call, join_permitted, set_global_handlers_with};
+use crate::commands::music_utils::{join_permitted, set_global_handlers_with};
 use crate::db::economy::{self as db, ActionRow};
 use crate::guild::operations::GuildSettingsOperations;
 use crate::messaging::{courier, render::Rendered, status::DiscordTransport};
@@ -21,14 +21,14 @@ use crack_music::music::{
     player::PlaySource,
     playing::{PlayingTrack, TrackListener},
     view::{SignalKind, TrackSignal, Watch},
+    voice::{Voice, VoiceState as ConnectionState},
 };
 use serenity::all::{
     ChannelId, Context as SerenityContext, GenericChannelId, GuildId, UserId, VoiceState,
 };
-use songbird::Call;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::mpsc;
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -81,13 +81,6 @@ pub fn on_voice_join(
     });
 }
 
-/// The channel the bot is connected to through `call`, if any.
-async fn channel_of(call: Option<&Arc<Mutex<Call>>>) -> Option<ChannelId> {
-    let call = call?;
-    let channel = call.lock().await.current_channel();
-    channel.map(|c| ChannelId::new(c.get()))
-}
-
 /// Claim, plan, play and settle; then, after a join-play-leave, leave if
 /// the bot came only for this.
 async fn play_on_join(
@@ -105,11 +98,11 @@ async fn play_on_join(
         return;
     }
     let turn = data.economy.try_theme_guard(guild);
-    let call = connected_call(&data.songbird, guild, None).await;
-    let bot_in = channel_of(call.as_ref()).await;
+    let voice = data.voices.of(guild);
+    let bot_in = voice.channel().await;
     let plan = theme_plan(bot_in, channel, data.gp_is_active(guild), turn.is_none());
-    let (call, plan) = match (plan, call) {
-        (ThemePlan::MixHere, Some(call)) => (call, ThemePlan::MixHere),
+    let (voice, plan) = match (plan, bot_in) {
+        (ThemePlan::MixHere, Some(_)) => (voice, ThemePlan::MixHere),
         (ThemePlan::JoinPlayLeave, _) => match join_for_theme(data, ctx, guild, channel).await {
             Some(joined) => joined,
             None => return,
@@ -119,12 +112,12 @@ async fn play_on_join(
             return;
         },
     };
-    play(data, ctx, guild, &call, &row, user, channel).await;
+    play(data, ctx, guild, &voice, &row, user, channel).await;
     // The clip is over: the next theme in this server may play.
     drop(turn);
     if plan == ThemePlan::JoinPlayLeave {
         tokio::time::sleep(THEME_LEAVE_GRACE).await;
-        leave_if_idle(data, guild, &call, channel).await;
+        leave_if_idle(data, guild, &voice, channel).await;
     }
 }
 
@@ -138,7 +131,7 @@ async fn join_for_theme(
     ctx: &SerenityContext,
     guild: GuildId,
     channel: ChannelId,
-) -> Option<(Arc<Mutex<Call>>, ThemePlan)> {
+) -> Option<(Voice, ThemePlan)> {
     let permit = match crate::music::perms::ensure_can_join(&ctx.cache, guild, channel) {
         Ok(permit) => permit,
         Err(err) => {
@@ -146,21 +139,21 @@ async fn join_for_theme(
             return None;
         },
     };
-    let now = connected_call(&data.songbird, guild, None).await;
-    let bot_in = channel_of(now.as_ref()).await;
+    let now = data.voices.of(guild);
+    let bot_in = now.channel().await;
     match (
         theme_plan(bot_in, channel, data.gp_is_active(guild), false),
-        now,
+        bot_in,
     ) {
         (ThemePlan::JoinPlayLeave, _) => {},
-        (ThemePlan::MixHere, Some(call)) => return Some((call, ThemePlan::MixHere)),
+        (ThemePlan::MixHere, Some(_)) => return Some((now, ThemePlan::MixHere)),
         (plan, _) => {
             tracing::debug!("economy: no theme join in {guild}: the bot moved ({plan:?})");
             return None;
         },
     }
-    let call = match join_permitted(data, &data.songbird, permit).await {
-        Ok(call) => call,
+    let voice = match join_permitted(&data.music_data(), permit).await {
+        Ok(voice) => voice,
         Err(err) => {
             tracing::warn!("economy: joining {channel} in {guild} for a theme failed: {err:?}");
             return None;
@@ -169,21 +162,20 @@ async fn join_for_theme(
     set_global_handlers_with(
         ctx,
         Arc::new(data.clone()),
-        call.clone(),
         guild,
         GenericChannelId::new(channel.get()),
     )
     .await;
-    Some((call, ThemePlan::JoinPlayLeave))
+    Some((voice, ThemePlan::JoinPlayLeave))
 }
 
-/// Play `row`'s clip over `call`'s queue and settle it: spent and carded
+/// Play `row`'s clip over `voice`'s queue and settle it: spent and carded
 /// once audible, refunded if it never is. Returns once the clip has stopped.
 async fn play(
     data: &Data,
     ctx: &SerenityContext,
     guild: GuildId,
-    call: &Arc<Mutex<Call>>,
+    voice: &Voice,
     row: &ActionRow,
     target: UserId,
     channel: ChannelId,
@@ -225,15 +217,13 @@ async fn play(
     // The guild's music volume, as the queue's tracks play at.
     let (volume, _) = data.get_volume(guild).await;
     let id = Uuid::new_v4();
-    let handle = {
-        let mut call = call.lock().await;
-        crate::music::queue::play_theme_beside_queue(
-            &mut call,
-            crate::music::queue::new_track(source, None, Some(row.buyer)),
-            id,
-            volume,
-        )
-    };
+    let handle = crate::music::queue::play_theme_beside_queue(
+        voice,
+        crate::music::queue::new_track(source, None, Some(row.buyer)),
+        id,
+        volume,
+    )
+    .await;
     // Armed before anything is awaited: the seek below is what opens the
     // stream, and so what fires `Playable` (as `/gp`'s clip does).
     let (tx, mut events) = mpsc::unbounded_channel();
@@ -334,14 +324,18 @@ async fn post_card(
 /// Leave after a join-play-leave's grace, unless music started meanwhile,
 /// the bot moved, or another theme is playing. The theme guard is held
 /// while leaving, so no theme starts into a call being dropped.
-async fn leave_if_idle(data: &Data, guild: GuildId, call: &Arc<Mutex<Call>>, joined: ChannelId) {
+async fn leave_if_idle(data: &Data, guild: GuildId, voice: &Voice, joined: ChannelId) {
     let turn = data.economy.try_theme_guard(guild);
     let empty = data.queue(guild).is_empty();
-    let here = call
-        .lock()
-        .await
-        .current_channel()
-        .map(|c| ChannelId::new(c.get()));
+    // 🪤 The channel the call is registered for, connected or not: this is the
+    // old `Call::current_channel`, not `Voice::channel` (which is `None` until
+    // the connection is complete).
+    let here = match voice.state().await {
+        ConnectionState::Connected(channel) | ConnectionState::Unconnected(Some(channel)) => {
+            Some(channel)
+        },
+        ConnectionState::Absent | ConnectionState::Unconnected(None) => None,
+    };
     if !leave_after_theme(
         empty,
         here,
@@ -353,7 +347,6 @@ async fn leave_if_idle(data: &Data, guild: GuildId, call: &Arc<Mutex<Call>>, joi
     }
     if let Err(err) = crate::music::disconnect::disconnect(
         &data.music_data(),
-        &data.songbird,
         guild,
         Actor::bot(BotReason::Theme),
     )

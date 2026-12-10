@@ -571,7 +571,7 @@ impl Default for DataInner {
         let queues = crack_music::music::guild_queue::Queues::new(
             voices.clone(),
             crack_music::music::songbird_player::SongbirdPlayer::factory(
-                songbird.clone(),
+                voices.clone(),
                 http_client.clone(),
             ),
         );

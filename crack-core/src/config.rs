@@ -353,9 +353,9 @@ pub async fn poise_framework(
         songbird: manager.clone(),
         voices: voices.clone(),
         queues: crack_music::music::guild_queue::Queues::new(
-            voices,
+            voices.clone(),
             crack_music::music::songbird_player::SongbirdPlayer::factory(
-                manager.clone(),
+                voices,
                 crate::http_utils::get_client().clone(),
             ),
         ),

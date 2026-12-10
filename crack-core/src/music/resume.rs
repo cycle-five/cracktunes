@@ -332,8 +332,8 @@ pub async fn queue_resume_guild(data: &Data, ctx: &SerenityContext, guild: &Guil
             return;
         },
     };
-    let call = match join_permitted(data, &data.songbird, permit).await {
-        Ok(call) => call,
+    let _voice = match join_permitted(&data.music_data(), permit).await {
+        Ok(voice) => voice,
         Err(e) => {
             tracing::warn!("queue: rejoining {voice} in {guild_id} to resume: {e}");
             return;
@@ -343,7 +343,7 @@ pub async fn queue_resume_guild(data: &Data, ctx: &SerenityContext, guild: &Guil
         .text_channel_id
         .map(|c| GenericChannelId::new(c as u64))
         .unwrap_or_else(|| GenericChannelId::new(voice.get()));
-    set_global_handlers_with(ctx, Arc::new(data.clone()), call.clone(), guild_id, text).await;
+    set_global_handlers_with(ctx, Arc::new(data.clone()), guild_id, text).await;
     tracing::info!(
         "queue: resuming {} track(s) in {guild_id}",
         snapshot.tracks.len()

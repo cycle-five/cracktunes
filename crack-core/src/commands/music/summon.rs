@@ -56,7 +56,6 @@ pub async fn summon_internal(
     channel_id_str: Option<String>,
 ) -> Result<(), Error> {
     let guild_id = ctx.guild_id().ok_or(CrackedError::GuildOnly)?;
-    let manager = ctx.data().songbird.clone();
     let guild = ctx.guild().ok_or(CrackedError::NoGuildCached)?.clone();
     let user_id = ctx.get_user_id();
 
@@ -109,7 +108,7 @@ pub async fn summon_internal(
         },
         // Not connected: join.
         None => {
-            do_join(ctx, &manager, guild_id, channel_id).await?;
+            do_join(ctx, guild_id, channel_id).await?;
         },
     };
     let chan_id = voice

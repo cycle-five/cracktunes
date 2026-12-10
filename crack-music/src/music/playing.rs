@@ -11,7 +11,7 @@ use crate::music::{
 use serenity::async_trait;
 use std::{sync::Arc, time::Duration};
 
-pub use crate::music::songbird_player::{add_guarded_global, any_track_playing, Guarded};
+pub use crate::music::songbird_player::{any_track_playing, Guarded};
 
 /// Hears every track that ends in a guild's queue.
 #[async_trait]

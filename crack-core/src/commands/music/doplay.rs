@@ -8,7 +8,7 @@
     reason = "poise::command generates an Err(Infallible) arm for a #[rest] String"
 )]
 
-use crate::commands::get_call_or_join_author;
+use crate::commands::voice_or_join_author;
 use crate::commands::{cmd_check_music, help};
 use crate::music::query::{query_type_from_url, ResolvedQuery};
 use crate::music::query_modes::QueryModes;
@@ -264,7 +264,7 @@ pub async fn playytplaylist(
     // This retrieves the call that the bot is connected to or joins the author's channel.
     // We error hear if the bot can't join the channel, or if the author isn't in a channel,
     // or the bot is in another channel, etc. So this should happen first.
-    get_call_or_join_author(ctx).await?;
+    voice_or_join_author(ctx).await?;
     // This gets the metadata for all the tracks in the playlist.
     // At this point we should have enough information to determine if any of the tracks
     // aren't allowed or able to be played (possibly?) and display the who list of them.
@@ -775,7 +775,7 @@ async fn play_body(
 
     tracing::warn!(target: "PLAY", "url: {}", url);
 
-    get_call_or_join_author(ctx).await?;
+    voice_or_join_author(ctx).await?;
     watch.queue = Some(ctx.data().queue(guild_id));
 
     let _after_call = std::time::Instant::now();

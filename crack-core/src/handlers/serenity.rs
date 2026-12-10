@@ -539,8 +539,6 @@ impl SerenityHandler {
         if new.channel_id.is_some() {
             return;
         }
-        let manager = ctx.data::<Data>().songbird.clone();
-
         let guild_id = new.guild_id.unwrap();
 
         // This is a voice state update event for the bot
@@ -565,7 +563,6 @@ impl SerenityHandler {
         // it asked songbird the same question twice.
         if let Err(e) = crate::music::disconnect::disconnect(
             &self.data.music_data(),
-            &manager,
             guild_id,
             crate::music::audit::Actor::bot(crate::music::audit::BotReason::Kicked),
         )

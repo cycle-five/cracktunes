@@ -36,10 +36,7 @@ pub async fn defend(
     #[description = "Role to defend against"] role: serenity::all::Role,
 ) -> Result<(), Error> {
     let guild_id = ctx.guild_id().unwrap();
-    let songbird = ctx.data().songbird.clone();
-    let call = songbird
-        .get(guild_id)
-        .ok_or(CrackedError::WrongVoiceChannel)?;
+    let voice = ctx.data().voices.of(guild_id);
 
     let next_action = Arc::new(atomic::AtomicU16::new(0));
     let handler = DefendHandler {
@@ -50,11 +47,12 @@ pub async fn defend(
         next_action: Arc::clone(&next_action),
     };
 
-    crate::handlers::add_global_handler(
-        &mut *call.lock().await,
-        Event::Periodic(Duration::from_secs(N), None),
-        handler,
-    );
+    if !voice
+        .add_handler(Event::Periodic(Duration::from_secs(N), None), handler)
+        .await
+    {
+        return Err(CrackedError::WrongVoiceChannel.into());
+    }
 
     let data = ctx.data();
     type_map.insert::<AtomicU16Key>(next_action);

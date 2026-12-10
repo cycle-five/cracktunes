@@ -26,7 +26,7 @@ disallowed-methods = [
     # Eight commands asked `get(..).ok_or(NotConnected)` -- naming the question
     # they meant while asking one that cannot answer it. The few sites that
     # genuinely want "is a Call registered" carry an `#[allow]` saying why.
-    { path = "songbird::Songbird::get", reason = "returns a Call for a join that only STARTED, before the gateway handshake; use music_utils::connected_call to ask whether we are actually connected" },
+    { path = "songbird::Songbird::get", reason = "returns a Call for a join that only STARTED, before the gateway handshake; use Voice::channel (music::voice) to ask whether we are actually connected" },
     # 🪤 Every reader of a queued track -- `/queue`, `/nowplaying`, `/lyrics`,
     # autoplay's refill -- downcasts its data to `TrackData`, and
     # `TrackHandle::data` panics on a track built without it. v0.12.0's autoplay
@@ -51,15 +51,15 @@ disallowed-methods = [
     # 🪤 Tests only (nothing in the bot builds a standalone call): songbird's
     # scheduler dies with the test runtime that first builds a call, so a later
     # test's call panics. See music::ops::test_support::standalone_call.
-    { path = "songbird::handler::Call::standalone", reason = "tests: use music::ops::test_support::standalone_call, which keeps songbird's scheduler alive" },
+    { path = "songbird::handler::Call::standalone", reason = "tests: use Voices::offline (music::voice), which keeps songbird's scheduler alive" },
     # 🪤 songbird runs every event handler inline on the call's one event task,
     # which holds the call's handlers, track event stores and track states as
     # locals. One panicking handler unwinds it, and the queue stops advancing
     # with nothing logged -- what the autoplay panic above actually did.
     # `handlers::guarded` catches a handler's panic at its boundary.
-    { path = "songbird::driver::Driver::add_global_event", reason = "a panicking handler takes the call's event task, and its queue, down with it; use handlers::add_global_handler" },
+    { path = "songbird::driver::Driver::add_global_event", reason = "a panicking handler takes the call's event task, and its queue, down with it; use Voice::add_handler (music::voice)" },
     { path = "songbird::tracks::TrackHandle::add_event", reason = "a panicking handler takes the call's event task, and its queue, down with it; use PlayingTrack::watch (music::playing)" },
-    { path = "songbird::events::EventStore::add_event", reason = "registers a handler with no panic guard; use handlers::add_global_handler, or PlayingTrack::watch for one track" },
+    { path = "songbird::events::EventStore::add_event", reason = "registers a handler with no panic guard; use Voice::add_handler (music::voice), or PlayingTrack::watch for one track" },
     # 🪤 rusty_ytdl finds videos but cannot play them. The googlevideo URL its
     # stream fetches 403s (`c=ANDROID`), songbird gets an empty stream, and
     # symphonia reports "no suitable format reader found" -- which reads like a

@@ -10,12 +10,18 @@ use serenity::{
     all::{ChannelId, GuildId},
     async_trait,
 };
-use songbird::{driver::Driver, Call, Event, EventHandler, Songbird};
+use songbird::{driver::Driver, error::JoinError, Call, Event, EventHandler, Songbird};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
 #[cfg(any(test, feature = "test-support"))]
 use serenity::all::UserId;
+
+mod join;
+mod leave;
+
+pub use join::join_permitted;
+pub use leave::disconnect;
 
 /// What the voice connection of one guild is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,10 +155,7 @@ impl Voices {
     fn offline_with(channel: Option<ChannelId>) -> Self {
         // 🪤 `standalone_call` creates songbird's scheduler on a runtime that
         // outlives the test; see `lasting_scheduler`.
-        let call = crate::music::ops::test_support::standalone_call(
-            crate::music::ops::test_support::GUILD,
-            UserId::new(2),
-        );
+        let call = standalone_call(crate::music::ops::test_support::GUILD, UserId::new(2));
         Self {
             backing: Backing::Offline {
                 call: Arc::new(Mutex::new(call)),
@@ -169,7 +172,7 @@ impl Voices {
         let Backing::Manager(manager) = &self.backing else {
             return;
         };
-        crate::music::ops::test_support::lasting_scheduler();
+        lasting_scheduler();
         // `get_or_insert` needs the manager initialised; a second call is a
         // no-op, so every registration may do it.
         manager.initialise_client_data(1, UserId::new(2));
@@ -180,6 +183,44 @@ impl Voices {
 #[cfg(any(test, feature = "test-support"))]
 fn offline_state(channel: Option<ChannelId>) -> VoiceState {
     channel.map_or(VoiceState::Unconnected(None), VoiceState::Connected)
+}
+
+/// Create songbird's process-wide mixer scheduler on a runtime that outlives
+/// every test. Call it before building any `Call`.
+///
+/// 🪤 songbird keeps one process-wide mixer scheduler, and the task behind it
+/// is `tokio::spawn`ed onto whichever runtime first builds a call. Every
+/// `#[tokio::test]` has its own runtime, so when the test that happened to
+/// create the scheduler finished, the scheduler died with it, and the next
+/// test to build a call panicked in `Scheduler::new_mixer` with `SendError`.
+/// Which test that was depended on ordering: it failed CI once on ct#586 and
+/// every time under `--test-threads=1`. The scheduler is now created first,
+/// on a runtime that lives as long as the test process.
+#[cfg(any(test, feature = "test-support"))]
+fn lasting_scheduler() {
+    static LASTING: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    let runtime = LASTING.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("songbird-test-scheduler")
+            .enable_all()
+            .build()
+            .expect("a runtime for songbird's test scheduler")
+    });
+    let _inside = runtime.enter();
+    songbird::driver::get_default_scheduler();
+}
+
+/// A `Call::standalone` that cannot be orphaned by another test: it creates
+/// the scheduler first, see [`lasting_scheduler`] for the trap.
+#[cfg(any(test, feature = "test-support"))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the one sanctioned test constructor; see lasting_scheduler"
+)]
+fn standalone_call(guild: GuildId, user: UserId) -> Call {
+    lasting_scheduler();
+    Call::standalone(guild, user)
 }
 
 impl Voice {
@@ -201,6 +242,90 @@ impl Voice {
             },
             #[cfg(any(test, feature = "test-support"))]
             Backing::Offline { call, .. } => Some(call.clone()),
+        }
+    }
+
+    /// The call, registering one if songbird holds none. Private, and for the
+    /// join alone: a join creates the call it joins with.
+    fn call_or_register(&self) -> Arc<Mutex<Call>> {
+        match &self.voices.backing {
+            Backing::Manager(manager) => manager.get_or_insert(self.guild),
+            #[cfg(any(test, feature = "test-support"))]
+            Backing::Offline { call, .. } => call.clone(),
+        }
+    }
+
+    /// songbird's two join stages, run by hand so the bot can deafen in between.
+    /// Mirrors `Songbird::join_inner`.
+    ///
+    /// Two constraints:
+    /// - **Never deafen before stage 1.** `Call::deafen` sends a voice-state update
+    ///   for the `Call`'s connected channel, which on a fresh `Call` is `None`, and
+    ///   Discord reads `channel_id: null` as "leave voice". That would run the
+    ///   disconnect cleanup in the middle of a join (e.g. the `/gp` resume rejoin).
+    /// - **Release the `Call` lock before awaiting stage 2.** The gateway events that
+    ///   complete the join need that lock.
+    ///
+    /// A failed `deafen` is logged and the join carries on; an undeafened bot is no
+    /// worse than before.
+    ///
+    /// Call it only from `join_permitted`, which takes the `JoinPermit`; anything
+    /// else would be a join without the permission gate.
+    ///
+    /// 🔑 This cannot use [`Voice::with`]: stage 1 awaits songbird's own `join`
+    /// and `deafen` with the lock held, which a sync closure cannot do. It is
+    /// the one place (with the raw leave) that holds the call across an await.
+    async fn join_deafened(&self, channel_id: ChannelId) -> Result<(), JoinError> {
+        let guild_id = self.guild;
+        let call = self.call_or_register();
+        let stage_1 = {
+            let mut handler = call.lock().await;
+            // The one permitted `Call::join` in the crate -- `clippy.toml` bans it
+            // (and `Songbird::join`) everywhere else, which is what makes
+            // `join_permitted` the only door rather than merely the recommended
+            // one.
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the one sanctioned join; see join_permitted"
+            )]
+            let joining = handler.join(channel_id).await;
+            if joining.is_ok() && !handler.is_deaf() {
+                if let Err(e) = handler.deafen(true).await {
+                    tracing::warn!("Could not self-deafen in {channel_id:?} ({guild_id:?}): {e:?}");
+                }
+            }
+            joining
+        };
+        match stage_1 {
+            Ok(join) => join.await,
+            Err(e) => Err(e),
+        }
+    }
+
+    /// songbird's own leave-then-forget (`Songbird::remove`), and the channel
+    /// the call was registered for when it ran, connected or not (`None` if
+    /// it had none). `NoCall` if no call is registered.
+    ///
+    /// Raw `get` on purpose, not [`Voice::channel`]: what is registered is what
+    /// `remove` will discard, connected or not. Read it first; `remove` drops
+    /// the Call.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the one audited caller of `Songbird::remove`; see clippy.toml"
+    )]
+    async fn leave(&self) -> Result<Option<ChannelId>, JoinError> {
+        let channel = match self.state().await {
+            VoiceState::Connected(channel) | VoiceState::Unconnected(Some(channel)) => {
+                Some(channel)
+            },
+            VoiceState::Absent | VoiceState::Unconnected(None) => None,
+        };
+        match &self.voices.backing {
+            Backing::Manager(manager) => manager.remove(self.guild).await.map(|()| channel),
+            // Tests: the one standalone call is not registered anywhere, so
+            // there is nothing to remove.
+            #[cfg(any(test, feature = "test-support"))]
+            Backing::Offline { .. } => Err(JoinError::NoCall),
         }
     }
 
@@ -255,19 +380,59 @@ impl Voice {
 
     /// For the songbird player and the theme only. `None` if no call is
     /// registered.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the songbird player and the theme take this in later tasks"
-        )
-    )]
     pub(in crate::music) async fn on_driver<R>(
         &self,
         f: impl FnOnce(&mut Driver) -> R,
     ) -> Option<R> {
         self.with(|call| f(call)).await
     }
+}
+
+/// Observers and fixtures for the tests of this module (and its children).
+#[cfg(test)]
+impl Voice {
+    /// Whether the call is self-deafened. `None` if no call is registered.
+    async fn is_deaf(&self) -> Option<bool> {
+        self.with(|call| call.is_deaf()).await
+    }
+
+    /// songbird's bare `Call::leave`: it sends the leave but keeps the call
+    /// registered (and its `self_deaf`), unlike [`Voice::leave`].
+    async fn bare_leave(&self) -> Result<(), JoinError> {
+        let call = self.call().expect("a call is registered");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test needs songbird's bare leave: no queue, no audit"
+        )]
+        let left = call.lock().await.leave().await;
+        left
+    }
+
+    /// Whether the call's lock is free right now.
+    fn lock_is_free(&self) -> bool {
+        self.call().is_some_and(|call| call.try_lock().is_ok())
+    }
+}
+
+/// An offline manager whose gateway messages land in the returned receiver.
+/// Nothing answers a join, so it times out after `gateway_timeout`.
+#[cfg(test)]
+async fn voices_with_shard(
+    gateway_timeout: std::time::Duration,
+) -> (
+    Voices,
+    futures::channel::mpsc::UnboundedReceiver<serenity::gateway::ShardRunnerMessage>,
+) {
+    use serenity::gateway::VoiceGatewayManager;
+    lasting_scheduler();
+    let voices = Voices::new(songbird::Config::default().gateway_timeout(Some(gateway_timeout)));
+    let Backing::Manager(manager) = &voices.backing else {
+        unreachable!("Voices::new is manager-backed");
+    };
+    manager.initialise_client_data(1, UserId::new(2));
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    manager.register_shard(0, tx).await;
+    (voices, rx)
 }
 
 /// A boxed handler is itself a handler, so `replace_handlers` can guard it.
