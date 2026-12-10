@@ -10,6 +10,15 @@ checks both.
 
 ## Unreleased
 
+## v0.51.2 (2026-12-09)
+
+### Fixed
+
+- A playlist's "Queuing playlist… n/total" line now counts up in servers that
+  keep replies private. It was edited as a channel message, which Discord
+  refuses for a private reply, so the line sat unchanged until the whole list
+  was in.
+
 ## v0.51.1 (2026-12-09)
 
 ### Fixed

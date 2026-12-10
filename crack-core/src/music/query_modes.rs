@@ -226,7 +226,6 @@ impl QueryModes for NewQueryType {
         search_reply: ReplyHandle<'ctx>,
     ) -> Result<bool, CrackedError> {
         let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
-        let search_msg = &search_reply.clone().into_message().await?;
         let NewQueryType(qt) = self;
         match qt {
             QueryType::YoutubeSearch(query) => {
@@ -264,7 +263,7 @@ impl QueryModes for NewQueryType {
                     .ct_client
                     .resolve_playlist_limit(url, ctx.data().bot_settings.get_playlist_limit())
                     .await?;
-                queue_resolved_list_back(ctx, call, tracks, search_msg).await?;
+                queue_resolved_list_back(ctx, call, tracks, &search_reply).await?;
                 Ok(true)
             },
             QueryType::KeywordList(keywords_list) => {
@@ -275,7 +274,7 @@ impl QueryModes for NewQueryType {
                     .collect::<Vec<QueryType>>();
                 // Was a serial `queue_track_back` per keyword; the batched
                 // path resolves them concurrently.
-                queue_keyword_list_back(ctx, call, queries, search_msg).await?;
+                queue_keyword_list_back(ctx, call, queries, &search_reply).await?;
                 Ok(true)
             },
             QueryType::File(file) => {
@@ -304,8 +303,7 @@ impl QueryModes for NewQueryType {
                 Ok(true)
             },
             PlayAll::Searches(queries) => {
-                let search_msg = search_reply.into_message().await?;
-                queue_keyword_list_back(ctx, call, queries, &search_msg).await?;
+                queue_keyword_list_back(ctx, call, queries, &search_reply).await?;
                 Ok(true)
             },
         }
