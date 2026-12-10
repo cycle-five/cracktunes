@@ -42,16 +42,10 @@ pub fn test_music_data_on(voices: crate::music::voice::Voices) -> MusicData {
     music_data_over(voices)
 }
 
-/// A manager nothing reads: the field still exists until Task 6.
-fn songbird_for_tests() -> Arc<songbird::Songbird> {
-    songbird::Songbird::serenity_from_config(songbird::Config::default())
-}
-
 /// One `voices`, shared by the data and its queues.
 fn music_data_over(voices: crate::music::voice::Voices) -> MusicData {
     MusicData {
         database_pool: None,
-        songbird: songbird_for_tests(),
         voices: voices.clone(),
         ct_client: crack_testing::CrackTrackClient::default(),
         http_client: crate::http_utils::get_client().clone(),

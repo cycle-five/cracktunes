@@ -2,25 +2,28 @@
 # Discord permissions, and after a failure they leave a connectionless `Call`
 # registered that a later join finds and mistakes for success.
 #
-# `music_utils::join_permitted` is the one wrapper that gates and cleans up,
+# `voice::join_permitted` (music::voice) is the one wrapper that gates and cleans up,
 # and it takes a `perms::JoinPermit` -- which only `ensure_can_join` can mint.
 # The permit makes the *ordering* a compile error; these rules make the permit
 # unavoidable by closing every door but one.
 #
 # 🪤 Banning only `Songbird::join` was not enough, and the gap was real rather
-# than theoretical: ~17 sites in this crate hold an `Arc<Mutex<Call>>`, so
+# than theoretical: ~17 sites in this crate held an `Arc<Mutex<Call>>`, so
 # `call.lock().await.join(chan)` was reachable with no permit and no lint. The
 # source-scanning guard this replaced matched any `.join(` whose first argument
 # was not a string literal, so it *would* have caught that one -- the type plus
-# a single lint was a net regression until these three were added.
+# a single lint was a net regression until these three were added. The type
+# bans below now close the whole door: only music::voice names a `Call`.
 #
 # Three sites once cleaned up after a failed join three different ways (#502);
 # two of the three were wrong. There is now one implementation.
 disallowed-methods = [
-    { path = "songbird::Songbird::join", reason = "does not check permissions and leaves a connectionless Call behind on failure; use music_utils::join_permitted, which takes a perms::JoinPermit" },
-    { path = "songbird::Songbird::join_gateway", reason = "same as Songbird::join, and additionally hands back raw gateway state; use music_utils::join_permitted" },
-    { path = "songbird::Call::join", reason = "reachable from any held Arc<Mutex<Call>> and bypasses the permission gate entirely; use music_utils::join_permitted" },
-    { path = "songbird::Call::join_gateway", reason = "reachable from any held Arc<Mutex<Call>> and bypasses the permission gate entirely; use music_utils::join_permitted" },
+    { path = "songbird::Songbird::join", reason = "does not check permissions and leaves a connectionless Call behind on failure; use voice::join_permitted (music::voice), which takes a perms::JoinPermit" },
+    { path = "songbird::Songbird::join_gateway", reason = "same as Songbird::join, and additionally hands back raw gateway state; use voice::join_permitted (music::voice)" },
+    { path = "songbird::Call::join", reason = "bypasses the permission gate entirely; use voice::join_permitted (music::voice)" },
+    { path = "songbird::Call::join_gateway", reason = "bypasses the permission gate entirely; use voice::join_permitted (music::voice)" },
+    { path = "songbird::Songbird::get_or_insert", reason = "hands out a Call; ask crack_music::music::voice" },
+    { path = "songbird::Songbird::iter", reason = "hands out a Call; ask crack_music::music::voice" },
     # 🪤 `get` is not a connection test (#507). songbird registers the Call when
     # a join is *attempted*, so a join that timed out still hands one back.
     # Eight commands asked `get(..).ok_or(NotConnected)` -- naming the question
@@ -50,7 +53,7 @@ disallowed-methods = [
     { path = "songbird::tracks::TrackHandle::data", reason = "panics on a track without TrackData; read the queue through GuildQueue::view / entries (crack_music::music::guild_queue) and music::view" },
     # 🪤 Tests only (nothing in the bot builds a standalone call): songbird's
     # scheduler dies with the test runtime that first builds a call, so a later
-    # test's call panics. See music::ops::test_support::standalone_call.
+    # test's call panics. See the voice module's offline call (music::voice).
     { path = "songbird::handler::Call::standalone", reason = "tests: use Voices::offline (music::voice), which keeps songbird's scheduler alive" },
     # 🪤 songbird runs every event handler inline on the call's one event task,
     # which holds the call's handlers, track event stores and track states as
@@ -75,9 +78,9 @@ disallowed-methods = [
     # is recorded by the primitives in `music::queue` and by `music::disconnect`.
     # A change made anywhere else is a change nobody can account for, so these
     # close every other door, as the Songbird::get ban above does for joins.
-    { path = "songbird::Songbird::remove", reason = "discards the queue without an audit record; use music::disconnect::disconnect" },
-    { path = "songbird::Songbird::leave", reason = "discards the queue without an audit record; use music::disconnect::disconnect" },
-    { path = "songbird::Call::leave", reason = "discards the queue without an audit record; use music::disconnect::disconnect" },
+    { path = "songbird::Songbird::remove", reason = "discards the queue without an audit record; use voice::disconnect (music::voice)" },
+    { path = "songbird::Songbird::leave", reason = "discards the queue without an audit record; use voice::disconnect (music::voice)" },
+    { path = "songbird::Call::leave", reason = "discards the queue without an audit record; use voice::disconnect (music::voice)" },
     { path = "songbird::tracks::TrackHandle::stop", reason = "stopping the current track is a skip, made without an audit record; use music::queue::force_skip_top_track" },
     { path = "songbird::tracks::TrackHandle::pause", reason = "pausing the current track is a pause, made without an audit record; use music::queue::pause_queue" },
     { path = "songbird::tracks::TrackHandle::play", reason = "playing the current track is a resume, made without an audit record; use music::queue::resume_queue" },
@@ -149,6 +152,8 @@ disallowed-methods = [
 # clear components, and the modal builders -- carry a reasoned
 # #[expect(clippy::disallowed_types)].
 disallowed-types = [
+    { path = "songbird::Call", reason = "the voice connection has one owner; ask crack_music::music::voice::{Voices, Voice}" },
+    { path = "songbird::Songbird", reason = "the voice connection has one owner; ask crack_music::music::voice::{Voices, Voice}" },
     { path = "serenity::builder::CreateEmbed", reason = "build crack_model::Card/Row; convert in messaging::discord" },
     { path = "serenity::builder::CreateEmbedAuthor", reason = "build crack_model::Card/Row; convert in messaging::discord" },
     { path = "serenity::builder::CreateEmbedFooter", reason = "build crack_model::Card/Row; convert in messaging::discord" },

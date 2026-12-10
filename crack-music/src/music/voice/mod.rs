@@ -4,11 +4,24 @@
 //! everywhere. [`Voices`] and [`Voice`] are the only names for it that the rest
 //! of the bot needs: reads (`state`, `channel`), handler registration, and the
 //! driver for the songbird player. Nothing here returns a lock guard or a
-//! `Call`, and nothing but [`Voice::with`] takes the call's lock.
+//! `Call`, and the call's lock is taken only inside this module: by
+//! [`Voice::with`], by [`Voices::snapshot`] and by the join helper. It is a
+//! leaf lock: nothing awaits, and no other lock is taken, while it is held
+//! (except songbird's own `join`, `deafen` and `leave`).
+//!
+//! This is the only module that names songbird's `Call` and `Songbird`.
+//! `clippy.toml` bans both types and the methods that hand out a call; this
+//! module carries the one `#![expect]` for it.
+#![expect(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "the voice owner: the one module that names songbird's Call and manager"
+)]
 
 use serenity::{
     all::{ChannelId, GuildId},
     async_trait,
+    gateway::VoiceGatewayManager,
 };
 use songbird::{driver::Driver, error::JoinError, Call, Event, EventHandler, Songbird};
 use std::sync::Arc;
@@ -68,7 +81,7 @@ impl std::fmt::Debug for Voice {
     }
 }
 
-/// A complete connection is exactly what `connected_call` has always tested:
+/// A complete connection is exactly what the old `connected_call` tested:
 /// connection info AND a channel.
 fn state_of(call: &Call) -> VoiceState {
     let channel = call.current_channel().map(|c| ChannelId::new(c.get()));
@@ -123,13 +136,14 @@ impl Voices {
         }
     }
 
-    /// TEMPORARY, removed in Task 6: the manager, for sites not yet migrated
-    /// and for serenity's `.voice_manager(..)`.
+    /// What serenity's `.voice_manager(..)` takes: the gateway side of the
+    /// manager, as a trait object, so that the registration site names no
+    /// songbird type.
     ///
     /// # Panics
     /// On the offline test variant, which has no manager.
     #[must_use]
-    pub fn songbird(&self) -> Arc<Songbird> {
+    pub fn gateway(&self) -> Arc<dyn VoiceGatewayManager> {
         match &self.backing {
             Backing::Manager(manager) => manager.clone(),
             #[cfg(any(test, feature = "test-support"))]
@@ -198,17 +212,22 @@ fn offline_state(channel: Option<ChannelId>) -> VoiceState {
 /// on a runtime that lives as long as the test process.
 #[cfg(any(test, feature = "test-support"))]
 fn lasting_scheduler() {
+    let _inside = lasting_runtime().enter();
+    songbird::driver::get_default_scheduler();
+}
+
+/// The runtime that lives as long as the test process.
+#[cfg(any(test, feature = "test-support"))]
+fn lasting_runtime() -> &'static tokio::runtime::Runtime {
     static LASTING: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
-    let runtime = LASTING.get_or_init(|| {
+    LASTING.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .thread_name("songbird-test-scheduler")
             .enable_all()
             .build()
             .expect("a runtime for songbird's test scheduler")
-    });
-    let _inside = runtime.enter();
-    songbird::driver::get_default_scheduler();
+    })
 }
 
 /// A `Call::standalone` that cannot be orphaned by another test: it creates
@@ -220,6 +239,11 @@ fn lasting_scheduler() {
 )]
 fn standalone_call(guild: GuildId, user: UserId) -> Call {
     lasting_scheduler();
+    // A plain `#[test]` (no runtime of its own) still builds a call: songbird
+    // spawns the call's driver task, so give it the lasting runtime.
+    let _inside = tokio::runtime::Handle::try_current()
+        .is_err()
+        .then(|| lasting_runtime().enter());
     Call::standalone(guild, user)
 }
 

@@ -50,7 +50,6 @@ use guild::settings::{
 use poise::serenity_prelude as serenity;
 use serde::{Deserialize, Serialize};
 use serenity::all::{GuildId, Message, UserId};
-use songbird::Songbird;
 use std::time::SystemTime;
 use std::{
     collections::{HashMap, HashSet},
@@ -384,8 +383,7 @@ pub struct DataInner {
     // No arc, but we need a lifetime?
     // What fundemental limitation comes up that must be solved by this?
     pub ct_client: CrackTrackClient<'static>,
-    pub songbird: Arc<Songbird>,
-    /// The voice connections: the same manager as `songbird`, behind the owner.
+    /// The voice connections: the one owner of songbird's manager and calls.
     pub voices: crack_music::music::voice::Voices,
     /// Every guild's own queue. ONE per process, shared with `MusicData`.
     pub queues: crack_music::music::guild_queue::Queues,
@@ -448,11 +446,9 @@ impl DataInner {
         }
     }
 
-    /// Set the voice connections for the data; the `songbird` field becomes
-    /// the same manager.
+    /// Set the voice connections for the data.
     pub fn with_voices(&self, voices: crack_music::music::voice::Voices) -> Self {
         Self {
-            songbird: voices.songbird(),
             voices,
             ..self.clone()
         }
@@ -562,7 +558,6 @@ impl EventLogAsync {
 impl Default for DataInner {
     fn default() -> Self {
         let voices = crack_music::music::voice::Voices::new(songbird::Config::default());
-        let songbird = voices.songbird();
         let http_client = http_utils::get_client().clone();
         // Tests never have a voice call, so their queues play through a fake.
         #[cfg(test)]
@@ -582,7 +577,6 @@ impl Default for DataInner {
             #[cfg(feature = "crack-activity")]
             activity_user_map: Arc::new(dashmap::DashMap::new()),
             ct_client: CrackTrackClient::default(),
-            songbird, // An uninitialized Songbird instance
             voices,
             queues,
             bot_settings: Default::default(),
@@ -682,7 +676,6 @@ impl Data {
     pub fn music_data(&self) -> crate::music::MusicData {
         crate::music::MusicData {
             database_pool: self.database_pool.clone(),
-            songbird: self.songbird.clone(),
             voices: self.voices.clone(),
             ct_client: self.ct_client.clone(),
             http_client: self.http_client.clone(),
@@ -987,9 +980,6 @@ msg_on_dc:     false
         assert!(Arc::ptr_eq(&music.queue_locks, &data.queue_locks));
         assert!(Arc::ptr_eq(&music.autoplay_buffer, &data.autoplay_buffer));
         assert!(Arc::ptr_eq(&music.guild_cache_map, &data.guild_cache_map));
-        assert!(Arc::ptr_eq(&music.songbird, &data.songbird));
-        assert!(Arc::ptr_eq(&music.voices.songbird(), &music.songbird));
-        assert!(Arc::ptr_eq(&data.voices.songbird(), &data.songbird));
         assert!(Arc::ptr_eq(
             &music.guild.guild_settings_map,
             &data.guild_settings_map

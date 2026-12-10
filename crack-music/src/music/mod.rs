@@ -29,8 +29,7 @@ pub use lease::{PlaybackOwner, QueueGuard};
 #[derive(Clone)]
 pub struct MusicData {
     pub database_pool: Option<sqlx::PgPool>,
-    pub songbird: std::sync::Arc<songbird::Songbird>,
-    /// The voice connections: the same manager as `songbird`, behind the owner.
+    /// The voice connections: the one owner of songbird's manager and calls.
     pub voices: voice::Voices,
     pub ct_client: crack_testing::CrackTrackClient<'static>,
     pub http_client: reqwest::Client,

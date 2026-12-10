@@ -602,7 +602,7 @@ pub async fn gp_submit_internal(ctx: Context<'_>, query: String) -> CrackedResul
     // `Playing`, so discovering there is nothing to play on afterwards would
     // strand the round with nothing ever enqueued to advance it.
     if outcome.everyone_in {
-        // 🪤 `connected_call`, not `Songbird::get` (#507). A Call left behind by
+        // 🪤 `Voice::channel`, not a registered call (#507). A Call left behind by
         // a join that never completed satisfied `get`, so the window closed and
         // the round was enqueued into a driver connected to nothing -- the
         // "Queued, then silence" #499 fixed on /play. Not connected, the window

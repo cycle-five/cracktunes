@@ -269,9 +269,7 @@ pub async fn announce(
 
 /// Show what is playing now.
 ///
-/// 🔑 Lock order: the queue is read (it takes the Call lock to learn the voice
-/// channel) before the slot lock in [`update`]. Callers must not hold a Call
-/// lock themselves.
+/// 🔑 Lock order: the queue is read before the slot lock in [`update`].
 pub async fn show_now_playing(
     data: &Data,
     http: Arc<Http>,
@@ -286,7 +284,7 @@ pub async fn show_now_playing(
 /// the cache; without the floor the status would be edited in place *above*
 /// it. Pass `None` for an ephemeral reply: it is not a channel message.
 ///
-/// 🔑 The same lock order as [`show_now_playing`]: hold no Call lock.
+/// 🔑 The same lock order as [`show_now_playing`].
 pub async fn show_now_playing_after(
     data: &Data,
     http: Arc<Http>,
@@ -300,7 +298,7 @@ pub async fn show_now_playing_after(
 /// [`show_now_playing_after`] over any [`Transport`], so a test can read
 /// what is sent.
 ///
-/// 🔑 The same lock order as [`show_now_playing`]: hold no Call lock.
+/// 🔑 The same lock order as [`show_now_playing`].
 pub(crate) async fn show_now_playing_on(
     data: &Data,
     transport: &dyn Transport,
@@ -338,7 +336,7 @@ pub(crate) async fn show_now_playing_on(
 /// embed; on re-renders the status, buttons and all, when something is playing
 /// (`connected`). Best effort: a failure is logged.
 ///
-/// 🔑 The same lock order as [`show_now_playing`]: hold no Call lock.
+/// 🔑 The same lock order as [`show_now_playing`].
 ///
 /// Known race: a status re-render that read the setting just before a flip can
 /// post its card after this ran, so the screen may be wrong until the next

@@ -19,55 +19,35 @@
 //! yourself calling `claim_playback` from a new place, you are adding the bug
 //! this design exists to prevent.
 //!
-//! # 🪤 Lock ordering: queue lease FIRST, songbird's `Call` SECOND
+//! # 🪤 Lock ordering: queue lease FIRST, the call lock is a leaf
 //!
-//! **Never the reverse.** Two per-guild locks taken in opposite orders by two
-//! concurrent tasks is a textbook AB-BA deadlock.
+//! A guild has two locks that matter: the exclusion mutex behind
+//! [`crate::music::MusicData::lock_queue`] (via `queue_locks`), and songbird's
+//! lock on the guild's `Call`. Taken in opposite orders by two tasks, they
+//! would deadlock (AB-BA).
 //!
-//! The two locks are:
+//! Nothing outside `music::voice` can take the second one any more: no `Call`
+//! is passed around, and the owner takes the call lock only inside its own
+//! methods, as a leaf. Nothing waits, and no other lock is taken, while it is
+//! held. So the lease can be held across any voice read or write, and the
+//! order cannot be broken from outside the voice module. What the lease must
+//! still not do is wait on something that never returns (a Discord round trip
+//! or a player that does not answer) while it is held: that blocks the guild's
+//! other commands, though no longer songbird's gateway handling.
 //!
-//! 1. the exclusion mutex behind [`crate::music::MusicData::lock_queue`] (via `queue_locks`)
-//! 2. **songbird's `Arc<Mutex<Call>>`**, which is per-guild — songbird keys one
-//!    `Call` per guild in its manager
+//! 🪤 History: on 2026-12-10 production (v0.48.0) stopped hearing Discord for
+//! about two hours. A command held the call lock across a wait that never
+//! returned, and serenity's gateway loop takes the same lock. songbird also
+//! dispatches track events inline (see `src/events/store.rs:89` and `:130`),
+//! so a task parked on the call lock blocks that guild's event dispatch too.
 //!
-//! ⚠️ An earlier version of this comment claimed the second lock had been
-//! deleted along with `JoinVCToken` (#481) and that the rule was therefore
-//! vacuous. **That was wrong.** `JoinVCToken` was backed by a *third*,
-//! never-taken lock (`Data::join_vc_tokens`); deleting it changed nothing about
-//! the two locks that are actually taken. The rule below is live and always has
-//! been.
+//! # Why the rule is a type and a lint, not an assertion
 //!
-//! Every queue-mutating site takes them in this order today, verified:
-//!
-//! ```text
-//! pause.rs:30/32   skip.rs:36/37   skip.rs:123/124   stop.rs:37/38
-//! clear.rs:41/42   remove.rs:60/61 shuffle.rs:38/39  shuffle.rs:80/81
-//! resume.rs:37/39  voteskip.rs:58/59                 track_end.rs:148/152
-//! gp.rs:2296/2298, 3089/3091, 3293/3294, 3421/3422, 3524/3525
-//! ```
-//!
-//! In each, `lock_queue` comes first and `call.lock()` second.
-//!
-//! 🪤 **A reversal does not stay contained to the two commands that caused
-//! it.** songbird dispatches track events inline (see `src/events/store.rs:89`
-//! and `:130`), so a task parked on either lock also blocks that event store's
-//! dispatch loop for the guild: playback and event handling wedge until
-//! restart, not just the two commands.
-//!
-//! # Why this rule is a comment rather than an assertion
-//!
-//! A `debug_assert` in `lock_queue` has no sound signal to check. The only
-//! cheap one available is "is this guild's `Call` mutex contended right now",
-//! via `try_lock` from a task that does not hold it — and `tokio::sync::Mutex`
-//! has no task-affinity introspection, so that cannot distinguish *this task is
-//! mid-violation* from *a sibling command for the same guild is legitimately
-//! mid-mutation*, which is normal: exclusion is held for milliseconds and two
-//! commands for one guild are free to interleave.
-//!
-//! A sound version needs task-local state set for the lifetime of a
-//! [`QueueGuard`] and checked wherever `Call` is locked. **That is the price of
-//! enforcing this mechanically; until someone pays it, this paragraph is the
-//! only enforcement the rule has.**
+//! A runtime check has no sound signal: "is this guild's `Call` mutex
+//! contended right now" cannot tell a task mid-violation from a sibling command
+//! legitimately mid-mutation. So the rule is made unbreakable instead: `Call`
+//! is named only in `music::voice` (a clippy ban in `clippy.toml`), and the lock
+//! is taken only there, as a leaf.
 //!
 //! Three independent reviews traced every site that takes the queue lock — the
 //! 16 pre-existing `lock_queue` sites plus the six added alongside this lease —
