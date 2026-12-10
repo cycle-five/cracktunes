@@ -640,7 +640,7 @@ mod test {
         use super::now_playing_card;
         use crate::messaging::format::Progress;
         use std::time::Duration;
-        let (data, _call, _ids, _rx) = crate::music::ops::test_support::queue_of(1).await;
+        let (data, _ids, _rx) = crate::music::ops::test_support::queue_of(1).await;
         let queue = data.queues.get(crate::music::ops::test_support::GUILD);
         let entry = queue.entries()[0].clone();
         let card = tokio::time::timeout(Duration::from_secs(5), async {
@@ -662,7 +662,7 @@ mod test {
         use crate::messaging::buttons::Controls;
         use crack_types::discord::ToRef;
         use std::time::Duration;
-        let (data, _call, ids, _rx) = crate::music::ops::test_support::queue_of(1).await;
+        let (data, ids, _rx) = crate::music::ops::test_support::queue_of(1).await;
         let queue = data.queues.get(crate::music::ops::test_support::GUILD);
         let entry = queue.entries()[0].clone();
         let guild = serenity::all::GuildId::new(1);
@@ -687,7 +687,7 @@ mod test {
     async fn a_reply_card_has_no_controls() {
         use super::now_playing_card;
         use std::time::Duration;
-        let (data, _call, _ids, _rx) = crate::music::ops::test_support::queue_of(1).await;
+        let (data, _ids, _rx) = crate::music::ops::test_support::queue_of(1).await;
         let queue = data.queues.get(crate::music::ops::test_support::GUILD);
         let entry = queue.entries()[0].clone();
         let card = tokio::time::timeout(Duration::from_secs(5), async {
@@ -796,7 +796,7 @@ mod test {
         for (metadata, requester) in tracks {
             let source = PlaySource::url("https://example.invalid/queued");
             let track = new_track(source, Some(metadata), requester.map(UserId::new));
-            enqueue_playing_back(&guard, &call, track, None).await;
+            enqueue_playing_back(&guard, track, None).await;
         }
         let queued = data.queue(guild).entries();
         (call, queued)
@@ -1235,7 +1235,6 @@ mod test {
             .lock_queue(GUILD, PlaybackOwner::Free, Actor::bot(BotReason::Autopause))
             .await
             .unwrap();
-        let call = offline_call();
         let client = reqwest::Client::new();
         // Nothing listens on port 9, so a source that does get opened fails at
         // once instead of reaching the network.
@@ -1261,7 +1260,7 @@ mod test {
                 .with_user_id(UserId::new(9)),
         ] {
             let track = build_track(&resolved, &client).expect("built");
-            enqueue_playing_back(&guard, &call, track, None).await;
+            enqueue_playing_back(&guard, track, None).await;
         }
         let queue = data.queues.get(GUILD);
         let queued = queue.entries();
@@ -1271,14 +1270,14 @@ mod test {
             titled_track.requester,
             Some(Requester::User(UserId::new(9)))
         );
-        queue_track_ready_front(&guard, &call, ready())
+        queue_track_ready_front(&guard, ready())
             .await
             .expect("queued next");
-        _queue_track_ready_back(&guard, &call, ready())
+        _queue_track_ready_back(&guard, ready())
             .await
             .expect("queued back");
-        enqueue_input_back(&guard, &call, file(), Some(titled("Want You Bad")), None).await;
-        enqueue_input_back(&guard, &call, file(), None, None).await;
+        enqueue_input_back(&guard, file(), Some(titled("Want You Bad")), None).await;
+        enqueue_input_back(&guard, file(), None, None).await;
 
         let entries = queue.entries();
         let _ = create_queue_embed(&entries, 0).await;

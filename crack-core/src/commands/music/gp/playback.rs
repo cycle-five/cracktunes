@@ -199,12 +199,11 @@ async fn gp_abort(pb: &GpPlayback, text_channel: GenericChannelId, reason: &str)
         .await
     {
         Ok(guard) => {
-            let handler = pb.call.lock().await;
             #[expect(
                 clippy::disallowed_methods,
                 reason = "gp_abort is cleanup as the game owner: it stops the queue of a game that failed"
             )]
-            stop_queue(&guard, &handler);
+            stop_queue(&guard).await;
         },
         Err(e) => tracing::warn!(
             "gp: could not lock the queue to abort in {}: {e}",
@@ -446,7 +445,7 @@ pub async fn gp_play_track(pb: &GpPlayback, start: GpTrackStart) -> Result<(), E
         // The preload time is computed from metadata already in hand rather
         // than derived by songbird, which would spawn yt-dlp here, under the
         // guard -- see `preload_time`.
-        enqueue_playing_back(&guard, &pb.call, songbird_track, preload_time(&start.track)).await
+        enqueue_playing_back(&guard, songbird_track, preload_time(&start.track)).await
         // The guard drops with this block, before the seek below. Both are slow
         // legs -- the enqueue above no longer is, now that it does not run
         // yt-dlp -- and `lease.rs` forbids holding exclusion across either.

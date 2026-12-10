@@ -86,7 +86,6 @@ pub async fn remove_on(
     target: Target,
 ) -> Result<Done<Removed>, OpRefused> {
     let (first, count) = {
-        let handler = call.lock().await;
         let queue = g.queue().entries();
         let len = queue.len();
         let (start, until) = match target {
@@ -127,7 +126,7 @@ pub async fn remove_on(
         // Removing repeatedly at `start` shifts each later track down into
         // it, so this reaches the same tracks as a drain of the range.
         for _ in start..=until {
-            remove_at(g, &handler, start);
+            remove_at(g, start).await;
         }
         (first, until - start + 1)
     };
@@ -161,9 +160,8 @@ pub(crate) async fn shuffle_on(
     g: &QueueGuard,
     call: &Arc<Mutex<Call>>,
 ) -> Result<Done<Shuffled>, OpRefused> {
-    let handler = call.lock().await;
     let upcoming = g.queue().len().saturating_sub(1);
-    shuffle_behind_current(g, &handler);
+    shuffle_behind_current(g).await;
     Ok(Done {
         outcome: Shuffled {
             count: if upcoming >= 2 { upcoming } else { 0 },
@@ -191,7 +189,6 @@ pub(crate) async fn move_on(
     target: Target,
     to: usize,
 ) -> Result<Done<Moved>, OpRefused> {
-    let handler = call.lock().await;
     let used = match target {
         Target::Index(at) => {
             let len = g.queue().len();
@@ -201,17 +198,17 @@ pub(crate) async fn move_on(
             if !(to > 0 && to < len) {
                 return Err(OpRefused::Invalid("Index for `to` out of bounds"));
             }
-            crate::music::queue::move_track(g, &handler, at, to);
+            crate::music::queue::move_track(g, at, to).await;
             to
         },
-        Target::Id(id) => {
-            crate::music::queue::move_track_by_id(g, &handler, id, to).map_err(|e| match e {
+        Target::Id(id) => crate::music::queue::move_track_by_id(g, id, to)
+            .await
+            .map_err(|e| match e {
                 MoveRefused::Absent => OpRefused::Absent,
                 MoveRefused::NowPlaying => OpRefused::NowPlaying,
                 MoveRefused::NotPlaying => OpRefused::NotConnected,
                 MoveRefused::GameInProgress => OpRefused::GameInProgress,
-            })?
-        },
+            })?,
         Target::Range(..) => return Err(OpRefused::Invalid("A move takes one track")),
     };
     Ok(Done {
@@ -235,12 +232,11 @@ pub(crate) async fn clear_on(
     g: &QueueGuard,
     call: &Arc<Mutex<Call>>,
 ) -> Result<Done<Cleared>, OpRefused> {
-    let handler = call.lock().await;
     let len = g.queue().len();
     if len <= 1 {
         return Err(OpRefused::QueueEmpty);
     }
-    clear_from(g, &handler, 1);
+    clear_from(g, 1).await;
     Ok(Done {
         outcome: Cleared { removed: len - 1 },
         settle: Settle::QueueMessages,
@@ -255,7 +251,8 @@ mod test {
 
     #[tokio::test]
     async fn remove_by_index_and_range() {
-        let (data, call, ids, mut rx) = queue_of(5).await;
+        let (data, ids, mut rx) = queue_of(5).await;
+        let call = offline_call();
         let g = guard(&data).await;
         let d = remove_on(&g, &call, Target::Index(2)).await.unwrap();
         assert_eq!(
@@ -271,7 +268,8 @@ mod test {
 
     #[tokio::test]
     async fn remove_by_id_refuses_the_playing_track_and_unknown_ids() {
-        let (data, call, ids, _) = queue_of(3).await;
+        let (data, ids, _) = queue_of(3).await;
+        let call = offline_call();
         let g = guard(&data).await;
         assert!(matches!(
             remove_on(&g, &call, Target::Id(ids[0])).await,
@@ -287,13 +285,15 @@ mod test {
 
     #[tokio::test]
     async fn remove_keeps_its_old_refusals() {
-        let (data, call, _, _) = queue_of(1).await;
+        let (data, _, _) = queue_of(1).await;
+        let call = offline_call();
         let g = guard(&data).await;
         assert!(matches!(
             remove_on(&g, &call, Target::Index(1)).await,
             Err(OpRefused::QueueEmpty)
         ));
-        let (data, call, _, _) = queue_of(3).await;
+        let (data, _, _) = queue_of(3).await;
+        let call = offline_call();
         let g = guard(&data).await;
         assert!(matches!(
             remove_on(&g, &call, Target::Index(3)).await,
@@ -406,7 +406,8 @@ mod test {
 
     #[tokio::test]
     async fn shuffle_keeps_the_playing_track_and_the_set() {
-        let (data, call, ids, mut rx) = queue_of(6).await;
+        let (data, ids, mut rx) = queue_of(6).await;
+        let call = offline_call();
         let g = guard(&data).await;
         let d = shuffle_on(&g, &call).await.unwrap();
         let after = ids_of(&data).await;
@@ -428,7 +429,8 @@ mod test {
 
     #[tokio::test]
     async fn move_by_index_and_by_id() {
-        let (data, call, ids, _) = queue_of(4).await;
+        let (data, ids, _) = queue_of(4).await;
+        let call = offline_call();
         let g = guard(&data).await;
         let d = move_on(&g, &call, Target::Index(3), 1).await.unwrap();
         assert_eq!(
@@ -455,12 +457,14 @@ mod test {
 
     #[tokio::test]
     async fn clear_keeps_only_the_playing_track() {
-        let (data, call, ids, _) = queue_of(4).await;
+        let (data, ids, _) = queue_of(4).await;
+        let call = offline_call();
         let g = guard(&data).await;
         let d = clear_on(&g, &call).await.unwrap();
         assert_eq!(d.outcome().removed, 3);
         assert_eq!(ids_of(&data).await, vec![ids[0]]);
-        let (data, call, _, _) = queue_of(1).await;
+        let (data, _, _) = queue_of(1).await;
+        let call = offline_call();
         let g = guard(&data).await;
         assert!(matches!(
             clear_on(&g, &call).await,

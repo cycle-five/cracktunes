@@ -1373,7 +1373,7 @@ mod degraded_notice_wiring_tests {
 mod time_until_play_tests {
     use super::*;
     use crate::music::audit::{Actor, BotReason};
-    use crate::music::ops::test_support::{offline_call, GUILD};
+    use crate::music::ops::test_support::GUILD;
     use crate::music::queue::enqueue_input_back;
     use crate::music::PlaybackOwner;
     use crate::{Data, DataInner};
@@ -1383,7 +1383,6 @@ mod time_until_play_tests {
     /// An offline queue whose tracks have these lengths, in seconds.
     async fn queue_of(lengths: &[Option<u64>]) -> (Arc<GuildQueue>, QueueView) {
         let data = Data(Arc::new(DataInner::default()));
-        let call = offline_call();
         let guard = data
             .lock_queue(GUILD, PlaybackOwner::Free, Actor::bot(BotReason::Autopause))
             .await
@@ -1395,7 +1394,7 @@ mod time_until_play_tests {
                 ..Default::default()
             };
             let source = PlaySource::url(format!("https://example.invalid/{i}"));
-            enqueue_input_back(&guard, &call, source, Some(metadata), None).await;
+            enqueue_input_back(&guard, source, Some(metadata), None).await;
         }
         let own = data.queue(GUILD);
         let view = own.view().await;
@@ -1575,7 +1574,7 @@ mod tests {
     /// text "PlaylistQueued", `{:?}` of the message instead of its text.
     #[tokio::test]
     async fn a_queued_playlist_is_announced_in_words() {
-        let (data, _call, _ids, _rx) = crate::music::ops::test_support::queue_of(2).await;
+        let (data, _ids, _rx) = crate::music::ops::test_support::queue_of(2).await;
         let own = data.queues.get(crate::music::ops::test_support::GUILD);
         let queue = own.view().await;
         let out = build_play_reply(

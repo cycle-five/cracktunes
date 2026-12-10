@@ -236,8 +236,7 @@ where
         .lock_queue(guild, PlaybackOwner::Free, Actor::bot(BotReason::Resume))
         .await?;
     let http = data.http_client.clone();
-    let current =
-        enqueue_resolved_tracks_back(&guard, call, vec![resolved(first)], http.clone()).await?;
+    let current = enqueue_resolved_tracks_back(&guard, vec![resolved(first)], http.clone()).await?;
     let position = Duration::from_millis(snapshot.position_ms.max(0) as u64);
     if let Some(entry) = current.entries.first() {
         let id = entry.id;
@@ -246,17 +245,13 @@ where
             if seek(id, to).await == SeekOutcome::Failed {
                 tracing::warn!("queue: resuming at {to:?} failed; playing from the top");
                 // songbird may not have removed it yet; either way, it goes.
-                {
-                    let handler = call.lock().await;
-                    // `false`: songbird already dropped it, which is as good.
-                    queue::remove_by_id(&guard, &handler, id);
-                }
-                enqueue_resolved_tracks_back(&guard, call, vec![resolved(first)], http.clone())
-                    .await?;
+                // `false`: songbird already dropped it, which is as good.
+                queue::remove_by_id(&guard, id).await;
+                enqueue_resolved_tracks_back(&guard, vec![resolved(first)], http.clone()).await?;
             }
         }
     }
-    enqueue_resolved_tracks_back(&guard, call, rest.iter().map(resolved).collect(), http).await?;
+    enqueue_resolved_tracks_back(&guard, rest.iter().map(resolved).collect(), http).await?;
     if snapshot.looping {
         if let Err(e) = repeat_on(&guard, call, Some(true)).await {
             tracing::warn!("queue: restoring repeat in {guild} failed: {e:?}");
@@ -483,7 +478,7 @@ mod tests {
                 Some(meta(i, *url)),
                 who.map(UserId::new),
             );
-            queue::enqueue_playing_back(&guard, &call, t, None).await;
+            queue::enqueue_playing_back(&guard, t, None).await;
         }
         (data, call)
     }

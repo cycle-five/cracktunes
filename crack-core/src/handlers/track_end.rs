@@ -170,14 +170,13 @@ impl QueueListener for TrackEndHandler {
                 .await
             {
                 Ok(guard) => {
-                    let handler = self.call.lock().await;
                     // Nobody asked for this pause, so a failure has nobody to
                     // report it to.
                     #[expect(
                         clippy::disallowed_methods,
                         reason = "autopause: the bot acting on its own, under its own lease"
                     )]
-                    pause_queue(&guard, &handler).ok();
+                    pause_queue(&guard).await.ok();
                 },
                 // A nicety with nobody to answer to: log it and carry on.
                 Err(e) => tracing::trace!("autopause skipped in {}: {e}", self.guild_id),
@@ -411,7 +410,7 @@ pub async fn queue_query(
 async fn enqueue_resolved_autoplay(
     data: &Data,
     guild_id: GuildId,
-    call: &Arc<Mutex<Call>>,
+    _call: &Arc<Mutex<Call>>,
     source: PlaySource,
     metadata_vec: Vec<NewAuxMetadata>,
 ) -> Result<QueueEntry, CrackedError> {
@@ -428,7 +427,7 @@ async fn enqueue_resolved_autoplay(
         )
         .await?;
     // The metadata goes into the track as it is built: see `new_track`.
-    Ok(enqueue_input_back(&guard, call, source, metadata, preload).await)
+    Ok(enqueue_input_back(&guard, source, metadata, preload).await)
 }
 
 /// Set the volume of the playing track to the volume set in the guild
@@ -599,7 +598,8 @@ mod tests {
         use serenity::all::UserId;
         let data = Data(Arc::new(crate::DataInner::default()));
         let music = data.music_data();
-        let (call, ids) = queue_on(&music, 2).await;
+        let ids = queue_on(&music, 2).await;
+        let call = crate::music::ops::test_support::offline_call();
         let queue = data.queue(GUILD);
         queue.add_listener(Arc::new(TrackEndHandler {
             guild_id: GUILD,

@@ -86,7 +86,7 @@ async fn add_with(
 /// The add itself, under `guard`, on `call`. No Discord, no database.
 pub(crate) async fn add_on(
     guard: &QueueGuard,
-    call: &Arc<Mutex<Call>>,
+    _call: &Arc<Mutex<Call>>,
     track: &SavedTrack,
     at: At,
     user: UserId,
@@ -95,7 +95,7 @@ pub(crate) async fn add_on(
     let http = crate::http_utils::get_client_old().clone();
     match at {
         At::End => {
-            let inserted = enqueue_resolved_tracks_back(guard, call, vec![resolved], http)
+            let inserted = enqueue_resolved_tracks_back(guard, vec![resolved], http)
                 .await
                 .map_err(unplayable)?;
             if inserted.count() == 0 {
@@ -103,7 +103,7 @@ pub(crate) async fn add_on(
             }
         },
         At::Next => {
-            enqueue_resolved_track_next(guard, call, resolved, http)
+            enqueue_resolved_track_next(guard, resolved, http)
                 .await
                 .map_err(unplayable)?;
         },
@@ -139,7 +139,7 @@ pub(crate) fn play_log_message(
 
 #[cfg(test)]
 mod test {
-    use super::super::test_support::{guard, ids_of, queue_of, recorded, GUILD};
+    use super::super::test_support::{guard, ids_of, offline_call, queue_of, recorded, GUILD};
     use super::*;
     use crate::music::audit::{Action, AddAt};
     use crate::music::MusicData;
@@ -166,7 +166,8 @@ mod test {
 
     #[tokio::test]
     async fn end_appends_as_the_member_and_records_one_back_add() {
-        let (data, call, ids, mut rx) = queue_of(3).await;
+        let (data, ids, mut rx) = queue_of(3).await;
+        let call = offline_call();
         let g = guard(&data).await;
         let added = add_on(&g, &call, &song(7), At::End, UserId::new(42))
             .await
@@ -191,7 +192,8 @@ mod test {
 
     #[tokio::test]
     async fn next_lands_right_behind_the_playing_track() {
-        let (data, call, ids, mut rx) = queue_of(3).await;
+        let (data, ids, mut rx) = queue_of(3).await;
+        let call = offline_call();
         let g = guard(&data).await;
         add_on(&g, &call, &song(8), At::Next, UserId::new(42))
             .await
@@ -214,7 +216,8 @@ mod test {
     #[tokio::test]
     async fn next_with_nothing_between_stays_last() {
         for n in [0, 1] {
-            let (data, call, ids, _rx) = queue_of(n).await;
+            let (data, ids, _rx) = queue_of(n).await;
+            let call = offline_call();
             let g = guard(&data).await;
             add_on(&g, &call, &song(9), At::Next, UserId::new(42))
                 .await
@@ -307,7 +310,8 @@ mod test {
     async fn an_add_clears_the_autoplay_buffer_and_writes_the_play_log() {
         use crack_musicreco::{Playable, Recommendation};
         let (tx, mut log) = tokio::sync::mpsc::channel(4);
-        let (data, call, _ids, _rx) = queue_of(1).await;
+        let (data, _ids, _rx) = queue_of(1).await;
+        let call = offline_call();
         let data = MusicData {
             play_log_writer: Some(tx),
             ..data

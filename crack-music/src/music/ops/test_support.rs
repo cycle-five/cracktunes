@@ -66,11 +66,26 @@ pub fn titled(title: &str) -> AuxMetadata {
 /// A `MusicData` built without `Data`, each field the way `DataInner::default()`
 /// builds it, over a [`RecordingSurface`]. Adjust it with struct-update syntax.
 pub fn test_music_data() -> MusicData {
-    let voices = crate::music::voice::Voices::new(songbird::Config::default());
+    music_data_over(crate::music::voice::Voices::offline())
+}
+
+/// [`test_music_data`] whose voice connection is in `channel`: audit rows and
+/// queue views name it.
+pub fn test_music_data_in(channel: serenity::all::ChannelId) -> MusicData {
+    music_data_over(crate::music::voice::Voices::offline_in(channel))
+}
+
+/// A manager nothing reads: the field still exists until Task 6.
+fn songbird_for_tests() -> Arc<songbird::Songbird> {
+    songbird::Songbird::serenity_from_config(songbird::Config::default())
+}
+
+/// One `voices`, shared by the data and its queues.
+fn music_data_over(voices: crate::music::voice::Voices) -> MusicData {
     MusicData {
         database_pool: None,
-        songbird: voices.songbird(),
-        voices,
+        songbird: songbird_for_tests(),
+        voices: voices.clone(),
         ct_client: crack_testing::CrackTrackClient::default(),
         http_client: crate::http_utils::get_client().clone(),
         audit_tx: None,
@@ -81,7 +96,7 @@ pub fn test_music_data() -> MusicData {
         queue_locks: Arc::default(),
         guild: crack_guild::operations::GuildData::default(),
         surface: Arc::new(RecordingSurface::default()),
-        queues: Queues::fake(),
+        queues: Queues::fake_over(voices),
     }
 }
 
@@ -91,10 +106,8 @@ pub fn fake_player(data: &MusicData) -> Arc<FakePlayer> {
     data.queues.fake_player(GUILD)
 }
 
-/// `n` tracks titled t0..t(n-1) queued on `data`'s guild 1 and a new offline
-/// call, with their ids.
-pub async fn queue_on(data: &MusicData, n: usize) -> (Arc<Mutex<Call>>, Vec<uuid::Uuid>) {
-    let call = offline_call();
+/// `n` tracks titled t0..t(n-1) queued on `data`'s guild 1, with their ids.
+pub async fn queue_on(data: &MusicData, n: usize) -> Vec<uuid::Uuid> {
     let mut ids = Vec::new();
     let guard = data
         .lock_queue(GUILD, PlaybackOwner::Free, Actor::bot(BotReason::Autopause))
@@ -103,7 +116,6 @@ pub async fn queue_on(data: &MusicData, n: usize) -> (Arc<Mutex<Call>>, Vec<uuid
     for i in 0..n {
         let h = enqueue_input_back(
             &guard,
-            &call,
             PlaySource::url(format!("https://example.invalid/{i}")),
             Some(titled(&format!("t{i}"))),
             None,
@@ -112,27 +124,20 @@ pub async fn queue_on(data: &MusicData, n: usize) -> (Arc<Mutex<Call>>, Vec<uuid
         ids.push(h.id);
     }
     drop(guard);
-    (call, ids)
+    ids
 }
 
-/// `n` tracks titled t0..t(n-1) on an offline call, with the audit channel
+/// `n` tracks titled t0..t(n-1) on an offline guild, with the audit channel
 /// drained of the adds.
-pub async fn queue_of(
-    n: usize,
-) -> (
-    MusicData,
-    Arc<Mutex<Call>>,
-    Vec<uuid::Uuid>,
-    mpsc::Receiver<AuditEvent>,
-) {
+pub async fn queue_of(n: usize) -> (MusicData, Vec<uuid::Uuid>, mpsc::Receiver<AuditEvent>) {
     let (tx, mut rx) = mpsc::channel(256);
     let data = MusicData {
         audit_tx: Some(tx),
         ..test_music_data()
     };
-    let (call, ids) = queue_on(&data, n).await;
+    let ids = queue_on(&data, n).await;
     while rx.try_recv().is_ok() {}
-    (data, call, ids, rx)
+    (data, ids, rx)
 }
 
 /// A guard for `data`, acting as a member through the dashboard.

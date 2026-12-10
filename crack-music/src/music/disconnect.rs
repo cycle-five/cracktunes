@@ -77,7 +77,7 @@ mod test {
 
     /// Register a `Call` on `manager` without connecting, with `n` offline tracks.
     async fn register(data: &MusicData, manager: &songbird::Songbird, n: usize) {
-        let call = manager.get_or_insert(G);
+        let _call = manager.get_or_insert(G);
         let guard = data
             .lock_queue(
                 G,
@@ -89,7 +89,6 @@ mod test {
         for i in 0..n {
             crate::music::queue::enqueue_input_back(
                 &guard,
-                &call,
                 crate::music::player::PlaySource::url(format!("https://example.invalid/{i}")),
                 None,
                 None,

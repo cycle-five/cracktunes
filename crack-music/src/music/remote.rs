@@ -601,7 +601,7 @@ mod test {
     async fn a_stalled_driver_reads_as_neither_paused_nor_looping() {
         // An offline Call::standalone never answers get_info. The outer guard
         // makes a missing timeout fail the test instead of hanging it.
-        let (data, _call, _ids, _rx) = crate::music::ops::test_support::queue_of(1).await;
+        let (data, _ids, _rx) = crate::music::ops::test_support::queue_of(1).await;
         let got = tokio::time::timeout(
             Duration::from_secs(5),
             data.queues
@@ -825,7 +825,8 @@ mod test {
         /// echo with its progress line brought up to date, as after a skip.
         #[tokio::test]
         async fn pause_pauses_and_echoes_paused() {
-            let (data, call, _, mut rx) = queue_of(2).await;
+            let (data, _, mut rx) = queue_of(2).await;
+            let call = offline_call();
             let g = guard(&data).await;
             let (echo, settle) = run_control(&g, &call, Control::Pause, None).await.unwrap();
             assert_eq!(echo, Some(Echo::Paused));
@@ -835,7 +836,8 @@ mod test {
 
         #[tokio::test]
         async fn resume_resumes_and_echoes_resumed() {
-            let (data, call, _, mut rx) = queue_of(2).await;
+            let (data, _, mut rx) = queue_of(2).await;
+            let call = offline_call();
             let g = guard(&data).await;
             let (echo, settle) = run_control(&g, &call, Control::Resume, None).await.unwrap();
             assert_eq!(echo, Some(Echo::Resumed));
@@ -847,7 +849,8 @@ mod test {
         /// call never answers, so it would fail (the outer timeout guards a hang).
         #[tokio::test]
         async fn repeat_sets_what_was_asked_and_echoes_it() {
-            let (data, call, _, mut rx) = queue_of(1).await;
+            let (data, _, mut rx) = queue_of(1).await;
+            let call = offline_call();
             let g = guard(&data).await;
             let (echo, settle) = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
@@ -872,7 +875,8 @@ mod test {
 
         #[tokio::test]
         async fn remove_takes_out_that_track_and_names_it() {
-            let (data, call, ids, _) = queue_of(4).await;
+            let (data, ids, _) = queue_of(4).await;
+            let call = offline_call();
             let g = guard(&data).await;
             let (echo, settle) = run_control(&g, &call, Control::Remove { id: ids[2] }, None)
                 .await
@@ -889,7 +893,8 @@ mod test {
 
         #[tokio::test]
         async fn skip_advances_and_names_what_it_skipped() {
-            let (data, call, ids, _) = queue_of(3).await;
+            let (data, ids, _) = queue_of(3).await;
+            let call = offline_call();
             let g = guard(&data).await;
             let (echo, settle) = run_control(&g, &call, Control::Skip { expect: ids[0] }, None)
                 .await
@@ -906,7 +911,8 @@ mod test {
 
         #[tokio::test]
         async fn a_stale_skip_is_refused_and_changes_nothing() {
-            let (data, call, ids, mut rx) = queue_of(3).await;
+            let (data, ids, mut rx) = queue_of(3).await;
+            let call = offline_call();
             let g = guard(&data).await;
             let got = run_control(&g, &call, Control::Skip { expect: ids[1] }, None).await;
             assert!(matches!(got, Err(OpRefused::Stale)), "{got:?}");
@@ -918,7 +924,8 @@ mod test {
         /// and still settles, but there is nothing to echo.
         #[tokio::test]
         async fn a_pause_of_a_paused_track_echoes_nothing() {
-            let (data, call, _, mut rx) = queue_of(2).await;
+            let (data, _, mut rx) = queue_of(2).await;
+            let call = offline_call();
             let g = guard(&data).await;
             let (echo, settle) = run_control(&g, &call, Control::Pause, Some((true, false)))
                 .await
@@ -930,7 +937,8 @@ mod test {
 
         #[tokio::test]
         async fn shuffling_one_track_echoes_nothing() {
-            let (data, call, _, _) = queue_of(1).await;
+            let (data, _, _) = queue_of(1).await;
+            let call = offline_call();
             let g = guard(&data).await;
             let (echo, _) = run_control(&g, &call, Control::Shuffle, None)
                 .await
@@ -942,7 +950,7 @@ mod test {
         /// before-read.
         #[tokio::test]
         async fn the_before_read_of_a_stalled_driver_is_unknown_within_the_bound() {
-            let (data, _call, _, _) = queue_of(1).await;
+            let (data, _, _) = queue_of(1).await;
             let got = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 super::super::flags_before(&data.queues.get(GUILD)),
@@ -954,7 +962,8 @@ mod test {
 
         #[tokio::test]
         async fn shuffle_keeps_the_playing_track_first() {
-            let (data, call, ids, _) = queue_of(6).await;
+            let (data, ids, _) = queue_of(6).await;
+            let call = offline_call();
             let g = guard(&data).await;
             let (echo, settle) = run_control(&g, &call, Control::Shuffle, None)
                 .await

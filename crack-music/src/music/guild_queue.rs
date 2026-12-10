@@ -19,6 +19,7 @@ use crate::music::{
         Playback, QueueEntry, QueueView, SeekOutcome, SignalKind, TrackEnded, TrackGone,
         TrackSignal, Watch,
     },
+    voice::{Voice, Voices},
 };
 use dashmap::DashMap;
 use futures::FutureExt;
@@ -92,6 +93,7 @@ enum Announce {
 pub struct GuildQueue {
     state: Mutex<State>,
     player: Arc<dyn Player>,
+    voice: Voice,
     cmds: mpsc::UnboundedSender<Cmd>,
     announce: mpsc::UnboundedSender<Announce>,
 }
@@ -107,7 +109,7 @@ impl std::fmt::Debug for GuildQueue {
 impl GuildQueue {
     /// Spawns the driver and listener tasks; needs a tokio runtime.
     #[must_use]
-    pub fn new(guild: GuildId, factory: &PlayerFactory) -> Arc<Self> {
+    pub fn new(guild: GuildId, voice: Voice, factory: &PlayerFactory) -> Arc<Self> {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let (cmds, cmd_rx) = mpsc::unbounded_channel();
         let (announce, announce_rx) = mpsc::unbounded_channel();
@@ -115,6 +117,7 @@ impl GuildQueue {
         let queue = Arc::new(Self {
             state: Mutex::new(State::default()),
             player: player.clone(),
+            voice,
             cmds,
             announce,
         });
@@ -167,10 +170,7 @@ impl GuildQueue {
 
     pub async fn view(&self) -> QueueView {
         let entries = self.entries();
-        let channel = tokio::time::timeout(TRACK_INFO_TIMEOUT, self.player.voice_channel())
-            .await
-            .ok()
-            .flatten();
+        let channel = self.voice.channel().await;
         QueueView { channel, entries }
     }
 
@@ -712,6 +712,7 @@ pub(crate) fn panic_message(panic: &(dyn Any + Send)) -> &str {
 /// Every guild's queue. Cheap to clone; clones share the map.
 #[derive(Clone)]
 pub struct Queues {
+    voices: Voices,
     map: Arc<DashMap<GuildId, Arc<GuildQueue>>>,
     factory: PlayerFactory,
     #[cfg(any(test, feature = "test-support"))]
@@ -720,8 +721,9 @@ pub struct Queues {
 
 impl Queues {
     #[must_use]
-    pub fn new(factory: PlayerFactory) -> Self {
+    pub fn new(voices: Voices, factory: PlayerFactory) -> Self {
         Self {
+            voices,
             map: Arc::default(),
             factory,
             #[cfg(any(test, feature = "test-support"))]
@@ -733,10 +735,18 @@ impl Queues {
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn fake() -> Self {
+        Self::fake_over(Voices::offline())
+    }
+
+    /// [`Queues::fake`], reading channels from `voices`: share the one a test's
+    /// `MusicData` holds.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn fake_over(voices: Voices) -> Self {
         let (factory, fakes) = crate::music::player::FakePlayer::factory();
         Self {
             fakes: Some(fakes),
-            ..Self::new(factory)
+            ..Self::new(voices, factory)
         }
     }
 
@@ -760,7 +770,7 @@ impl Queues {
     pub fn get(&self, guild: GuildId) -> Arc<GuildQueue> {
         self.map
             .entry(guild)
-            .or_insert_with(|| GuildQueue::new(guild, &self.factory))
+            .or_insert_with(|| GuildQueue::new(guild, self.voices.of(guild), &self.factory))
             .clone()
     }
 
@@ -790,7 +800,7 @@ mod tests {
 
     fn queue() -> (Arc<GuildQueue>, Arc<FakePlayer>) {
         let (factory, fakes) = FakePlayer::factory();
-        let q = GuildQueue::new(G, &factory);
+        let q = GuildQueue::new(G, Voices::offline().of(G), &factory);
         let fake = fakes.of(G).expect("the factory made a player");
         (q, fake)
     }
@@ -1318,7 +1328,7 @@ mod tests {
     #[tokio::test]
     async fn changes_do_not_wait_on_the_player() {
         let factory: PlayerFactory = Arc::new(|_guild, _events| Arc::new(PendingPlayer));
-        let q = GuildQueue::new(G, &factory);
+        let q = GuildQueue::new(G, Voices::offline().of(G), &factory);
         let v = push(&q, &["a", "b", "c"]);
         assert_eq!(ids(&q), v);
         assert_eq!(q.skip_current().map(|e| e.id), Some(v[0]));
@@ -1330,7 +1340,7 @@ mod tests {
     #[tokio::test]
     async fn a_seek_times_out_when_the_player_hangs() {
         let factory: PlayerFactory = Arc::new(|_guild, _events| Arc::new(PendingPlayer));
-        let q = GuildQueue::new(G, &factory);
+        let q = GuildQueue::new(G, Voices::offline().of(G), &factory);
         let v = push(&q, &["a"]);
         assert_eq!(
             q.seek(v[0], SECS(5), Some(Duration::from_millis(50))).await,

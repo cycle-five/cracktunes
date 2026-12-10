@@ -460,14 +460,13 @@ pub async fn gp_start(
         )
         .await?;
     let cleared_queue = {
-        let handler = call.lock().await;
         let non_empty = !data.queue(guild_id).is_empty();
         if non_empty {
             #[expect(
                 clippy::disallowed_methods,
                 reason = "/gp start stops any leftover queue as the game owner before the first round"
             )]
-            stop_queue(&guard, &handler);
+            stop_queue(&guard).await;
         }
         non_empty
     };
@@ -700,7 +699,7 @@ pub async fn gp_skip(ctx: Context<'_>) -> Result<(), Error> {
             return Err(CrackedError::GameNotPlaying.into());
         }
     }
-    let call = crate::commands::connected_call(&data.songbird, guild_id, None)
+    let _call = crate::commands::connected_call(&data.songbird, guild_id, None)
         .await
         .ok_or(CrackedError::NotConnected)?;
     {
@@ -715,7 +714,6 @@ pub async fn gp_skip(ctx: Context<'_>) -> Result<(), Error> {
                 crate::music::audit::Actor::from_ctx(&ctx),
             )
             .await?;
-        let handler = call.lock().await;
         if data.queue(guild_id).is_empty() {
             return Err(CrackedError::NothingPlaying.into());
         }
@@ -724,7 +722,7 @@ pub async fn gp_skip(ctx: Context<'_>) -> Result<(), Error> {
             clippy::disallowed_methods,
             reason = "/gp skip is the game owner moving its own round on"
         )]
-        force_skip_top_track(&guard, &handler).await?;
+        force_skip_top_track(&guard).await?;
     }
     ctx.send_reply(CrackedMessage::GpRoundSkipped, true).await?;
     Ok(())
@@ -839,7 +837,7 @@ async fn gp_voteskip_internal(ctx: Context<'_>) -> CrackedResult<GpVoteAnswer> {
         ),
     };
     if !matches!(outcome, GpVoteSkipOutcome::Counted { .. }) {
-        let call = crate::commands::connected_call(&data.songbird, guild_id, None)
+        let _call = crate::commands::connected_call(&data.songbird, guild_id, None)
             .await
             .ok_or(CrackedError::NotConnected)?;
         // Locking as `Game` succeeds here because this guild's game already
@@ -853,7 +851,6 @@ async fn gp_voteskip_internal(ctx: Context<'_>) -> CrackedResult<GpVoteAnswer> {
                 crate::music::audit::Actor::from_ctx(&ctx),
             )
             .await?;
-        let handler = call.lock().await;
         if data.queue(guild_id).is_empty() {
             return Err(CrackedError::NothingPlaying);
         }
@@ -862,7 +859,7 @@ async fn gp_voteskip_internal(ctx: Context<'_>) -> CrackedResult<GpVoteAnswer> {
             clippy::disallowed_methods,
             reason = "a /gp vote-skip is the game owner moving its own round on"
         )]
-        force_skip_top_track(&guard, &handler).await?;
+        force_skip_top_track(&guard).await?;
     }
     Ok(answer)
 }
@@ -960,7 +957,7 @@ pub async fn gp_end(ctx: Context<'_>) -> Result<(), Error> {
         reason = "raw Songbird::get on purpose (#507: cleanup reaches any registered Call), and the game owner stopping its own queue"
     )]
     let was_playing = match data.songbird.get(guild_id) {
-        Some(call) => {
+        Some(_call) => {
             // `gp_park_for_end` only sets a flag -- the game stays in the map,
             // and with it the lease, until `gp_remove_if_parked` collects it in
             // the track-end handler. So the game still owns playback here and
@@ -973,9 +970,8 @@ pub async fn gp_end(ctx: Context<'_>) -> Result<(), Error> {
                     crate::music::audit::Actor::from_ctx(&ctx),
                 )
                 .await?;
-            let handler = call.lock().await;
             let playing = !data.queue(guild_id).is_empty();
-            stop_queue(&guard, &handler);
+            stop_queue(&guard).await;
             playing
             // Both locks drop with this arm, before the replies below.
         },

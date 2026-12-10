@@ -89,11 +89,12 @@ pub async fn pause(cx: &OpCx) -> Result<Done<Paused>, OpRefused> {
     reason = "music::ops is where these are orchestrated"
 )]
 pub async fn pause_on(g: &QueueGuard, call: &Arc<Mutex<Call>>) -> Result<Done<Paused>, OpRefused> {
-    let handler = call.lock().await;
     if g.queue().is_empty() {
         return Err(OpRefused::NothingPlaying);
     }
-    pause_queue(g, &handler).map_err(|_| OpRefused::Failed(Failure::Pause))?;
+    pause_queue(g)
+        .await
+        .map_err(|_| OpRefused::Failed(Failure::Pause))?;
     Ok(Done {
         outcome: Paused,
         // "Paused at 1:12", not an end time Discord counts down past.
@@ -115,11 +116,12 @@ pub(crate) async fn resume_on(
     g: &QueueGuard,
     call: &Arc<Mutex<Call>>,
 ) -> Result<Done<Resumed>, OpRefused> {
-    let handler = call.lock().await;
     if g.queue().is_empty() {
         return Err(OpRefused::NothingPlaying);
     }
-    resume_queue(g, &handler).map_err(|_| OpRefused::Failed(Failure::Resume))?;
+    resume_queue(g)
+        .await
+        .map_err(|_| OpRefused::Failed(Failure::Resume))?;
     Ok(Done {
         outcome: Resumed,
         // The end time moved by however long the track sat paused.
@@ -143,14 +145,13 @@ pub async fn repeat_on(
     if !queue.has_current() {
         return Err(OpRefused::NothingPlaying);
     }
-    let voice = call.lock().await.current_channel();
     // The queue knows whether it repeats: no question to the player, so
     // nothing here can stall under the lease.
     let on = on.unwrap_or(!queue.looping());
     if !queue.set_looping(on) {
         return Err(OpRefused::NothingPlaying);
     }
-    g.record(voice, Action::Repeat { on });
+    g.record(Action::Repeat { on }).await;
     Ok(Done {
         outcome: Repeat { on },
         // "on repeat" in place of the end time, or the end time back.
@@ -254,7 +255,8 @@ mod test {
     /// "Paused at 1:12" while paused and a fresh end time once resumed.
     #[tokio::test]
     async fn pause_and_resume_record_and_settle_now_playing() {
-        let (data, call, _, mut rx) = queue_of(2).await;
+        let (data, _, mut rx) = queue_of(2).await;
+        let call = offline_call();
         let g = guard(&data).await;
         let done = pause_on(&g, &call).await.unwrap();
         assert_eq!(*done.settle(), Settle::NowPlaying);
@@ -275,7 +277,8 @@ mod test {
 
     #[tokio::test]
     async fn pausing_an_empty_queue_is_nothing_playing() {
-        let (data, call, _, mut rx) = queue_of(0).await;
+        let (data, _, mut rx) = queue_of(0).await;
+        let call = offline_call();
         let g = guard(&data).await;
         assert!(matches!(
             pause_on(&g, &call).await,
@@ -292,7 +295,8 @@ mod test {
     /// an end time, or the end time back.
     #[tokio::test]
     async fn repeat_sets_explicitly_and_records_what_it_set() {
-        let (data, call, _, mut rx) = queue_of(1).await;
+        let (data, _, mut rx) = queue_of(1).await;
+        let call = offline_call();
         let g = guard(&data).await;
         let on = repeat_on(&g, &call, Some(true)).await.unwrap();
         assert!(on.outcome().on);
@@ -308,7 +312,8 @@ mod test {
 
     #[tokio::test]
     async fn repeat_with_nothing_playing_is_refused() {
-        let (data, call, _, _) = queue_of(0).await;
+        let (data, _, _) = queue_of(0).await;
+        let call = offline_call();
         let g = guard(&data).await;
         assert!(matches!(
             repeat_on(&g, &call, Some(true)).await,
@@ -319,7 +324,7 @@ mod test {
     #[tokio::test]
     async fn volume_reports_the_real_old_value() {
         use crack_guild::{operations::GuildSettingsOperations, settings::GuildSettings};
-        let (data, _, _, _) = queue_of(0).await;
+        let (data, _, _) = queue_of(0).await;
         data.guild.guild_settings_map.write().await.insert(
             GUILD,
             GuildSettings::new(crack_types::discord::ToRef::to_ref(&GUILD), None, None),
@@ -333,7 +338,7 @@ mod test {
     #[tokio::test]
     async fn setting_volume_never_creates_settings() {
         use crack_guild::{operations::GuildSettingsOperations, settings::DEFAULT_VOLUME_LEVEL};
-        let (data, _, _, _) = queue_of(0).await;
+        let (data, _, _) = queue_of(0).await;
         assert_eq!(
             data.guild.set_volume(GUILD, 0.7).await,
             DEFAULT_VOLUME_LEVEL
@@ -350,7 +355,8 @@ mod test {
     #[tokio::test]
     async fn volume_op_returns_old_and_new_as_fractions() {
         use crack_guild::{operations::GuildSettingsOperations, settings::GuildSettings};
-        let (data, call, _, mut rx) = queue_of(1).await;
+        let (data, _, mut rx) = queue_of(1).await;
+        let call = offline_call();
         data.guild.guild_settings_map.write().await.insert(
             GUILD,
             GuildSettings::new(crack_types::discord::ToRef::to_ref(&GUILD), None, None),
@@ -365,7 +371,8 @@ mod test {
 
     #[tokio::test]
     async fn seeking_nothing_is_refused() {
-        let (data, call, _, _) = queue_of(0).await;
+        let (data, _, _) = queue_of(0).await;
+        let call = offline_call();
         let g = guard(&data).await;
         assert!(matches!(
             seek_on(g, &call, Duration::from_secs(5), SEEK_TIMEOUT).await,
@@ -408,11 +415,13 @@ mod test {
     async fn a_seek_releases_the_lease_before_it_waits() {
         let factory: crate::music::player::PlayerFactory =
             Arc::new(|_guild, _events| Arc::new(SeekNeverConfirms));
+        let base = test_music_data();
         let data = MusicData {
-            queues: crate::music::guild_queue::Queues::new(factory),
-            ..test_music_data()
+            queues: crate::music::guild_queue::Queues::new(base.voices.clone(), factory),
+            ..base
         };
-        let (call, _ids) = queue_on(&data, 1).await;
+        let _ids = queue_on(&data, 1).await;
+        let call = offline_call();
         let g = guard(&data).await;
         let limit = Duration::from_millis(1500);
         let seek = tokio::spawn({
@@ -433,7 +442,8 @@ mod test {
 
     #[tokio::test]
     async fn a_seek_goes_to_the_current_track() {
-        let (data, call, ids, _rx) = queue_of(2).await;
+        let (data, ids, _rx) = queue_of(2).await;
+        let call = offline_call();
         let g = guard(&data).await;
         let done = seek_on(g, &call, Duration::from_secs(5), SEEK_TIMEOUT)
             .await
@@ -450,7 +460,8 @@ mod test {
 
     #[tokio::test]
     async fn a_seek_the_player_refuses_is_seek_failed() {
-        let (data, call, _ids, _rx) = queue_of(1).await;
+        let (data, _ids, _rx) = queue_of(1).await;
+        let call = offline_call();
         fake_player(&data).set_seek_result(Err(crate::music::view::TrackGone("no".into())));
         let g = guard(&data).await;
         assert!(matches!(
@@ -463,7 +474,8 @@ mod test {
     /// nothing under the lease can stall.
     #[tokio::test]
     async fn the_repeat_toggle_flips_the_queues_own_flag() {
-        let (data, call, _, mut rx) = queue_of(1).await;
+        let (data, _, mut rx) = queue_of(1).await;
+        let call = offline_call();
         let g = guard(&data).await;
         let on = repeat_on(&g, &call, None).await.unwrap();
         assert!(on.outcome().on);
@@ -484,7 +496,8 @@ mod test {
 
     #[tokio::test]
     async fn volume_is_stored_and_sent_to_the_player() {
-        let (data, call, _, _rx) = queue_of(1).await;
+        let (data, _, _rx) = queue_of(1).await;
+        let call = offline_call();
         let _done = volume_on(&call, &data, GUILD, 70).await.unwrap();
         data.queues.get(GUILD).settled().await;
         assert!(fake_player(&data)
@@ -494,7 +507,7 @@ mod test {
 
     #[tokio::test]
     async fn the_track_volume_is_the_players_or_the_fallback() {
-        let (data, _call, _, _rx) = queue_of(1).await;
+        let (data, _, _rx) = queue_of(1).await;
         let cx = OpCx {
             data: data.clone(),
             ..cx_without_call()
@@ -515,7 +528,7 @@ mod test {
         assert_eq!(track_volume(&queue).await, 0.42);
         player.set_progress(None);
         assert_eq!(track_volume(&queue).await, FALLBACK_TRACK_VOLUME);
-        let (empty, _call, _, _rx) = queue_of(0).await;
+        let (empty, _, _rx) = queue_of(0).await;
         assert_eq!(
             track_volume(&empty.queues.get(GUILD)).await,
             FALLBACK_TRACK_VOLUME

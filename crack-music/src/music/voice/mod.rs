@@ -54,6 +54,14 @@ pub struct Voice {
     guild: GuildId,
 }
 
+impl std::fmt::Debug for Voice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Voice")
+            .field("guild", &self.guild)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A complete connection is exactly what `connected_call` has always tested:
 /// connection info AND a channel.
 fn state_of(call: &Call) -> VoiceState {

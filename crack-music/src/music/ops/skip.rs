@@ -69,15 +69,14 @@ pub(crate) async fn skip_on(
 ) -> Result<Done<Skipped>, OpRefused> {
     let queue = g.queue();
     let (was, now, count) = {
-        let handler = call.lock().await;
         let was = queue.current().ok_or(OpRefused::NothingPlaying)?;
         if expect.is_some_and(|id| id != was.id) {
             return Err(OpRefused::Stale);
         }
         let count = count.max(1).min(queue.len());
-        drain_after_current(g, &handler, count - 1);
+        drain_after_current(g, count - 1).await;
         // `force_skip_top_track` has no `Err` path today.
-        force_skip_top_track(g, &handler)
+        force_skip_top_track(g)
             .await
             .map_err(|_| OpRefused::Failed(Failure::Skip))?;
         (was, queue.current(), count)
@@ -151,7 +150,8 @@ mod test {
 
     #[tokio::test]
     async fn skip_one_plays_the_next_and_settles_now_playing() {
-        let (data, call, ids, mut rx) = queue_of(3).await;
+        let (data, ids, mut rx) = queue_of(3).await;
+        let call = offline_call();
         let g = guard(&data).await;
         let done = skip_on(&g, &call, 1, None).await.unwrap();
         assert_eq!(*done.settle(), Settle::NowPlaying);
@@ -165,7 +165,8 @@ mod test {
 
     #[tokio::test]
     async fn skip_n_drains_then_skips() {
-        let (data, call, ids, _) = queue_of(5).await;
+        let (data, ids, _) = queue_of(5).await;
+        let call = offline_call();
         let g = guard(&data).await;
         let _ = skip_on(&g, &call, 3, None).await.unwrap();
         assert_eq!(ids_of(&data).await, ids[3..].to_vec());
@@ -173,7 +174,8 @@ mod test {
 
     #[tokio::test]
     async fn skipping_more_than_queued_empties_it() {
-        let (data, call, _, _) = queue_of(2).await;
+        let (data, _, _) = queue_of(2).await;
+        let call = offline_call();
         let g = guard(&data).await;
         let done = skip_on(&g, &call, 9, None).await.unwrap();
         assert!(ids_of(&data).await.is_empty());
@@ -183,7 +185,8 @@ mod test {
 
     #[tokio::test]
     async fn skipping_zero_skips_one() {
-        let (data, call, ids, _) = queue_of(3).await;
+        let (data, ids, _) = queue_of(3).await;
+        let call = offline_call();
         let g = guard(&data).await;
         let done = skip_on(&g, &call, 0, None).await.unwrap();
         assert_eq!(done.outcome().count, 1);
@@ -193,7 +196,8 @@ mod test {
 
     #[tokio::test]
     async fn a_stale_expect_skips_nothing() {
-        let (data, call, ids, mut rx) = queue_of(3).await;
+        let (data, ids, mut rx) = queue_of(3).await;
+        let call = offline_call();
         let g = guard(&data).await;
         let got = skip_on(&g, &call, 1, Some(ids[1])).await;
         assert!(matches!(got, Err(OpRefused::Stale)));
@@ -203,7 +207,8 @@ mod test {
 
     #[tokio::test]
     async fn the_current_expect_skips() {
-        let (data, call, ids, _) = queue_of(2).await;
+        let (data, ids, _) = queue_of(2).await;
+        let call = offline_call();
         let g = guard(&data).await;
         let _ = skip_on(&g, &call, 1, Some(ids[0])).await.unwrap();
         assert_eq!(ids_of(&data).await, vec![ids[1]]);
@@ -211,7 +216,8 @@ mod test {
 
     #[tokio::test]
     async fn skipping_an_empty_queue_is_nothing_playing() {
-        let (data, call, _, _) = queue_of(0).await;
+        let (data, _, _) = queue_of(0).await;
+        let call = offline_call();
         let g = guard(&data).await;
         assert!(matches!(
             skip_on(&g, &call, 1, None).await,
@@ -268,7 +274,8 @@ mod test {
 
     #[tokio::test]
     async fn skip_names_the_track_it_skipped() {
-        let (data, call, ids, _) = queue_of(3).await;
+        let (data, ids, _) = queue_of(3).await;
+        let call = offline_call();
         let g = guard(&data).await;
         let done = skip_on(&g, &call, 1, Some(ids[0])).await.unwrap();
         let s = done.outcome();

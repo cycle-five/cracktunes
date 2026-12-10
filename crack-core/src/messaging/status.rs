@@ -1009,7 +1009,7 @@ mod tests {
         use crate::music::ops::test_support::queue_on;
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let data = crate::Data::default();
-            let (_call, _ids) = queue_on(&data.music_data(), 1).await;
+            let _ids = queue_on(&data.music_data(), 1).await;
             note_command_channel(&data, GUILD, ch(10)).await;
             let t = FakeTransport::default();
 
@@ -1043,7 +1043,7 @@ mod tests {
         use crate::music::ops::test_support::queue_on;
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let data = crate::Data::default();
-            let (_call, _ids) = queue_on(&data.music_data(), 1).await;
+            let _ids = queue_on(&data.music_data(), 1).await;
             buttons_off(&data).await;
             note_command_channel(&data, GUILD, ch(10)).await;
             let t = FakeTransport::default();
@@ -1112,7 +1112,8 @@ mod tests {
         use crate::music::ops::test_support::queue_on;
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let data = crate::Data::default();
-            let (call, _ids) = queue_on(&data.music_data(), 1).await;
+            let _ids = queue_on(&data.music_data(), 1).await;
+            let call = crate::music::ops::test_support::offline_call();
             note_command_channel(&data, GUILD, ch(10)).await;
             let t = FakeTransport::default();
             buttons_switched(&data, &t, GUILD, true, Some(&call)).await;

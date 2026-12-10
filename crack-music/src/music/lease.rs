@@ -107,6 +107,9 @@ pub struct QueueGuard {
     actor: crate::music::audit::Actor,
     /// The guild's queue, taken when the guard was.
     queue: Arc<crate::music::guild_queue::GuildQueue>,
+    /// The guild's voice connection; its channel is what every change is
+    /// recorded in.
+    voice: crate::music::voice::Voice,
     /// A clone of `Data::audit_tx`.
     audit_tx: Option<tokio::sync::mpsc::Sender<crate::music::audit::AuditEvent>>,
     /// Dropping this releases the per-guild mutex. Never read.
@@ -132,19 +135,23 @@ impl QueueGuard {
         &self.actor
     }
 
-    /// Record a change made under this guard. Call it only after the change
-    /// succeeded. Never waits and never fails: see `audit::emit`.
-    pub fn record(
-        &self,
-        voice: Option<songbird::id::ChannelId>,
-        action: crate::music::audit::Action,
-    ) {
+    /// The guild's voice connection.
+    #[must_use]
+    pub fn voice(&self) -> &crate::music::voice::Voice {
+        &self.voice
+    }
+
+    /// Record a change made under this guard, in the channel the voice
+    /// connection is in now. Call it only after the change succeeded. Never
+    /// fails: see `audit::emit`.
+    pub async fn record(&self, action: crate::music::audit::Action) {
+        let voice = self.voice.channel().await;
         crate::music::audit::emit(
             self.audit_tx.as_ref(),
             crate::music::audit::AuditEvent {
                 at: chrono::Utc::now(),
                 guild_id: self.guild_id,
-                voice_channel: voice.map(|c| serenity::all::ChannelId::new(c.get())),
+                voice_channel: voice,
                 actor: self.actor.clone(),
                 action,
             },
@@ -232,6 +239,7 @@ impl crate::music::MusicData {
             guild_id,
             actor,
             queue: self.queues.get(guild_id),
+            voice: self.voices.of(guild_id),
             audit_tx: self.audit_tx.clone(),
             _exclusion: lock.lock_owned().await,
         })
@@ -250,13 +258,13 @@ mod test {
         test_music_data()
     }
 
-    #[test]
-    fn a_guild_with_no_claim_is_free() {
+    #[tokio::test]
+    async fn a_guild_with_no_claim_is_free() {
         assert_eq!(data().playback_owner(G), PlaybackOwner::Free);
     }
 
-    #[test]
-    fn claim_then_release_round_trips() {
+    #[tokio::test]
+    async fn claim_then_release_round_trips() {
         let d = data();
         d.claim_playback(G, PlaybackOwner::Game)
             .expect("free guild accepts a claim");
@@ -265,8 +273,8 @@ mod test {
         assert_eq!(d.playback_owner(G), PlaybackOwner::Free);
     }
 
-    #[test]
-    fn releasing_a_guild_that_owns_nothing_is_a_no_op() {
+    #[tokio::test]
+    async fn releasing_a_guild_that_owns_nothing_is_a_no_op() {
         // The game-end paths are event-driven and can each arrive first, so a
         // double release is normal, not an error.
         let d = data();
@@ -275,8 +283,8 @@ mod test {
         assert_eq!(d.playback_owner(G), PlaybackOwner::Free);
     }
 
-    #[test]
-    fn re_claiming_as_the_same_owner_succeeds() {
+    #[tokio::test]
+    async fn re_claiming_as_the_same_owner_succeeds() {
         // Defensive idempotency: `gp_start` only claims from an Entry::Vacant
         // branch, so this should be unreachable -- but failing here would turn a
         // harmless double-claim into a refused /gp start.
@@ -286,8 +294,8 @@ mod test {
             .expect("same owner may re-claim");
     }
 
-    #[test]
-    fn a_claim_is_per_guild() {
+    #[tokio::test]
+    async fn a_claim_is_per_guild() {
         let d = data();
         d.claim_playback(G, PlaybackOwner::Game).unwrap();
         assert_eq!(d.playback_owner(H), PlaybackOwner::Free);
@@ -407,7 +415,7 @@ mod test {
             .lock_queue(G, PlaybackOwner::Free, Actor::bot(BotReason::Autopause))
             .await
             .unwrap();
-        guard.record(None, Action::Pause);
+        guard.record(Action::Pause).await;
         let e = rx.try_recv().expect("recorded");
         assert_eq!(
             (e.guild_id, e.action, e.actor),

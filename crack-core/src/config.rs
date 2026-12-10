@@ -351,8 +351,9 @@ pub async fn poise_framework(
         bot_settings: config.clone(),
         guild_settings_map: Arc::new(RwLock::new(cloned_map)),
         songbird: manager.clone(),
-        voices,
+        voices: voices.clone(),
         queues: crack_music::music::guild_queue::Queues::new(
+            voices,
             crack_music::music::songbird_player::SongbirdPlayer::factory(
                 manager.clone(),
                 crate::http_utils::get_client().clone(),

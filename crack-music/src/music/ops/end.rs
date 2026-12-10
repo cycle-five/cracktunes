@@ -42,12 +42,11 @@ pub(crate) async fn stop_on(
     g: &QueueGuard,
     call: &Arc<Mutex<Call>>,
 ) -> Result<Done<Stopped>, OpRefused> {
-    let handler = call.lock().await;
     let removed = g.queue().len();
     if removed == 0 {
         return Err(OpRefused::NothingPlaying);
     }
-    stop_queue(g, &handler);
+    stop_queue(g).await;
     Ok(Done {
         outcome: Stopped { removed },
         settle: Settle::Finished,
@@ -83,7 +82,8 @@ mod test {
 
     #[tokio::test]
     async fn stop_empties_the_queue_and_settles_finished() {
-        let (data, call, _, mut rx) = queue_of(3).await;
+        let (data, _, mut rx) = queue_of(3).await;
+        let call = offline_call();
         let g = guard(&data).await;
         let d = stop_on(&g, &call).await.unwrap();
         assert_eq!(
@@ -99,7 +99,8 @@ mod test {
 
     #[tokio::test]
     async fn stopping_nothing_is_nothing_playing() {
-        let (data, call, _, _) = queue_of(0).await;
+        let (data, _, _) = queue_of(0).await;
+        let call = offline_call();
         let g = guard(&data).await;
         assert!(matches!(
             stop_on(&g, &call).await,
