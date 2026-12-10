@@ -720,7 +720,6 @@ mod test {
     use crate::music::guild_queue::Queues;
     use crate::music::ops::test_support::*;
     use crate::music::player::{FakeCall, PlayLink, Player, PlayerFactory};
-    use crate::music::songbird_player::SongbirdPlayer;
     use crate::music::{MusicData, PlaybackOwner};
     use songbird::Call;
     use std::sync::Arc;
@@ -799,20 +798,56 @@ mod test {
         assert_ne!(auto.entry.id, user.entry.id, "each track has its own id");
     }
 
-    /// The primitives are called with the guild's `Call` locked, and the
-    /// player needs that lock to do anything: a primitive that waited on the
-    /// player would deadlock the bot.
+    /// A player that never answers: every call to it pends forever.
+    struct NeverAnswers;
+
+    #[serenity::async_trait]
+    impl Player for NeverAnswers {
+        async fn play(&self, _req: crate::music::player::PlayRequest) {
+            std::future::pending().await
+        }
+        async fn prepare(&self, _req: crate::music::player::PlayRequest) {
+            std::future::pending().await
+        }
+        async fn forget_prepared(&self) {
+            std::future::pending().await
+        }
+        async fn stop(&self, _id: uuid::Uuid) {
+            std::future::pending().await
+        }
+        async fn pause(&self) {
+            std::future::pending().await
+        }
+        async fn resume(&self) {
+            std::future::pending().await
+        }
+        async fn set_volume(&self, _volume: f32) {
+            std::future::pending().await
+        }
+        async fn set_looping(&self, _on: bool) {
+            std::future::pending().await
+        }
+        async fn seek(
+            &self,
+            _id: uuid::Uuid,
+            _to: Duration,
+        ) -> Result<(), crate::music::view::TrackGone> {
+            std::future::pending().await
+        }
+        async fn progress(&self, _id: uuid::Uuid) -> Option<crate::music::player::Progress> {
+            std::future::pending().await
+        }
+    }
+
+    /// The primitives change the queue and tell the player afterwards: a
+    /// primitive that waited on the player would hang the bot. (Until the
+    /// voice owner this was proved with the guild's `Call` locked; no
+    /// primitive touches a call now, so the player that never answers is
+    /// what is left to prove it with.)
     #[tokio::test]
     #[expect(clippy::disallowed_methods, reason = "test fixture")]
-    async fn a_primitive_under_the_call_lock_does_not_wait() {
-        let call = offline_call();
-        let factory: PlayerFactory = {
-            let call = call.clone();
-            Arc::new(move |_guild, events| {
-                SongbirdPlayer::on_call(call.clone(), reqwest::Client::new(), events)
-                    as Arc<dyn Player>
-            })
-        };
+    async fn a_primitive_does_not_wait_on_a_player_that_never_answers() {
+        let factory: PlayerFactory = Arc::new(|_guild, _events| Arc::new(NeverAnswers));
         let base = test_music_data();
         let data = MusicData {
             queues: Queues::new(base.voices.clone(), factory),
@@ -823,7 +858,6 @@ mod test {
             .await
             .unwrap();
         let queue = guard.queue().clone();
-        let handler = call.lock().await;
         queue.push_back(
             (0..3)
                 .map(|i| {
@@ -846,11 +880,7 @@ mod test {
             stop_queue(&guard).await;
         })
         .await
-        .expect("a primitive waited on the player while the call was locked");
-        drop(handler);
-        tokio::time::timeout(Duration::from_secs(10), queue.settled())
-            .await
-            .expect("the queue settles once the call is free");
+        .expect("a primitive waited on a player that never answers");
         assert!(queue.is_empty());
     }
 

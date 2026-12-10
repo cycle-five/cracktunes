@@ -1,9 +1,7 @@
 //! Add one track the member chose (a dashboard search hit) to the end of the
 //! queue or to play next. The one op that queues; it closes the gap the ops
 //! layer left. Spec §2.
-use super::{
-    begin, Arc, Call, CrackedError, Done, GuildId, Mutex, OpCx, OpRefused, QueueGuard, Settle,
-};
+use super::{begin, CrackedError, Done, GuildId, OpCx, OpRefused, QueueGuard, Settle};
 use crate::{
     db::play_log_writer::MetadataMsg,
     music::queue::{enqueue_resolved_track_next, enqueue_resolved_tracks_back},
@@ -45,8 +43,8 @@ pub async fn add(
     if !public {
         return Err(OpRefused::Invalid(ADD_UNPLAYABLE));
     }
-    let (g, call) = begin(cx).await?;
-    add_with(cx, &g, &call, &track, at, user, member_name).await
+    let g = begin(cx).await?;
+    add_with(cx, &g, &track, at, user, member_name).await
 }
 
 /// [`add`] past the lease and the call lookup, so a test can run all of it on
@@ -54,7 +52,6 @@ pub async fn add(
 async fn add_with(
     cx: &OpCx,
     g: &QueueGuard,
-    call: &Arc<Mutex<Call>>,
     track: &SavedTrack,
     at: At,
     user: UserId,
@@ -63,12 +60,8 @@ async fn add_with(
     // A member queued something: autoplay's buffered picks no longer apply,
     // as for /play (Ruling 49).
     cx.data.autoplay_buffer.clear(cx.guild_id);
-    let added = add_on(g, call, track, at, user).await?;
-    let channel = call
-        .lock()
-        .await
-        .current_channel()
-        .map(|c| ChannelId::new(c.get()));
+    let added = add_on(g, track, at, user).await?;
+    let channel = g.voice().channel().await;
     if let Some(tx) = &cx.data.play_log_writer {
         let msg = play_log_message(track, user, member_name, cx.guild_id, channel);
         // try_send, as the /play paths do: a wedged writer must not block an add.
@@ -79,14 +72,13 @@ async fn add_with(
     Ok(Done {
         outcome: added,
         settle: Settle::QueueMessages,
-        call: Some(call.clone()),
+        connected: true,
     })
 }
 
-/// The add itself, under `guard`, on `call`. No Discord, no database.
+/// The add itself, under `guard`. No Discord, no database.
 pub(crate) async fn add_on(
     guard: &QueueGuard,
-    _call: &Arc<Mutex<Call>>,
     track: &SavedTrack,
     at: At,
     user: UserId,
@@ -139,7 +131,7 @@ pub(crate) fn play_log_message(
 
 #[cfg(test)]
 mod test {
-    use super::super::test_support::{guard, ids_of, offline_call, queue_of, recorded, GUILD};
+    use super::super::test_support::{guard, ids_of, queue_of, recorded, GUILD};
     use super::*;
     use crate::music::audit::{Action, AddAt};
     use crate::music::MusicData;
@@ -167,9 +159,8 @@ mod test {
     #[tokio::test]
     async fn end_appends_as_the_member_and_records_one_back_add() {
         let (data, ids, mut rx) = queue_of(3).await;
-        let call = offline_call();
         let g = guard(&data).await;
-        let added = add_on(&g, &call, &song(7), At::End, UserId::new(42))
+        let added = add_on(&g, &song(7), At::End, UserId::new(42))
             .await
             .unwrap();
         assert_eq!(
@@ -193,9 +184,8 @@ mod test {
     #[tokio::test]
     async fn next_lands_right_behind_the_playing_track() {
         let (data, ids, mut rx) = queue_of(3).await;
-        let call = offline_call();
         let g = guard(&data).await;
-        add_on(&g, &call, &song(8), At::Next, UserId::new(42))
+        add_on(&g, &song(8), At::Next, UserId::new(42))
             .await
             .unwrap();
         let now = ids_of(&data).await;
@@ -217,9 +207,8 @@ mod test {
     async fn next_with_nothing_between_stays_last() {
         for n in [0, 1] {
             let (data, ids, _rx) = queue_of(n).await;
-            let call = offline_call();
             let g = guard(&data).await;
-            add_on(&g, &call, &song(9), At::Next, UserId::new(42))
+            add_on(&g, &song(9), At::Next, UserId::new(42))
                 .await
                 .unwrap();
             let now = ids_of(&data).await;
@@ -236,8 +225,8 @@ mod test {
     }
 
     #[tokio::test]
-    async fn add_refuses_without_a_call() {
-        let cx = super::super::test_support::cx_without_call();
+    async fn add_refuses_when_not_connected() {
+        let cx = super::super::test_support::cx_offline();
         assert!(matches!(
             add(&cx, song(1), At::End, "m").await,
             Err(OpRefused::NotConnected)
@@ -248,7 +237,7 @@ mod test {
     /// enqueue (`Invalid`, not `NotConnected`). IP literals, so no DNS.
     #[tokio::test]
     async fn add_refuses_a_non_public_url_before_the_lease() {
-        let cx = super::super::test_support::cx_without_call();
+        let cx = super::super::test_support::cx_offline();
         for url in [
             "http://127.0.0.1/x",
             "http://192.168.1.5/x",
@@ -277,7 +266,7 @@ mod test {
             .unwrap();
         let cx = OpCx {
             data: d,
-            ..super::super::test_support::cx_without_call()
+            ..super::super::test_support::cx_offline()
         };
         assert!(matches!(
             add(&cx, song(1), At::End, "m").await,
@@ -311,7 +300,6 @@ mod test {
         use crack_musicreco::{Playable, Recommendation};
         let (tx, mut log) = tokio::sync::mpsc::channel(4);
         let (data, _ids, _rx) = queue_of(1).await;
-        let call = offline_call();
         let data = MusicData {
             play_log_writer: Some(tx),
             ..data
@@ -333,19 +321,11 @@ mod test {
         let g = guard(&data).await;
         let cx = OpCx {
             data: data.clone(),
-            ..super::super::test_support::cx_without_call()
+            ..super::super::test_support::cx_offline()
         };
-        let done = add_with(
-            &cx,
-            &g,
-            &call,
-            &song(1),
-            At::End,
-            UserId::new(42),
-            "lothrop",
-        )
-        .await
-        .unwrap();
+        let done = add_with(&cx, &g, &song(1), At::End, UserId::new(42), "lothrop")
+            .await
+            .unwrap();
         assert_eq!(done.outcome().title.as_deref(), Some("Song 1"));
         let left = cx
             .data

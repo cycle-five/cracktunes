@@ -170,8 +170,8 @@ pub async fn ids_of(data: &MusicData) -> Vec<uuid::Uuid> {
         .collect()
 }
 
-/// An `OpCx` over a default `MusicData` with no call registered.
-pub fn cx_without_call() -> OpCx {
+/// An `OpCx` over a default `MusicData` whose voice connection is offline.
+pub fn cx_offline() -> OpCx {
     OpCx {
         data: test_music_data(),
         http: Arc::new(Http::new(crack_types::get_valid_token())),
@@ -182,7 +182,7 @@ pub fn cx_without_call() -> OpCx {
 }
 
 /// One settle the recording surface was asked for.
-pub type RecordedSettle = (Settle, GuildId, Option<(GenericChannelId, MessageId)>);
+pub type RecordedSettle = (Settle, GuildId, bool, Option<(GenericChannelId, MessageId)>);
 
 /// A [`Surface`] that records what it is asked and renders and sends nothing.
 /// `echo` returns `None`.
@@ -197,13 +197,13 @@ impl Surface for RecordingSurface {
         &self,
         settle: Settle,
         cx: &OpCx,
-        _call: Option<&Arc<Mutex<Call>>>,
+        connected: bool,
         anchor: Option<(GenericChannelId, MessageId)>,
     ) {
         self.settles
             .lock()
             .unwrap()
-            .push((settle, cx.guild_id, anchor));
+            .push((settle, cx.guild_id, connected, anchor));
     }
 
     async fn echo(

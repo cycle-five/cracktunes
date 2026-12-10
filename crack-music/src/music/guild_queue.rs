@@ -1320,9 +1320,6 @@ mod tests {
         async fn progress(&self, _id: Uuid) -> Option<Progress> {
             None
         }
-        async fn voice_channel(&self) -> Option<serenity::all::ChannelId> {
-            None
-        }
     }
 
     #[tokio::test]

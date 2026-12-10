@@ -22,10 +22,7 @@ use crate::music::{
 use crack_common::{errors::CrackedError, failure::FailReason};
 use crack_types::ytdl_for_url;
 use futures::FutureExt;
-use serenity::{
-    all::{ChannelId, GuildId},
-    async_trait,
-};
+use serenity::{all::GuildId, async_trait};
 use songbird::{
     events::EventData,
     input::{HttpRequest, Input, YoutubeDl},
@@ -869,12 +866,6 @@ impl Player for SongbirdPlayer {
             volume: state.volume,
         })
     }
-
-    async fn voice_channel(&self) -> Option<ChannelId> {
-        let call = self.call()?;
-        let channel = call.lock().await.current_channel()?;
-        Some(ChannelId::new(channel.get()))
-    }
 }
 
 #[cfg(test)]
@@ -1232,7 +1223,6 @@ mod tests {
         player.stop(Uuid::new_v4()).await;
         assert!(player.seek(Uuid::new_v4(), Duration::ZERO).await.is_err());
         assert_eq!(player.progress(Uuid::new_v4()).await, None);
-        assert_eq!(player.voice_channel().await, None);
     }
 
     // ---- themes, adapters and the panic guard (moved here from `playing`) ----

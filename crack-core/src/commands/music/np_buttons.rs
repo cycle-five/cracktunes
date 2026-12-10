@@ -47,9 +47,11 @@ pub async fn buttons_internal(ctx: Context<'_>) -> Result<(), Error> {
     if let Err(err) = courier::reply(ctx, msg).await {
         tracing::warn!("/buttons reply in {guild_id} failed: {err:?}");
     }
-    let call = connected_call(&data.songbird, guild_id, None).await;
+    let connected = connected_call(&data.songbird, guild_id, None)
+        .await
+        .is_some();
     let transport = DiscordTransport::of(ctx.serenity_context());
-    buttons_switched(&data, &transport, guild_id, on, call.as_ref()).await;
+    buttons_switched(&data, &transport, guild_id, on, connected).await;
     Ok(())
 }
 
