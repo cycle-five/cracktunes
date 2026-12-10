@@ -10,6 +10,20 @@ checks both.
 
 ## Unreleased
 
+## v0.52.1 (2026-12-10)
+
+### Fixed
+
+- The prefix form of `playnext` with nothing after it searched for the word
+  "next" and played the first result. So did `optplay` with a mode and no song.
+  Both now answer as any play command with no song does.
+
+### Changed
+
+- `/playnext` requires its song or link. It was optional only while the command
+  also took a file, which it stopped doing in v0.3.2. An empty `/playnext` used
+  to resume a paused song; `/resume` does that.
+
 ## v0.52.0 (2026-12-10)
 
 ### Changed
