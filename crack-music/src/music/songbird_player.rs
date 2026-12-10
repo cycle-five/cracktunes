@@ -102,13 +102,10 @@ pub fn any_track_playing(ctx: &EventContext<'_>) -> bool {
         .any(|(state, _)| matches!(state.playing, PlayMode::Play))
 }
 
-/// The panic guard, for crack-core's non-track handlers.
+/// The panic guard, for crack-core's non-track handlers. Its body lives in
+/// `voice` now; this forwarder goes in Task 5.
 pub fn add_guarded_global<H: EventHandler + 'static>(call: &mut Call, event: Event, handler: H) {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the guard: this is the one place a global handler is registered"
-    )]
-    call.add_global_event(event, Guarded(handler));
+    super::voice::add_guarded_global(call, event, handler);
 }
 
 /// A songbird [`EventHandler`] whose panics are logged and swallowed instead of

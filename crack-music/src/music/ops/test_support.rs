@@ -10,7 +10,7 @@ use crate::music::{
 use crate::music::{surface::Surface, MusicData};
 use crack_common::{message::CrackedMessage, render::RenderCx, transport::Transport};
 use serenity::all::{Cache, GenericChannelId, GuildId, Http, MessageId, UserId};
-use songbird::{input::AuxMetadata, Call, Songbird};
+use songbird::{input::AuxMetadata, Call};
 use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex};
 
@@ -66,9 +66,11 @@ pub fn titled(title: &str) -> AuxMetadata {
 /// A `MusicData` built without `Data`, each field the way `DataInner::default()`
 /// builds it, over a [`RecordingSurface`]. Adjust it with struct-update syntax.
 pub fn test_music_data() -> MusicData {
+    let voices = crate::music::voice::Voices::new(songbird::Config::default());
     MusicData {
         database_pool: None,
-        songbird: Songbird::serenity(),
+        songbird: voices.songbird(),
+        voices,
         ct_client: crack_testing::CrackTrackClient::default(),
         http_client: crate::http_utils::get_client().clone(),
         audit_tx: None,

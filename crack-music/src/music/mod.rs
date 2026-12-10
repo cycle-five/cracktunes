@@ -19,6 +19,7 @@ pub mod search;
 pub mod songbird_player;
 pub mod surface;
 pub mod view;
+pub mod voice;
 
 pub use lease::{PlaybackOwner, QueueGuard};
 
@@ -29,6 +30,8 @@ pub use lease::{PlaybackOwner, QueueGuard};
 pub struct MusicData {
     pub database_pool: Option<sqlx::PgPool>,
     pub songbird: std::sync::Arc<songbird::Songbird>,
+    /// The voice connections: the same manager as `songbird`, behind the owner.
+    pub voices: voice::Voices,
     pub ct_client: crack_testing::CrackTrackClient<'static>,
     pub http_client: reqwest::Client,
     pub audit_tx: Option<tokio::sync::mpsc::Sender<audit::AuditEvent>>,

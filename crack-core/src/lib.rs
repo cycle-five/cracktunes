@@ -385,6 +385,8 @@ pub struct DataInner {
     // What fundemental limitation comes up that must be solved by this?
     pub ct_client: CrackTrackClient<'static>,
     pub songbird: Arc<Songbird>,
+    /// The voice connections: the same manager as `songbird`, behind the owner.
+    pub voices: crack_music::music::voice::Voices,
     /// Every guild's own queue. ONE per process, shared with `MusicData`.
     pub queues: crack_music::music::guild_queue::Queues,
     /// The autoplay recommender. ONE per process (Ruling 42): the MusicBrainz
@@ -446,10 +448,12 @@ impl DataInner {
         }
     }
 
-    /// Set the Songbird instance for the data.
-    pub fn with_songbird(&self, songbird: Arc<songbird::Songbird>) -> Self {
+    /// Set the voice connections for the data; the `songbird` field becomes
+    /// the same manager.
+    pub fn with_voices(&self, voices: crack_music::music::voice::Voices) -> Self {
         Self {
-            songbird,
+            songbird: voices.songbird(),
+            voices,
             ..self.clone()
         }
     }
@@ -557,7 +561,8 @@ impl EventLogAsync {
 
 impl Default for DataInner {
     fn default() -> Self {
-        let songbird = Songbird::serenity();
+        let voices = crack_music::music::voice::Voices::new(songbird::Config::default());
+        let songbird = voices.songbird();
         let http_client = http_utils::get_client().clone();
         // Tests never have a voice call, so their queues play through a fake.
         #[cfg(test)]
@@ -577,6 +582,7 @@ impl Default for DataInner {
             activity_user_map: Arc::new(dashmap::DashMap::new()),
             ct_client: CrackTrackClient::default(),
             songbird, // An uninitialized Songbird instance
+            voices,
             queues,
             bot_settings: Default::default(),
             playback_owners: Arc::default(),
@@ -676,6 +682,7 @@ impl Data {
         crate::music::MusicData {
             database_pool: self.database_pool.clone(),
             songbird: self.songbird.clone(),
+            voices: self.voices.clone(),
             ct_client: self.ct_client.clone(),
             http_client: self.http_client.clone(),
             audit_tx: self.audit_tx.clone(),
@@ -832,8 +839,8 @@ impl Data {
         Self(Arc::new(self.0.with_bot_settings(bot_settings)))
     }
 
-    pub fn with_songbird(&self, songbird: Arc<songbird::Songbird>) -> Self {
-        Self(self.arc_inner().with_songbird(songbird).into())
+    pub fn with_voices(&self, voices: crack_music::music::voice::Voices) -> Self {
+        Self(self.arc_inner().with_voices(voices).into())
     }
 
     pub fn arc_inner(&self) -> Arc<DataInner> {
@@ -980,6 +987,8 @@ msg_on_dc:     false
         assert!(Arc::ptr_eq(&music.autoplay_buffer, &data.autoplay_buffer));
         assert!(Arc::ptr_eq(&music.guild_cache_map, &data.guild_cache_map));
         assert!(Arc::ptr_eq(&music.songbird, &data.songbird));
+        assert!(Arc::ptr_eq(&music.voices.songbird(), &music.songbird));
+        assert!(Arc::ptr_eq(&data.voices.songbird(), &data.songbird));
         assert!(Arc::ptr_eq(
             &music.guild.guild_settings_map,
             &data.guild_settings_map

@@ -324,7 +324,8 @@ pub async fn poise_framework(
         .clone()
         .map(|pool| db::play_log_writer::spawn(pool).0);
 
-    let manager: Arc<Songbird> = songbird::Songbird::serenity_from_config(songbird_config());
+    let voices = crack_music::music::voice::Voices::new(songbird_config());
+    let manager: Arc<Songbird> = voices.songbird();
 
     // `/gp` games are written to the database as they run, so a restart does not
     // end them. Without a database the game runs in memory, as it always has.
@@ -350,6 +351,7 @@ pub async fn poise_framework(
         bot_settings: config.clone(),
         guild_settings_map: Arc::new(RwLock::new(cloned_map)),
         songbird: manager.clone(),
+        voices,
         queues: crack_music::music::guild_queue::Queues::new(
             crack_music::music::songbird_player::SongbirdPlayer::factory(
                 manager.clone(),
