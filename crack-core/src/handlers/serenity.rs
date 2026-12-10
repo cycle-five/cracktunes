@@ -432,7 +432,7 @@ impl SerenityHandler {
         {
             metrics_sampler::spawn(
                 ctx.clone(),
-                self.data.songbird.clone(),
+                self.data.voices.clone(),
                 self.data.queues.clone(),
             );
         }

@@ -23,6 +23,7 @@ use crate::music::queue::{self, enqueue_resolved_tracks_back};
 use crate::music::PlaybackOwner;
 use crate::Data;
 use crack_music::music::view::{Playback, QueueEntry, SeekOutcome};
+use crack_music::music::voice::VoiceState;
 use crack_testing::ResolvedTrack;
 use crack_types::SavedTrack;
 use poise::serenity_prelude::Context as SerenityContext;
@@ -133,19 +134,11 @@ pub async fn queue_shutdown(data: &Data, budget: Duration) {
         return;
     };
     let work = async {
-        let calls: Vec<_> = data.songbird.iter().collect();
         let mut pending = Vec::new();
-        for (guild, call) in calls {
-            let voice = {
-                let h = call.lock().await;
-                if h.current_connection().is_none() {
-                    continue;
-                }
-                h.current_channel()
+        for (guild, state) in data.voices.snapshot().await {
+            let VoiceState::Connected(voice) = state else {
+                continue;
             };
-            let Some(voice) = voice else { continue };
-            let guild = GuildId::new(guild.get());
-            let voice = ChannelId::new(voice.get());
             pending.push(async move { snapshot_call(data, guild, voice).await });
         }
         let snapshots: Vec<QueueSnapshot> = futures::future::join_all(pending)

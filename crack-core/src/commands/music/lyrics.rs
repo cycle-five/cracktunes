@@ -61,7 +61,10 @@ pub async fn query_or_title(ctx: Context<'_>, query: Option<String>) -> Result<S
     match query {
         Some(query) => Ok(query),
         None => {
-            ctx.get_call().await?;
+            ctx.voice()?
+                .channel()
+                .await
+                .ok_or(CrackedError::NotConnected)?;
             let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
             let entry = ctx
                 .data()

@@ -30,21 +30,18 @@ use crack_music::music::{
     view::{EndKind, Ending, SignalKind, TrackSignal, Watch},
 };
 use poise::serenity_prelude::Context as SerenityContext;
-use songbird::Call;
 use std::{sync::Arc, time::Duration};
-use tokio::sync::Mutex;
 
 // ------------------------------------------------------------------
 // Playback glue
 // ------------------------------------------------------------------
 
 /// What the playback side of a game needs: shared state, the wire to Discord,
-/// the call, and the guild. Cloned into every per-track handler and timer task.
+/// and the guild. Cloned into every per-track handler and timer task.
 #[derive(Clone)]
 pub struct GpPlayback {
     pub data: Arc<Data>,
     pub transport: Arc<dyn Transport>,
-    pub call: Arc<Mutex<Call>>,
     pub guild_id: GuildId,
 }
 

@@ -14,7 +14,6 @@ use serenity::futures::StreamExt;
 use songbird::Event;
 use songbird::EventContext;
 use songbird::EventHandler;
-use songbird::Songbird;
 use std::sync::atomic;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -46,7 +45,6 @@ pub async fn defend(
     let handler = DefendHandler {
         ctx: Arc::new(ctx.serenity_context().clone()),
         http: Arc::new(ctx.http().clone()),
-        manager: songbird.clone(),
         role: role.clone(),
         guild_id: Some(guild_id),
         next_action: Arc::clone(&next_action),
@@ -86,7 +84,6 @@ pub async fn cancel(ctx: Context<'_>) -> Result<(), Error> {
 pub struct DefendHandler {
     pub ctx: Arc<SerenityContext>,
     pub http: Arc<Http>,
-    pub manager: Arc<Songbird>,
     pub role: serenity::all::Role,
     pub guild_id: Option<serenity::all::GuildId>,
     pub next_action: Arc<atomic::AtomicU16>,

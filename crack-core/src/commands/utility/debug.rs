@@ -4,6 +4,7 @@ use crate::poise_ext::{ContextExt, PoiseContextExt};
 use crate::{Context, Error};
 use chrono::Duration;
 use crack_music::music::view::Playback;
+use crack_music::music::voice::VoiceState;
 use poise::serenity_prelude as serenity;
 use serenity::GenericChannelId;
 use serenity::Mentionable;
@@ -65,7 +66,6 @@ pub async fn debug(ctx: Context<'_>) -> Result<(), Error> {
 
 pub async fn debug_internal(ctx: Context<'_>) -> Result<(), Error> {
     let guild_id = ctx.guild_id().ok_or(CrackedError::GuildOnly)?;
-    let manager = ctx.data().songbird.clone();
     let _guild = ctx.guild().ok_or(CrackedError::NoGuildCached)?.clone();
     let user_id = ctx.get_user_id();
     let mention_caller = user_id.mention().to_string();
@@ -73,28 +73,31 @@ pub async fn debug_internal(ctx: Context<'_>) -> Result<(), Error> {
 
     // Get the voice channel we're in if any.
     //
-    // Raw `get` on purpose (#507): a debug dump wants whatever songbird holds,
-    // connected or not. A Call stranded by a failed join is exactly what
-    // someone debugging needs to see, not have filtered out.
-    #[allow(clippy::disallowed_methods)]
-    let call = manager.get(guild_id);
-    let mut vc_status = match call {
-        Some(call) => {
-            let channel_id = call.lock().await.current_channel();
-            let (view, playback) = ctx.data().queue(guild_id).view_and_playback().await;
+    // `state`, not `channel`, on purpose (#507): a debug dump wants whatever
+    // songbird holds, connected or not. A Call stranded by a failed join is
+    // exactly what someone debugging needs to see, not have filtered out.
+    let state = ctx.data().voices.of(guild_id).state().await;
+    let mut vc_status = if state == VoiceState::Absent {
+        Default::default()
+    } else {
+        let channel_id = match state {
+            VoiceState::Connected(channel) | VoiceState::Unconnected(Some(channel)) => {
+                Some(channel)
+            },
+            VoiceState::Absent | VoiceState::Unconnected(None) => None,
+        };
+        let (view, playback) = ctx.data().queue(guild_id).view_and_playback().await;
 
-            if view.is_empty() {
-                Default::default()
-            } else {
-                BotStatus {
-                    playback,
-                    current_channel: channel_id.map(|id| serenity::GenericChannelId::new(id.get())),
-                    queue_len: view.len(),
-                    ..Default::default()
-                }
+        if view.is_empty() {
+            Default::default()
+        } else {
+            BotStatus {
+                playback,
+                current_channel: channel_id.map(|id| serenity::GenericChannelId::new(id.get())),
+                queue_len: view.len(),
+                ..Default::default()
             }
-        },
-        _ => Default::default(),
+        }
     };
     let uptime = match uptime_internal(ctx).await {
         CrackedMessage::Uptime { seconds, .. } => Duration::seconds(seconds as i64),

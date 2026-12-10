@@ -721,9 +721,7 @@ mod test {
     use crate::music::ops::test_support::*;
     use crate::music::player::{FakeCall, PlayLink, Player, PlayerFactory};
     use crate::music::{MusicData, PlaybackOwner};
-    use songbird::Call;
     use std::sync::Arc;
-    use tokio::sync::Mutex;
 
     #[test]
     fn the_next_track_loads_ten_seconds_before_the_end() {
@@ -1098,8 +1096,7 @@ mod test {
     #[tokio::test]
     async fn a_dashboard_move_records_upcoming_positions() {
         let (data, ids, mut rx) = queue_of(4).await;
-        let call = offline_call();
-        assert_eq!(move_in(&data, &call, ids[3], 0).await, Ok(0));
+        assert_eq!(move_in(&data, ids[3], 0).await, Ok(0));
         assert_eq!(
             next(&mut rx),
             Action::Move {
@@ -1289,7 +1286,6 @@ mod test {
     #[expect(clippy::disallowed_methods, reason = "test fixture")]
     async fn move_in(
         data: &MusicData,
-        call: &Arc<Mutex<Call>>,
         id: uuid::Uuid,
         to: usize,
     ) -> Result<usize, crate::music::remote::MoveRefused> {
@@ -1297,31 +1293,27 @@ mod test {
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
             .unwrap();
-        let _ = call;
         move_track_by_id(&guard, id, to).await
     }
 
     #[tokio::test]
     async fn a_track_moves_by_id_to_an_upcoming_position() {
         let (data, ids, _rx) = queue_of(4).await;
-        let call = offline_call();
-        assert_eq!(move_in(&data, &call, ids[3], 0).await, Ok(0));
+        assert_eq!(move_in(&data, ids[3], 0).await, Ok(0));
         assert_eq!(order(&data).await, vec![ids[0], ids[3], ids[1], ids[2]]);
     }
 
     #[tokio::test]
     async fn a_target_past_the_end_lands_last() {
         let (data, ids, _rx) = queue_of(4).await;
-        let call = offline_call();
-        assert_eq!(move_in(&data, &call, ids[1], 99).await, Ok(2));
+        assert_eq!(move_in(&data, ids[1], 99).await, Ok(2));
         assert_eq!(order(&data).await, vec![ids[0], ids[2], ids[3], ids[1]]);
     }
 
     #[tokio::test]
     async fn a_target_of_usize_max_lands_last() {
         let (data, ids, _rx) = queue_of(4).await;
-        let call = offline_call();
-        assert_eq!(move_in(&data, &call, ids[1], usize::MAX).await, Ok(2));
+        assert_eq!(move_in(&data, ids[1], usize::MAX).await, Ok(2));
         assert_eq!(order(&data).await, vec![ids[0], ids[2], ids[3], ids[1]]);
     }
 
@@ -1329,9 +1321,8 @@ mod test {
     async fn the_playing_track_does_not_move() {
         use crate::music::remote::MoveRefused;
         let (data, ids, _rx) = queue_of(3).await;
-        let call = offline_call();
         assert_eq!(
-            move_in(&data, &call, ids[0], 1).await,
+            move_in(&data, ids[0], 1).await,
             Err(MoveRefused::NowPlaying)
         );
         assert_eq!(order(&data).await, ids);
@@ -1341,12 +1332,8 @@ mod test {
     async fn an_id_no_longer_queued_moves_nothing() {
         use crate::music::remote::MoveRefused;
         let (data, ids, _rx) = queue_of(3).await;
-        let call = offline_call();
         let gone = uuid::Uuid::from_u128(42);
-        assert_eq!(
-            move_in(&data, &call, gone, 0).await,
-            Err(MoveRefused::Absent)
-        );
+        assert_eq!(move_in(&data, gone, 0).await, Err(MoveRefused::Absent));
         assert_eq!(order(&data).await, ids);
     }
 

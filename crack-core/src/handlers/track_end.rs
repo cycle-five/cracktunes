@@ -32,9 +32,7 @@ use crack_music::music::{
 };
 use crack_types::NewAuxMetadata;
 use crack_types::QueryType;
-use songbird::Call;
 use std::sync::Arc;
-use tokio::sync::Mutex;
 
 /// Handler for the end of a track event.
 // This needs enough context to be able to send messages to the appropriate
@@ -44,7 +42,6 @@ pub struct TrackEndHandler {
     pub data: Arc<Data>,
     pub cache: Arc<Cache>,
     pub http: Arc<Http>,
-    pub call: Arc<Mutex<Call>>,
 }
 
 // use crate::commands::play_utils::queue_track_ready_front;
@@ -278,7 +275,7 @@ impl QueueListener for TrackEndHandler {
         );
         let query = autoplay::to_query(&next);
 
-        match queue_query(&self.data, self.guild_id, query, self.call.clone()).await {
+        match queue_query(&self.data, self.guild_id, query).await {
             Ok(_) => {
                 self.show_now_playing().await;
             },
@@ -296,7 +293,6 @@ impl TrackEndHandler {
     /// Where a notice goes: the music channel, else the voice channel's chat.
     /// `None` once the bot has left voice.
     ///
-    /// 🔑 The Call guard is a temporary, released at the end of the `let`.
     async fn notice_channel(
         &self,
         music_channel: Option<GenericChannelId>,
@@ -304,7 +300,7 @@ impl TrackEndHandler {
         if music_channel.is_some() {
             return music_channel;
         }
-        let voice = self.call.lock().await.current_channel();
+        let voice = self.data.voices.of(self.guild_id).channel().await;
         voice.map(|c| GenericChannelId::new(c.get()))
     }
 
@@ -334,9 +330,6 @@ impl TrackEndHandler {
     /// A recommendation and its queueing take seconds of network time; a
     /// `/play` in that window starts a track and shows it, and a late autoplay
     /// failure must not then call it "Finished" while music plays.
-    ///
-    /// 🔑 The Call guard is a temporary, released at the end of the `let`,
-    /// before `show_finished` takes the slot lock.
     async fn show_finished_unless_playing(&self) {
         let nothing_current = !self.data.queue(self.guild_id).has_current();
         if nothing_current {
@@ -389,7 +382,6 @@ pub async fn queue_query(
     data: &Data,
     guild_id: GuildId,
     query: QueryType,
-    call: Arc<Mutex<Call>>,
 ) -> Result<QueueEntry, CrackedError> {
     // This is a singleton that holds a reqwest client for the music player.
     let client = crate::http_utils::get_client();
@@ -402,7 +394,7 @@ pub async fn queue_query(
     let (source, metadata_vec): (PlaySource, Vec<NewAuxMetadata>) = qt
         .get_track_source_and_metadata(Some(client.clone()))
         .await?;
-    enqueue_resolved_autoplay(data, guild_id, &call, source, metadata_vec).await
+    enqueue_resolved_autoplay(data, guild_id, source, metadata_vec).await
 }
 
 /// The half of [`queue_query`] after resolution: queue the pick with its track
@@ -410,7 +402,6 @@ pub async fn queue_query(
 async fn enqueue_resolved_autoplay(
     data: &Data,
     guild_id: GuildId,
-    _call: &Arc<Mutex<Call>>,
     source: PlaySource,
     metadata_vec: Vec<NewAuxMetadata>,
 ) -> Result<QueueEntry, CrackedError> {
@@ -565,12 +556,6 @@ mod tests {
     async fn an_autoplay_pick_is_queued_with_the_metadata_it_resolved_to() {
         let data = Data(Arc::new(crate::DataInner::default()));
         let guild_id = GuildId::new(1);
-        let call = Arc::new(Mutex::new(
-            crate::music::ops::test_support::standalone_call(
-                guild_id,
-                serenity::all::UserId::new(2),
-            ),
-        ));
         let resolved = vec![NewAuxMetadata(songbird::input::AuxMetadata {
             title: Some("Want You Bad".to_owned()),
             ..Default::default()
@@ -579,7 +564,6 @@ mod tests {
         let track = enqueue_resolved_autoplay(
             &data,
             guild_id,
-            &call,
             PlaySource::url("https://example.invalid/pick"),
             resolved,
         )
@@ -599,14 +583,12 @@ mod tests {
         let data = Data(Arc::new(crate::DataInner::default()));
         let music = data.music_data();
         let ids = queue_on(&music, 2).await;
-        let call = crate::music::ops::test_support::offline_call();
         let queue = data.queue(GUILD);
         queue.add_listener(Arc::new(TrackEndHandler {
             guild_id: GUILD,
             data: Arc::new(data.clone()),
             cache: Arc::new(Cache::default()),
             http: Arc::new(Http::new(crack_types::get_valid_token())),
-            call: call.clone(),
         }));
         data.guild_cache_map
             .lock()

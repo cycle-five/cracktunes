@@ -76,7 +76,6 @@ pub async fn set_global_handlers_with(
         guild_id,
         cache: serenity_ctx.cache.clone(),
         http: serenity_ctx.http.clone(),
-        call: call.clone(),
         data,
     }));
 

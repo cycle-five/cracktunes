@@ -10,18 +10,15 @@ use super::*;
 use crate::messaging::messages::{GP_ABORTED, GP_GAME_OVER, GP_WINDOW_WARNING};
 use crate::messaging::test_support::{FakePress, FakeTransport, Op, PressOp};
 use crate::messaging::transport::TransportError;
-use crate::music::ops::test_support::standalone_call;
 use crate::Data;
 use ::serenity::all::MessageId;
 use crack_gp::gp::test_support::rng;
 use std::{sync::Arc, time::Duration};
-use tokio::sync::Mutex;
 
 fn playback(data: &Data, fake: &Arc<FakeTransport>) -> GpPlayback {
     GpPlayback {
         data: Arc::new(data.clone()),
         transport: fake.clone(),
-        call: Arc::new(Mutex::new(standalone_call(G, A))),
         guild_id: G,
     }
 }

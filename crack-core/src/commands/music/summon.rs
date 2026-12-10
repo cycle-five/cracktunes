@@ -1,4 +1,4 @@
-use crate::commands::{cmd_check_music, connected_call, do_join, help, sub_help as help};
+use crate::commands::{cmd_check_music, do_join, help, sub_help as help};
 use crate::{
     connection::get_voice_channel_for_user_summon,
     errors::CrackedError,
@@ -8,9 +8,6 @@ use crate::{
 };
 use ::serenity::all::{Channel, ChannelId, GenericChannelId, Mentionable};
 use crack_types::discord::ToRef;
-use songbird::Call;
-use std::sync::Arc;
-use tokio::sync::Mutex;
 
 /// Summon the bot to your voice channel.
 #[poise::command(
@@ -74,58 +71,50 @@ pub async fn summon_internal(
     // returned that dead handle, so `do_join` never ran, `ensure_can_join`
     // never ran, no join was attempted and the command returned Ok having
     // sent nothing at all.
-    let call: Arc<Mutex<Call>> = match connected_call(&manager, guild_id, None).await {
-        Some(call) => {
-            let here = call.lock().await.current_channel();
-            match here {
-                // 🪤 This arm used to be unreachable, and its absence was
-                // user-visible. songbird reads `current_connection()` and
-                // `current_channel()` from the same field, so a *connected*
-                // Call always has a channel -- which meant the arm below fired
-                // for every connected case, including a `/summon` into the
-                // channel the bot was already sitting in. The user got a red
-                // "⚠️ I'm already connected to <#X>" naming the channel they
-                // had just asked for (#506).
-                Some(here) if here.get() == channel_id.get() => {
-                    // Answer rather than falling through to `Ok(())` having
-                    // sent nothing: a command that returns without replying is
-                    // "The application did not respond", which is the failure
-                    // #499 fixed on this exact path. `/summon` into the channel
-                    // we are already in is a no-op, and a no-op still owes the
-                    // user a sentence.
-                    // 🪤 `AlreadyHere`, not `Summon`. `Summon` renders as
-                    // "Joining <#X>!" and nothing is being joined -- the bot is
-                    // already sitting there. Answering a no-op with a claim
-                    // about an action is a smaller lie than #506's red error,
-                    // but it is still a lie.
-                    courier::reply(
-                        ctx,
-                        CrackedMessage::AlreadyHere {
-                            room: channel_id.to_ref(),
-                        },
-                    )
-                    .await?;
-                    call
+    let voice = ctx.data().voices.of(guild_id);
+    match voice.channel().await {
+        // 🪤 This arm used to be unreachable, and its absence was
+        // user-visible. songbird reads `current_connection()` and
+        // `current_channel()` from the same field, so a *connected*
+        // Call always has a channel -- which meant the arm below fired
+        // for every connected case, including a `/summon` into the
+        // channel the bot was already sitting in. The user got a red
+        // "⚠️ I'm already connected to <#X>" naming the channel they
+        // had just asked for (#506).
+        Some(here) if here == channel_id => {
+            // Answer rather than falling through to `Ok(())` having
+            // sent nothing: a command that returns without replying is
+            // "The application did not respond", which is the failure
+            // #499 fixed on this exact path. `/summon` into the channel
+            // we are already in is a no-op, and a no-op still owes the
+            // user a sentence.
+            // 🪤 `AlreadyHere`, not `Summon`. `Summon` renders as
+            // "Joining <#X>!" and nothing is being joined -- the bot is
+            // already sitting there. Answering a no-op with a claim
+            // about an action is a smaller lie than #506's red error,
+            // but it is still a lie.
+            courier::reply(
+                ctx,
+                CrackedMessage::AlreadyHere {
+                    room: channel_id.to_ref(),
                 },
-                // Genuinely somewhere else -- the case this error is for.
-                Some(here) => {
-                    return Err(CrackedError::AlreadyConnected(
-                        GenericChannelId::new(here.get()).mention(),
-                    )
-                    .into())
-                },
-                // Not reachable today, for the reason above. "Connected to
-                // nowhere" is still not something to report as
-                // already-connected, so treat it as needing a join.
-                None => do_join(ctx, &manager, guild_id, channel_id).await?,
-            }
+            )
+            .await?;
         },
-        None => do_join(ctx, &manager, guild_id, channel_id).await?,
+        // Genuinely somewhere else -- the case this error is for.
+        Some(here) => {
+            return Err(
+                CrackedError::AlreadyConnected(GenericChannelId::new(here.get()).mention()).into(),
+            )
+        },
+        // Not connected: join.
+        None => {
+            do_join(ctx, &manager, guild_id, channel_id).await?;
+        },
     };
-    let chan_id = call
-        .lock()
+    let chan_id = voice
+        .channel()
         .await
-        .current_channel()
         .map(|c| GenericChannelId::new(c.get()));
     if let Some(c) = chan_id {
         tracing::info!("joined channel: {c}");

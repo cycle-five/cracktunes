@@ -4,12 +4,12 @@
 //! inside crack-music, so it stays behind the workspace `clippy.toml`'s bans
 //! (no `Songbird::get`). crack-web only sees the plain types below.
 
-use crate::music::connected::connected_call;
 use crate::music::{
     audit::Actor,
     guild_queue::GuildQueue,
     ops,
     view::{Playback, QueueEntry},
+    voice::VoiceState,
     MusicData, PlaybackOwner, QueueGuard,
 };
 use crack_common::cards::{EchoLine, Via};
@@ -55,7 +55,7 @@ pub enum QueueState {
 /// The queue in `guild_id`. A game hides it before the call is even looked up.
 pub async fn queue_state(data: &MusicData, guild_id: GuildId) -> QueueState {
     unless_a_game(data, guild_id, async {
-        match connected_call(&data.songbird, guild_id, None).await {
+        match data.voices.of(guild_id).channel().await {
             Some(_) => state_of_queue(&data.queues.get(guild_id)).await,
             None => QueueState::Idle,
         }
@@ -120,25 +120,20 @@ pub fn flags_of_playback(info: Option<&Playback>) -> (bool, bool) {
 
 /// The voice channel the bot is connected to in `guild_id`, if any.
 pub async fn bot_channel(data: &MusicData, guild_id: GuildId) -> Option<ChannelId> {
-    let call = connected_call(&data.songbird, guild_id, None).await?;
-    let channel = call.lock().await.current_channel()?;
-    Some(ChannelId::new(channel.get()))
+    data.voices.of(guild_id).channel().await
 }
 
 /// Every guild with a connected call, and the channel it is in.
 pub async fn active_guilds(data: &MusicData) -> Vec<(GuildId, ChannelId)> {
-    let calls: Vec<_> = data.songbird.iter().collect();
-    let mut out = Vec::new();
-    for (guild_id, call) in calls {
-        let handler = call.lock().await;
-        if handler.current_connection().is_none() {
-            continue;
-        }
-        if let Some(channel) = handler.current_channel() {
-            out.push((GuildId::new(guild_id.get()), ChannelId::new(channel.get())));
-        }
-    }
-    out
+    data.voices
+        .snapshot()
+        .await
+        .into_iter()
+        .filter_map(|(guild, state)| match state {
+            VoiceState::Connected(channel) => Some((guild, channel)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Why a move was not made.
@@ -541,6 +536,20 @@ mod test {
 
     fn data() -> MusicData {
         crate::music::ops::test_support::test_music_data()
+    }
+
+    #[tokio::test]
+    async fn the_bot_channel_is_where_the_voice_owner_says() {
+        let in_nine = crate::music::ops::test_support::test_music_data_in(ChannelId::new(9));
+        assert_eq!(bot_channel(&in_nine, G).await, Some(ChannelId::new(9)));
+        assert_eq!(bot_channel(&data(), G).await, None);
+    }
+
+    #[tokio::test]
+    async fn only_a_connected_guild_is_active() {
+        let in_nine = crate::music::ops::test_support::test_music_data_in(ChannelId::new(9));
+        assert_eq!(active_guilds(&in_nine).await, vec![(G, ChannelId::new(9))]);
+        assert!(active_guilds(&data()).await.is_empty());
     }
 
     #[tokio::test]

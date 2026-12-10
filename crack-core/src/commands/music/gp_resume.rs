@@ -171,7 +171,6 @@ pub async fn gp_resume_guild(data: &Data, ctx: &SerenityContext, guild: &Guild) 
     let pb = GpPlayback {
         data: Arc::new(data.clone()),
         transport: transport.clone(),
-        call,
         guild_id,
     };
     tracing::info!("gp: resuming the game in {guild_id} in {phase:?}, round {current_round}");
