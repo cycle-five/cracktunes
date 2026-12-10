@@ -446,14 +446,6 @@ impl DataInner {
         }
     }
 
-    /// Set the voice connections for the data.
-    pub fn with_voices(&self, voices: crack_music::music::voice::Voices) -> Self {
-        Self {
-            voices,
-            ..self.clone()
-        }
-    }
-
     /// Set the guild settings map for the data.
     pub fn with_guild_settings_map(&self, guild_settings: GuildSettingsMapParam) -> Self {
         Self {
@@ -833,10 +825,6 @@ impl Data {
         Self(Arc::new(self.0.with_bot_settings(bot_settings)))
     }
 
-    pub fn with_voices(&self, voices: crack_music::music::voice::Voices) -> Self {
-        Self(self.arc_inner().with_voices(voices).into())
-    }
-
     pub fn arc_inner(&self) -> Arc<DataInner> {
         Into::into(self.0.clone())
     }
@@ -978,6 +966,7 @@ msg_on_dc:     false
         assert!(music.database_pool.is_some());
         assert!(Arc::ptr_eq(&music.playback_owners, &data.playback_owners));
         assert!(Arc::ptr_eq(&music.queue_locks, &data.queue_locks));
+        assert!(data.voices.same_manager(&data.music_data().voices));
         assert!(Arc::ptr_eq(&music.autoplay_buffer, &data.autoplay_buffer));
         assert!(Arc::ptr_eq(&music.guild_cache_map, &data.guild_cache_map));
         assert!(Arc::ptr_eq(

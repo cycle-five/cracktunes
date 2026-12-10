@@ -29,7 +29,9 @@
 //! Nothing outside `music::voice` can take the second one any more: no `Call`
 //! is passed around, and the owner takes the call lock only inside its own
 //! methods, as a leaf. Nothing waits, and no other lock is taken, while it is
-//! held. So the lease can be held across any voice read or write, and the
+//! held. (The one exception: songbird's own `join` and `deafen` in the first
+//! stage of a join, and what `Songbird::remove` does internally, which only
+//! queue a gateway message.) So the lease can be held across any voice read or write, and the
 //! order cannot be broken from outside the voice module. What the lease must
 //! still not do is wait on something that never returns (a Discord round trip
 //! or a player that does not answer) while it is held: that blocks the guild's

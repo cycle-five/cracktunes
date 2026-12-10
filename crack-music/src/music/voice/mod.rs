@@ -14,7 +14,6 @@
 //! module carries the one `#![expect]` for it.
 #![expect(
     clippy::disallowed_types,
-    clippy::disallowed_methods,
     reason = "the voice owner: the one module that names songbird's Call and manager"
 )]
 
@@ -109,6 +108,10 @@ impl Voices {
     }
 
     /// Every guild songbird holds a call for, one lock per call, no lock kept.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the one place that lists every call songbird holds, to report each guild's state; it keeps no call and no lock"
+    )]
     pub async fn snapshot(&self) -> Vec<(GuildId, VoiceState)> {
         match &self.backing {
             Backing::Manager(manager) => {
@@ -133,6 +136,20 @@ impl Voices {
                     offline_state(*channel),
                 )]
             },
+        }
+    }
+
+    /// Whether `other` is this same connection owner: the same songbird
+    /// manager (or, offline, the same call). Never true across variants.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn same_manager(&self, other: &Voices) -> bool {
+        match (&self.backing, &other.backing) {
+            (Backing::Manager(a), Backing::Manager(b)) => Arc::ptr_eq(a, b),
+            (Backing::Offline { call: a, .. }, Backing::Offline { call: b, .. }) => {
+                Arc::ptr_eq(a, b)
+            },
+            _ => false,
         }
     }
 
@@ -182,6 +199,10 @@ impl Voices {
     /// `get_or_insert`). Manager-backed only; the offline variant already
     /// answers for every guild, so there it does nothing.
     #[cfg(any(test, feature = "test-support"))]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture: registers an unconnected call so tests can exercise a manager that holds one, and returns none"
+    )]
     pub fn register(&self, guild: GuildId) {
         let Backing::Manager(manager) = &self.backing else {
             return;
@@ -271,6 +292,10 @@ impl Voice {
 
     /// The call, registering one if songbird holds none. Private, and for the
     /// join alone: a join creates the call it joins with.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a join creates the call it joins with; private to this module, so no caller outside can obtain a call from it"
+    )]
     fn call_or_register(&self) -> Arc<Mutex<Call>> {
         match &self.voices.backing {
             Backing::Manager(manager) => manager.get_or_insert(self.guild),
@@ -504,6 +529,15 @@ mod tests {
 
     fn periodic() -> Event {
         Event::Periodic(Duration::from_secs(60), None)
+    }
+
+    #[test]
+    fn a_clone_is_the_same_manager_and_a_new_one_is_not() {
+        let a = Voices::new(songbird::Config::default());
+        let b = Voices::new(songbird::Config::default());
+        assert!(a.same_manager(&a.clone()));
+        assert!(!a.same_manager(&b));
+        assert!(!a.same_manager(&Voices::offline()));
     }
 
     #[tokio::test]
