@@ -16,7 +16,6 @@ use crack_types::discord::guild_id;
 use crack_types::to_fixed;
 use poise::serenity_prelude::{Client, GatewayIntents, GuildId};
 use songbird::driver::DecodeMode;
-use songbird::Songbird;
 use std::borrow::Cow;
 use std::{
     collections::HashMap,
@@ -324,7 +323,7 @@ pub async fn poise_framework(
         .clone()
         .map(|pool| db::play_log_writer::spawn(pool).0);
 
-    let manager: Arc<Songbird> = songbird::Songbird::serenity_from_config(songbird_config());
+    let voices = crack_music::music::voice::Voices::new(songbird_config());
 
     // `/gp` games are written to the database as they run, so a restart does not
     // end them. Without a database the game runs in memory, as it always has.
@@ -349,10 +348,11 @@ pub async fn poise_framework(
     let data = Data(Arc::new(DataInner {
         bot_settings: config.clone(),
         guild_settings_map: Arc::new(RwLock::new(cloned_map)),
-        songbird: manager.clone(),
+        voices: voices.clone(),
         queues: crack_music::music::guild_queue::Queues::new(
+            voices.clone(),
             crack_music::music::songbird_player::SongbirdPlayer::factory(
-                manager.clone(),
+                voices.clone(),
                 crate::http_utils::get_client().clone(),
             ),
         ),
@@ -417,7 +417,7 @@ pub async fn poise_framework(
     };
 
     let client = Client::builder(token, intents)
-        .voice_manager(manager.clone())
+        .voice_manager(voices.gateway())
         .event_handler(Arc::new(serenity_handler))
         .data(data2.clone().into())
         .framework(Box::new(framework))

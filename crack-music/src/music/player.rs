@@ -2,10 +2,7 @@
 //! fake of it for tests.
 
 use crate::music::view::{Ending, TrackGone};
-use serenity::{
-    all::{ChannelId, GuildId},
-    async_trait,
-};
+use serenity::{all::GuildId, async_trait};
 use std::{sync::Arc, time::Duration};
 
 /// What to play, as plain data.
@@ -123,7 +120,6 @@ pub trait Player: Send + Sync + 'static {
     async fn seek(&self, id: uuid::Uuid, to: Duration) -> Result<(), TrackGone>;
     /// `None`: `id` is not playing, or no answer within `TRACK_INFO_TIMEOUT`.
     async fn progress(&self, id: uuid::Uuid) -> Option<Progress>;
-    async fn voice_channel(&self) -> Option<ChannelId>;
 }
 
 /// Makes a guild's player, given where to send its events.
@@ -141,10 +137,7 @@ mod fake {
     use super::{PlayLink, PlayRequest, Player, PlayerEvent, PlayerFactory, Progress};
     use crate::music::view::{EndKind, Ending, TrackGone};
     use crack_common::failure::FailReason;
-    use serenity::{
-        all::{ChannelId, GuildId},
-        async_trait,
-    };
+    use serenity::{all::GuildId, async_trait};
     use std::{
         collections::HashMap,
         sync::{Arc, Mutex},
@@ -178,7 +171,6 @@ mod fake {
         calls: Vec<FakeCall>,
         auto_end_on_stop: bool,
         progress: Option<Progress>,
-        channel: Option<ChannelId>,
         seek_result: Result<(), TrackGone>,
     }
 
@@ -197,7 +189,6 @@ mod fake {
                     calls: Vec::new(),
                     auto_end_on_stop: true,
                     progress: None,
-                    channel: None,
                     seek_result: Ok(()),
                 }),
             })
@@ -262,10 +253,6 @@ mod fake {
         /// The answer for any id.
         pub fn set_progress(&self, progress: Option<Progress>) {
             self.state().progress = progress;
-        }
-
-        pub fn set_channel(&self, channel: Option<ChannelId>) {
-            self.state().channel = channel;
         }
 
         pub fn set_seek_result(&self, result: Result<(), TrackGone>) {
@@ -365,10 +352,6 @@ mod fake {
 
         async fn progress(&self, _id: Uuid) -> Option<Progress> {
             self.state().progress
-        }
-
-        async fn voice_channel(&self) -> Option<ChannelId> {
-            self.state().channel
         }
     }
 }

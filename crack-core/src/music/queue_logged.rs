@@ -27,9 +27,6 @@ use crack_testing::{CrackTrackClient, ResolvedTrack};
 use crack_types::{Mode, NewAuxMetadata, QueryType};
 use serenity::all::GuildId;
 use serenity::all::Message;
-use songbird::Call;
-use std::sync::Arc;
-use tokio::sync::Mutex;
 
 /// Which source a query belongs to, for the playback metrics.
 ///
@@ -165,7 +162,6 @@ pub async fn ready_query(
 /// the first one's resolution" shape the funnel exists to avoid.
 pub async fn queue_track_front(
     ctx: CrackContext<'_>,
-    call: &Arc<Mutex<Call>>,
     query_type: &QueryType,
 ) -> Result<QueueView, CrackedError> {
     let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
@@ -185,7 +181,7 @@ pub async fn queue_track_front(
         .data()
         .lock_queue(guild_id, PlaybackOwner::Free, Actor::from_ctx(&ctx))
         .await?;
-    let q = queue_track_ready_front(&guard, call, ready_track).await?;
+    let q = queue_track_ready_front(&guard, ready_track).await?;
     note_started([source], guild_id);
     Ok(q)
 }
@@ -200,10 +196,9 @@ pub async fn queue_track_front(
 /// Requiring an externally-supplied guard instead would make the caller hold
 /// playback exclusion for the whole resolution, which is the "second /play
 /// waits out the first one's resolve" shape the funnel exists to avoid.
-#[tracing::instrument(skip(ctx, call))]
+#[tracing::instrument(skip(ctx))]
 pub async fn queue_track_back(
     ctx: CrackContext<'_>,
-    call: &Arc<Mutex<Call>>,
     query_type: &QueryType,
 ) -> Result<QueueView, CrackedError> {
     let user_id = ctx.author().id;
@@ -242,7 +237,7 @@ pub async fn queue_track_back(
                 .data()
                 .lock_queue(guild_id, PlaybackOwner::Free, Actor::from_ctx(&ctx))
                 .await?;
-            let queued = _queue_track_ready_back(&guard, call, ready_track).await?;
+            let queued = _queue_track_ready_back(&guard, ready_track).await?;
             note_started([source], guild_id);
             return Ok(queued);
         },
@@ -261,8 +256,7 @@ pub async fn queue_track_back(
         .lock_queue(guild_id, PlaybackOwner::Free, Actor::from_ctx(&ctx))
         .await?;
     let queue =
-        queue_resolved_track_back(&guard, call, resolved, http_utils::get_client_old().clone())
-            .await;
+        queue_resolved_track_back(&guard, resolved, http_utils::get_client_old().clone()).await;
     if queue.is_ok() {
         note_started([source], guild_id);
     }
@@ -324,7 +318,6 @@ async fn show_progress<S: ReplySink>(sink: &S, reply: &S::Handle, queued: usize,
 /// immediately; the remainder is resolved concurrently in batches behind it.
 pub async fn queue_keyword_list_back(
     ctx: CrackContext<'_>,
-    call: Arc<Mutex<Call>>,
     queries: Vec<QueryType>,
     reply: &poise::ReplyHandle<'_>,
 ) -> Result<(), Error> {
@@ -334,7 +327,7 @@ pub async fn queue_keyword_list_back(
 
     // Get audio going before doing anything else -- the user should hear the
     // first track while the rest of the playlist is still being resolved.
-    queue_vec_query_type(ctx, call.clone(), vec![first.clone()], Mode::End).await?;
+    queue_vec_query_type(ctx, vec![first.clone()], Mode::End).await?;
 
     if rest.is_empty() {
         return Ok(());
@@ -345,7 +338,7 @@ pub async fn queue_keyword_list_back(
     let mut last_edit = std::time::Instant::now();
 
     for chunk in rest.chunks(QUEUE_BATCH_SIZE) {
-        queue_vec_query_type(ctx, call.clone(), chunk.to_vec(), Mode::End).await?;
+        queue_vec_query_type(ctx, chunk.to_vec(), Mode::End).await?;
         queued += chunk.len();
 
         let is_last = queued >= total;
@@ -364,7 +357,6 @@ pub async fn queue_keyword_list_back(
 /// enqueued on its own so playback starts immediately.
 pub async fn queue_resolved_list_back(
     ctx: CrackContext<'_>,
-    call: Arc<Mutex<Call>>,
     tracks: Vec<ResolvedTrack<'static>>,
     reply: &poise::ReplyHandle<'_>,
 ) -> Result<(), Error> {
@@ -398,7 +390,7 @@ pub async fn queue_resolved_list_back(
         .data()
         .lock_queue(guild_id, PlaybackOwner::Free, Actor::from_ctx(&ctx))
         .await?;
-    let first = enqueue_resolved_tracks_back(&guard, &call, tracks, client.clone()).await?;
+    let first = enqueue_resolved_tracks_back(&guard, tracks, client.clone()).await?;
     note_started(
         std::iter::repeat_n(Source::Youtube, first.count()),
         guild_id,
@@ -429,8 +421,7 @@ pub async fn queue_resolved_list_back(
             .data()
             .lock_queue(guild_id, PlaybackOwner::Free, Actor::from_ctx(&ctx))
             .await?;
-        let inserted =
-            enqueue_resolved_tracks_back(&guard, &call, chunk.to_vec(), client.clone()).await?;
+        let inserted = enqueue_resolved_tracks_back(&guard, chunk.to_vec(), client.clone()).await?;
         note_started(
             std::iter::repeat_n(Source::Youtube, inserted.count()),
             guild_id,
@@ -474,7 +465,6 @@ pub async fn queue_resolved_list_back(
 async fn enqueue_resolved_and_snapshot(
     guard: &QueueGuard,
     ctx: CrackContext<'_>,
-    call: &Arc<Mutex<Call>>,
     resolved: Vec<ResolvedTrack<'static>>,
 ) -> Result<Vec<QueueEntry>, CrackedError> {
     let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
@@ -483,8 +473,7 @@ async fn enqueue_resolved_and_snapshot(
         guild_id,
         "QueueGuard is for another guild"
     );
-    enqueue_resolved_tracks_back(guard, call, resolved, http_utils::get_client_old().clone())
-        .await?;
+    enqueue_resolved_tracks_back(guard, resolved, http_utils::get_client_old().clone()).await?;
     // The whole queue, not what this call added -- `update_queue_messages`
     // redraws the whole queue message. See #333.
     Ok(ctx.data().queue(guild_id).entries())
@@ -497,7 +486,6 @@ async fn enqueue_resolved_and_snapshot(
 /// leg) or the Discord round trip below. See [`enqueue_resolved_and_snapshot`].
 pub async fn queue_vec_query_type(
     ctx: CrackContext<'_>,
-    call: Arc<Mutex<Call>>,
     queries: Vec<QueryType>,
     _mode: Mode,
 ) -> Result<(), Error> {
@@ -524,7 +512,7 @@ pub async fn queue_vec_query_type(
         .data()
         .lock_queue(guild_id, PlaybackOwner::Free, Actor::from_ctx(&ctx))
         .await?;
-    let snapshot = enqueue_resolved_and_snapshot(&guard, ctx, &call, resolved).await?;
+    let snapshot = enqueue_resolved_and_snapshot(&guard, ctx, resolved).await?;
     note_started(sources, guild_id);
     drop(guard);
     update_queue_messages(
@@ -548,7 +536,6 @@ pub async fn queue_vec_query_type(
 /// against whatever the queue had become in between.
 pub async fn queue_query_list_offset(
     ctx: CrackContext<'_>,
-    call: Arc<Mutex<Call>>,
     queries: Vec<QueryType>,
     offset: usize,
     _search_msg: &mut Message,
@@ -580,7 +567,7 @@ pub async fn queue_query_list_offset(
             .into_iter()
             .map(|t| t.with_user_id(user_id))
             .collect::<Vec<_>>();
-        let snapshot = enqueue_resolved_and_snapshot(&guard, ctx, &call, resolved).await?;
+        let snapshot = enqueue_resolved_and_snapshot(&guard, ctx, resolved).await?;
         note_started(sources, guild_id);
         drop(guard);
         update_queue_messages(
@@ -599,7 +586,7 @@ pub async fn queue_query_list_offset(
     )?;
 
     let client = http_utils::get_client_old().clone();
-    let inserted = enqueue_resolved_tracks_at(&guard, &call, tracks, client, offset).await;
+    let inserted = enqueue_resolved_tracks_at(&guard, tracks, client, offset).await;
     note_started(sources.iter().copied().take(inserted.count()), guild_id);
     let cur_q = ctx.data().queue(guild_id).entries();
     drop(guard);

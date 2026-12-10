@@ -11,9 +11,7 @@ use crate::music::ops::{OpCx, Settle};
 use crate::music::surface::Surface;
 use crate::Data;
 use serenity::all::{GenericChannelId, GuildId, MessageId};
-use songbird::Call;
 use std::sync::Arc;
-use tokio::sync::Mutex;
 
 pub struct CoreSurface {
     pub data: Arc<Data>,
@@ -25,16 +23,16 @@ impl Surface for CoreSurface {
         &self,
         settle: Settle,
         cx: &OpCx,
-        call: Option<&Arc<Mutex<Call>>>,
+        connected: bool,
         anchor: Option<(GenericChannelId, MessageId)>,
     ) {
-        match (settle, call) {
-            (Settle::QueueMessages, Some(_)) => {
+        match (settle, connected) {
+            (Settle::QueueMessages, true) => {
                 let queue = self.data.queue(cx.guild_id).entries();
                 update_queue_messages(&cx.transport(), self.data.clone(), &queue, cx.guild_id)
                     .await;
             },
-            (Settle::NowPlaying, Some(_)) => {
+            (Settle::NowPlaying, true) => {
                 if self.data.queue(cx.guild_id).has_current() {
                     status::show_now_playing_after(
                         &self.data,

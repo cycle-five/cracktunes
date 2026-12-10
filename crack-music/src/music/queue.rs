@@ -2,10 +2,7 @@
 //! [`GuildQueue`](crate::music::guild_queue::GuildQueue) under a
 //! [`QueueGuard`] and records what it did.
 //!
-//! 🔑 The primitives that take `&Call` hold the caller's `Call` lock while they
-//! run, and the player needs that lock to do its work. They therefore only
-//! edit the list and never wait on the player: the queue sends the player its
-//! commands from its own task.
+//! 🔑 The primitives edit the list and record; they never wait on the player.
 use crate::music::{
     audit::{track_ref_of, Action, AddAt},
     guild_queue::NewEntry,
@@ -21,44 +18,28 @@ use serenity::{
     all::{ChannelId, UserId},
     small_fixed_array::FixedString,
 };
-use songbird::{input::AuxMetadata, Call};
+use songbird::input::AuxMetadata;
 use std::str::FromStr;
-use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, MutexGuard};
 
 pub use crate::music::songbird_player::play_theme_beside_queue;
 
-/// The voice channel of `call`, as the audit log names it.
-async fn voice_of(call: &Arc<Mutex<Call>>) -> Option<songbird::id::ChannelId> {
-    call.lock().await.current_channel()
-}
-
-fn view_in(voice: Option<songbird::id::ChannelId>, entries: Vec<QueueEntry>) -> QueueView {
-    QueueView {
-        channel: voice.map(|c| ChannelId::new(c.get())),
-        entries,
-    }
+fn view_in(channel: Option<ChannelId>, entries: Vec<QueueEntry>) -> QueueView {
+    QueueView { channel, entries }
 }
 
 /// Record one `Add` for everything a single entry-point call queued. Nothing
 /// queued, nothing recorded.
-fn record_add(
-    guard: &QueueGuard,
-    voice: Option<songbird::id::ChannelId>,
-    added: &[QueueEntry],
-    at: AddAt,
-) {
+async fn record_add(guard: &QueueGuard, added: &[QueueEntry], at: AddAt) {
     if added.is_empty() {
         return;
     }
-    guard.record(
-        voice,
-        Action::Add {
+    guard
+        .record(Action::Add {
             tracks: added.iter().map(track_ref_of).collect(),
             at,
-        },
-    );
+        })
+        .await;
 }
 
 /// Takes a resolved track and queues it to the back of the queue.
@@ -72,18 +53,16 @@ fn record_add(
 /// one yt-dlp may be given.
 pub async fn queue_resolved_track_back(
     guard: &QueueGuard,
-    call: &Arc<Mutex<Call>>,
     track_resolved: ResolvedTrack<'static>,
     http_client: reqwest::Client,
 ) -> Result<QueueView, CrackedError> {
     // Through `build_track`, not a second copy of it: fixing the source there
     // fixes every path.
     let track = build_track(&track_resolved, &http_client)?;
-    let voice = voice_of(call).await;
     let queue = guard.queue();
     let added = queue.push_back(vec![track.0]);
-    record_add(guard, voice, &added, AddAt::Back);
-    Ok(view_in(voice, queue.entries()))
+    record_add(guard, &added, AddAt::Back).await;
+    Ok(view_in(guard.voice().channel().await, queue.entries()))
 }
 
 /// Check that `resolved` has a link yt-dlp may be given, and say what to play.
@@ -179,7 +158,6 @@ impl Inserted {
 /// error message rather than a corrupted `/gp` round.
 pub async fn enqueue_resolved_tracks_back(
     guard: &QueueGuard,
-    call: &Arc<Mutex<Call>>,
     tracks: Vec<ResolvedTrack<'static>>,
     http_client: reqwest::Client,
 ) -> Result<Inserted, CrackedError> {
@@ -190,9 +168,8 @@ pub async fn enqueue_resolved_tracks_back(
             Err(e) => tracing::warn!("Failed to enqueue {}: {e}", resolved.get_url()),
         }
     }
-    let voice = voice_of(call).await;
     let entries = guard.queue().push_back(built);
-    record_add(guard, voice, &entries, AddAt::Back);
+    record_add(guard, &entries, AddAt::Back).await;
     Ok(Inserted { entries })
 }
 
@@ -204,7 +181,6 @@ pub async fn enqueue_resolved_tracks_back(
 /// guild.
 pub async fn enqueue_resolved_tracks_at(
     guard: &QueueGuard,
-    call: &Arc<Mutex<Call>>,
     tracks: Vec<ResolvedTrack<'static>>,
     http_client: reqwest::Client,
     offset: usize,
@@ -221,8 +197,7 @@ pub async fn enqueue_resolved_tracks_at(
         };
         entries.extend(queue.insert_at((idx + offset).min(queue.len()), vec![track.0]));
     }
-    let voice = voice_of(call).await;
-    record_add(guard, voice, &entries, AddAt::Index(offset));
+    record_add(guard, &entries, AddAt::Index(offset)).await;
     Inserted { entries }
 }
 
@@ -237,12 +212,10 @@ pub async fn enqueue_resolved_tracks_at(
 /// own play-log message.
 pub async fn enqueue_resolved_track_next(
     guard: &QueueGuard,
-    call: &Arc<Mutex<Call>>,
     track: ResolvedTrack<'static>,
     http_client: reqwest::Client,
 ) -> Result<QueueEntry, CrackedError> {
     let built = build_track(&track, &http_client)?;
-    let voice = voice_of(call).await;
     let queue = guard.queue();
     // Three or more entries once added: the new one goes to index 1.
     let mut added = if queue.len() >= 2 {
@@ -250,7 +223,7 @@ pub async fn enqueue_resolved_track_next(
     } else {
         queue.push_back(vec![built.0])
     };
-    record_add(guard, voice, &added, AddAt::Front);
+    record_add(guard, &added, AddAt::Front).await;
     added
         .pop()
         .ok_or_else(|| CrackedError::Other("the track was not queued"))
@@ -309,7 +282,6 @@ pub fn new_track(
 /// error message rather than a corrupted `/gp` round.
 pub async fn queue_track_ready_front(
     guard: &QueueGuard,
-    call: &Arc<Mutex<Call>>,
     ready_track: TrackReadyData,
 ) -> Result<QueueView, CrackedError> {
     let TrackReadyData {
@@ -319,7 +291,6 @@ pub async fn queue_track_ready_front(
         ..
     } = ready_track;
     let track = new_track(source, Some(metadata.into()), user_id);
-    let voice = voice_of(call).await;
     let queue = guard.queue();
     // Zeroth index: the playing track. First index: the next track. With
     // three or more entries once added, the new one goes to index 1; otherwise
@@ -329,7 +300,7 @@ pub async fn queue_track_ready_front(
     } else {
         queue.push_back(vec![track.0])
     };
-    record_add(guard, voice, &added, AddAt::Front);
+    record_add(guard, &added, AddAt::Front).await;
     // The snapshot from before the move, as this has always returned: the new
     // track last.
     let mut entries = queue.entries();
@@ -339,7 +310,7 @@ pub async fn queue_track_ready_front(
             entries.push(moved);
         }
     }
-    Ok(view_in(voice, entries))
+    Ok(view_in(guard.voice().channel().await, entries))
 }
 
 /// Pushes a track to the back of the queue, after readying it.
@@ -349,7 +320,6 @@ pub async fn queue_track_ready_front(
 /// error message rather than a corrupted `/gp` round.
 pub async fn _queue_track_ready_back(
     guard: &QueueGuard,
-    call: &Arc<Mutex<Call>>,
     ready_track: TrackReadyData,
 ) -> Result<QueueView, CrackedError> {
     let TrackReadyData {
@@ -359,11 +329,10 @@ pub async fn _queue_track_ready_back(
         ..
     } = ready_track;
     let track = new_track(source, Some(metadata.into()), user_id);
-    let voice = voice_of(call).await;
     let queue = guard.queue();
     let added = queue.push_back(vec![track.0]);
-    record_add(guard, voice, &added, AddAt::Back);
-    Ok(view_in(voice, queue.entries()))
+    record_add(guard, &added, AddAt::Back).await;
+    Ok(view_in(guard.voice().channel().await, queue.entries()))
 }
 
 /// Drop everything from `from` onward, stopping each track. Used by `/clear`.
@@ -371,10 +340,10 @@ pub async fn _queue_track_ready_back(
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild. That is what makes forgetting a `GP_BLOCKED_COMMANDS` entry a worse
 /// error message rather than a corrupted `/gp` round.
-pub fn clear_from(guard: &QueueGuard, handler: &Call, from: usize) {
+pub async fn clear_from(guard: &QueueGuard, from: usize) {
     let removed = guard.queue().drain(from..usize::MAX);
     if removed > 0 {
-        guard.record(handler.current_channel(), Action::Clear { removed });
+        guard.record(Action::Clear { removed }).await;
     }
 }
 
@@ -383,10 +352,10 @@ pub fn clear_from(guard: &QueueGuard, handler: &Call, from: usize) {
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild. That is what makes forgetting a `GP_BLOCKED_COMMANDS` entry a worse
 /// error message rather than a corrupted `/gp` round.
-pub fn drain_after_current(guard: &QueueGuard, handler: &Call, count: usize) {
+pub async fn drain_after_current(guard: &QueueGuard, count: usize) {
     let removed = guard.queue().drain(1..count.saturating_add(1));
     if removed > 0 {
-        guard.record(handler.current_channel(), Action::Clear { removed });
+        guard.record(Action::Clear { removed }).await;
     }
 }
 
@@ -395,11 +364,11 @@ pub fn drain_after_current(guard: &QueueGuard, handler: &Call, count: usize) {
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild. That is what makes forgetting a `GP_BLOCKED_COMMANDS` entry a worse
 /// error message rather than a corrupted `/gp` round.
-pub fn shuffle_behind_current(guard: &QueueGuard, handler: &Call) {
+pub async fn shuffle_behind_current(guard: &QueueGuard) {
     // Fewer than two upcoming tracks cannot be reordered, and are not recorded.
     let count = guard.queue().shuffle_upcoming();
     if count >= 2 {
-        guard.record(handler.current_channel(), Action::Shuffle { count });
+        guard.record(Action::Shuffle { count }).await;
     }
 }
 
@@ -411,19 +380,18 @@ pub fn shuffle_behind_current(guard: &QueueGuard, handler: &Call) {
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild. That is what makes forgetting a `GP_BLOCKED_COMMANDS` entry a worse
 /// error message rather than a corrupted `/gp` round.
-pub fn move_track(guard: &QueueGuard, handler: &Call, at: usize, to: usize) {
+pub async fn move_track(guard: &QueueGuard, at: usize, to: usize) {
     if at == to {
         return;
     }
     if let Some(moved) = guard.queue().move_entry(at, to) {
-        guard.record(
-            handler.current_channel(),
-            Action::Move {
+        guard
+            .record(Action::Move {
                 track: track_ref_of(&moved),
                 from: at,
                 to,
-            },
-        );
+            })
+            .await;
     }
 }
 
@@ -438,9 +406,8 @@ pub fn move_track(guard: &QueueGuard, handler: &Call, at: usize, to: usize) {
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild. That is what makes forgetting a `GP_BLOCKED_COMMANDS` entry a worse
 /// error message rather than a corrupted `/gp` round.
-pub fn move_track_by_id(
+pub async fn move_track_by_id(
     guard: &QueueGuard,
-    handler: &Call,
     id: uuid::Uuid,
     to_upcoming: usize,
 ) -> Result<usize, crate::music::remote::MoveRefused> {
@@ -458,14 +425,13 @@ pub fn move_track_by_id(
     let to = to_upcoming.saturating_add(1).clamp(1, entries.len() - 1);
     let moved = queue.move_entry(at, to).ok_or(MoveRefused::Absent)?;
     if at != to {
-        guard.record(
-            handler.current_channel(),
-            Action::Move {
+        guard
+            .record(Action::Move {
                 track: track_ref_of(&moved),
                 from: at - 1,
                 to: to - 1,
-            },
-        );
+            })
+            .await;
     }
     Ok(to - 1)
 }
@@ -475,15 +441,14 @@ pub fn move_track_by_id(
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild. That is what makes forgetting a `GP_BLOCKED_COMMANDS` entry a worse
 /// error message rather than a corrupted `/gp` round.
-pub fn remove_at(guard: &QueueGuard, handler: &Call, index: usize) {
+pub async fn remove_at(guard: &QueueGuard, index: usize) {
     if let Some(removed) = guard.queue().remove_at(index) {
-        guard.record(
-            handler.current_channel(),
-            Action::Remove {
+        guard
+            .record(Action::Remove {
                 track: track_ref_of(&removed),
                 index,
-            },
-        );
+            })
+            .await;
     }
 }
 
@@ -492,16 +457,15 @@ pub fn remove_at(guard: &QueueGuard, handler: &Call, index: usize) {
 ///
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild.
-pub fn remove_by_id(guard: &QueueGuard, handler: &Call, id: uuid::Uuid) -> bool {
+pub async fn remove_by_id(guard: &QueueGuard, id: uuid::Uuid) -> bool {
     match guard.queue().remove_by_id(id) {
         Some((removed, index)) => {
-            guard.record(
-                handler.current_channel(),
-                Action::Remove {
+            guard
+                .record(Action::Remove {
                     track: track_ref_of(&removed),
                     index,
-                },
-            );
+                })
+                .await;
             true
         },
         None => false,
@@ -511,29 +475,22 @@ pub fn remove_by_id(guard: &QueueGuard, handler: &Call, id: uuid::Uuid) -> bool 
 /// Stop everything in the queue. Used by `/gp start`, `/gp end` and the abort
 /// path.
 ///
-/// Takes the already-locked `handler` rather than the `Arc<Mutex<Call>>`, like
-/// the other synchronous helpers above: two of its three callers read the queue
-/// under the same lock to report what they cleared, and a helper that
-/// re-locked internally would deadlock them.
-///
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild. That is what makes forgetting a `GP_BLOCKED_COMMANDS` entry a worse
 /// error message rather than a corrupted `/gp` round.
 ///
-/// The playing track is stopped by the queue's own task, after this returns
-/// and the caller's `Call` lock is released.
-pub fn stop_queue(guard: &QueueGuard, handler: &Call) {
+/// The playing track is stopped by the queue's own task, after this returns.
+pub async fn stop_queue(guard: &QueueGuard) {
     let removed = guard.queue().stop_all();
     if removed > 0 {
-        guard.record(handler.current_channel(), Action::Stop { removed });
+        guard.record(Action::Stop { removed }).await;
     }
 }
 
 /// Pause the queue. Used by `/pause` and by autopause in the global track-end
 /// handler.
 ///
-/// Same `&Call` shape as [`stop_queue`]. Always `Ok` today; it stays a
-/// `Result` so its callers keep their shape.
+/// Always `Ok` today; it stays a `Result` so its callers keep their shape.
 ///
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild. That is what makes forgetting a `GP_BLOCKED_COMMANDS` entry a worse
@@ -541,18 +498,16 @@ pub fn stop_queue(guard: &QueueGuard, handler: &Call) {
 ///
 /// # Errors
 /// Never, as yet.
-pub fn pause_queue(guard: &QueueGuard, handler: &Call) -> Result<(), TrackGone> {
+pub async fn pause_queue(guard: &QueueGuard) -> Result<(), TrackGone> {
     // Nothing current: nothing paused, so nothing to record. Autopause lands
     // here after every session.
     if guard.queue().set_paused(true) {
-        guard.record(handler.current_channel(), Action::Pause);
+        guard.record(Action::Pause).await;
     }
     Ok(())
 }
 
 /// Resume the queue. Used by `/resume`.
-///
-/// Same `&Call` shape as [`stop_queue`].
 ///
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild. 🔴 That is not belt-and-braces here: `/resume` was in neither
@@ -562,9 +517,9 @@ pub fn pause_queue(guard: &QueueGuard, handler: &Call) -> Result<(), TrackGone> 
 ///
 /// # Errors
 /// Never, as yet.
-pub fn resume_queue(guard: &QueueGuard, handler: &Call) -> Result<(), TrackGone> {
+pub async fn resume_queue(guard: &QueueGuard) -> Result<(), TrackGone> {
     if guard.queue().set_paused(false) {
-        guard.record(handler.current_channel(), Action::Resume);
+        guard.record(Action::Resume).await;
     }
     Ok(())
 }
@@ -580,15 +535,13 @@ pub fn resume_queue(guard: &QueueGuard, handler: &Call) -> Result<(), TrackGone>
 /// error message rather than a corrupted `/gp` round.
 pub async fn enqueue_playing_back(
     guard: &QueueGuard,
-    call: &Arc<Mutex<Call>>,
     track: QueuedTrack,
     _preload: Option<Duration>,
 ) -> PlayingTrack {
     let id = track.id();
-    let voice = voice_of(call).await;
     let queue = guard.queue();
     let added = queue.push_back(vec![track.0]);
-    record_add(guard, voice, &added, AddAt::Back);
+    record_add(guard, &added, AddAt::Back).await;
     PlayingTrack::of_queue_entry(queue.clone(), id)
 }
 
@@ -606,23 +559,21 @@ pub async fn enqueue_playing_back(
 /// error message rather than a corrupted `/gp` round.
 pub async fn enqueue_input_back(
     guard: &QueueGuard,
-    call: &Arc<Mutex<Call>>,
     source: PlaySource,
     metadata: Option<AuxMetadata>,
     _preload: Option<Duration>,
 ) -> QueueEntry {
     let track = new_track(source, metadata, None);
     let entry = track.0.entry.clone();
-    let voice = voice_of(call).await;
     let added = guard.queue().push_back(vec![track.0]);
-    record_add(guard, voice, &added, AddAt::Back);
+    record_add(guard, &added, AddAt::Back).await;
     entry
 }
 
 /// Do the actual skipping of the top track.
 ///
-/// Takes the caller's `Call` lock guard and does not wait on the player: the
-/// view is read from the list and the call, never from the player.
+/// Does not wait on the player: the view is read from the list and the
+/// voice connection, never from the player.
 ///
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild. That is what makes forgetting a `GP_BLOCKED_COMMANDS` entry a worse
@@ -630,23 +581,19 @@ pub async fn enqueue_input_back(
 ///
 /// # Errors
 /// Never, as yet.
-pub async fn force_skip_top_track(
-    guard: &QueueGuard,
-    handler: &MutexGuard<'_, Call>,
-) -> Result<QueueView, CrackedError> {
+pub async fn force_skip_top_track(guard: &QueueGuard) -> Result<QueueView, CrackedError> {
     // #480: the caller saw something playing, but a track that ends on its own
     // in between empties the queue first. Nothing left to skip is already
     // skipped; everything below is safe on an empty queue.
     let queue = guard.queue();
     if let Some(skipped) = queue.skip_current() {
-        guard.record(
-            handler.current_channel(),
-            Action::Skip {
+        guard
+            .record(Action::Skip {
                 track: Some(track_ref_of(&skipped)),
-            },
-        );
+            })
+            .await;
     }
-    Ok(view_in(handler.current_channel(), queue.entries()))
+    Ok(view_in(guard.voice().channel().await, queue.entries()))
 }
 
 /// Seek the current track, bounded by [`SEEK_TIMEOUT`](crate::music::ops::SEEK_TIMEOUT).
@@ -773,8 +720,8 @@ mod test {
     use crate::music::guild_queue::Queues;
     use crate::music::ops::test_support::*;
     use crate::music::player::{FakeCall, PlayLink, Player, PlayerFactory};
-    use crate::music::songbird_player::SongbirdPlayer;
     use crate::music::{MusicData, PlaybackOwner};
+    use std::sync::Arc;
 
     #[test]
     fn the_next_track_loads_ten_seconds_before_the_end() {
@@ -849,30 +796,66 @@ mod test {
         assert_ne!(auto.entry.id, user.entry.id, "each track has its own id");
     }
 
-    /// The primitives are called with the guild's `Call` locked, and the
-    /// player needs that lock to do anything: a primitive that waited on the
-    /// player would deadlock the bot.
+    /// A player that never answers: every call to it pends forever.
+    struct NeverAnswers;
+
+    #[serenity::async_trait]
+    impl Player for NeverAnswers {
+        async fn play(&self, _req: crate::music::player::PlayRequest) {
+            std::future::pending().await
+        }
+        async fn prepare(&self, _req: crate::music::player::PlayRequest) {
+            std::future::pending().await
+        }
+        async fn forget_prepared(&self) {
+            std::future::pending().await
+        }
+        async fn stop(&self, _id: uuid::Uuid) {
+            std::future::pending().await
+        }
+        async fn pause(&self) {
+            std::future::pending().await
+        }
+        async fn resume(&self) {
+            std::future::pending().await
+        }
+        async fn set_volume(&self, _volume: f32) {
+            std::future::pending().await
+        }
+        async fn set_looping(&self, _on: bool) {
+            std::future::pending().await
+        }
+        async fn seek(
+            &self,
+            _id: uuid::Uuid,
+            _to: Duration,
+        ) -> Result<(), crate::music::view::TrackGone> {
+            std::future::pending().await
+        }
+        async fn progress(&self, _id: uuid::Uuid) -> Option<crate::music::player::Progress> {
+            std::future::pending().await
+        }
+    }
+
+    /// The primitives change the queue and tell the player afterwards: a
+    /// primitive that waited on the player would hang the bot. (Until the
+    /// voice owner this was proved with the guild's `Call` locked; no
+    /// primitive touches a call now, so the player that never answers is
+    /// what is left to prove it with.)
     #[tokio::test]
     #[expect(clippy::disallowed_methods, reason = "test fixture")]
-    async fn a_primitive_under_the_call_lock_does_not_wait() {
-        let call = offline_call();
-        let factory: PlayerFactory = {
-            let call = call.clone();
-            Arc::new(move |_guild, events| {
-                SongbirdPlayer::on_call(call.clone(), reqwest::Client::new(), events)
-                    as Arc<dyn Player>
-            })
-        };
+    async fn a_primitive_does_not_wait_on_a_player_that_never_answers() {
+        let factory: PlayerFactory = Arc::new(|_guild, _events| Arc::new(NeverAnswers));
+        let base = test_music_data();
         let data = MusicData {
-            queues: Queues::new(factory),
-            ..test_music_data()
+            queues: Queues::new(base.voices.clone(), factory),
+            ..base
         };
         let guard = data
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
             .unwrap();
         let queue = guard.queue().clone();
-        let handler = call.lock().await;
         queue.push_back(
             (0..3)
                 .map(|i| {
@@ -886,20 +869,16 @@ mod test {
                 .collect(),
         );
         tokio::time::timeout(Duration::from_secs(1), async {
-            move_track(&guard, &handler, 2, 1);
-            pause_queue(&guard, &handler).unwrap();
-            resume_queue(&guard, &handler).unwrap();
-            drain_after_current(&guard, &handler, 1);
-            clear_from(&guard, &handler, 1);
-            force_skip_top_track(&guard, &handler).await.unwrap();
-            stop_queue(&guard, &handler);
+            move_track(&guard, 2, 1).await;
+            pause_queue(&guard).await.unwrap();
+            resume_queue(&guard).await.unwrap();
+            drain_after_current(&guard, 1).await;
+            clear_from(&guard, 1).await;
+            force_skip_top_track(&guard).await.unwrap();
+            stop_queue(&guard).await;
         })
         .await
-        .expect("a primitive waited on the player while the call was locked");
-        drop(handler);
-        tokio::time::timeout(Duration::from_secs(10), queue.settled())
-            .await
-            .expect("the queue settles once the call is free");
+        .expect("a primitive waited on a player that never answers");
         assert!(queue.is_empty());
     }
 
@@ -907,7 +886,7 @@ mod test {
     #[tokio::test]
     #[expect(clippy::disallowed_methods, reason = "test fixture")]
     async fn the_player_is_told_what_a_primitive_did() {
-        let (data, call, ids, _rx) = queue_of(3).await;
+        let (data, ids, _rx) = queue_of(3).await;
         let fake = fake_player(&data);
         data.queues.get(GUILD).settled().await;
         fake.clear_calls();
@@ -916,8 +895,7 @@ mod test {
             .await
             .unwrap();
         {
-            let h = call.lock().await;
-            force_skip_top_track(&guard, &h).await.unwrap();
+            force_skip_top_track(&guard).await.unwrap();
         }
         data.queues.get(GUILD).settled().await;
         let calls = fake.calls();
@@ -934,14 +912,13 @@ mod test {
     /// to index 1, and the view returned is the one from before the move.
     #[tokio::test]
     async fn a_track_ready_front_goes_next_and_returns_the_view_from_before() {
-        let (data, call, ids, _rx) = queue_of(3).await;
+        let (data, ids, _rx) = queue_of(3).await;
         let guard = data
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
             .unwrap();
         let view = queue_track_ready_front(
             &guard,
-            &call,
             TrackReadyData {
                 source: PlaySource::url("https://example.invalid/front"),
                 metadata: NewAuxMetadata(titled("front")),
@@ -970,7 +947,7 @@ mod test {
     /// The i-th track lands at `(i + offset).min(len)`.
     #[tokio::test]
     async fn tracks_enqueued_at_a_far_offset_land_last_in_order() {
-        let (data, call, ids, _rx) = queue_of(2).await;
+        let (data, ids, _rx) = queue_of(2).await;
         let guard = data
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
@@ -981,7 +958,7 @@ mod test {
                     .with_metadata(titled(&format!("n{i}")))
             })
             .collect::<Vec<_>>();
-        enqueue_resolved_tracks_at(&guard, &call, tracks, reqwest::Client::new(), 9).await;
+        enqueue_resolved_tracks_at(&guard, tracks, reqwest::Client::new(), 9).await;
         let titles = data
             .queues
             .get(GUILD)
@@ -997,7 +974,7 @@ mod test {
     /// the others are.
     #[tokio::test]
     async fn a_batch_skips_a_refused_link_and_queues_the_rest() {
-        let (data, call, _ids, mut rx) = queue_of(0).await;
+        let (data, _ids, mut rx) = queue_of(0).await;
         let guard = data
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
@@ -1010,7 +987,7 @@ mod test {
                 })
             })
             .to_vec();
-        let inserted = enqueue_resolved_tracks_back(&guard, &call, tracks, reqwest::Client::new())
+        let inserted = enqueue_resolved_tracks_back(&guard, tracks, reqwest::Client::new())
             .await
             .unwrap();
         assert_eq!(inserted.count(), 1);
@@ -1027,6 +1004,31 @@ mod test {
         Actor::bot(BotReason::Autopause)
     }
 
+    /// The channel a change is recorded in, and the one a view names, are the
+    /// ones the lease's own voice connection reports.
+    #[tokio::test]
+    #[expect(clippy::disallowed_methods, reason = "test fixture")]
+    async fn a_change_is_recorded_with_the_channel_the_lease_read() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let data = MusicData {
+            audit_tx: Some(tx),
+            ..test_music_data_in(ChannelId::new(9))
+        };
+        let ids = queue_on(&data, 2).await;
+        let g = guard(&data).await;
+        remove_at(&g, 1).await;
+        let events: Vec<AuditEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(events
+            .iter()
+            .all(|e| e.voice_channel == Some(ChannelId::new(9))));
+        assert!(matches!(
+            events.last().unwrap().action,
+            Action::Remove { .. }
+        ));
+        assert_eq!(g.queue().view().await.channel, Some(ChannelId::new(9)));
+        let _ = ids;
+    }
+
     fn next(rx: &mut tokio::sync::mpsc::Receiver<AuditEvent>) -> Action {
         rx.try_recv().expect("one record").action
     }
@@ -1041,14 +1043,13 @@ mod test {
     #[tokio::test]
     #[expect(clippy::disallowed_methods, reason = "test fixture")]
     async fn each_primitive_records_exactly_what_it_did() {
-        let (data, call, ids, mut rx) = queue_of(5).await;
+        let (data, ids, mut rx) = queue_of(5).await;
         let guard = data
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
             .unwrap();
         {
-            let h = call.lock().await;
-            move_track(&guard, &h, 3, 1);
+            move_track(&guard, 3, 1).await;
             assert_eq!(
                 next(&mut rx),
                 Action::Move {
@@ -1057,7 +1058,7 @@ mod test {
                     to: 1
                 }
             );
-            remove_at(&guard, &h, 1);
+            remove_at(&guard, 1).await;
             assert_eq!(
                 next(&mut rx),
                 Action::Remove {
@@ -1065,15 +1066,15 @@ mod test {
                     index: 1
                 }
             );
-            shuffle_behind_current(&guard, &h);
+            shuffle_behind_current(&guard).await;
             assert_eq!(next(&mut rx), Action::Shuffle { count: 3 });
-            pause_queue(&guard, &h).ok();
+            pause_queue(&guard).await.ok();
             assert_eq!(next(&mut rx), Action::Pause);
-            resume_queue(&guard, &h).ok();
+            resume_queue(&guard).await.ok();
             assert_eq!(next(&mut rx), Action::Resume);
-            clear_from(&guard, &h, 2);
+            clear_from(&guard, 2).await;
             assert_eq!(next(&mut rx), Action::Clear { removed: 2 });
-            stop_queue(&guard, &h);
+            stop_queue(&guard).await;
             assert_eq!(next(&mut rx), Action::Stop { removed: 2 });
         }
         let _ = ids;
@@ -1083,20 +1084,19 @@ mod test {
     #[tokio::test]
     #[expect(clippy::disallowed_methods, reason = "test fixture")]
     async fn draining_after_the_current_track_records_a_clear() {
-        let (data, call, _ids, mut rx) = queue_of(4).await;
+        let (data, _ids, mut rx) = queue_of(4).await;
         let guard = data
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
             .unwrap();
-        let h = call.lock().await;
-        drain_after_current(&guard, &h, 2);
+        drain_after_current(&guard, 2).await;
         assert_eq!(next(&mut rx), Action::Clear { removed: 2 });
     }
 
     #[tokio::test]
     async fn a_dashboard_move_records_upcoming_positions() {
-        let (data, call, ids, mut rx) = queue_of(4).await;
-        assert_eq!(move_in(&data, &call, ids[3], 0).await, Ok(0));
+        let (data, ids, mut rx) = queue_of(4).await;
+        assert_eq!(move_in(&data, ids[3], 0).await, Ok(0));
         assert_eq!(
             next(&mut rx),
             Action::Move {
@@ -1114,7 +1114,6 @@ mod test {
             audit_tx: Some(tx),
             ..test_music_data()
         };
-        let call = offline_call();
         let guard = data
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
@@ -1127,7 +1126,7 @@ mod test {
                 .with_metadata(titled(&format!("t{i}")))
             })
             .collect::<Vec<_>>();
-        let inserted = enqueue_resolved_tracks_back(&guard, &call, tracks, reqwest::Client::new())
+        let inserted = enqueue_resolved_tracks_back(&guard, tracks, reqwest::Client::new())
             .await
             .expect("queued");
         assert_eq!(inserted.entries.len(), 3);
@@ -1145,7 +1144,7 @@ mod test {
     /// gets one `Add` naming the index.
     #[tokio::test]
     async fn enqueueing_at_an_offset_inserts_in_order_and_records_one_add() {
-        let (data, call, _ids, mut rx) = queue_of(3).await;
+        let (data, _ids, mut rx) = queue_of(3).await;
         let guard = data
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
@@ -1158,8 +1157,7 @@ mod test {
                 .with_metadata(titled(&format!("n{i}")))
             })
             .collect::<Vec<_>>();
-        let inserted =
-            enqueue_resolved_tracks_at(&guard, &call, tracks, reqwest::Client::new(), 1).await;
+        let inserted = enqueue_resolved_tracks_at(&guard, tracks, reqwest::Client::new(), 1).await;
         assert_eq!(inserted.entries.len(), 2);
         let titles = data
             .queues
@@ -1193,13 +1191,12 @@ mod test {
 
     #[tokio::test]
     async fn removing_by_id_records_one_remove_and_an_unknown_id_records_nothing() {
-        let (data, call, ids, mut rx) = queue_of(3).await;
+        let (data, ids, mut rx) = queue_of(3).await;
         let guard = data
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
             .unwrap();
-        let h = call.lock().await;
-        assert!(remove_by_id(&guard, &h, ids[1]));
+        assert!(remove_by_id(&guard, ids[1]).await);
         assert_eq!(
             next(&mut rx),
             Action::Remove {
@@ -1207,7 +1204,7 @@ mod test {
                 index: 1
             }
         );
-        assert!(!remove_by_id(&guard, &h, uuid::Uuid::new_v4()));
+        assert!(!remove_by_id(&guard, uuid::Uuid::new_v4()).await);
         assert!(rx.try_recv().is_err(), "an unknown id records nothing");
         assert_eq!(data.queues.get(GUILD).len(), 2);
     }
@@ -1215,18 +1212,17 @@ mod test {
     #[tokio::test]
     #[expect(clippy::disallowed_methods, reason = "test fixture")]
     async fn no_ops_record_nothing() {
-        let (data, call, _ids, mut rx) = queue_of(1).await;
+        let (data, _ids, mut rx) = queue_of(1).await;
         let guard = data
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
             .unwrap();
         {
-            let h = call.lock().await;
-            move_track(&guard, &h, 0, 0);
-            clear_from(&guard, &h, 1);
-            drain_after_current(&guard, &h, 3);
-            shuffle_behind_current(&guard, &h);
-            remove_at(&guard, &h, 7);
+            move_track(&guard, 0, 0).await;
+            clear_from(&guard, 1).await;
+            drain_after_current(&guard, 3).await;
+            shuffle_behind_current(&guard).await;
+            remove_at(&guard, 7).await;
         }
         assert!(rx.try_recv().is_err());
         drop(guard);
@@ -1240,27 +1236,24 @@ mod test {
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
             .unwrap();
-        let empty = offline_call();
-        let h = empty.lock().await;
-        stop_queue(&guard, &h);
-        force_skip_top_track(&guard, &h).await.unwrap();
+        stop_queue(&guard).await;
+        force_skip_top_track(&guard).await.unwrap();
         // Pause and resume on an empty queue are Ok (autopause does this after
         // every session); that is not a change.
-        pause_queue(&guard, &h).unwrap();
-        resume_queue(&guard, &h).unwrap();
+        pause_queue(&guard).await.unwrap();
+        resume_queue(&guard).await.unwrap();
         assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
     #[expect(clippy::disallowed_methods, reason = "test fixture")]
     async fn skipping_records_the_track_that_was_playing() {
-        let (data, call, _ids, mut rx) = queue_of(2).await;
+        let (data, _ids, mut rx) = queue_of(2).await;
         let guard = data
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
             .unwrap();
-        let h = call.lock().await;
-        force_skip_top_track(&guard, &h).await.unwrap();
+        force_skip_top_track(&guard).await.unwrap();
         assert_eq!(next(&mut rx), Action::Skip { track: Some(t(0)) });
     }
 
@@ -1278,10 +1271,8 @@ mod test {
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
             .expect("an uncontended guild grants the lease");
-        let call = offline_call();
-        let handler = call.lock().await;
 
-        let remaining = force_skip_top_track(&guard, &handler)
+        let remaining = force_skip_top_track(&guard)
             .await
             .expect("an empty queue is already skipped");
 
@@ -1295,7 +1286,6 @@ mod test {
     #[expect(clippy::disallowed_methods, reason = "test fixture")]
     async fn move_in(
         data: &MusicData,
-        call: &Arc<Mutex<Call>>,
         id: uuid::Uuid,
         to: usize,
     ) -> Result<usize, crate::music::remote::MoveRefused> {
@@ -1303,37 +1293,36 @@ mod test {
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
             .unwrap();
-        let handler = call.lock().await;
-        move_track_by_id(&guard, &handler, id, to)
+        move_track_by_id(&guard, id, to).await
     }
 
     #[tokio::test]
     async fn a_track_moves_by_id_to_an_upcoming_position() {
-        let (data, call, ids, _rx) = queue_of(4).await;
-        assert_eq!(move_in(&data, &call, ids[3], 0).await, Ok(0));
+        let (data, ids, _rx) = queue_of(4).await;
+        assert_eq!(move_in(&data, ids[3], 0).await, Ok(0));
         assert_eq!(order(&data).await, vec![ids[0], ids[3], ids[1], ids[2]]);
     }
 
     #[tokio::test]
     async fn a_target_past_the_end_lands_last() {
-        let (data, call, ids, _rx) = queue_of(4).await;
-        assert_eq!(move_in(&data, &call, ids[1], 99).await, Ok(2));
+        let (data, ids, _rx) = queue_of(4).await;
+        assert_eq!(move_in(&data, ids[1], 99).await, Ok(2));
         assert_eq!(order(&data).await, vec![ids[0], ids[2], ids[3], ids[1]]);
     }
 
     #[tokio::test]
     async fn a_target_of_usize_max_lands_last() {
-        let (data, call, ids, _rx) = queue_of(4).await;
-        assert_eq!(move_in(&data, &call, ids[1], usize::MAX).await, Ok(2));
+        let (data, ids, _rx) = queue_of(4).await;
+        assert_eq!(move_in(&data, ids[1], usize::MAX).await, Ok(2));
         assert_eq!(order(&data).await, vec![ids[0], ids[2], ids[3], ids[1]]);
     }
 
     #[tokio::test]
     async fn the_playing_track_does_not_move() {
         use crate::music::remote::MoveRefused;
-        let (data, call, ids, _rx) = queue_of(3).await;
+        let (data, ids, _rx) = queue_of(3).await;
         assert_eq!(
-            move_in(&data, &call, ids[0], 1).await,
+            move_in(&data, ids[0], 1).await,
             Err(MoveRefused::NowPlaying)
         );
         assert_eq!(order(&data).await, ids);
@@ -1342,12 +1331,9 @@ mod test {
     #[tokio::test]
     async fn an_id_no_longer_queued_moves_nothing() {
         use crate::music::remote::MoveRefused;
-        let (data, call, ids, _rx) = queue_of(3).await;
+        let (data, ids, _rx) = queue_of(3).await;
         let gone = uuid::Uuid::from_u128(42);
-        assert_eq!(
-            move_in(&data, &call, gone, 0).await,
-            Err(MoveRefused::Absent)
-        );
+        assert_eq!(move_in(&data, gone, 0).await, Err(MoveRefused::Absent));
         assert_eq!(order(&data).await, ids);
     }
 
@@ -1355,14 +1341,12 @@ mod test {
     async fn a_summary_carries_the_id_title_and_who_asked() {
         use crate::music::remote::{Requester, TrackSummary};
         let data = test_music_data();
-        let call = offline_call();
         let guard = data
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
             .unwrap();
         let auto = enqueue_input_back(
             &guard,
-            &call,
             PlaySource::url("https://example.invalid/a"),
             Some(titled("Auto Pick")),
             None,
@@ -1370,7 +1354,6 @@ mod test {
         .await;
         let asked = queue_track_ready_front(
             &guard,
-            &call,
             TrackReadyData {
                 source: PlaySource::url("https://example.invalid/b"),
                 metadata: NewAuxMetadata(titled("Asked For")),
@@ -1399,7 +1382,7 @@ mod test {
     #[tokio::test]
     async fn an_offline_call_with_tracks_is_idle_not_playing() {
         use crate::music::remote::{state_of_queue, QueueState};
-        let (data, _call, _ids, _rx) = queue_of(2).await;
+        let (data, _ids, _rx) = queue_of(2).await;
         // No voice connection means no channel, and a dashboard cannot say
         // who may control a queue with no channel.
         assert!(matches!(
@@ -1417,7 +1400,6 @@ mod test {
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
             .unwrap();
-        let call = offline_call();
         let ready = TrackReadyData {
             source: PlaySource::url("https://example.invalid/next"),
             metadata: NewAuxMetadata(titled("Hit That")),
@@ -1425,7 +1407,7 @@ mod test {
             username: None,
         };
 
-        let queue = queue_track_ready_front(&guard, &call, ready)
+        let queue = queue_track_ready_front(&guard, ready)
             .await
             .expect("queued");
 
@@ -1444,11 +1426,9 @@ mod test {
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
             .unwrap();
-        let call = offline_call();
 
         let titled_track = enqueue_input_back(
             &guard,
-            &call,
             PlaySource::url("https://example.invalid/a"),
             Some(titled("Want You Bad")),
             None,
@@ -1456,7 +1436,6 @@ mod test {
         .await;
         let untitled_track = enqueue_input_back(
             &guard,
-            &call,
             PlaySource::url("https://example.invalid/b"),
             None,
             None,

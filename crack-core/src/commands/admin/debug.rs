@@ -1,4 +1,5 @@
 use crate::errors::CrackedError;
+use crack_music::music::voice::VoiceState;
 use crate::guild::settings::GuildSettingsMap;
 use crate::utils::send_embed_response_poise;
 use crate::Context;
@@ -27,12 +28,10 @@ pub async fn debugold(ctx: Context<'_>) -> Result<(), Error> {
         .guild(guild_id)
         .unwrap()
         .clone();
-    let manager = data.songbird.clone();
-    // Raw `get` on purpose (#507): an admin queue dump wants whatever songbird
-    // holds. A Call stranded by a failed join is exactly what someone debugging
-    // needs to see, not have filtered out.
-    #[allow(clippy::disallowed_methods)]
-    let connected = manager.get(guild.id).is_some();
+    // `state`, not `channel`, on purpose (#507): an admin queue dump wants
+    // whatever songbird holds. A Call stranded by a failed join is exactly what
+    // someone debugging needs to see, not have filtered out.
+    let connected = data.voices.of(guild.id).state().await != VoiceState::Absent;
     if !connected {
         let card = Card::described(format!("{}", CrackedError::NotConnected));
         send_embed_response_poise(ctx, card).await?;

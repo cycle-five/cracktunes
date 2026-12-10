@@ -4,12 +4,12 @@
 //! inside crack-music, so it stays behind the workspace `clippy.toml`'s bans
 //! (no `Songbird::get`). crack-web only sees the plain types below.
 
-use crate::music::connected::connected_call;
 use crate::music::{
     audit::Actor,
     guild_queue::GuildQueue,
     ops,
     view::{Playback, QueueEntry},
+    voice::VoiceState,
     MusicData, PlaybackOwner, QueueGuard,
 };
 use crack_common::cards::{EchoLine, Via};
@@ -17,9 +17,7 @@ use crack_common::message::CrackedMessage;
 use crack_common::render::RenderCx;
 use crack_common::transport::DiscordTransport;
 use serenity::all::{Cache, ChannelId, GuildId, Http, UserId};
-use songbird::Call;
 use std::{future::Future, sync::Arc, time::Duration};
-use tokio::sync::Mutex;
 use uuid::Uuid;
 
 pub use crate::music::view::Requester;
@@ -57,7 +55,7 @@ pub enum QueueState {
 /// The queue in `guild_id`. A game hides it before the call is even looked up.
 pub async fn queue_state(data: &MusicData, guild_id: GuildId) -> QueueState {
     unless_a_game(data, guild_id, async {
-        match connected_call(&data.songbird, guild_id, None).await {
+        match data.voices.of(guild_id).channel().await {
             Some(_) => state_of_queue(&data.queues.get(guild_id)).await,
             None => QueueState::Idle,
         }
@@ -122,25 +120,20 @@ pub fn flags_of_playback(info: Option<&Playback>) -> (bool, bool) {
 
 /// The voice channel the bot is connected to in `guild_id`, if any.
 pub async fn bot_channel(data: &MusicData, guild_id: GuildId) -> Option<ChannelId> {
-    let call = connected_call(&data.songbird, guild_id, None).await?;
-    let channel = call.lock().await.current_channel()?;
-    Some(ChannelId::new(channel.get()))
+    data.voices.of(guild_id).channel().await
 }
 
 /// Every guild with a connected call, and the channel it is in.
 pub async fn active_guilds(data: &MusicData) -> Vec<(GuildId, ChannelId)> {
-    let calls: Vec<_> = data.songbird.iter().collect();
-    let mut out = Vec::new();
-    for (guild_id, call) in calls {
-        let handler = call.lock().await;
-        if handler.current_connection().is_none() {
-            continue;
-        }
-        if let Some(channel) = handler.current_channel() {
-            out.push((GuildId::new(guild_id.get()), ChannelId::new(channel.get())));
-        }
-    }
-    out
+    data.voices
+        .snapshot()
+        .await
+        .into_iter()
+        .filter_map(|(guild, state)| match state {
+            VoiceState::Connected(channel) => Some((guild, channel)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Why a move was not made.
@@ -178,11 +171,11 @@ pub async fn move_by_id(
     };
     match ops::move_track(&cx, ops::Target::Id(id), to_upcoming).await {
         Ok(done) => {
-            let (moved, settle, call) = done.into_parts();
+            let (moved, settle, connected) = done.into_parts();
             // Settled in the background, as before: queue messages are edited
             // one by one under Discord's rate limit; the move is done regardless.
             tokio::spawn(async move {
-                settle.now(&cx, call.as_ref()).await;
+                settle.now(&cx, connected).await;
             });
             Ok(moved.to)
         },
@@ -302,7 +295,7 @@ pub async fn control(
         guild_id,
         actor: actor_for(via, user, op),
     };
-    let (guard, call) = ops::begin(&cx)
+    let guard = ops::begin(&cx)
         .await
         .map_err(|r| ControlRefused::from(&r))?;
     // Under the lease, bounded: only pause, resume and repeat echo according
@@ -313,7 +306,7 @@ pub async fn control(
         },
         _ => None,
     };
-    let (echo, settle) = run_control(&guard, &call, c, before)
+    let (echo, settle) = run_control(&guard, c, before)
         .await
         .map_err(|r| ControlRefused::from(&r))?;
     // The lease covers the op only; announcing and settling run without it.
@@ -343,7 +336,7 @@ pub async fn control(
             },
             None => None,
         };
-        settle.after(&cx, Some(&call), anchor).await;
+        settle.after(&cx, true, anchor).await;
     });
     Ok(echo)
 }
@@ -412,7 +405,7 @@ pub async fn add(
         .await
         .map_err(|r| AddRefused::from(&r))?;
     let echo = add_echo(done.outcome(), at);
-    let (_, settle, call) = done.into_parts();
+    let (_, settle, connected) = done.into_parts();
     let posted = echo.clone();
     // The lease was released inside `ops::add`; announcing and settling run without it.
     tokio::spawn(async move {
@@ -435,25 +428,22 @@ pub async fn add(
                 &RenderCx::now(),
             )
             .await;
-        settle.after(&cx, call.as_ref(), anchor).await;
+        settle.after(&cx, connected, anchor).await;
     });
     Ok(Some(echo))
 }
 
-/// Run `c` under `guard` on `call`: the op, and what to echo (`None` when it
+/// Run `c` under `guard`: the op, and what to echo (`None` when it
 /// changed nothing). No Discord.
 pub(crate) async fn run_control(
     guard: &QueueGuard,
-    call: &Arc<Mutex<Call>>,
     c: Control,
     before: Option<(bool, bool)>,
 ) -> Result<(Option<Echo>, ops::Settle), ops::OpRefused> {
     let changed = changes(c, before);
     let (echo, settle, changed) = match c {
         Control::Skip { expect } => {
-            let (s, settle, _) = ops::skip_on(guard, call, 1, Some(expect))
-                .await?
-                .into_parts();
+            let (s, settle, _) = ops::skip_on(guard, 1, Some(expect)).await?.into_parts();
             (
                 Echo::Skipped {
                     title: s.skipped.and_then(|t| t.title),
@@ -463,19 +453,19 @@ pub(crate) async fn run_control(
             )
         },
         Control::Pause => {
-            let (_, settle, _) = ops::pause_on(guard, call).await?.into_parts();
+            let (_, settle, _) = ops::pause_on(guard).await?.into_parts();
             (Echo::Paused, settle, changed)
         },
         Control::Resume => {
-            let (_, settle, _) = ops::resume_on(guard, call).await?.into_parts();
+            let (_, settle, _) = ops::resume_on(guard).await?.into_parts();
             (Echo::Resumed, settle, changed)
         },
         Control::Repeat { on } => {
-            let (_, settle, _) = ops::repeat_on(guard, call, Some(on)).await?.into_parts();
+            let (_, settle, _) = ops::repeat_on(guard, Some(on)).await?.into_parts();
             (Echo::Repeat { on }, settle, changed)
         },
         Control::Remove { id } => {
-            let (r, settle, _) = ops::remove_on(guard, call, ops::Target::Id(id))
+            let (r, settle, _) = ops::remove_on(guard, ops::Target::Id(id))
                 .await?
                 .into_parts();
             (
@@ -487,7 +477,7 @@ pub(crate) async fn run_control(
             )
         },
         Control::Shuffle => {
-            let (s, settle, _) = ops::shuffle_on(guard, call).await?.into_parts();
+            let (s, settle, _) = ops::shuffle_on(guard).await?.into_parts();
             // Fewer than two upcoming tracks: nothing moved.
             (Echo::Shuffled, settle, s.count > 0)
         },
@@ -549,6 +539,20 @@ mod test {
     }
 
     #[tokio::test]
+    async fn the_bot_channel_is_where_the_voice_owner_says() {
+        let in_nine = crate::music::ops::test_support::test_music_data_in(ChannelId::new(9));
+        assert_eq!(bot_channel(&in_nine, G).await, Some(ChannelId::new(9)));
+        assert_eq!(bot_channel(&data(), G).await, None);
+    }
+
+    #[tokio::test]
+    async fn only_a_connected_guild_is_active() {
+        let in_nine = crate::music::ops::test_support::test_music_data_in(ChannelId::new(9));
+        assert_eq!(active_guilds(&in_nine).await, vec![(G, ChannelId::new(9))]);
+        assert!(active_guilds(&data()).await.is_empty());
+    }
+
+    #[tokio::test]
     async fn a_game_hides_the_queue_before_anything_else_is_asked() {
         let d = data();
         d.claim_playback(G, crate::music::PlaybackOwner::Game)
@@ -601,7 +605,7 @@ mod test {
     async fn a_stalled_driver_reads_as_neither_paused_nor_looping() {
         // An offline Call::standalone never answers get_info. The outer guard
         // makes a missing timeout fail the test instead of hanging it.
-        let (data, _call, _ids, _rx) = crate::music::ops::test_support::queue_of(1).await;
+        let (data, _ids, _rx) = crate::music::ops::test_support::queue_of(1).await;
         let got = tokio::time::timeout(
             Duration::from_secs(5),
             data.queues
@@ -825,9 +829,9 @@ mod test {
         /// echo with its progress line brought up to date, as after a skip.
         #[tokio::test]
         async fn pause_pauses_and_echoes_paused() {
-            let (data, call, _, mut rx) = queue_of(2).await;
+            let (data, _, mut rx) = queue_of(2).await;
             let g = guard(&data).await;
-            let (echo, settle) = run_control(&g, &call, Control::Pause, None).await.unwrap();
+            let (echo, settle) = run_control(&g, Control::Pause, None).await.unwrap();
             assert_eq!(echo, Some(Echo::Paused));
             assert_eq!(settle, Settle::NowPlaying);
             assert_eq!(recorded(&mut rx), vec![Action::Pause]);
@@ -835,9 +839,9 @@ mod test {
 
         #[tokio::test]
         async fn resume_resumes_and_echoes_resumed() {
-            let (data, call, _, mut rx) = queue_of(2).await;
+            let (data, _, mut rx) = queue_of(2).await;
             let g = guard(&data).await;
-            let (echo, settle) = run_control(&g, &call, Control::Resume, None).await.unwrap();
+            let (echo, settle) = run_control(&g, Control::Resume, None).await.unwrap();
             assert_eq!(echo, Some(Echo::Resumed));
             assert_eq!(settle, Settle::NowPlaying);
             assert_eq!(recorded(&mut rx), vec![Action::Resume]);
@@ -847,11 +851,11 @@ mod test {
         /// call never answers, so it would fail (the outer timeout guards a hang).
         #[tokio::test]
         async fn repeat_sets_what_was_asked_and_echoes_it() {
-            let (data, call, _, mut rx) = queue_of(1).await;
+            let (data, _, mut rx) = queue_of(1).await;
             let g = guard(&data).await;
             let (echo, settle) = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                run_control(&g, &call, Control::Repeat { on: true }, None),
+                run_control(&g, Control::Repeat { on: true }, None),
             )
             .await
             .expect("repeat hung")
@@ -861,7 +865,7 @@ mod test {
             assert_eq!(recorded(&mut rx), vec![Action::Repeat { on: true }]);
             let (echo, _) = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                run_control(&g, &call, Control::Repeat { on: false }, None),
+                run_control(&g, Control::Repeat { on: false }, None),
             )
             .await
             .expect("repeat hung")
@@ -872,9 +876,9 @@ mod test {
 
         #[tokio::test]
         async fn remove_takes_out_that_track_and_names_it() {
-            let (data, call, ids, _) = queue_of(4).await;
+            let (data, ids, _) = queue_of(4).await;
             let g = guard(&data).await;
-            let (echo, settle) = run_control(&g, &call, Control::Remove { id: ids[2] }, None)
+            let (echo, settle) = run_control(&g, Control::Remove { id: ids[2] }, None)
                 .await
                 .unwrap();
             assert_eq!(
@@ -889,9 +893,9 @@ mod test {
 
         #[tokio::test]
         async fn skip_advances_and_names_what_it_skipped() {
-            let (data, call, ids, _) = queue_of(3).await;
+            let (data, ids, _) = queue_of(3).await;
             let g = guard(&data).await;
-            let (echo, settle) = run_control(&g, &call, Control::Skip { expect: ids[0] }, None)
+            let (echo, settle) = run_control(&g, Control::Skip { expect: ids[0] }, None)
                 .await
                 .unwrap();
             assert_eq!(
@@ -906,9 +910,9 @@ mod test {
 
         #[tokio::test]
         async fn a_stale_skip_is_refused_and_changes_nothing() {
-            let (data, call, ids, mut rx) = queue_of(3).await;
+            let (data, ids, mut rx) = queue_of(3).await;
             let g = guard(&data).await;
-            let got = run_control(&g, &call, Control::Skip { expect: ids[1] }, None).await;
+            let got = run_control(&g, Control::Skip { expect: ids[1] }, None).await;
             assert!(matches!(got, Err(OpRefused::Stale)), "{got:?}");
             assert_eq!(ids_of(&data).await, ids);
             assert!(recorded(&mut rx).is_empty());
@@ -918,9 +922,9 @@ mod test {
         /// and still settles, but there is nothing to echo.
         #[tokio::test]
         async fn a_pause_of_a_paused_track_echoes_nothing() {
-            let (data, call, _, mut rx) = queue_of(2).await;
+            let (data, _, mut rx) = queue_of(2).await;
             let g = guard(&data).await;
-            let (echo, settle) = run_control(&g, &call, Control::Pause, Some((true, false)))
+            let (echo, settle) = run_control(&g, Control::Pause, Some((true, false)))
                 .await
                 .unwrap();
             assert_eq!(echo, None);
@@ -930,11 +934,9 @@ mod test {
 
         #[tokio::test]
         async fn shuffling_one_track_echoes_nothing() {
-            let (data, call, _, _) = queue_of(1).await;
+            let (data, _, _) = queue_of(1).await;
             let g = guard(&data).await;
-            let (echo, _) = run_control(&g, &call, Control::Shuffle, None)
-                .await
-                .unwrap();
+            let (echo, _) = run_control(&g, Control::Shuffle, None).await.unwrap();
             assert_eq!(echo, None);
         }
 
@@ -942,7 +944,7 @@ mod test {
         /// before-read.
         #[tokio::test]
         async fn the_before_read_of_a_stalled_driver_is_unknown_within_the_bound() {
-            let (data, _call, _, _) = queue_of(1).await;
+            let (data, _, _) = queue_of(1).await;
             let got = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 super::super::flags_before(&data.queues.get(GUILD)),
@@ -954,11 +956,9 @@ mod test {
 
         #[tokio::test]
         async fn shuffle_keeps_the_playing_track_first() {
-            let (data, call, ids, _) = queue_of(6).await;
+            let (data, ids, _) = queue_of(6).await;
             let g = guard(&data).await;
-            let (echo, settle) = run_control(&g, &call, Control::Shuffle, None)
-                .await
-                .unwrap();
+            let (echo, settle) = run_control(&g, Control::Shuffle, None).await.unwrap();
             assert_eq!(echo, Some(Echo::Shuffled));
             assert_eq!(settle, Settle::QueueMessages);
             let after = ids_of(&data).await;

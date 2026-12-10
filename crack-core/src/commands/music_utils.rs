@@ -4,35 +4,26 @@ use crate::handlers::{IdleHandler, TrackEndHandler};
 use crate::messaging::courier;
 use crate::messaging::message::CrackedMessage;
 use crate::messaging::render::Rendered;
-use crate::music::perms::JoinPermit;
 use crate::CrackedError;
 use crate::{Context, Data, Error};
 use crack_types::discord::ToRef;
 // use crack_testing::ReplyHandleWrapper;
+use crack_music::music::{guild_queue::GuildQueue, playing::QueueListener, voice::Voice};
 use poise::serenity_prelude::Context as SerenityContext;
 use serenity::all::{ChannelId, GenericChannelId, GuildId};
-use songbird::{error::JoinError, Call, Event};
+use songbird::{Event, EventHandler};
 use std::{
     sync::{atomic::AtomicBool, Arc},
     time::Duration,
 };
-use tokio::sync::Mutex;
 
 /// Set the global handlers for the bot in a call.
 pub async fn set_global_handlers(
     ctx: Context<'_>,
-    call: Arc<Mutex<Call>>,
     guild_id: GuildId,
     channel_id: GenericChannelId,
 ) {
-    set_global_handlers_with(
-        ctx.serenity_context(),
-        ctx.data(),
-        call,
-        guild_id,
-        channel_id,
-    )
-    .await
+    set_global_handlers_with(ctx.serenity_context(), ctx.data(), guild_id, channel_id).await
 }
 
 /// The same, from outside a command -- a `/gp` game being resumed after a
@@ -41,201 +32,85 @@ pub async fn set_global_handlers(
 pub async fn set_global_handlers_with(
     serenity_ctx: &SerenityContext,
     data: Arc<Data>,
-    call: Arc<Mutex<Call>>,
     guild_id: GuildId,
     channel_id: GenericChannelId,
 ) {
-    let mut handler = call.lock().await;
-
-    handler.remove_all_global_events();
-
+    // Read first: the settings are a database read, and nothing may wait on
+    // the call's lock while it runs.
     let guild_settings = data
         .get_or_create_guild_settings(guild_id, None, None)
         .await;
 
     let timeout = guild_settings.timeout;
+    let mut handlers: Vec<(Event, Box<dyn EventHandler>)> = Vec::new();
     if timeout > 0 {
         let premium = guild_settings.premium;
-        crate::handlers::add_global_handler(
-            &mut handler,
+        handlers.push((
             Event::Periodic(Duration::from_secs(60), None),
-            IdleHandler {
+            Box::new(IdleHandler {
                 serenity_ctx: Arc::new(serenity_ctx.clone()),
                 guild_id,
                 channel_id,
                 limit: timeout as usize,
                 count: Default::default(),
                 no_timeout: Arc::new(AtomicBool::new(premium)),
-            },
-        );
+            }),
+        ));
     }
 
     let queue = data.queue(guild_id);
-    queue.clear_listeners();
-    queue.add_listener(Arc::new(TrackEndHandler {
+    let listener = Arc::new(TrackEndHandler {
         guild_id,
         cache: serenity_ctx.cache.clone(),
         http: serenity_ctx.http.clone(),
-        call: call.clone(),
-        data,
-    }));
-
-    //drop(handler);
+        data: data.clone(),
+    });
+    swap_handlers(&data.voices.of(guild_id), handlers, &queue, listener).await;
 }
 
-/// Get the call handle for songbird.
+/// Make `handlers` the call's only voice-wide handlers (one use of the call's
+/// lock), and `listener` the queue's only listener.
+async fn swap_handlers(
+    voice: &Voice,
+    handlers: Vec<(Event, Box<dyn EventHandler>)>,
+    queue: &GuildQueue,
+    listener: Arc<dyn QueueListener>,
+) {
+    if !voice.replace_handlers(handlers).await {
+        tracing::warn!("no voice call to set handlers on in {:?}", voice.guild());
+    }
+    queue.clear_listeners();
+    queue.add_listener(listener);
+}
+
+/// Get the voice connection, joining the author's channel if the bot is not
+/// connected.
 #[tracing::instrument(skip(ctx))]
-pub async fn get_call_or_join_author(ctx: Context<'_>) -> Result<Arc<Mutex<Call>>, CrackedError> {
+pub async fn voice_or_join_author(ctx: Context<'_>) -> Result<Voice, CrackedError> {
     let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
-    let manager = ctx.data().songbird.clone();
-    // Return the call if it already exists AND actually carries a connection.
+    // Return the connection if it already exists AND actually carries one.
     // Otherwise, try to join the channel of the user who sent the message.
     //
     // 🪤 `Songbird::get` alone was the bug: a connectionless Call short-
     // circuited the join here, so `/play` and `/downvote` bypassed
     // `ensure_can_join` and enqueued into a driver connected to nothing --
     // a "Queued" embed and silence, with no error anywhere.
-    if let Some(call) = connected_call(&manager, guild_id, None).await {
-        Ok(call)
+    let voice = ctx.data().voices.of(guild_id);
+    if voice.channel().await.is_some() {
+        Ok(voice)
     } else {
         let channel_id = {
             let guild = ctx.guild().ok_or(CrackedError::NoGuildCached)?;
             get_voice_channel_for_user(&guild.clone(), &ctx.author().id)?
         };
 
-        do_join(ctx, &manager, guild_id, channel_id)
+        do_join(ctx, guild_id, channel_id)
             .await
             .map_err(|err| err.into())
     }
-    // // Return the call if it already exists
-    // if let Some(call) = manager.get(guild_id) {
-    //     return Ok(call);
-    // }
-    // // Otherwise, try to join the channel of the user who sent the message.
-    // let channel_id = {
-    //     let guild = ctx.guild().ok_or(CrackedError::NoGuildCached)?;
-    //     get_voice_channel_for_user(&guild.clone(), &ctx.author().id)?
-    // };
-
-    // let call: Arc<Mutex<Call>> = do_join(ctx, &manager, guild_id, channel_id).await?;
-
-    // Ok(call)
 }
 
-pub(crate) use crate::music::connected::connected_call;
-
-/// songbird's two join stages, run by hand so the bot can deafen in between.
-/// Mirrors `Songbird::join_inner`.
-///
-/// Two constraints:
-/// - **Never deafen before stage 1.** `Call::deafen` sends a voice-state update
-///   for the `Call`'s connected channel, which on a fresh `Call` is `None`, and
-///   Discord reads `channel_id: null` as "leave voice". That would run the
-///   disconnect cleanup in the middle of a join (e.g. the `/gp` resume rejoin).
-/// - **Release the `Call` lock before awaiting stage 2.** The gateway events that
-///   complete the join need that lock.
-///
-/// A failed `deafen` is logged and the join carries on; an undeafened bot is no
-/// worse than before.
-///
-/// Call it only from `join_permitted`, which takes the `JoinPermit`; anything
-/// else would be a join without the permission gate.
-async fn join_deafened(
-    manager: &songbird::Songbird,
-    guild_id: GuildId,
-    channel_id: ChannelId,
-) -> Result<Arc<Mutex<Call>>, JoinError> {
-    let call = manager.get_or_insert(guild_id);
-    let stage_1 = {
-        let mut handler = call.lock().await;
-        // The one permitted `Call::join` in the crate -- `clippy.toml` bans it
-        // (and `Songbird::join`) everywhere else, which is what makes
-        // `join_permitted` the only door rather than merely the recommended
-        // one.
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the one sanctioned join; see join_permitted"
-        )]
-        let joining = handler.join(channel_id).await;
-        if joining.is_ok() && !handler.is_deaf() {
-            if let Err(e) = handler.deafen(true).await {
-                tracing::warn!("Could not self-deafen in {channel_id:?} ({guild_id:?}): {e:?}");
-            }
-        }
-        joining
-    };
-    match stage_1 {
-        Ok(join) => join.await.map(|()| call),
-        Err(e) => Err(e),
-    }
-}
-
-/// Join the channel a [`JoinPermit`] was issued for.
-///
-/// **The crate's only way into voice**, and it joins self-deafened. Taking the
-/// permit by value is what makes that enforceable rather than aspirational:
-/// `ensure_can_join` is its only constructor, so a join that skipped the
-/// permission gate does not typecheck. This is the compiler doing the job
-/// `join_site_guard_tests` was scanning source text to approximate.
-///
-/// Because there is one implementation, every join site gets the same failure
-/// handling. They used to get three different ones (#502): `do_join` dropped
-/// the connectionless `Call`, `join_vc` called `leave` -- which clears the
-/// connection but deliberately keeps the handler registered, so the stale
-/// entry survived exactly as if nothing had been done -- and the `/gp`
-/// restart-resume did neither.
-pub(crate) async fn join_permitted(
-    data: &crate::Data,
-    manager: &songbird::Songbird,
-    permit: JoinPermit,
-) -> Result<Arc<Mutex<Call>>, JoinError> {
-    let (guild_id, channel_id) = permit.into_parts();
-    let joined = join_deafened(manager, guild_id, channel_id).await;
-    match joined {
-        Ok(call) => Ok(call),
-        Err(err) => match connected_call(manager, guild_id, Some(channel_id)).await {
-            Some(call) => {
-                // The handshake reported a problem but the connection is up.
-                // Worth a line: a recovered join should be distinguishable in
-                // the log from a clean one.
-                tracing::warn!("Join into {channel_id:?} reported {err:?} but connected");
-                Ok(call)
-            },
-            None => {
-                tracing::warn!("Error joining channel: {:?}", err);
-                // Drop the connectionless Call, or the next join finds it and
-                // reports success without ever trying. songbird's `remove` is
-                // `leave(..)?` *then* `calls.remove(..)`, so a failing leave
-                // skips the removal -- log it rather than discarding the only
-                // signal that the Call is still registered.
-                //
-                // 🪤 Guarded on there being NO connection at all. The arm
-                // above is also taken when we are connected to a *different*
-                // channel -- the concurrent-`/gp`-resume race `expect` exists
-                // for -- and `remove` is `leave` then drop, so removing here
-                // would disconnect that live session and bin its queue.
-                if connected_call(manager, guild_id, None).await.is_none() {
-                    if let Err(e) = crate::music::disconnect::disconnect(
-                        &data.music_data(),
-                        manager,
-                        guild_id,
-                        crate::music::audit::Actor::bot(
-                            crate::music::audit::BotReason::JoinCleanup,
-                        ),
-                    )
-                    .await
-                    {
-                        tracing::warn!(
-                            "Could not remove the connectionless Call for {guild_id:?}: {e:?}. \
-                             A later join may find it and skip the permission gate."
-                        );
-                    }
-                }
-                Err(err)
-            },
-        },
-    }
-}
+pub(crate) use crack_music::music::voice::join_permitted;
 
 /// Tell the user we joined; if the embed cannot be delivered, retry as text.
 ///
@@ -314,10 +189,9 @@ async fn announce_join(ctx: Context<'_>, channel_id: ChannelId) {
 #[tracing::instrument]
 pub async fn do_join(
     ctx: Context<'_>,
-    manager: &songbird::Songbird,
     guild_id: GuildId,
     channel_id: ChannelId,
-) -> Result<Arc<Mutex<Call>>, Error> {
+) -> Result<Voice, Error> {
     // One cache read, no clone. This used to deep-copy the whole Guild --
     // every member, role, channel and presence -- for a name and one lookup.
     // The ref is confined to this block because it cannot be held across the
@@ -362,141 +236,57 @@ pub async fn do_join(
         .map_err(|e| -> Error { Box::new(e) })?;
     // See this function's doc comment for why the defer sits exactly here.
     ctx.defer().await?;
-    let call = join_permitted(&ctx.data(), manager, permit)
+    let voice = join_permitted(&ctx.data().music_data(), permit)
         .await
         .map_err(|err| -> Error { Box::new(CrackedError::JoinChannelError(err)) })?;
-    set_global_handlers(ctx, call.clone(), guild_id, channel_id.widen()).await;
+    set_global_handlers(ctx, guild_id, channel_id.widen()).await;
     announce_join(ctx, channel_id).await;
-    Ok(call)
+    Ok(voice)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::channel::mpsc::{unbounded, UnboundedReceiver};
-    use serenity::all::UserId;
-    use serenity::gateway::{ShardRunnerMessage, VoiceGatewayManager};
+    use crack_music::music::{view::TrackEnded, voice::Voices};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    const G: GuildId = GuildId::new(7);
-    const C: ChannelId = ChannelId::new(70);
+    struct Counts(Arc<AtomicUsize>);
 
-    /// An offline manager whose gateway messages land in the returned receiver.
-    /// Nothing answers a join, so it times out after `gateway_timeout`.
-    async fn offline_manager(
-        gateway_timeout: Duration,
-    ) -> (
-        Arc<songbird::Songbird>,
-        UnboundedReceiver<ShardRunnerMessage>,
-    ) {
-        crate::music::ops::test_support::lasting_scheduler();
-        let manager = songbird::Songbird::serenity_from_config(
-            songbird::Config::default().gateway_timeout(Some(gateway_timeout)),
-        );
-        manager.initialise_client_data(1, UserId::new(2));
-        let (tx, rx) = unbounded();
-        manager.register_shard(0, tx).await;
-        (manager, rx)
-    }
-
-    /// (channel, self_deaf) of every voice-state update sent for G, in order.
-    fn voice_updates(
-        rx: &mut UnboundedReceiver<ShardRunnerMessage>,
-    ) -> Vec<(Option<ChannelId>, bool)> {
-        let mut out = Vec::new();
-        while let Ok(msg) = rx.try_recv() {
-            if let ShardRunnerMessage::UpdateVoiceState {
-                guild_id,
-                channel_id,
-                self_deaf,
-                ..
-            } = msg
-            {
-                if guild_id == G {
-                    out.push((channel_id, self_deaf));
-                }
-            }
+    #[serenity::async_trait]
+    impl QueueListener for Counts {
+        async fn tracks_ended(&self, ended: &[TrackEnded]) {
+            self.0.fetch_add(ended.len(), Ordering::SeqCst);
         }
-        out
     }
 
     #[tokio::test]
-    async fn first_join_ends_self_deafened_and_never_sends_a_leave() {
-        let (manager, mut rx) = offline_manager(Duration::from_millis(50)).await;
-        let err = join_deafened(&manager, G, C)
-            .await
-            .expect_err("nothing answers offline");
-        assert!(matches!(err, JoinError::TimedOut), "{err:?}");
-        let sent = voice_updates(&mut rx);
-        assert!(
-            sent.iter().all(|(ch, _)| *ch == Some(C)),
-            "a leave was sent: {sent:?}"
-        );
-        assert_eq!(sent.last(), Some(&(Some(C), true)), "{sent:?}");
-    }
+    async fn handlers_are_replaced_without_reading_settings_under_the_lock() {
+        use crate::music::ops::test_support::{fake_player, queue_on, GUILD};
+        let data = Data(Arc::new(crate::DataInner::default()));
+        let music = data.music_data();
+        let ids = queue_on(&music, 1).await;
+        let queue = data.queue(GUILD);
+        let voice = Voices::offline().of(GUILD);
+        let heard = Arc::new(AtomicUsize::new(0));
 
-    #[tokio::test]
-    async fn a_failed_stage_1_does_not_deafen() {
-        let (manager, rx) = offline_manager(Duration::from_millis(50)).await;
-        // The shard's sender is still registered but nothing receives: the
-        // gateway send fails, so stage 1 fails.
-        drop(rx);
-        join_deafened(&manager, G, C)
-            .await
-            .expect_err("the gateway send fails");
-        let call = manager.get_or_insert(G);
-        assert!(!call.lock().await.is_deaf(), "deafened after a failed join");
-    }
-
-    #[tokio::test]
-    async fn a_rejoin_by_a_deaf_call_does_not_deafen_again() {
-        let (manager, mut rx) = offline_manager(Duration::from_millis(50)).await;
-        join_deafened(&manager, G, C).await.expect_err("times out");
-        // songbird keeps `self_deaf` across a leave (which sends a null update).
-        let call = manager.get_or_insert(G);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the test needs songbird's bare leave: no queue, no audit"
-        )]
-        let left = call.lock().await.leave().await;
-        left.expect("leave");
-        let _ = voice_updates(&mut rx);
-        join_deafened(&manager, G, C).await.expect_err("times out");
-        assert_eq!(voice_updates(&mut rx), vec![(Some(C), true)]);
-    }
-
-    #[tokio::test]
-    async fn the_call_lock_is_free_while_stage_2_waits() {
-        use futures::StreamExt;
-        // Long enough that stage 2 cannot end during the check.
-        let (manager, mut rx) = offline_manager(Duration::from_secs(10)).await;
-        let m = manager.clone();
-        let joining = tokio::spawn(async move { join_deafened(&m, G, C).await });
-        // The deafen is the last thing sent while the lock is held, so once
-        // it arrives stage 1 is done and stage 2 is being awaited.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while let Some(msg) = rx.next().await {
-                if matches!(
-                    msg,
-                    ShardRunnerMessage::UpdateVoiceState {
-                        channel_id: Some(_),
-                        self_deaf: true,
-                        ..
-                    }
-                ) {
-                    break;
+        let swapping = tokio::spawn({
+            let (voice, queue, heard) = (voice.clone(), queue.clone(), heard.clone());
+            async move {
+                for _ in 0..2 {
+                    swap_handlers(&voice, Vec::new(), &queue, Arc::new(Counts(heard.clone())))
+                        .await;
                 }
             }
-        })
-        .await
-        .expect("the deafen was never sent");
-        let call = manager.get_or_insert(G);
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while call.try_lock().is_err() {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .expect("the Call lock is held across stage 2");
-        joining.abort();
+        });
+        // A read of the voice completes while the swap runs.
+        tokio::time::timeout(Duration::from_millis(200), voice.channel())
+            .await
+            .expect("a read must not wait for the handler swap");
+        swapping.await.unwrap();
+
+        // Exactly one listener after two swaps: one track end is heard once.
+        fake_player(&music).finish(ids[0], Duration::from_secs(1));
+        queue.settled().await;
+        assert_eq!(heard.load(Ordering::SeqCst), 1);
     }
 }

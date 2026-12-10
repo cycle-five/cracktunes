@@ -1,10 +1,7 @@
 //! Playback ops. Pause, resume, seek and repeat change what the now-playing
 //! status shows (its progress line), so they settle `NowPlaying` (ruling R9);
 //! volume is shown nowhere, and settles `Nothing`.
-use super::{
-    begin, connected_call, Arc, Call, Done, Failure, GuildId, MusicData, Mutex, OpCx, OpRefused,
-    QueueGuard, Settle,
-};
+use super::{begin, Done, Failure, GuildId, MusicData, OpCx, OpRefused, QueueGuard, Settle};
 use crate::music::{
     audit::Action,
     queue::{pause_queue, resume_queue, set_current_volume},
@@ -80,82 +77,76 @@ impl Repeat {
 }
 
 pub async fn pause(cx: &OpCx) -> Result<Done<Paused>, OpRefused> {
-    let (g, call) = begin(cx).await?;
-    pause_on(&g, &call).await
+    let g = begin(cx).await?;
+    pause_on(&g).await
 }
 
 #[expect(
     clippy::disallowed_methods,
     reason = "music::ops is where these are orchestrated"
 )]
-pub async fn pause_on(g: &QueueGuard, call: &Arc<Mutex<Call>>) -> Result<Done<Paused>, OpRefused> {
-    let handler = call.lock().await;
+pub async fn pause_on(g: &QueueGuard) -> Result<Done<Paused>, OpRefused> {
     if g.queue().is_empty() {
         return Err(OpRefused::NothingPlaying);
     }
-    pause_queue(g, &handler).map_err(|_| OpRefused::Failed(Failure::Pause))?;
+    pause_queue(g)
+        .await
+        .map_err(|_| OpRefused::Failed(Failure::Pause))?;
     Ok(Done {
         outcome: Paused,
         // "Paused at 1:12", not an end time Discord counts down past.
         settle: Settle::NowPlaying,
-        call: Some(call.clone()),
+        connected: true,
     })
 }
 
 pub async fn resume(cx: &OpCx) -> Result<Done<Resumed>, OpRefused> {
-    let (g, call) = begin(cx).await?;
-    resume_on(&g, &call).await
+    let g = begin(cx).await?;
+    resume_on(&g).await
 }
 
 #[expect(
     clippy::disallowed_methods,
     reason = "music::ops is where these are orchestrated"
 )]
-pub(crate) async fn resume_on(
-    g: &QueueGuard,
-    call: &Arc<Mutex<Call>>,
-) -> Result<Done<Resumed>, OpRefused> {
-    let handler = call.lock().await;
+pub(crate) async fn resume_on(g: &QueueGuard) -> Result<Done<Resumed>, OpRefused> {
     if g.queue().is_empty() {
         return Err(OpRefused::NothingPlaying);
     }
-    resume_queue(g, &handler).map_err(|_| OpRefused::Failed(Failure::Resume))?;
+    resume_queue(g)
+        .await
+        .map_err(|_| OpRefused::Failed(Failure::Resume))?;
     Ok(Done {
         outcome: Resumed,
         // The end time moved by however long the track sat paused.
         settle: Settle::NowPlaying,
-        call: Some(call.clone()),
+        connected: true,
     })
 }
 
 /// `None` toggles; `Some(on)` sets.
 pub async fn repeat(cx: &OpCx, on: Option<bool>) -> Result<Done<Repeat>, OpRefused> {
-    let (g, call) = begin(cx).await?;
-    repeat_on(&g, &call, on).await
+    let g = begin(cx).await?;
+    repeat_on(&g, on).await
 }
 
-pub async fn repeat_on(
-    g: &QueueGuard,
-    call: &Arc<Mutex<Call>>,
-    on: Option<bool>,
-) -> Result<Done<Repeat>, OpRefused> {
+pub async fn repeat_on(g: &QueueGuard, on: Option<bool>) -> Result<Done<Repeat>, OpRefused> {
     let queue = g.queue();
     if !queue.has_current() {
         return Err(OpRefused::NothingPlaying);
     }
-    let voice = call.lock().await.current_channel();
     // The queue knows whether it repeats: no question to the player, so
     // nothing here can stall under the lease.
     let on = on.unwrap_or(!queue.looping());
     if !queue.set_looping(on) {
         return Err(OpRefused::NothingPlaying);
     }
-    g.record(voice, Action::Repeat { on });
+    g.record(Action::Repeat { on }).await;
     Ok(Done {
         outcome: Repeat { on },
         // "on repeat" in place of the end time, or the end time back.
         settle: Settle::NowPlaying,
-        call: Some(call.clone()),
+        connected: true,
     })
 }
 
@@ -163,15 +154,14 @@ pub async fn repeat_on(
 /// for the driver to confirm it (up to [`SEEK_TIMEOUT`]) holds nothing, so
 /// `/play`, autopause and every other op do not queue behind a slow input.
 pub async fn seek(cx: &OpCx, to: Duration) -> Result<Done<Sought>, OpRefused> {
-    let (g, call) = begin(cx).await?;
-    seek_on(g, &call, to, SEEK_TIMEOUT).await
+    let g = begin(cx).await?;
+    seek_on(g, to, SEEK_TIMEOUT).await
 }
 
 /// Takes the guard by value: it is dropped once the seek is sent, before
 /// the wait.
 pub(crate) async fn seek_on(
     g: QueueGuard,
-    call: &Arc<Mutex<Call>>,
     to: Duration,
     limit: Duration,
 ) -> Result<Done<Sought>, OpRefused> {
@@ -180,7 +170,7 @@ pub(crate) async fn seek_on(
     // 🔑 Release the lease before waiting on the player.
     drop(g);
     match queue.seek(id, to, Some(limit)).await {
-        SeekOutcome::Done => Ok(sought(call, to)),
+        SeekOutcome::Done => Ok(sought(to)),
         SeekOutcome::Failed => Err(OpRefused::SeekFailed(
             "the player did not take the seek".to_owned(),
         )),
@@ -190,12 +180,12 @@ pub(crate) async fn seek_on(
 
 /// A confirmed seek. Split out so its settle is pinned without a driver: an
 /// offline call never confirms one.
-fn sought(call: &Arc<Mutex<Call>>, to: Duration) -> Done<Sought> {
+fn sought(to: Duration) -> Done<Sought> {
     Done {
         outcome: Sought { to },
         // The end time is wherever the track now is plus what is left.
         settle: Settle::NowPlaying,
-        call: Some(call.clone()),
+        connected: true,
     }
 }
 
@@ -203,14 +193,19 @@ fn sought(call: &Arc<Mutex<Call>>, to: Duration) -> Done<Sought> {
 /// Volume changes no queue order, so it takes no lease: a `/gp` game must
 /// not block it (the old `/volume` never took one either).
 pub async fn volume(cx: &OpCx, percent: u32) -> Result<Done<VolumeSet>, OpRefused> {
-    let call = connected_call(&cx.data.songbird, cx.guild_id, None)
-        .await
-        .ok_or(OpRefused::NotConnected)?;
-    volume_on(&call, &cx.data, cx.guild_id, percent).await
+    connected(cx).await?;
+    volume_on(&cx.data, cx.guild_id, percent).await
+}
+
+/// Refuse unless the bot is in a voice channel; takes no lease.
+async fn connected(cx: &OpCx) -> Result<(), OpRefused> {
+    if cx.data.voices.of(cx.guild_id).channel().await.is_none() {
+        return Err(OpRefused::NotConnected);
+    }
+    Ok(())
 }
 
 pub(crate) async fn volume_on(
-    call: &Arc<Mutex<Call>>,
     data: &MusicData,
     guild: GuildId,
     percent: u32,
@@ -221,15 +216,13 @@ pub(crate) async fn volume_on(
     Ok(Done {
         outcome: VolumeSet { old, new },
         settle: Settle::Nothing,
-        call: Some(call.clone()),
+        connected: true,
     })
 }
 
 /// A read: no lease, nothing to settle.
 pub async fn volume_now(cx: &OpCx) -> Result<VolumeNow, OpRefused> {
-    connected_call(&cx.data.songbird, cx.guild_id, None)
-        .await
-        .ok_or(OpRefused::NotConnected)?;
+    connected(cx).await?;
     let setting = cx.data.guild.get_volume(cx.guild_id).await.0;
     let track = track_volume(&cx.data.queues.get(cx.guild_id)).await;
     Ok(VolumeNow { setting, track })
@@ -254,11 +247,11 @@ mod test {
     /// "Paused at 1:12" while paused and a fresh end time once resumed.
     #[tokio::test]
     async fn pause_and_resume_record_and_settle_now_playing() {
-        let (data, call, _, mut rx) = queue_of(2).await;
+        let (data, _, mut rx) = queue_of(2).await;
         let g = guard(&data).await;
-        let done = pause_on(&g, &call).await.unwrap();
+        let done = pause_on(&g).await.unwrap();
         assert_eq!(*done.settle(), Settle::NowPlaying);
-        let done = resume_on(&g, &call).await.unwrap();
+        let done = resume_on(&g).await.unwrap();
         assert_eq!(*done.settle(), Settle::NowPlaying);
         assert_eq!(recorded(&mut rx), vec![Action::Pause, Action::Resume]);
     }
@@ -267,22 +260,18 @@ mod test {
     /// confirms a seek, so the confirmed result is pinned directly.
     #[tokio::test]
     async fn a_confirmed_seek_settles_now_playing() {
-        let call = offline_call();
-        let done = sought(&call, Duration::from_secs(5));
+        let done = sought(Duration::from_secs(5));
         assert_eq!(*done.settle(), Settle::NowPlaying);
         assert_eq!(done.outcome().to, Duration::from_secs(5));
     }
 
     #[tokio::test]
     async fn pausing_an_empty_queue_is_nothing_playing() {
-        let (data, call, _, mut rx) = queue_of(0).await;
+        let (data, _, mut rx) = queue_of(0).await;
         let g = guard(&data).await;
+        assert!(matches!(pause_on(&g).await, Err(OpRefused::NothingPlaying)));
         assert!(matches!(
-            pause_on(&g, &call).await,
-            Err(OpRefused::NothingPlaying)
-        ));
-        assert!(matches!(
-            resume_on(&g, &call).await,
+            resume_on(&g).await,
             Err(OpRefused::NothingPlaying)
         ));
         assert!(recorded(&mut rx).is_empty());
@@ -292,12 +281,12 @@ mod test {
     /// an end time, or the end time back.
     #[tokio::test]
     async fn repeat_sets_explicitly_and_records_what_it_set() {
-        let (data, call, _, mut rx) = queue_of(1).await;
+        let (data, _, mut rx) = queue_of(1).await;
         let g = guard(&data).await;
-        let on = repeat_on(&g, &call, Some(true)).await.unwrap();
+        let on = repeat_on(&g, Some(true)).await.unwrap();
         assert!(on.outcome().on);
         assert_eq!(*on.settle(), Settle::NowPlaying);
-        let off = repeat_on(&g, &call, Some(false)).await.unwrap();
+        let off = repeat_on(&g, Some(false)).await.unwrap();
         assert!(!off.outcome().on);
         assert_eq!(*off.settle(), Settle::NowPlaying);
         assert_eq!(
@@ -308,10 +297,10 @@ mod test {
 
     #[tokio::test]
     async fn repeat_with_nothing_playing_is_refused() {
-        let (data, call, _, _) = queue_of(0).await;
+        let (data, _, _) = queue_of(0).await;
         let g = guard(&data).await;
         assert!(matches!(
-            repeat_on(&g, &call, Some(true)).await,
+            repeat_on(&g, Some(true)).await,
             Err(OpRefused::NothingPlaying)
         ));
     }
@@ -319,7 +308,7 @@ mod test {
     #[tokio::test]
     async fn volume_reports_the_real_old_value() {
         use crack_guild::{operations::GuildSettingsOperations, settings::GuildSettings};
-        let (data, _, _, _) = queue_of(0).await;
+        let (data, _, _) = queue_of(0).await;
         data.guild.guild_settings_map.write().await.insert(
             GUILD,
             GuildSettings::new(crack_types::discord::ToRef::to_ref(&GUILD), None, None),
@@ -333,7 +322,7 @@ mod test {
     #[tokio::test]
     async fn setting_volume_never_creates_settings() {
         use crack_guild::{operations::GuildSettingsOperations, settings::DEFAULT_VOLUME_LEVEL};
-        let (data, _, _, _) = queue_of(0).await;
+        let (data, _, _) = queue_of(0).await;
         assert_eq!(
             data.guild.set_volume(GUILD, 0.7).await,
             DEFAULT_VOLUME_LEVEL
@@ -350,13 +339,13 @@ mod test {
     #[tokio::test]
     async fn volume_op_returns_old_and_new_as_fractions() {
         use crack_guild::{operations::GuildSettingsOperations, settings::GuildSettings};
-        let (data, call, _, mut rx) = queue_of(1).await;
+        let (data, _, mut rx) = queue_of(1).await;
         data.guild.guild_settings_map.write().await.insert(
             GUILD,
             GuildSettings::new(crack_types::discord::ToRef::to_ref(&GUILD), None, None),
         );
         data.guild.set_volume(GUILD, 0.3).await;
-        let done = volume_on(&call, &data, GUILD, 70).await.unwrap();
+        let done = volume_on(&data, GUILD, 70).await.unwrap();
         assert_eq!(*done.settle(), Settle::Nothing);
         assert_eq!(*done.outcome(), VolumeSet { old: 0.3, new: 0.7 });
         assert_eq!(data.guild.get_volume(GUILD).await.0, 0.7);
@@ -365,10 +354,10 @@ mod test {
 
     #[tokio::test]
     async fn seeking_nothing_is_refused() {
-        let (data, call, _, _) = queue_of(0).await;
+        let (data, _, _) = queue_of(0).await;
         let g = guard(&data).await;
         assert!(matches!(
-            seek_on(g, &call, Duration::from_secs(5), SEEK_TIMEOUT).await,
+            seek_on(g, Duration::from_secs(5), SEEK_TIMEOUT).await,
             Err(OpRefused::NothingPlaying)
         ));
     }
@@ -399,26 +388,22 @@ mod test {
         async fn progress(&self, _id: uuid::Uuid) -> Option<crate::music::player::Progress> {
             None
         }
-        async fn voice_channel(&self) -> Option<serenity::all::ChannelId> {
-            None
-        }
     }
 
     #[tokio::test]
     async fn a_seek_releases_the_lease_before_it_waits() {
+        use std::sync::Arc;
         let factory: crate::music::player::PlayerFactory =
             Arc::new(|_guild, _events| Arc::new(SeekNeverConfirms));
+        let base = test_music_data();
         let data = MusicData {
-            queues: crate::music::guild_queue::Queues::new(factory),
-            ..test_music_data()
+            queues: crate::music::guild_queue::Queues::new(base.voices.clone(), factory),
+            ..base
         };
-        let (call, _ids) = queue_on(&data, 1).await;
+        let _ids = queue_on(&data, 1).await;
         let g = guard(&data).await;
         let limit = Duration::from_millis(1500);
-        let seek = tokio::spawn({
-            let call = call.clone();
-            async move { seek_on(g, &call, Duration::from_secs(5), limit).await }
-        });
+        let seek = tokio::spawn(async move { seek_on(g, Duration::from_secs(5), limit).await });
         // The lease must be free well before the seek's wait ends.
         let next = timeout(Duration::from_millis(750), guard(&data)).await;
         assert!(next.is_ok(), "the seek held the lease while it waited");
@@ -433,9 +418,9 @@ mod test {
 
     #[tokio::test]
     async fn a_seek_goes_to_the_current_track() {
-        let (data, call, ids, _rx) = queue_of(2).await;
+        let (data, ids, _rx) = queue_of(2).await;
         let g = guard(&data).await;
-        let done = seek_on(g, &call, Duration::from_secs(5), SEEK_TIMEOUT)
+        let done = seek_on(g, Duration::from_secs(5), SEEK_TIMEOUT)
             .await
             .unwrap();
         assert_eq!(*done.settle(), Settle::NowPlaying);
@@ -450,11 +435,11 @@ mod test {
 
     #[tokio::test]
     async fn a_seek_the_player_refuses_is_seek_failed() {
-        let (data, call, _ids, _rx) = queue_of(1).await;
+        let (data, _ids, _rx) = queue_of(1).await;
         fake_player(&data).set_seek_result(Err(crate::music::view::TrackGone("no".into())));
         let g = guard(&data).await;
         assert!(matches!(
-            seek_on(g, &call, Duration::from_secs(5), SEEK_TIMEOUT).await,
+            seek_on(g, Duration::from_secs(5), SEEK_TIMEOUT).await,
             Err(OpRefused::SeekFailed(_))
         ));
     }
@@ -463,12 +448,12 @@ mod test {
     /// nothing under the lease can stall.
     #[tokio::test]
     async fn the_repeat_toggle_flips_the_queues_own_flag() {
-        let (data, call, _, mut rx) = queue_of(1).await;
+        let (data, _, mut rx) = queue_of(1).await;
         let g = guard(&data).await;
-        let on = repeat_on(&g, &call, None).await.unwrap();
+        let on = repeat_on(&g, None).await.unwrap();
         assert!(on.outcome().on);
         assert!(data.queues.get(GUILD).looping());
-        let off = repeat_on(&g, &call, None).await.unwrap();
+        let off = repeat_on(&g, None).await.unwrap();
         assert!(!off.outcome().on);
         assert!(!data.queues.get(GUILD).looping());
         assert_eq!(
@@ -484,8 +469,8 @@ mod test {
 
     #[tokio::test]
     async fn volume_is_stored_and_sent_to_the_player() {
-        let (data, call, _, _rx) = queue_of(1).await;
-        let _done = volume_on(&call, &data, GUILD, 70).await.unwrap();
+        let (data, _, _rx) = queue_of(1).await;
+        let _done = volume_on(&data, GUILD, 70).await.unwrap();
         data.queues.get(GUILD).settled().await;
         assert!(fake_player(&data)
             .calls()
@@ -494,10 +479,10 @@ mod test {
 
     #[tokio::test]
     async fn the_track_volume_is_the_players_or_the_fallback() {
-        let (data, _call, _, _rx) = queue_of(1).await;
+        let (data, _, _rx) = queue_of(1).await;
         let cx = OpCx {
             data: data.clone(),
-            ..cx_without_call()
+            ..cx_offline()
         };
         // No call is registered with songbird here: volume_now is a read of a
         // connected guild, so it is refused before it reads the player.
@@ -515,7 +500,7 @@ mod test {
         assert_eq!(track_volume(&queue).await, 0.42);
         player.set_progress(None);
         assert_eq!(track_volume(&queue).await, FALLBACK_TRACK_VOLUME);
-        let (empty, _call, _, _rx) = queue_of(0).await;
+        let (empty, _, _rx) = queue_of(0).await;
         assert_eq!(
             track_volume(&empty.queues.get(GUILD)).await,
             FALLBACK_TRACK_VOLUME
@@ -524,7 +509,7 @@ mod test {
 
     #[tokio::test]
     async fn volume_is_not_blocked_by_a_game() {
-        let cx = cx_without_call();
+        let cx = cx_offline();
         cx.data
             .claim_playback(cx.guild_id, crate::music::PlaybackOwner::Game)
             .unwrap();
@@ -537,7 +522,7 @@ mod test {
 
     #[tokio::test]
     async fn volume_and_seek_with_no_call_are_not_connected() {
-        let cx = cx_without_call();
+        let cx = cx_offline();
         assert!(matches!(
             volume(&cx, 50).await,
             Err(OpRefused::NotConnected)

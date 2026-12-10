@@ -48,7 +48,6 @@ fn after_alert(posted: Option<(serenity::GenericChannelId, serenity::MessageId)>
 impl EventHandler for IdleHandler {
     async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
         let data = self.serenity_ctx.data::<crate::Data>();
-        let manager = &data.songbird;
         let EventContext::Track(_) = ctx else {
             return None;
         };
@@ -94,7 +93,6 @@ impl EventHandler for IdleHandler {
         if times_out(no_timeout, self.limit, count) {
             match crate::music::disconnect::disconnect(
                 &data.music_data(),
-                manager,
                 self.guild_id,
                 crate::music::audit::Actor::bot(crate::music::audit::BotReason::IdleTimeout),
             )

@@ -1,6 +1,6 @@
 use crate::music::from_ctx::OpCxFromCtx;
 use crate::{
-    commands::{cmd_check_music, connected_call},
+    commands::cmd_check_music,
     errors::CrackedError,
     guild::operations::GuildSettingsOperations,
     messaging::{
@@ -86,7 +86,10 @@ pub async fn downvote(ctx: Context<'_>) -> Result<(), Error> {
         ctx.defer().await?;
     }
     // Never joins: downvoting is about the track playing right now.
-    connected_call(&ctx.data().songbird, guild_id, None)
+    ctx.data()
+        .voices
+        .of(guild_id)
+        .channel()
         .await
         .ok_or(CrackedError::NotConnected)?;
 

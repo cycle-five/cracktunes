@@ -11,15 +11,14 @@ use crate::{
 use core::panic;
 use crack_model::Card;
 use crack_music::music::view::QueueView;
+use crack_music::music::voice::Voice;
 use crack_testing::ResolvedTrack;
 use crack_types::NewAuxMetadata;
 use poise::serenity_prelude as serenity;
 use poise::ReplyHandle;
 use serenity::all::{GenericChannelId, GuildId, Message, UserId};
 use songbird::input::AuxMetadata;
-use songbird::Call;
-use std::{future::Future, sync::Arc};
-use tokio::sync::Mutex;
+use std::future::Future;
 
 /// Trait to extend the Context struct with additional convenience functionality.
 pub trait ContextExt<'ctx> {
@@ -59,12 +58,8 @@ pub trait ContextExt<'ctx> {
 
     /// Gets the log of last played songs on the bot
     fn get_last_played(self) -> impl Future<Output = Result<Vec<String>, CrackedError>>;
-    /// Return the call that the bot is currently in, if it is in one.
-    fn get_call(self) -> impl Future<Output = Result<Arc<Mutex<Call>>, CrackedError>>;
-    /// Return the call and the guild id. This is convenience function I found I had many cases for.
-    fn get_call_guild_id(
-        self,
-    ) -> impl Future<Output = Result<(Arc<Mutex<Call>>, GuildId), CrackedError>>;
+    /// This guild's voice connection (which may not be connected: ask it).
+    fn voice(self) -> Result<Voice, CrackedError>;
     /// Return the queue owned.
     fn get_queue(self) -> impl Future<Output = Result<QueueView, CrackedError>>;
     /// Return the db pool for database operations.
@@ -212,34 +207,21 @@ impl<'ctx> ContextExt<'ctx> for crate::Context<'ctx> {
         }
     }
 
-    /// Return the call that the bot is currently in, if it is in one.
+    /// This guild's voice connection.
     ///
-    /// 🪤 "In one" means connected (#507). This used `Songbird::get`, which
-    /// also hands back the Call a failed join leaves registered, so callers of
-    /// `get_call` and `get_queue` acted on a driver attached to nothing and
-    /// reported success under an error type that promised otherwise.
-    async fn get_call(self) -> Result<Arc<Mutex<Call>>, CrackedError> {
+    /// 🪤 It may not be connected (#507): a failed join leaves a registered
+    /// call attached to nothing. Callers that need "connected" ask
+    /// `voice.channel()`, which is `Some` only for a complete connection.
+    fn voice(self) -> Result<Voice, CrackedError> {
         let guild_id = self.guild_id().ok_or(CrackedError::NoGuildId)?;
-        let manager = self.data().songbird.clone();
-        crate::commands::connected_call(&manager, guild_id, None)
-            .await
-            .ok_or(CrackedError::NotConnected)
-    }
-
-    /// Return the call that the bot is currently in, if it is in one.
-    async fn get_call_guild_id(self) -> Result<(Arc<Mutex<Call>>, GuildId), CrackedError> {
-        let guild_id = self.guild_id().ok_or(CrackedError::NoGuildId)?;
-        let manager = self.data().songbird.clone();
-        crate::commands::connected_call(&manager, guild_id, None)
-            .await
-            .map(|x| (x, guild_id))
-            .ok_or(CrackedError::NotConnected)
+        Ok(self.data().voices.of(guild_id))
     }
 
     /// Get the queue owned.
     async fn get_queue(self) -> Result<QueueView, CrackedError> {
-        let (_call, guild_id) = self.get_call_guild_id().await?;
-        Ok(self.data().queue(guild_id).view().await)
+        let voice = self.voice()?;
+        voice.channel().await.ok_or(CrackedError::NotConnected)?;
+        Ok(self.data().queue(voice.guild()).view().await)
     }
 
     /// Get the database pool
@@ -250,14 +232,8 @@ impl<'ctx> ContextExt<'ctx> for crate::Context<'ctx> {
     /// Gets the channel id that the bot is currently playing in for a given guild.
     async fn get_active_channel_id(self, guild_id: GuildId) -> Option<GenericChannelId> {
         //let serenity_context = self.serenity_context();
-        let manager = self.data().songbird.clone();
-        let call_lock = crate::commands::connected_call(&manager, guild_id, None).await?;
-        let call = call_lock.lock().await;
-
-        let channel_id = call.current_channel()?;
-        let serenity_channel_id = GenericChannelId::new(channel_id.get());
-
-        Some(serenity_channel_id)
+        let channel_id = self.data().voices.of(guild_id).channel().await?;
+        Some(GenericChannelId::new(channel_id.get()))
     }
 
     // ----- Send message utility functions ------ //
@@ -303,10 +279,11 @@ impl<'ctx> ContextExt<'ctx> for crate::Context<'ctx> {
 
     // -------------- Music related functions -------------- //
     async fn is_paused(&self) -> CrackedResult<bool> {
-        let (_call, guild_id) = self.get_call_guild_id().await?;
+        let voice = self.voice()?;
+        voice.channel().await.ok_or(CrackedError::NotConnected)?;
         Ok(self
             .data()
-            .queue(guild_id)
+            .queue(voice.guild())
             .playback()
             .await
             .is_some_and(|p| p.paused))

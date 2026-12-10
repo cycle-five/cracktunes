@@ -2,8 +2,8 @@ use super::playback::{gp_after_close, gp_open_round, GpPlayback};
 use crate::music::from_ctx::ActorFromCtx;
 use crate::{
     commands::cmd_check_music,
-    commands::get_call_or_join_author,
     commands::music::gp_prompts::{draw_prompts, GpCategories, GpCategory},
+    commands::voice_or_join_author,
     errors::CrackedError,
     http_utils::SendMessageParams,
     messaging::message::CrackedMessage,
@@ -31,9 +31,7 @@ use crack_gp::gp::{
 };
 use crack_music::intake::{classify, resolve_one};
 use poise::serenity_prelude::CollectComponentInteractions;
-use songbird::Call;
 use std::{sync::Arc, time::Duration};
-use tokio::sync::Mutex;
 
 // ------------------------------------------------------------------
 // Commands
@@ -88,11 +86,10 @@ fn gp_require_player(ctx: Context<'_>, guild_id: GuildId) -> CrackedResult<Chann
     Ok(game_vc)
 }
 
-fn gp_playback(ctx: Context<'_>, call: Arc<Mutex<Call>>, guild_id: GuildId) -> GpPlayback {
+fn gp_playback(ctx: Context<'_>, guild_id: GuildId) -> GpPlayback {
     GpPlayback {
         data: ctx.data().clone(),
         transport: Arc::new(DiscordTransport::of(ctx.serenity_context())),
-        call,
         guild_id,
     }
 }
@@ -392,13 +389,10 @@ pub async fn gp_start(
     let host_name = author_display_name(ctx).await;
 
     // Join (or reuse) the call, and make sure it is the host's channel.
-    let call = get_call_or_join_author(ctx).await?;
-    {
-        let handler = call.lock().await;
-        if let Some(chan) = handler.current_channel() {
-            if chan.get() != vc.get() {
-                return Err(CrackedError::WrongVoiceChannel.into());
-            }
+    voice_or_join_author(ctx).await?;
+    if let Some(chan) = ctx.data().voices.of(guild_id).channel().await {
+        if chan.get() != vc.get() {
+            return Err(CrackedError::WrongVoiceChannel.into());
         }
     }
 
@@ -460,14 +454,13 @@ pub async fn gp_start(
         )
         .await?;
     let cleared_queue = {
-        let handler = call.lock().await;
         let non_empty = !data.queue(guild_id).is_empty();
         if non_empty {
             #[expect(
                 clippy::disallowed_methods,
                 reason = "/gp start stops any leftover queue as the game owner before the first round"
             )]
-            stop_queue(&guard, &handler);
+            stop_queue(&guard).await;
         }
         non_empty
     };
@@ -490,7 +483,7 @@ pub async fn gp_start(
     )
     .await?;
 
-    let pb = gp_playback(ctx, call, guild_id);
+    let pb = gp_playback(ctx, guild_id);
     gp_open_round(&pb, opened).await
 }
 
@@ -609,16 +602,16 @@ pub async fn gp_submit_internal(ctx: Context<'_>, query: String) -> CrackedResul
     // `Playing`, so discovering there is nothing to play on afterwards would
     // strand the round with nothing ever enqueued to advance it.
     if outcome.everyone_in {
-        // 🪤 `connected_call`, not `Songbird::get` (#507). A Call left behind by
+        // 🪤 `Voice::channel`, not a registered call (#507). A Call left behind by
         // a join that never completed satisfied `get`, so the window closed and
         // the round was enqueued into a driver connected to nothing -- the
         // "Queued, then silence" #499 fixed on /play. Not connected, the window
         // now stays open rather than closing onto nothing.
-        if let Some(call) = crate::commands::connected_call(&data.songbird, guild_id, None).await {
+        if data.voices.of(guild_id).channel().await.is_some() {
             if let Some(closed) =
                 data.gp_close_window_if(guild_id, outcome.generation, &mut rand::rng(), now())
             {
-                let pb = gp_playback(ctx, call, guild_id);
+                let pb = gp_playback(ctx, guild_id);
                 // Off this task so the ephemeral confirmation isn't held up.
                 tokio::spawn(async move {
                     if let Err(e) = gp_after_close(pb, closed).await {
@@ -657,7 +650,9 @@ pub async fn gp_close(ctx: Context<'_>) -> Result<(), Error> {
     // Take the call *before* closing: `gp_close_window` commits the shuffle and
     // moves the game to `Playing`, and bailing after that would leave the round
     // closed with nothing ever enqueued to advance it.
-    let call = crate::commands::connected_call(&data.songbird, guild_id, None)
+    data.voices
+        .of(guild_id)
+        .channel()
         .await
         .ok_or(CrackedError::NotConnected)?;
     let closed = data.gp_close_window(guild_id, ctx.author().id, &mut rand::rng(), now())?;
@@ -672,7 +667,7 @@ pub async fn gp_close(ctx: Context<'_>) -> Result<(), Error> {
     {
         tracing::warn!("gp: acknowledging the close in {guild_id}: {e}");
     }
-    gp_after_close(gp_playback(ctx, call, guild_id), closed).await
+    gp_after_close(gp_playback(ctx, guild_id), closed).await
 }
 
 /// End the current song early (host only).
@@ -700,7 +695,9 @@ pub async fn gp_skip(ctx: Context<'_>) -> Result<(), Error> {
             return Err(CrackedError::GameNotPlaying.into());
         }
     }
-    let call = crate::commands::connected_call(&data.songbird, guild_id, None)
+    data.voices
+        .of(guild_id)
+        .channel()
         .await
         .ok_or(CrackedError::NotConnected)?;
     {
@@ -715,7 +712,6 @@ pub async fn gp_skip(ctx: Context<'_>) -> Result<(), Error> {
                 crate::music::audit::Actor::from_ctx(&ctx),
             )
             .await?;
-        let handler = call.lock().await;
         if data.queue(guild_id).is_empty() {
             return Err(CrackedError::NothingPlaying.into());
         }
@@ -724,7 +720,7 @@ pub async fn gp_skip(ctx: Context<'_>) -> Result<(), Error> {
             clippy::disallowed_methods,
             reason = "/gp skip is the game owner moving its own round on"
         )]
-        force_skip_top_track(&guard, &handler).await?;
+        force_skip_top_track(&guard).await?;
     }
     ctx.send_reply(CrackedMessage::GpRoundSkipped, true).await?;
     Ok(())
@@ -839,7 +835,9 @@ async fn gp_voteskip_internal(ctx: Context<'_>) -> CrackedResult<GpVoteAnswer> {
         ),
     };
     if !matches!(outcome, GpVoteSkipOutcome::Counted { .. }) {
-        let call = crate::commands::connected_call(&data.songbird, guild_id, None)
+        data.voices
+            .of(guild_id)
+            .channel()
             .await
             .ok_or(CrackedError::NotConnected)?;
         // Locking as `Game` succeeds here because this guild's game already
@@ -853,7 +851,6 @@ async fn gp_voteskip_internal(ctx: Context<'_>) -> CrackedResult<GpVoteAnswer> {
                 crate::music::audit::Actor::from_ctx(&ctx),
             )
             .await?;
-        let handler = call.lock().await;
         if data.queue(guild_id).is_empty() {
             return Err(CrackedError::NothingPlaying);
         }
@@ -862,7 +859,7 @@ async fn gp_voteskip_internal(ctx: Context<'_>) -> CrackedResult<GpVoteAnswer> {
             clippy::disallowed_methods,
             reason = "a /gp vote-skip is the game owner moving its own round on"
         )]
-        force_skip_top_track(&guard, &handler).await?;
+        force_skip_top_track(&guard).await?;
     }
     Ok(answer)
 }
@@ -951,35 +948,31 @@ pub async fn gp_end(ctx: Context<'_>) -> Result<(), Error> {
     // here would beat it to the map and hand the event to autoplay. The global
     // track-end handler collects the parked game when the `End` actually lands.
     let game = data.gp_park_for_end(guild_id, ctx.author().id, is_admin)?;
-    // Raw `get` on purpose (#507), unlike `/gp submit`. This is cleanup, and
-    // stopping the queue must reach any registered Call, connected or not:
-    // songbird reuses a guild's Call on the next join, so tracks left in a
-    // stranded one would start playing in whatever comes next.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "raw Songbird::get on purpose (#507: cleanup reaches any registered Call), and the game owner stopping its own queue"
-    )]
-    let was_playing = match data.songbird.get(guild_id) {
-        Some(call) => {
-            // `gp_park_for_end` only sets a flag -- the game stays in the map,
-            // and with it the lease, until `gp_remove_if_parked` collects it in
-            // the track-end handler. So the game still owns playback here and
-            // this locks as `Game`; `Free` would be refused and the queue would
-            // never stop, leaving the parked game with no `End` to collect it.
-            let guard = data
-                .lock_queue(
-                    guild_id,
-                    PlaybackOwner::Game,
-                    crate::music::audit::Actor::from_ctx(&ctx),
-                )
-                .await?;
-            let handler = call.lock().await;
-            let playing = !data.queue(guild_id).is_empty();
-            stop_queue(&guard, &handler);
-            playing
-            // Both locks drop with this arm, before the replies below.
-        },
-        None => false,
+    // This is cleanup, and it must reach the queue whether or not the voice
+    // connection is complete (#507, unlike `/gp submit`): a stranded call's
+    // tracks would start playing in whatever comes next.
+    //
+    // `gp_park_for_end` only sets a flag -- the game stays in the map,
+    // and with it the lease, until `gp_remove_if_parked` collects it in
+    // the track-end handler. So the game still owns playback here and
+    // this locks as `Game`; `Free` would be refused and the queue would
+    // never stop, leaving the parked game with no `End` to collect it.
+    let was_playing = {
+        let guard = data
+            .lock_queue(
+                guild_id,
+                PlaybackOwner::Game,
+                crate::music::audit::Actor::from_ctx(&ctx),
+            )
+            .await?;
+        let playing = !data.queue(guild_id).is_empty();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the game owner stopping its own queue, so the parked game's `End` is collected (#507)"
+        )]
+        stop_queue(&guard).await;
+        playing
+        // The lease drops with this block, before the replies below.
     };
     if was_playing {
         // If that `End` never reaches the handler, the parked game would outlive

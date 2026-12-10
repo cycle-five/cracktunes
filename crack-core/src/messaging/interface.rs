@@ -640,7 +640,7 @@ mod test {
         use super::now_playing_card;
         use crate::messaging::format::Progress;
         use std::time::Duration;
-        let (data, _call, _ids, _rx) = crate::music::ops::test_support::queue_of(1).await;
+        let (data, _ids, _rx) = crate::music::ops::test_support::queue_of(1).await;
         let queue = data.queues.get(crate::music::ops::test_support::GUILD);
         let entry = queue.entries()[0].clone();
         let card = tokio::time::timeout(Duration::from_secs(5), async {
@@ -662,7 +662,7 @@ mod test {
         use crate::messaging::buttons::Controls;
         use crack_types::discord::ToRef;
         use std::time::Duration;
-        let (data, _call, ids, _rx) = crate::music::ops::test_support::queue_of(1).await;
+        let (data, ids, _rx) = crate::music::ops::test_support::queue_of(1).await;
         let queue = data.queues.get(crate::music::ops::test_support::GUILD);
         let entry = queue.entries()[0].clone();
         let guild = serenity::all::GuildId::new(1);
@@ -687,7 +687,7 @@ mod test {
     async fn a_reply_card_has_no_controls() {
         use super::now_playing_card;
         use std::time::Duration;
-        let (data, _call, _ids, _rx) = crate::music::ops::test_support::queue_of(1).await;
+        let (data, _ids, _rx) = crate::music::ops::test_support::queue_of(1).await;
         let queue = data.queues.get(crate::music::ops::test_support::GUILD);
         let entry = queue.entries()[0].clone();
         let card = tokio::time::timeout(Duration::from_secs(5), async {
@@ -745,15 +745,9 @@ mod test {
         );
     }
 
-    /// A songbird call with no connection, queued with `(title, requester)`
-    /// tracks in order; `None` is an autoplayed track. The call is returned so
-    /// it outlives the handles.
-    async fn queue_of(
-        tracks: &[(&str, Option<u64>)],
-    ) -> (
-        std::sync::Arc<tokio::sync::Mutex<songbird::Call>>,
-        Vec<crack_music::music::view::QueueEntry>,
-    ) {
+    /// An offline guild queued with `(title, requester)` tracks in order;
+    /// `None` is an autoplayed track.
+    async fn queue_of(tracks: &[(&str, Option<u64>)]) -> Vec<crack_music::music::view::QueueEntry> {
         let tracks: Vec<_> = tracks
             .iter()
             .map(|(title, requester)| {
@@ -770,10 +764,7 @@ mod test {
     /// [`queue_of`], with whole metadata: links, lengths, thumbnails.
     async fn queue_with(
         tracks: Vec<(songbird::input::AuxMetadata, Option<u64>)>,
-    ) -> (
-        std::sync::Arc<tokio::sync::Mutex<songbird::Call>>,
-        Vec<crack_music::music::view::QueueEntry>,
-    ) {
+    ) -> Vec<crack_music::music::view::QueueEntry> {
         use crate::music::queue::{enqueue_playing_back, new_track};
         use crate::music::PlaybackOwner;
         use crate::{Data, DataInner};
@@ -790,24 +781,19 @@ mod test {
             )
             .await
             .unwrap();
-        let call = std::sync::Arc::new(tokio::sync::Mutex::new(
-            crate::music::ops::test_support::standalone_call(guild, UserId::new(2)),
-        ));
         for (metadata, requester) in tracks {
             let source = PlaySource::url("https://example.invalid/queued");
             let track = new_track(source, Some(metadata), requester.map(UserId::new));
-            enqueue_playing_back(&guard, &call, track, None).await;
+            enqueue_playing_back(&guard, track, None).await;
         }
-        let queued = data.queue(guild).entries();
-        (call, queued)
+        data.queue(guild).entries()
     }
 
     /// "Up next" is what plays after the current track. It once started from
     /// the current track itself, so a one-song queue listed that song twice.
     #[tokio::test]
     async fn up_next_lists_only_the_tracks_after_the_one_playing() {
-        let (_call, tracks) =
-            queue_of(&[("I Had It All", None), ("The Old Dun Cow", Some(9))]).await;
+        let tracks = queue_of(&[("I Had It All", None), ("The Old Dun Cow", Some(9))]).await;
 
         let page = super::create_queue_page(&tracks, 0).await;
 
@@ -821,7 +807,7 @@ mod test {
     async fn the_second_up_next_page_carries_on_from_the_first() {
         let titles: Vec<String> = (0..8).map(|i| format!("Track {i}")).collect();
         let queued: Vec<(&str, Option<u64>)> = titles.iter().map(|t| (t.as_str(), None)).collect();
-        let (_call, tracks) = queue_of(&queued).await;
+        let tracks = queue_of(&queued).await;
 
         let page = super::create_queue_page(&tracks, 1).await;
 
@@ -831,7 +817,7 @@ mod test {
 
     #[tokio::test]
     async fn up_next_with_nothing_after_the_playing_track_says_so() {
-        let (_call, tracks) = queue_of(&[("I Had It All", None)]).await;
+        let tracks = queue_of(&[("I Had It All", None)]).await;
 
         let page = super::create_queue_page(&tracks, 0).await;
 
@@ -842,7 +828,7 @@ mod test {
     /// queue line bracketed it again.
     #[tokio::test]
     async fn an_autoplayed_track_is_credited_in_one_pair_of_brackets() {
-        let (_call, tracks) = queue_of(&[("I Had It All", None), ("I Had It All", None)]).await;
+        let tracks = queue_of(&[("I Had It All", None), ("I Had It All", None)]).await;
 
         let page = super::create_queue_page(&tracks, 0).await;
 
@@ -854,7 +840,7 @@ mod test {
     /// `(untitled)`, links nowhere, and never claims to be 00:00 long.
     #[tokio::test]
     async fn an_untitled_track_without_link_or_duration_has_a_plain_line() {
-        let (_call, tracks) = queue_of(&[("Playing", None), ("", Some(9))]).await;
+        let tracks = queue_of(&[("Playing", None), ("", Some(9))]).await;
 
         let page = super::create_queue_page(&tracks, 0).await;
 
@@ -865,7 +851,7 @@ mod test {
     /// The queue title is third-party text: escaped, not trusted as markdown.
     #[tokio::test]
     async fn a_queue_line_escapes_its_title() {
-        let (_call, tracks) = queue_of(&[("Playing", None), ("a*b", Some(9))]).await;
+        let tracks = queue_of(&[("Playing", None), ("a*b", Some(9))]).await;
 
         let page = super::create_queue_page(&tracks, 0).await;
 
@@ -875,7 +861,7 @@ mod test {
     /// The "Now playing" line follows the same rules as the lines below it.
     #[tokio::test]
     async fn an_unknown_now_playing_track_is_untitled_and_has_no_duration() {
-        let (_call, tracks) = queue_of(&[("", None)]).await;
+        let tracks = queue_of(&[("", None)]).await;
 
         let embed = super::create_queue_embed(&tracks, 0).await;
 
@@ -907,7 +893,7 @@ mod test {
     /// the page fits, and nothing is cut mid-link.
     #[tokio::test]
     async fn up_next_keeps_every_track_and_drops_links_from_the_end() {
-        let (_call, tracks) = queue_with((0..7).map(long_entry).collect()).await;
+        let tracks = queue_with((0..7).map(long_entry).collect()).await;
 
         let page = super::create_queue_page(&tracks, 0).await;
 
@@ -943,7 +929,7 @@ mod test {
             };
             (metadata, Some(9))
         };
-        let (_call, tracks) = queue_with(vec![entry("Playing"), entry("Next")]).await;
+        let tracks = queue_with(vec![entry("Playing"), entry("Next")]).await;
 
         assert_eq!(
             super::create_queue_page(&tracks, 0).await,
@@ -975,7 +961,7 @@ mod test {
                 thumbnail: thumbnail.map(str::to_owned),
                 ..Default::default()
             };
-            let (_call, tracks) = queue_with(vec![(metadata, None)]).await;
+            let tracks = queue_with(vec![(metadata, None)]).await;
             let embed = serde_json::to_value(super::discord::embed(
                 &super::create_queue_embed(&tracks, 0).await,
             ))
@@ -1090,7 +1076,7 @@ mod test {
                 requester,
             )
         };
-        let (_call, tracks) = queue_with(vec![
+        let tracks = queue_with(vec![
             entry("Playing", Some("https://i.ytimg.com/a.jpg"), None),
             entry("Next", None, Some(9)),
             entry("Third", None, Some(9)),
@@ -1102,7 +1088,7 @@ mod test {
             )),
             r#"{"type":"rich","footer":{"text":"Page 1 of 1","icon_url":null},"thumbnail":{"url":"https://i.ytimg.com/a.jpg","description":null},"fields":[{"name":"🔊 Now playing","value":"[**Playing**](https://youtu.be/x) • 3:45","inline":false},{"name":"⌛ Up next","value":"1. [**Next**](https://youtu.be/x) • 3:45 • <@9>\n2. [**Third**](https://youtu.be/x) • 3:45 • <@9>\n","inline":false}]}"#
         );
-        let (_empty_call, empty) = queue_with(vec![]).await;
+        let empty = queue_with(vec![]).await;
         assert_eq!(
             wire(&discord::embed(&super::create_queue_embed(&empty, 0).await)),
             r#"{"type":"rich","footer":{"text":"Page 1 of 1","icon_url":null},"fields":[{"name":"🔊 Now playing","value":"Nothing is playing!","inline":false},{"name":"⌛ Up next","value":"There's no songs up next!","inline":false}]}"#
@@ -1235,7 +1221,6 @@ mod test {
             .lock_queue(GUILD, PlaybackOwner::Free, Actor::bot(BotReason::Autopause))
             .await
             .unwrap();
-        let call = offline_call();
         let client = reqwest::Client::new();
         // Nothing listens on port 9, so a source that does get opened fails at
         // once instead of reaching the network.
@@ -1261,7 +1246,7 @@ mod test {
                 .with_user_id(UserId::new(9)),
         ] {
             let track = build_track(&resolved, &client).expect("built");
-            enqueue_playing_back(&guard, &call, track, None).await;
+            enqueue_playing_back(&guard, track, None).await;
         }
         let queue = data.queues.get(GUILD);
         let queued = queue.entries();
@@ -1271,14 +1256,14 @@ mod test {
             titled_track.requester,
             Some(Requester::User(UserId::new(9)))
         );
-        queue_track_ready_front(&guard, &call, ready())
+        queue_track_ready_front(&guard, ready())
             .await
             .expect("queued next");
-        _queue_track_ready_back(&guard, &call, ready())
+        _queue_track_ready_back(&guard, ready())
             .await
             .expect("queued back");
-        enqueue_input_back(&guard, &call, file(), Some(titled("Want You Bad")), None).await;
-        enqueue_input_back(&guard, &call, file(), None, None).await;
+        enqueue_input_back(&guard, file(), Some(titled("Want You Bad")), None).await;
+        enqueue_input_back(&guard, file(), None, None).await;
 
         let entries = queue.entries();
         let _ = create_queue_embed(&entries, 0).await;

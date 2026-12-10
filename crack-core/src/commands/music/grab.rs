@@ -31,7 +31,10 @@ pub async fn grab(
 /// Internal function for grab.
 async fn grab_internal(ctx: Context<'_>) -> Result<(), Error> {
     let chan_id = ctx.author().create_dm_channel(&ctx).await?.id.widen();
-    ctx.get_call().await?;
+    ctx.voice()?
+        .channel()
+        .await
+        .ok_or(CrackedError::NotConnected)?;
     let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
 
     let (track, playback) = ctx

@@ -25,12 +25,8 @@ use crack_music::music::view::QueueView;
 use crack_types::{ytdl_for_url, QueryType};
 use poise::ReplyHandle;
 use rusty_ytdl::search::Playlist;
-use songbird::{
-    input::{Compose as _, YoutubeDl},
-    Call,
-};
-use std::{path::Path, sync::Arc};
-use tokio::sync::Mutex;
+use songbird::input::{Compose as _, YoutubeDl};
+use std::path::Path;
 
 /// The ways `/play` queues a query, each tied to the invoking command's
 /// context. An extension trait rather than inherent methods, so
@@ -45,48 +41,41 @@ pub trait QueryModes {
     fn mode_search(
         &self,
         ctx: Context<'_>,
-        call: Arc<Mutex<Call>>,
     ) -> impl std::future::Future<Output = Result<QueueView, CrackedError>>;
 
     fn mode_search_keywords(
         &self,
         ctx: Context<'_>,
-        call: Arc<Mutex<Call>>,
         keywords: String,
     ) -> impl std::future::Future<Output = Result<QueueView, CrackedError>>;
 
     fn mode_next(
         &self,
         ctx: Context<'_>,
-        call: Arc<Mutex<Call>>,
         search_reply: ReplyHandle<'_>,
     ) -> impl std::future::Future<Output = Result<bool, CrackedError>>;
 
     fn mode_end2<'ctx>(
         &self,
         ctx: Context<'ctx>,
-        call: Arc<Mutex<Call>>,
         _search_reply: ReplyHandle<'ctx>,
     ) -> impl std::future::Future<Output = CrackedResult<bool>>;
 
     fn mode_end<'ctx>(
         &self,
         ctx: Context<'ctx>,
-        call: Arc<Mutex<Call>>,
         search_reply: ReplyHandle<'ctx>,
     ) -> impl std::future::Future<Output = Result<bool, CrackedError>>;
 
     fn mode_rest(
         &self,
         ctx: Context<'_>,
-        call: Arc<Mutex<Call>>,
         search_reply: ReplyHandle<'_>,
     ) -> impl std::future::Future<Output = Result<bool, CrackedError>>;
 
     fn mode_jump(
         &self,
         _ctx: Context<'_>,
-        _call: Arc<Mutex<Call>>,
     ) -> impl std::future::Future<Output = Result<bool, CrackedError>>;
 }
 
@@ -111,19 +100,11 @@ impl QueryModes for NewQueryType {
         Ok(false)
     }
 
-    async fn mode_search(
-        &self,
-        ctx: Context<'_>,
-        call: Arc<Mutex<Call>>,
-    ) -> Result<QueueView, CrackedError> {
+    async fn mode_search(&self, ctx: Context<'_>) -> Result<QueueView, CrackedError> {
         let NewQueryType(qt) = self;
         match qt.clone() {
-            QueryType::Keywords(keywords) => {
-                self.mode_search_keywords(ctx, call, keywords.clone()).await
-            },
-            QueryType::YoutubeSearch(query) => {
-                self.mode_search_keywords(ctx, call, query.clone()).await
-            },
+            QueryType::Keywords(keywords) => self.mode_search_keywords(ctx, keywords.clone()).await,
+            QueryType::YoutubeSearch(query) => self.mode_search_keywords(ctx, query.clone()).await,
             _ => send_search_failed(&ctx).await.map(|_| QueueView::default()),
         }
     }
@@ -131,7 +112,6 @@ impl QueryModes for NewQueryType {
     async fn mode_search_keywords(
         &self,
         ctx: Context<'_>,
-        call: Arc<Mutex<Call>>,
         keywords: String,
     ) -> Result<QueueView, CrackedError> {
         //let reqwest_client = ctx.data().http_client.clone();
@@ -147,14 +127,13 @@ impl QueryModes for NewQueryType {
             search_results,
         )
         .await?;
-        queue_track_back(ctx, &call, &qt).await
+        queue_track_back(ctx, &qt).await
         // update_queue_messages(ctx, ctx.data(), &queue, guild_id).await
     }
 
     async fn mode_next(
         &self,
         ctx: Context<'_>,
-        call: Arc<Mutex<Call>>,
         search_reply: ReplyHandle<'_>,
     ) -> Result<bool, CrackedError> {
         let search_msg = &mut search_reply.into_message().await?;
@@ -165,7 +144,7 @@ impl QueryModes for NewQueryType {
             | QueryType::File(_)
             | QueryType::NewYoutubeDl(_) => {
                 tracing::info!("Mode::Next, QueryType::Keywords|VideoLink|File|NewYoutubeDl");
-                queue_track_front(ctx, &call, qt).await?;
+                queue_track_front(ctx, qt).await?;
             },
             QueryType::PlaylistLink(url) => {
                 let playlist: Playlist = rusty_ytdl::search::Playlist::get(
@@ -179,13 +158,12 @@ impl QueryModes for NewQueryType {
                 // queue_query_list_offset acquires its own guard internally,
                 // after it resolves -- no guard passed in here. See its doc
                 // comment.
-                queue_query_list_offset(ctx, call, Queries::from(playlist).to_vec(), 1, search_msg)
+                queue_query_list_offset(ctx, Queries::from(playlist).to_vec(), 1, search_msg)
                     .await?;
             },
             QueryType::KeywordList(keywords_list) => {
                 queue_query_list_offset(
                     ctx,
-                    call,
                     Queries::from(keywords_list.clone()).to_vec(),
                     1,
                     search_msg,
@@ -205,11 +183,10 @@ impl QueryModes for NewQueryType {
     async fn mode_end2<'ctx>(
         &self,
         ctx: Context<'ctx>,
-        call: Arc<Mutex<Call>>,
         _search_reply: ReplyHandle<'ctx>,
     ) -> CrackedResult<bool> {
         let NewQueryType(qt) = self;
-        match queue_track_back(ctx, &call, qt).await {
+        match queue_track_back(ctx, qt).await {
             Ok(_) => (),
             Err(e) => {
                 tracing::error!("queue_track_back error: {:?}", e);
@@ -222,7 +199,6 @@ impl QueryModes for NewQueryType {
     async fn mode_end<'ctx>(
         &self,
         ctx: Context<'ctx>,
-        call: Arc<Mutex<Call>>,
         search_reply: ReplyHandle<'ctx>,
     ) -> Result<bool, CrackedError> {
         let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
@@ -243,7 +219,7 @@ impl QueryModes for NewQueryType {
             QueryType::Keywords(_) | QueryType::VideoLink(_) | QueryType::NewYoutubeDl(_) => {
                 let NewQueryType(qt) = self;
                 tracing::warn!("### Mode::End, QueryType::Keywords | QueryType::VideoLink");
-                match queue_track_back(ctx, &call, qt).await {
+                match queue_track_back(ctx, qt).await {
                     Ok(_) => (),
                     Err(e) => {
                         tracing::error!("queue_track_back error: {:?}", e);
@@ -263,7 +239,7 @@ impl QueryModes for NewQueryType {
                     .ct_client
                     .resolve_playlist_limit(url, ctx.data().bot_settings.get_playlist_limit())
                     .await?;
-                queue_resolved_list_back(ctx, call, tracks, &search_reply).await?;
+                queue_resolved_list_back(ctx, tracks, &search_reply).await?;
                 Ok(true)
             },
             QueryType::KeywordList(keywords_list) => {
@@ -274,12 +250,12 @@ impl QueryModes for NewQueryType {
                     .collect::<Vec<QueryType>>();
                 // Was a serial `queue_track_back` per keyword; the batched
                 // path resolves them concurrently.
-                queue_keyword_list_back(ctx, call, queries, &search_reply).await?;
+                queue_keyword_list_back(ctx, queries, &search_reply).await?;
                 Ok(true)
             },
             QueryType::File(file) => {
                 tracing::trace!("Mode::End, QueryType::File");
-                let _queue = queue_track_back(ctx, &call, &QueryType::File(file.clone())).await?;
+                let _queue = queue_track_back(ctx, &QueryType::File(file.clone())).await?;
                 // update_queue_messages(ctx.http(), ctx.data(), &queue, guild_id).await;
                 Ok(true)
             },
@@ -290,7 +266,6 @@ impl QueryModes for NewQueryType {
     async fn mode_rest(
         &self,
         ctx: Context<'_>,
-        call: Arc<Mutex<Call>>,
         search_reply: ReplyHandle<'_>,
     ) -> Result<bool, CrackedError> {
         let NewQueryType(qt) = self;
@@ -299,21 +274,17 @@ impl QueryModes for NewQueryType {
                 // FIXME
                 let mut src = ytdl_for_url(http_utils::get_client_old().clone(), url)?;
                 let metadata = src.aux_metadata().await?;
-                queue_track_back(ctx, &call, &QueryType::NewYoutubeDl((src, metadata))).await?;
+                queue_track_back(ctx, &QueryType::NewYoutubeDl((src, metadata))).await?;
                 Ok(true)
             },
             PlayAll::Searches(queries) => {
-                queue_keyword_list_back(ctx, call, queries, &search_reply).await?;
+                queue_keyword_list_back(ctx, queries, &search_reply).await?;
                 Ok(true)
             },
         }
     }
 
-    async fn mode_jump(
-        &self,
-        _ctx: Context<'_>,
-        _call: Arc<Mutex<Call>>,
-    ) -> Result<bool, CrackedError> {
+    async fn mode_jump(&self, _ctx: Context<'_>) -> Result<bool, CrackedError> {
         Err(CrackedError::Other("Not implemented yet!"))
     }
 }

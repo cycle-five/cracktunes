@@ -10,6 +10,22 @@ checks both.
 
 ## Unreleased
 
+## v0.52.0 (2026-12-10)
+
+### Changed
+
+- Nothing a user can see changes. The voice connection now has one owner,
+  `music::voice`, the only code that may name songbird's `Call` or its
+  manager. Clippy enforces it: a `Call` named anywhere else fails the lint.
+- Why: on 2026-12-10 production, then on v0.48.0, stopped hearing Discord for
+  about two hours. A command held the call lock across a wait that never
+  returned, and serenity's gateway loop takes the same lock. Commands, handlers
+  and the add path no longer hold or pass a `Call`, so nothing of ours can keep
+  that lock.
+- The queue operations (`pause`, `skip`, `stop` and the rest in `music::ops`),
+  the queue lease and the status message no longer take a call. The lease
+  records the voice channel itself.
+
 ## v0.51.2 (2026-12-09)
 
 ### Fixed

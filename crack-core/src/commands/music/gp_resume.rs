@@ -144,9 +144,9 @@ pub async fn gp_resume_guild(data: &Data, ctx: &SerenityContext, guild: &Guild) 
     // leaves registered survived and the next join found it and skipped the
     // permission gate (#502). There is now one implementation of "join and tidy
     // up if it fails", and this is the same one `do_join` uses.
-    let call =
-        match crate::commands::music_utils::join_permitted(data, &data.songbird, permit).await {
-            Ok(call) => call,
+    let _voice =
+        match crate::commands::music_utils::join_permitted(&data.music_data(), permit).await {
+            Ok(voice) => voice,
             Err(e) => {
                 tracing::warn!("gp: rejoining {voice_channel} in {guild_id} to resume: {e}");
                 // Through the method, not the map: `gp_remove` is the one place a
@@ -160,18 +160,10 @@ pub async fn gp_resume_guild(data: &Data, ctx: &SerenityContext, guild: &Guild) 
                 return;
             },
         };
-    set_global_handlers_with(
-        ctx,
-        Arc::new(data.clone()),
-        call.clone(),
-        guild_id,
-        text_channel,
-    )
-    .await;
+    set_global_handlers_with(ctx, Arc::new(data.clone()), guild_id, text_channel).await;
     let pb = GpPlayback {
         data: Arc::new(data.clone()),
         transport: transport.clone(),
-        call,
         guild_id,
     };
     tracing::info!("gp: resuming the game in {guild_id} in {phase:?}, round {current_round}");

@@ -7,19 +7,16 @@ use crack_common::message::CrackedMessage;
 use crack_common::render::RenderCx;
 use crack_common::transport::Transport;
 use serenity::all::{GenericChannelId, GuildId, MessageId};
-use songbird::Call;
-use std::sync::Arc;
-use tokio::sync::Mutex;
 
 #[serenity::async_trait]
 pub trait Surface: Send + Sync {
-    /// Refresh what Discord shows after an op. 🔑 Hold no Call lock: this
-    /// locks it.
+    /// Refresh what Discord shows after an op. `connected` is whether the bot
+    /// was in a voice channel when the op ran.
     async fn settle(
         &self,
         settle: Settle,
         cx: &OpCx,
-        call: Option<&Arc<Mutex<Call>>>,
+        connected: bool,
         anchor: Option<(GenericChannelId, MessageId)>,
     );
 

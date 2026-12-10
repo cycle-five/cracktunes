@@ -24,10 +24,7 @@ pub use skip::{skip, voteskip, Skipped, Vote};
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
-use crate::{
-    music::connected::connected_call,
-    music::{audit::Actor, MusicData, PlaybackOwner, QueueGuard},
-};
+use crate::music::{audit::Actor, MusicData, PlaybackOwner, QueueGuard};
 use crack_common::transport::DiscordTransport;
 use crack_common::{
     errors::CrackedError,
@@ -37,9 +34,7 @@ use crack_common::{
     },
 };
 use serenity::all::{Cache, GenericChannelId, GuildId, Http, MessageId};
-use songbird::Call;
 use std::sync::Arc;
-use tokio::sync::Mutex;
 
 /// Who is acting, and where.
 #[derive(Clone)]
@@ -148,42 +143,42 @@ pub enum Settle {
 }
 
 impl Settle {
-    /// 🔑 Hold no Call lock: this locks it.
+    /// `connected` is whether the bot was in a voice channel when the op ran.
     pub async fn after(
         self,
         cx: &OpCx,
-        call: Option<&Arc<Mutex<Call>>>,
+        connected: bool,
         anchor: Option<(GenericChannelId, MessageId)>,
     ) {
-        cx.data.surface.settle(self, cx, call, anchor).await;
+        cx.data.surface.settle(self, cx, connected, anchor).await;
     }
 
-    pub async fn now(self, cx: &OpCx, call: Option<&Arc<Mutex<Call>>>) {
-        self.after(cx, call, None).await;
+    pub async fn now(self, cx: &OpCx, connected: bool) {
+        self.after(cx, connected, None).await;
     }
 }
 
-/// An op's outcome, how to settle it, and the call it ran on. The fields are
-/// private so a surface cannot settle with the wrong call or forget to: it
+/// An op's outcome, how to settle it, and whether the bot was connected. The fields
+/// are private so a surface cannot settle with the wrong flag or forget to: it
 /// reads the outcome with [`Done::outcome`], then settles with
 /// [`Done::settle_now`] or [`Done::settle_after`], which hand the outcome back.
 #[must_use = "settle it: call settle_now or settle_after"]
 pub struct Done<T> {
     outcome: T,
     settle: Settle,
-    call: Option<Arc<Mutex<Call>>>,
+    connected: bool,
 }
 
 impl<T> Done<T> {
     /// Settle with no anchor.
     pub async fn settle_now(self, cx: &OpCx) -> T {
-        self.settle.now(cx, self.call.as_ref()).await;
+        self.settle.now(cx, self.connected).await;
         self.outcome
     }
 
     /// Settle below `anchor`, the surface's visible reply.
     pub async fn settle_after(self, cx: &OpCx, anchor: Option<(GenericChannelId, MessageId)>) -> T {
-        self.settle.after(cx, self.call.as_ref(), anchor).await;
+        self.settle.after(cx, self.connected, anchor).await;
         self.outcome
     }
 
@@ -200,23 +195,23 @@ impl<T> Done<T> {
 
     /// The parts, for a surface that settles somewhere else (in the background,
     /// as `remote::move_by_id` does). The [`Settle`] is still owed.
-    pub fn into_parts(self) -> (T, Settle, Option<Arc<Mutex<Call>>>) {
-        (self.outcome, self.settle, self.call)
+    pub fn into_parts(self) -> (T, Settle, bool) {
+        (self.outcome, self.settle, self.connected)
     }
 
-    /// The same settle and call, with the outcome mapped.
+    /// The same settle and flag, with the outcome mapped.
     pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Done<U> {
         Done {
             outcome: f(self.outcome),
             settle: self.settle,
-            call: self.call,
+            connected: self.connected,
         }
     }
 }
 
-/// The lease, then the call. In that order: a game refuses at once, before
-/// the call is looked up (as `remote::move_by_id` always did).
-pub(crate) async fn begin(cx: &OpCx) -> Result<(QueueGuard, Arc<Mutex<Call>>), OpRefused> {
+/// The lease, then the voice channel. In that order: a game refuses at once,
+/// before voice is asked about (as `remote::move_by_id` always did).
+pub(crate) async fn begin(cx: &OpCx) -> Result<QueueGuard, OpRefused> {
     let guard = cx
         .data
         .lock_queue(cx.guild_id, PlaybackOwner::Free, cx.actor.clone())
@@ -228,23 +223,26 @@ pub(crate) async fn begin(cx: &OpCx) -> Result<(QueueGuard, Arc<Mutex<Call>>), O
                 OpRefused::GameInProgress
             },
         })?;
-    let call = connected_call(&cx.data.songbird, cx.guild_id, None)
-        .await
-        .ok_or(OpRefused::NotConnected)?;
-    Ok((guard, call))
+    if guard.voice().channel().await.is_none() {
+        return Err(OpRefused::NotConnected);
+    }
+    Ok(guard)
 }
 
 #[cfg(test)]
 mod test {
-    use super::test_support::{cx_without_call, GUILD as G};
+    use super::test_support::{cx_offline, GUILD as G};
     use super::*;
-    use crate::music::{ops::test_support::test_music_data, MusicData, PlaybackOwner};
+    use crate::music::{
+        ops::test_support::{test_music_data, test_music_data_in},
+        MusicData, PlaybackOwner,
+    };
     use serenity::all::UserId;
 
     fn cx(data: MusicData) -> OpCx {
         OpCx {
             data,
-            ..cx_without_call()
+            ..cx_offline()
         }
     }
 
@@ -254,25 +252,45 @@ mod test {
         let surface = Arc::new(RecordingSurface::default());
         let cx = OpCx {
             data: music_data_recording(surface.clone()),
-            ..cx_without_call()
+            ..cx_offline()
         };
-        let call = super::test_support::offline_call();
         let anchor = (GenericChannelId::new(5), MessageId::new(6));
-        Settle::NowPlaying
-            .after(&cx, Some(&call), Some(anchor))
-            .await;
-        Settle::Finished.now(&cx, None).await;
+        Settle::NowPlaying.after(&cx, true, Some(anchor)).await;
+        Settle::Finished.now(&cx, false).await;
         assert_eq!(
             *surface.settles.lock().unwrap(),
             vec![
-                (Settle::NowPlaying, G, Some(anchor)),
-                (Settle::Finished, G, None)
+                (Settle::NowPlaying, G, true, Some(anchor)),
+                (Settle::Finished, G, false, None)
             ]
         );
     }
 
     #[tokio::test]
-    async fn a_game_refuses_before_the_call_is_looked_up() {
+    async fn begin_refuses_when_not_connected_and_changes_nothing() {
+        use super::test_support::{ids_of, queue_on};
+        let data = test_music_data(); // Voices::offline(): no channel
+        let ids = queue_on(&data, 2).await;
+        let cx = OpCx {
+            data: data.clone(),
+            ..cx_offline()
+        };
+        assert!(matches!(begin(&cx).await, Err(OpRefused::NotConnected)));
+        assert!(matches!(
+            crate::music::ops::stop(&cx).await,
+            Err(OpRefused::NotConnected)
+        ));
+        assert_eq!(ids_of(&data).await, ids);
+    }
+
+    #[tokio::test]
+    async fn begin_hands_back_the_lease_when_connected() {
+        let d = test_music_data_in(serenity::all::ChannelId::new(7));
+        assert!(begin(&cx(d)).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn begin_refuses_a_game_before_it_asks_about_voice() {
         let d = test_music_data();
         d.claim_playback(G, PlaybackOwner::Game).unwrap();
         assert!(matches!(
@@ -288,18 +306,19 @@ mod test {
     }
 
     #[tokio::test]
-    async fn map_keeps_the_settle_and_the_call() {
-        let call = super::test_support::offline_call();
+    async fn map_keeps_the_settle_and_the_flag() {
         let done = Done {
             outcome: 1,
             settle: Settle::QueueMessages,
-            call: Some(call.clone()),
+            connected: true,
         }
         .map(|n| n + 1);
         assert_eq!(*done.outcome(), 2);
-        let (outcome, settle, kept) = done.into_parts();
-        assert_eq!((outcome, settle), (2, Settle::QueueMessages));
-        assert!(Arc::ptr_eq(&kept.expect("map keeps the call"), &call));
+        let (outcome, settle, connected) = done.into_parts();
+        assert_eq!(
+            (outcome, settle, connected),
+            (2, Settle::QueueMessages, true)
+        );
     }
 
     #[test]

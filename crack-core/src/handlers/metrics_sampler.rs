@@ -6,8 +6,8 @@ use crack_metrics::{
     set_voice_connections, GatewayEvent,
 };
 use crack_music::music::guild_queue::Queues;
+use crack_music::music::voice::{VoiceState, Voices};
 use poise::serenity_prelude::Context as SerenityContext;
-use songbird::Songbird;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -28,7 +28,7 @@ type LatencyReader = Arc<dyn Fn() -> Option<Duration> + Send + Sync>;
 /// builds a new runner per restart, so this is replaced on every `Ready`.
 static LATENCY_SLOT: Mutex<Option<LatencyReader>> = Mutex::new(None);
 
-/// What one voice call looks like to the sampler. Built from songbird by `observe`, by hand in tests.
+/// What one voice call looks like to the sampler. Built from the voice owner by `observe`, by hand in tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CallSample {
     pub guild_id: u64,
@@ -131,22 +131,17 @@ fn current_latency() -> Option<Duration> {
     reader()
 }
 
-/// Reads every voice call songbird manages.
-pub async fn observe(songbird: &Songbird, queues: &Queues) -> Vec<CallSample> {
+/// Reads every voice connection the owner holds.
+pub async fn observe(voices: &Voices, queues: &Queues) -> Vec<CallSample> {
     let mut samples = Vec::new();
-    // Collect first: `iter()` is a dashmap iterator that holds a shard read lock while
-    // it lives, and joins/leaves need the write lock. Never keep it across an await.
-    let calls: Vec<_> = songbird.iter().collect();
-    for (guild_id, call) in calls {
-        // Hold the call lock only long enough to copy what we need.
-        let connected = call.lock().await.current_connection().is_some();
-        // The call lock is released: the queue's reads take it themselves.
-        let queue = queues.get(serenity::all::GuildId::new(guild_id.get()));
+    // The snapshot holds no lock: the queue's reads take the call's themselves.
+    for (guild_id, state) in voices.snapshot().await {
+        let queue = queues.get(guild_id);
         let queued = queue.len();
         let playing = queue.playback().await.is_some_and(|p| p.playing);
         samples.push(CallSample {
             guild_id: guild_id.get(),
-            connected,
+            connected: matches!(state, VoiceState::Connected(_)),
             playing,
             queued,
         });
@@ -155,7 +150,7 @@ pub async fn observe(songbird: &Songbird, queues: &Queues) -> Vec<CallSample> {
 }
 
 /// Starts the sampler. Call once per process. A supervising task logs if the loop dies.
-pub fn spawn(ctx: SerenityContext, songbird: Arc<Songbird>, queues: Queues) {
+pub fn spawn(ctx: SerenityContext, voices: Voices, queues: Queues) {
     let sampler = tokio::spawn(async move {
         let mut every = tokio::time::interval(SAMPLE_EVERY);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -175,7 +170,7 @@ pub fn spawn(ctx: SerenityContext, songbird: Arc<Songbird>, queues: Queues) {
                 LAST_GATEWAY_EVENT.load(Ordering::Relaxed),
                 unix_seconds(SystemTime::now()),
             );
-            record(&observe(&songbird, &queues).await, whole);
+            record(&observe(&voices, &queues).await, whole);
         }
     });
     tokio::spawn(async move {
@@ -199,6 +194,19 @@ mod tests {
             playing,
             queued,
         }
+    }
+
+    #[tokio::test]
+    async fn observe_reads_the_voice_owner() {
+        use crack_music::music::voice::Voices;
+        use serenity::all::ChannelId;
+        let queues = Queues::fake_over(Voices::offline());
+        let samples = observe(&Voices::offline_in(ChannelId::new(9)), &queues).await;
+        assert_eq!(samples.len(), 1);
+        assert!(samples[0].connected);
+        let samples = observe(&Voices::offline(), &queues).await;
+        assert_eq!(samples.len(), 1);
+        assert!(!samples[0].connected);
     }
 
     #[test]

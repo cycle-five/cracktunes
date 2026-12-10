@@ -65,7 +65,10 @@ fn pointer_text(meta: &AuxMetadata, link: Option<MessageLink>) -> String {
 /// The status message shows the track; this replies with a one-line pointer
 /// to it (spec: `/nowplaying` ordering).
 pub async fn nowplaying_internal(ctx: Context<'_>) -> Result<(), Error> {
-    ctx.get_call().await?;
+    ctx.voice()?
+        .channel()
+        .await
+        .ok_or(CrackedError::NotConnected)?;
     let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
     let track = ctx
         .data()

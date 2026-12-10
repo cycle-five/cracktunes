@@ -56,8 +56,10 @@ use poise::serenity_prelude::CollectComponentInteractions;
 /// Internal queue function.
 pub async fn queue_internal(ctx: Context<'_>) -> Result<(), Error> {
     let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
-    let manager = ctx.data().songbird.clone();
-    crate::commands::connected_call(&manager, guild_id, None)
+    ctx.data()
+        .voices
+        .of(guild_id)
+        .channel()
         .await
         .ok_or(CrackedError::NotConnected)?;
     let own_queue = ctx.data().queue(guild_id);

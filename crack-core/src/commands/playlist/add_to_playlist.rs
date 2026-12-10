@@ -24,8 +24,10 @@ pub async fn add_to_playlist(
     playlist: String,
 ) -> Result<(), Error> {
     let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
-    let manager = ctx.data().songbird.clone();
-    let call = crate::commands::connected_call(&manager, guild_id, None)
+    ctx.data()
+        .voices
+        .of(guild_id)
+        .channel()
         .await
         .ok_or(CrackedError::NotConnected)?;
     let cur_track = ctx

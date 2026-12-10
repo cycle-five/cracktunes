@@ -8,8 +8,8 @@
 //! does (`SongPreloader`).
 //!
 //! 🔑 No lock here is held across an `.await`. The slots are a `std` mutex
-//! shared with the track event handlers; the `Call` is locked only around
-//! `Driver::play` and `current_channel`.
+//! shared with the track event handlers; the call is locked only around
+//! `Driver::play`, and only through the voice owner.
 
 use crate::music::{
     guild_queue::{panic_message, NewEntry},
@@ -18,19 +18,17 @@ use crate::music::{
     playing::{PlayingTrack, TrackControl, TrackListener},
     queue::QueuedTrack,
     view::{EndKind, Ending, SignalKind, TrackGone, TrackSignal, Watch},
+    voice::{Voice, Voices},
 };
 use crack_common::{errors::CrackedError, failure::FailReason};
 use crack_types::ytdl_for_url;
 use futures::FutureExt;
-use serenity::{
-    all::{ChannelId, GuildId},
-    async_trait,
-};
+use serenity::async_trait;
 use songbird::{
     events::EventData,
     input::{HttpRequest, Input, YoutubeDl},
     tracks::{PlayMode, Track, TrackHandle, TrackState},
-    Call, Event, EventContext, EventHandler, Songbird, TrackEvent,
+    Event, EventContext, EventHandler, TrackEvent,
 };
 use std::{
     panic::AssertUnwindSafe,
@@ -40,7 +38,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{mpsc::UnboundedSender, Mutex as AsyncMutex};
+use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
 
 /// The songbird input for a link: `Url` through `ytdl_for_url` then
@@ -100,15 +98,6 @@ pub fn any_track_playing(ctx: &EventContext<'_>) -> bool {
     tracks
         .iter()
         .any(|(state, _)| matches!(state.playing, PlayMode::Play))
-}
-
-/// The panic guard, for crack-core's non-track handlers.
-pub fn add_guarded_global<H: EventHandler + 'static>(call: &mut Call, event: Event, handler: H) {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the guard: this is the one place a global handler is registered"
-    )]
-    call.add_global_event(event, Guarded(handler));
 }
 
 /// A songbird [`EventHandler`] whose panics are logged and swallowed instead of
@@ -243,7 +232,7 @@ fn theme_track(input: Input, uuid: Uuid, volume: f32) -> Track {
     Track::new_with_uuid(crate::sources::retry::retry_refused(input), uuid).volume(volume)
 }
 
-/// Play `track` over `call`'s voice rather than in the queue: a walk-on theme,
+/// Play `track` over `voice` rather than in the queue: a walk-on theme,
 /// mixed with whatever the queue plays and gone when it ends. It is not
 /// queued: the queue's order, its audit log and `/queue` never see it. `uuid`
 /// is the track's id, chosen by the caller. It plays at `volume`, the guild's
@@ -252,13 +241,14 @@ fn theme_track(input: Input, uuid: Uuid, volume: f32) -> Track {
 /// The input is built as the queue's player builds one: the track's warm
 /// input if it has one, else its link through [`input_for`], then the
 /// refused-stream retry. A link yt-dlp must not be given yields a track that
-/// was never started (every control of it answers [`TrackGone`]).
+/// was never started (every control of it answers [`TrackGone`]), and so does
+/// a guild with no call registered.
 #[expect(
     clippy::disallowed_methods,
     reason = "a walk-on theme is mixed beside the queue on purpose; the one place a track plays outside the queue"
 )]
-pub fn play_theme_beside_queue(
-    call: &mut Call,
+pub async fn play_theme_beside_queue(
+    voice: &Voice,
     track: QueuedTrack,
     uuid: Uuid,
     volume: f32,
@@ -269,19 +259,18 @@ pub fn play_theme_beside_queue(
         Some(input) => Ok(input),
         None => input_for(&source.link, crate::http_utils::get_client()),
     };
+    // The input is built first: the lock is held only for the hand-over.
     let handle = match input {
-        Ok(input) => Some(call.play(theme_track(input, uuid, volume))),
+        Ok(input) => {
+            let track = theme_track(input, uuid, volume);
+            voice.on_driver(|driver| driver.play(track)).await
+        },
         Err(error) => {
             tracing::warn!(%uuid, %error, "a theme's link cannot be played");
             None
         },
     };
     PlayingTrack::new(Arc::new(ThemeControl { id: uuid, handle }))
-}
-
-enum Source {
-    Guild(Arc<Songbird>, GuildId),
-    Call(Arc<AsyncMutex<Call>>),
 }
 
 #[derive(Default)]
@@ -335,7 +324,7 @@ fn lock(slots: &Mutex<Slots>) -> MutexGuard<'_, Slots> {
 }
 
 pub struct SongbirdPlayer {
-    source: Source,
+    voice: Voice,
     http: reqwest::Client,
     events: UnboundedSender<PlayerEvent>,
     slots: SharedSlots,
@@ -348,42 +337,16 @@ pub struct SongbirdPlayer {
 }
 
 impl SongbirdPlayer {
-    /// Drives whatever `Call` songbird has registered for `guild` at each command.
+    /// Drives whatever call songbird has registered for `voice`'s guild at
+    /// each command.
     #[must_use]
-    pub fn for_guild(
-        songbird: Arc<Songbird>,
-        guild: GuildId,
-        http: reqwest::Client,
-        events: UnboundedSender<PlayerEvent>,
-    ) -> Arc<Self> {
-        Self::new(Source::Guild(songbird, guild), http, events)
-    }
-
-    /// Drives this one call: tests.
-    #[must_use]
-    pub fn on_call(
-        call: Arc<AsyncMutex<Call>>,
-        http: reqwest::Client,
-        events: UnboundedSender<PlayerEvent>,
-    ) -> Arc<Self> {
-        Self::new(Source::Call(call), http, events)
-    }
-
-    /// The factory `Queues::new` takes in production.
-    #[must_use]
-    pub fn factory(songbird: Arc<Songbird>, http: reqwest::Client) -> PlayerFactory {
-        Arc::new(move |guild, events| {
-            Self::for_guild(songbird.clone(), guild, http.clone(), events) as Arc<dyn Player>
-        })
-    }
-
-    fn new(
-        source: Source,
+    pub fn for_voice(
+        voice: Voice,
         http: reqwest::Client,
         events: UnboundedSender<PlayerEvent>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            source,
+            voice,
             http,
             events,
             slots: Arc::default(),
@@ -394,20 +357,17 @@ impl SongbirdPlayer {
         })
     }
 
+    /// The factory `Queues::new` takes in production.
+    #[must_use]
+    pub fn factory(voices: Voices, http: reqwest::Client) -> PlayerFactory {
+        Arc::new(move |guild, events| {
+            Self::for_voice(voices.of(guild), http.clone(), events) as Arc<dyn Player>
+        })
+    }
+
     #[cfg(test)]
     fn tracks_handed_to_the_call(&self) -> usize {
         self.handed.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "this player owns the call: asking whether one is registered is its question, and a missing one is reported as a failed play; it is not a connection test"
-    )]
-    fn call(&self) -> Option<Arc<AsyncMutex<Call>>> {
-        match &self.source {
-            Source::Guild(songbird, guild) => songbird.get(*guild),
-            Source::Call(call) => Some(call.clone()),
-        }
     }
 
     fn send(&self, event: PlayerEvent) {
@@ -517,11 +477,11 @@ impl SongbirdPlayer {
         reason = "the songbird player is the one place a track is handed to the driver, as songbird's own queue does"
     )]
     async fn hand_over(&self, track: Track) -> Option<TrackHandle> {
-        let call = self.call()?;
+        // `None`: no call is registered, and the track is dropped unplayed.
+        let handle = self.voice.on_driver(|driver| driver.play(track)).await?;
         #[cfg(test)]
         self.handed
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let handle = call.lock().await.play(track);
         Some(handle)
     }
 
@@ -872,31 +832,24 @@ impl Player for SongbirdPlayer {
             volume: state.volume,
         })
     }
-
-    async fn voice_channel(&self) -> Option<ChannelId> {
-        let call = self.call()?;
-        let channel = call.lock().await.current_channel()?;
-        Some(ChannelId::new(channel.get()))
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::music::ops::test_support::offline_call;
+    use crate::music::ops::test_support::GUILD;
+    use serenity::all::GuildId;
     use tokio::sync::mpsc::UnboundedReceiver;
 
-    fn player() -> (
-        Arc<SongbirdPlayer>,
-        UnboundedReceiver<PlayerEvent>,
-        Arc<AsyncMutex<Call>>,
-    ) {
+    /// A player over the offline call. The `Voices` is returned so it outlives
+    /// the tracks (a track lives only as long as its call).
+    fn player() -> (Arc<SongbirdPlayer>, UnboundedReceiver<PlayerEvent>, Voices) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let call = offline_call();
+        let voices = Voices::offline();
         (
-            SongbirdPlayer::on_call(call.clone(), reqwest::Client::new(), tx),
+            SongbirdPlayer::for_voice(voices.of(GUILD), reqwest::Client::new(), tx),
             rx,
-            call,
+            voices,
         )
     }
 
@@ -1021,9 +974,9 @@ mod tests {
     #[tokio::test]
     async fn play_without_a_call_reports_a_failure() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let manager = Songbird::serenity();
+        let voices = Voices::new(songbird::Config::default());
         let player =
-            SongbirdPlayer::for_guild(manager, GuildId::new(9), reqwest::Client::new(), tx);
+            SongbirdPlayer::for_voice(voices.of(GuildId::new(9)), reqwest::Client::new(), tx);
         let id = Uuid::new_v4();
         player.play(request(id)).await;
         let Some(PlayerEvent::Ended(got, ending)) = rx.try_recv().ok() else {
@@ -1038,6 +991,17 @@ mod tests {
             }
         ));
         assert_eq!(current_id(&player), None);
+    }
+
+    #[tokio::test]
+    async fn a_track_is_handed_to_the_driver_without_keeping_the_lock() {
+        let (player, _rx, voices) = player();
+        let voice = voices.of(GUILD);
+        player.play(request(Uuid::new_v4())).await;
+        tokio::time::timeout(Duration::from_millis(200), voice.channel())
+            .await
+            .expect("the player must not keep the call's lock");
+        assert_eq!(player.tracks_handed_to_the_call(), 1);
     }
 
     #[tokio::test]
@@ -1235,16 +1199,11 @@ mod tests {
         player.stop(Uuid::new_v4()).await;
         assert!(player.seek(Uuid::new_v4(), Duration::ZERO).await.is_err());
         assert_eq!(player.progress(Uuid::new_v4()).await, None);
-        assert_eq!(player.voice_channel().await, None);
     }
 
     // ---- themes, adapters and the panic guard (moved here from `playing`) ----
 
-    use crate::music::{
-        ops::test_support::{standalone_call, titled, GUILD},
-        player::PlaySource,
-        queue::new_track,
-    };
+    use crate::music::{ops::test_support::titled, player::PlaySource, queue::new_track};
     use serenity::all::UserId;
 
     fn parse_failure() -> songbird::tracks::PlayError {
@@ -1269,16 +1228,16 @@ mod tests {
 
     /// A track on an offline call, and the call (a track lives only as long as
     /// its call).
-    async fn offline_track() -> (Arc<AsyncMutex<Call>>, TrackHandle) {
-        let (player, _rx, call) = player();
+    async fn offline_track() -> (Voices, TrackHandle) {
+        let (player, _rx, voices) = player();
         player.play(request(Uuid::new_v4())).await;
         let handle = player.current_handle().expect("the track is current");
-        (call, handle)
+        (voices, handle)
     }
 
-    fn theme_on(call: &mut Call, id: Uuid) -> PlayingTrack {
+    async fn theme_on(voice: &Voice, id: Uuid) -> PlayingTrack {
         play_theme_beside_queue(
-            call,
+            voice,
             new_track(
                 PlaySource::url("https://example.invalid/theme"),
                 Some(titled("theme")),
@@ -1287,13 +1246,14 @@ mod tests {
             id,
             1.0,
         )
+        .await
     }
 
     #[tokio::test]
     async fn a_theme_plays_beside_the_queue_under_its_own_id() {
-        let call = offline_call();
+        let voices = Voices::offline();
         let id = Uuid::from_u128(42);
-        let theme = theme_on(&mut *call.lock().await, id);
+        let theme = theme_on(&voices.of(GUILD), id).await;
         assert_eq!(theme.id(), id);
         // It is armed on a live track: watching it is not "gone".
         assert_eq!(
@@ -1321,13 +1281,14 @@ mod tests {
     )]
     #[tokio::test]
     async fn a_theme_with_a_link_ytdlp_would_refuse_is_never_started() {
-        let call = offline_call();
+        let voices = Voices::offline();
         let theme = play_theme_beside_queue(
-            &mut *call.lock().await,
+            &voices.of(GUILD),
             new_track(PlaySource::url("--evil"), None, None),
             Uuid::from_u128(44),
             1.0,
-        );
+        )
+        .await;
         assert!(theme.stop().is_err());
         assert!(theme.seek(Duration::from_secs(1)).await.is_err());
         assert!(theme
@@ -1459,11 +1420,11 @@ mod tests {
     )]
     #[tokio::test]
     async fn watching_an_ended_theme_is_track_gone() {
-        let call = offline_call();
-        let theme = theme_on(&mut *call.lock().await, Uuid::from_u128(45));
+        let voices = Voices::offline();
+        let theme = theme_on(&voices.of(GUILD), Uuid::from_u128(45)).await;
         // A track ends with its driver: dropping the call is the one way to end
         // one offline. The driver takes a moment to wind down.
-        drop(call);
+        drop(voices);
         let mut gone = false;
         for _ in 0..100 {
             if theme.stop().is_err() {
@@ -1537,20 +1498,25 @@ mod tests {
     #[allow(clippy::disallowed_methods)]
     async fn counter_survives(guard_the_panic: bool) -> bool {
         let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut call = standalone_call(GUILD, UserId::new(2));
+        let voices = Voices::offline();
+        let voice = voices.of(GUILD);
         let every_tick = || Event::Periodic(Duration::from_millis(20), None);
         if guard_the_panic {
-            add_guarded_global(&mut call, every_tick(), Panics);
+            assert!(voice.add_handler(every_tick(), Panics).await);
         } else {
-            call.add_global_event(every_tick(), Panics);
+            voice
+                .on_driver(|driver| driver.add_global_event(every_tick(), Panics))
+                .await
+                .expect("the offline call is registered");
         }
-        add_guarded_global(&mut call, every_tick(), Counts(ticks.clone()));
+        assert!(voice.add_handler(every_tick(), Counts(ticks.clone())).await);
 
         tokio::time::sleep(Duration::from_millis(300)).await;
         let before = ticks.load(Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(300)).await;
         let after = ticks.load(Ordering::SeqCst);
-        drop(call);
+        drop(voice);
+        drop(voices);
         after > before
     }
 

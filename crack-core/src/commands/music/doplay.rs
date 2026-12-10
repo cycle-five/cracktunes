@@ -8,7 +8,7 @@
     reason = "poise::command generates an Err(Infallible) arm for a #[rest] String"
 )]
 
-use crate::commands::get_call_or_join_author;
+use crate::commands::voice_or_join_author;
 use crate::commands::{cmd_check_music, help};
 use crate::music::query::{query_type_from_url, ResolvedQuery};
 use crate::music::query_modes::QueryModes;
@@ -44,11 +44,9 @@ use crack_music::music::view::{Playback, QueueEntry, QueueView};
 use crack_types::QueryType;
 use crack_types::{search_result_to_aux_metadata, Mode, NewAuxMetadata};
 use poise::{serenity_prelude as serenity, ReplyHandle};
-use songbird::Call;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::{cmp::Ordering, sync::Arc, time::Duration};
-use tokio::sync::Mutex;
 use uuid::Uuid;
 
 /// Get the guild name.
@@ -266,7 +264,7 @@ pub async fn playytplaylist(
     // This retrieves the call that the bot is connected to or joins the author's channel.
     // We error hear if the bot can't join the channel, or if the author isn't in a channel,
     // or the bot is in another channel, etc. So this should happen first.
-    let _call = get_call_or_join_author(ctx).await?;
+    voice_or_join_author(ctx).await?;
     // This gets the metadata for all the tracks in the playlist.
     // At this point we should have enough information to determine if any of the tracks
     // aren't allowed or able to be played (possibly?) and display the who list of them.
@@ -525,7 +523,6 @@ async fn fill_search_reply(
     ctx: Context<'_>,
     url: &str,
     file: Option<serenity::Attachment>,
-    call: Arc<Mutex<Call>>,
     mode: Mode,
     search_msg: &ReplyHandle<'_>,
     watch: &mut QueueWatch,
@@ -566,14 +563,7 @@ async fn fill_search_reply(
 
     // FIXME: Super hacky, fix this shit.
     // This is actually where the track gets queued into the internal queue, it's the main work function.
-    match_mode(
-        ctx,
-        call.clone(),
-        mode,
-        query_type.clone(),
-        search_msg.clone(),
-    )
-    .await?;
+    match_mode(ctx, mode, query_type.clone(), search_msg.clone()).await?;
 
     let after_move_on = std::time::Instant::now();
 
@@ -785,7 +775,7 @@ async fn play_body(
 
     tracing::warn!(target: "PLAY", "url: {}", url);
 
-    let call = get_call_or_join_author(ctx).await?;
+    voice_or_join_author(ctx).await?;
     watch.queue = Some(ctx.data().queue(guild_id));
 
     let _after_call = std::time::Instant::now();
@@ -810,7 +800,7 @@ async fn play_body(
             ctx,
             handle: &search_msg,
         },
-        fill_search_reply(ctx, url, file, call.clone(), mode, &search_msg, watch).await,
+        fill_search_reply(ctx, url, file, mode, &search_msg, watch).await,
     )
     .await?;
 
@@ -915,7 +905,6 @@ pub async fn get_user_message_if_prefix(ctx: Context<'_>) -> MessageOrInteractio
 /// This function takes a [`NewQueryType`] and resolves it to zero or more tracks in [`Vec<Track>`].
 pub async fn resolve_query_to_tracks(
     ctx: Context<'_>,
-    _call: Arc<Mutex<Call>>,
     query_type: NewQueryType,
 ) -> CrackedResult<Vec<crate::music::queue::QueuedTrack>> {
     let client = ctx.data().ct_client.clone();
@@ -951,7 +940,6 @@ pub async fn resolve_query_to_tracks(
 /// does the process of queuing it. This needs to be optimized.
 async fn match_mode(
     ctx: Context<'_>,
-    call: Arc<Mutex<Call>>,
     mode: Mode,
     query_type: NewQueryType,
     //search_msg: &'a mut ReplyHandle<'a>,
@@ -964,7 +952,7 @@ async fn match_mode(
     // let ctx = Arc::new(ctx.clone());
     match mode {
         Mode::Search => {
-            let res = query_type.mode_search(ctx, call).await?;
+            let res = query_type.mode_search(ctx).await?;
             if res.is_empty() {
                 Err(CrackedError::Other("No results found!"))
             } else {
@@ -974,18 +962,17 @@ async fn match_mode(
         Mode::DownloadMKV => query_type.mode_download(ctx, false).await.map(|_| ()),
         Mode::DownloadMP3 => query_type.mode_download(ctx, true).await.map(|_| ()),
         Mode::End => query_type
-            .mode_end(ctx, call, search_msg.clone())
+            .mode_end(ctx, search_msg.clone())
             .await
             .map(|_| ()),
         Mode::Next => query_type
-            .mode_next(ctx, call, search_msg.clone())
+            .mode_next(ctx, search_msg.clone())
             .await
             .map(|_| ()),
-        Mode::Jump => query_type.mode_jump(ctx, call).await.map(|_| ()),
-        Mode::All | Mode::Reverse | Mode::Shuffle => query_type
-            .mode_rest(ctx, call, search_msg)
-            .await
-            .map(|_| ()),
+        Mode::Jump => query_type.mode_jump(ctx).await.map(|_| ()),
+        Mode::All | Mode::Reverse | Mode::Shuffle => {
+            query_type.mode_rest(ctx, search_msg).await.map(|_| ())
+        },
     }
 }
 
@@ -1111,9 +1098,10 @@ pub async fn queue_aux_metadata(
     let search_results = aux_metadata;
 
     let client = &ctx.data().http_client;
-    let manager = ctx.data().songbird.clone();
-
-    let call = crate::commands::connected_call(&manager, guild_id, None)
+    ctx.data()
+        .voices
+        .of(guild_id)
+        .channel()
         .await
         .ok_or(CrackedError::NotConnected)?;
 
@@ -1151,7 +1139,7 @@ pub async fn queue_aux_metadata(
                 .cloned()
                 .expect("source_url does not exist"),
         );
-        let _ = queue_track_back(ctx, &call, &query_type).await?;
+        let _ = queue_track_back(ctx, &query_type).await?;
     }
 
     let queue = ctx.data().queue(guild_id).entries();
@@ -1373,7 +1361,7 @@ mod degraded_notice_wiring_tests {
 mod time_until_play_tests {
     use super::*;
     use crate::music::audit::{Actor, BotReason};
-    use crate::music::ops::test_support::{offline_call, GUILD};
+    use crate::music::ops::test_support::GUILD;
     use crate::music::queue::enqueue_input_back;
     use crate::music::PlaybackOwner;
     use crate::{Data, DataInner};
@@ -1383,7 +1371,6 @@ mod time_until_play_tests {
     /// An offline queue whose tracks have these lengths, in seconds.
     async fn queue_of(lengths: &[Option<u64>]) -> (Arc<GuildQueue>, QueueView) {
         let data = Data(Arc::new(DataInner::default()));
-        let call = offline_call();
         let guard = data
             .lock_queue(GUILD, PlaybackOwner::Free, Actor::bot(BotReason::Autopause))
             .await
@@ -1395,7 +1382,7 @@ mod time_until_play_tests {
                 ..Default::default()
             };
             let source = PlaySource::url(format!("https://example.invalid/{i}"));
-            enqueue_input_back(&guard, &call, source, Some(metadata), None).await;
+            enqueue_input_back(&guard, source, Some(metadata), None).await;
         }
         let own = data.queue(GUILD);
         let view = own.view().await;
@@ -1575,7 +1562,7 @@ mod tests {
     /// text "PlaylistQueued", `{:?}` of the message instead of its text.
     #[tokio::test]
     async fn a_queued_playlist_is_announced_in_words() {
-        let (data, _call, _ids, _rx) = crate::music::ops::test_support::queue_of(2).await;
+        let (data, _ids, _rx) = crate::music::ops::test_support::queue_of(2).await;
         let own = data.queues.get(crate::music::ops::test_support::GUILD);
         let queue = own.view().await;
         let out = build_play_reply(

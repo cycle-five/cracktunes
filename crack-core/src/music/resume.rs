@@ -23,15 +23,14 @@ use crate::music::queue::{self, enqueue_resolved_tracks_back};
 use crate::music::PlaybackOwner;
 use crate::Data;
 use crack_music::music::view::{Playback, QueueEntry, SeekOutcome};
+use crack_music::music::voice::VoiceState;
 use crack_testing::ResolvedTrack;
 use crack_types::SavedTrack;
 use poise::serenity_prelude::Context as SerenityContext;
 use serenity::all::{ChannelId, GenericChannelId, Guild, GuildId, MessageId, UserId};
-use songbird::Call;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Mutex;
 
 /// (position, paused, looping) of the current track; a driver that did not
 /// answer reads as just started, playing, not on repeat.
@@ -135,19 +134,11 @@ pub async fn queue_shutdown(data: &Data, budget: Duration) {
         return;
     };
     let work = async {
-        let calls: Vec<_> = data.songbird.iter().collect();
         let mut pending = Vec::new();
-        for (guild, call) in calls {
-            let voice = {
-                let h = call.lock().await;
-                if h.current_connection().is_none() {
-                    continue;
-                }
-                h.current_channel()
+        for (guild, state) in data.voices.snapshot().await {
+            let VoiceState::Connected(voice) = state else {
+                continue;
             };
-            let Some(voice) = voice else { continue };
-            let guild = GuildId::new(guild.get());
-            let voice = ChannelId::new(voice.get());
             pending.push(async move { snapshot_call(data, guild, voice).await });
         }
         let snapshots: Vec<QueueSnapshot> = futures::future::join_all(pending)
@@ -213,7 +204,7 @@ fn resolved(t: &SnapshotTrack) -> ResolvedTrack<'static> {
     }
 }
 
-/// Rebuild the queue from `snapshot` on `call`, as the bot. One guard for the
+/// Rebuild the queue from `snapshot`, as the bot. One guard for the
 /// whole rebuild, so nothing interleaves with it: the current track, sought to
 /// just before where it was (a failed seek has removed it, so it goes back in
 /// fresh and plays from the top), then the rest, then repeat and paused.
@@ -221,7 +212,6 @@ fn resolved(t: &SnapshotTrack) -> ResolvedTrack<'static> {
 pub(crate) async fn restore<F, Fut>(
     data: &Data,
     guild: GuildId,
-    call: &Arc<Mutex<Call>>,
     snapshot: &QueueSnapshot,
     seek: F,
 ) -> Result<(), CrackedError>
@@ -236,8 +226,7 @@ where
         .lock_queue(guild, PlaybackOwner::Free, Actor::bot(BotReason::Resume))
         .await?;
     let http = data.http_client.clone();
-    let current =
-        enqueue_resolved_tracks_back(&guard, call, vec![resolved(first)], http.clone()).await?;
+    let current = enqueue_resolved_tracks_back(&guard, vec![resolved(first)], http.clone()).await?;
     let position = Duration::from_millis(snapshot.position_ms.max(0) as u64);
     if let Some(entry) = current.entries.first() {
         let id = entry.id;
@@ -246,24 +235,20 @@ where
             if seek(id, to).await == SeekOutcome::Failed {
                 tracing::warn!("queue: resuming at {to:?} failed; playing from the top");
                 // songbird may not have removed it yet; either way, it goes.
-                {
-                    let handler = call.lock().await;
-                    // `false`: songbird already dropped it, which is as good.
-                    queue::remove_by_id(&guard, &handler, id);
-                }
-                enqueue_resolved_tracks_back(&guard, call, vec![resolved(first)], http.clone())
-                    .await?;
+                // `false`: songbird already dropped it, which is as good.
+                queue::remove_by_id(&guard, id).await;
+                enqueue_resolved_tracks_back(&guard, vec![resolved(first)], http.clone()).await?;
             }
         }
     }
-    enqueue_resolved_tracks_back(&guard, call, rest.iter().map(resolved).collect(), http).await?;
+    enqueue_resolved_tracks_back(&guard, rest.iter().map(resolved).collect(), http).await?;
     if snapshot.looping {
-        if let Err(e) = repeat_on(&guard, call, Some(true)).await {
+        if let Err(e) = repeat_on(&guard, Some(true)).await {
             tracing::warn!("queue: restoring repeat in {guild} failed: {e:?}");
         }
     }
     if snapshot.paused {
-        if let Err(e) = pause_on(&guard, call).await {
+        if let Err(e) = pause_on(&guard).await {
             tracing::warn!("queue: restoring pause in {guild} failed: {e:?}");
         }
     }
@@ -347,8 +332,8 @@ pub async fn queue_resume_guild(data: &Data, ctx: &SerenityContext, guild: &Guil
             return;
         },
     };
-    let call = match join_permitted(data, &data.songbird, permit).await {
-        Ok(call) => call,
+    let _voice = match join_permitted(&data.music_data(), permit).await {
+        Ok(voice) => voice,
         Err(e) => {
             tracing::warn!("queue: rejoining {voice} in {guild_id} to resume: {e}");
             return;
@@ -358,7 +343,7 @@ pub async fn queue_resume_guild(data: &Data, ctx: &SerenityContext, guild: &Guil
         .text_channel_id
         .map(|c| GenericChannelId::new(c as u64))
         .unwrap_or_else(|| GenericChannelId::new(voice.get()));
-    set_global_handlers_with(ctx, Arc::new(data.clone()), call.clone(), guild_id, text).await;
+    set_global_handlers_with(ctx, Arc::new(data.clone()), guild_id, text).await;
     tracing::info!(
         "queue: resuming {} track(s) in {guild_id}",
         snapshot.tracks.len()
@@ -367,7 +352,7 @@ pub async fn queue_resume_guild(data: &Data, ctx: &SerenityContext, guild: &Guil
     let (data, http, cache) = (data.clone(), ctx.http.clone(), ctx.cache.clone());
     tokio::spawn(async move {
         let own_queue = data.queue(guild_id);
-        if let Err(e) = restore(&data, guild_id, &call, &snapshot, |id, to| {
+        if let Err(e) = restore(&data, guild_id, &snapshot, |id, to| {
             let own_queue = own_queue.clone();
             async move { queue::seek_current(&own_queue, id, to).await }
         })
@@ -384,7 +369,7 @@ pub async fn queue_resume_guild(data: &Data, ctx: &SerenityContext, guild: &Guil
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::music::ops::test_support::{offline_call, GUILD};
+    use crate::music::ops::test_support::GUILD;
     use crate::music::{
         audit::{Actor, BotReason},
         queue, PlaybackOwner,
@@ -469,10 +454,9 @@ mod tests {
         }
     }
 
-    /// Queue `tracks` (url, requester) on an offline call.
-    async fn queued(tracks: &[(Option<&str>, Option<u64>)]) -> (Data, Arc<Mutex<Call>>) {
+    /// Queue `tracks` (url, requester) on an offline guild.
+    async fn queued(tracks: &[(Option<&str>, Option<u64>)]) -> Data {
         let data = Data::default();
-        let call = offline_call();
         let guard = data
             .lock_queue(GUILD, PlaybackOwner::Free, Actor::bot(BotReason::Autopause))
             .await
@@ -483,9 +467,9 @@ mod tests {
                 Some(meta(i, *url)),
                 who.map(UserId::new),
             );
-            queue::enqueue_playing_back(&guard, &call, t, None).await;
+            queue::enqueue_playing_back(&guard, t, None).await;
         }
-        (data, call)
+        data
     }
 
     fn pb(position_secs: u64, paused: bool, looping: bool) -> Playback {
@@ -523,7 +507,7 @@ mod tests {
     #[tokio::test]
     async fn a_snapshot_holds_the_queue_in_order_with_requesters() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (data, _call) = queued(&[
+            let data = queued(&[
                 (Some("https://www.youtube.com/watch?v=a"), Some(100)),
                 (Some("https://www.youtube.com/watch?v=b"), None),
             ])
@@ -565,7 +549,7 @@ mod tests {
     #[tokio::test]
     async fn a_track_without_a_source_url_is_left_out() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (data, _call) = queued(&[
+            let data = queued(&[
                 (None, Some(100)),
                 (Some("https://www.youtube.com/watch?v=b"), Some(200)),
             ])
@@ -573,7 +557,7 @@ mod tests {
             let s = snapshot_call(&data, GUILD, VC).await.expect("one left");
             assert_eq!(s.tracks.len(), 1);
             assert_eq!(s.tracks[0].requester, Some(200));
-            let (data, _call) = queued(&[(None, Some(100))]).await;
+            let data = queued(&[(None, Some(100))]).await;
             assert!(
                 snapshot_call(&data, GUILD, VC).await.is_none(),
                 "nothing playable"
@@ -592,8 +576,7 @@ mod tests {
     #[tokio::test]
     async fn the_status_message_on_screen_is_written_down() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (data, _call) =
-                queued(&[(Some("https://www.youtube.com/watch?v=a"), Some(100))]).await;
+            let data = queued(&[(Some("https://www.youtube.com/watch?v=a"), Some(100))]).await;
             data.status_slot(GUILD).lock().await.message =
                 Some(crate::messaging::status::StatusMessage {
                     channel: GenericChannelId::new(30),
@@ -620,8 +603,7 @@ mod tests {
     async fn a_guild_with_a_gp_game_is_not_snapshotted() {
         use crate::commands::music::gp_prompts::{GpCategories, GpCategory, GpPrompt};
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (data, _call) =
-                queued(&[(Some("https://www.youtube.com/watch?v=a"), Some(100))]).await;
+            let data = queued(&[(Some("https://www.youtube.com/watch?v=a"), Some(100))]).await;
             assert!(
                 snapshot_call(&data, GUILD, VC).await.is_some(),
                 "control: no game"
@@ -654,8 +636,7 @@ mod tests {
     #[tokio::test]
     async fn the_command_channel_beats_the_status_channel_for_text() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (data, _call) =
-                queued(&[(Some("https://www.youtube.com/watch?v=a"), Some(100))]).await;
+            let data = queued(&[(Some("https://www.youtube.com/watch?v=a"), Some(100))]).await;
             crate::messaging::status::note_command_channel(&data, GUILD, GenericChannelId::new(20))
                 .await;
             data.status_slot(GUILD).lock().await.message =
@@ -682,7 +663,7 @@ mod tests {
     #[tokio::test]
     async fn a_snapshot_whose_current_track_was_dropped_keeps_the_rest() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (data, _call) = queued(&[
+            let data = queued(&[
                 (None, Some(100)),
                 (Some("https://www.youtube.com/watch?v=b"), Some(200)),
             ])
@@ -879,11 +860,9 @@ mod tests {
     #[tokio::test]
     async fn a_restore_rebuilds_the_queue_in_order_with_requesters() {
         let (data, _rx) = data_with_audit();
-        let call = offline_call();
         restore(
             &data,
             GUILD,
-            &call,
             &snap(61_000, false, false, false),
             |_, _| async { SeekOutcome::Done },
         )
@@ -898,18 +877,11 @@ mod tests {
     #[tokio::test]
     async fn the_current_track_is_sought_to_just_before_where_it_was() {
         let (data, _rx) = data_with_audit();
-        let call = offline_call();
         let asked = std::sync::Mutex::new(None);
-        restore(
-            &data,
-            GUILD,
-            &call,
-            &snap(61_000, false, false, false),
-            |_, to| {
-                *asked.lock().unwrap() = Some(to);
-                async { SeekOutcome::Done }
-            },
-        )
+        restore(&data, GUILD, &snap(61_000, false, false, false), |_, to| {
+            *asked.lock().unwrap() = Some(to);
+            async { SeekOutcome::Done }
+        })
         .await
         .unwrap();
         assert_eq!(*asked.lock().unwrap(), Some(Duration::from_millis(58_000)));
@@ -918,18 +890,11 @@ mod tests {
     #[tokio::test]
     async fn no_seek_for_a_track_that_had_barely_started() {
         let (data, _rx) = data_with_audit();
-        let call = offline_call();
         let asked = std::sync::Mutex::new(false);
-        restore(
-            &data,
-            GUILD,
-            &call,
-            &snap(4_999, false, false, false),
-            |_, _| {
-                *asked.lock().unwrap() = true;
-                async { SeekOutcome::Done }
-            },
-        )
+        restore(&data, GUILD, &snap(4_999, false, false, false), |_, _| {
+            *asked.lock().unwrap() = true;
+            async { SeekOutcome::Done }
+        })
         .await
         .unwrap();
         assert!(!*asked.lock().unwrap());
@@ -939,18 +904,11 @@ mod tests {
     #[tokio::test]
     async fn exactly_five_seconds_is_sought() {
         let (data, _rx) = data_with_audit();
-        let call = offline_call();
         let asked = std::sync::Mutex::new(None);
-        restore(
-            &data,
-            GUILD,
-            &call,
-            &snap(5_000, false, false, false),
-            |_, to| {
-                *asked.lock().unwrap() = Some(to);
-                async { SeekOutcome::Done }
-            },
-        )
+        restore(&data, GUILD, &snap(5_000, false, false, false), |_, to| {
+            *asked.lock().unwrap() = Some(to);
+            async { SeekOutcome::Done }
+        })
         .await
         .unwrap();
         assert_eq!(*asked.lock().unwrap(), Some(Duration::from_millis(2_000)));
@@ -961,18 +919,11 @@ mod tests {
     #[tokio::test]
     async fn a_failed_seek_requeues_the_current_track_first() {
         let (data, _rx) = data_with_audit();
-        let call = offline_call();
         let dead = std::sync::Mutex::new(None);
-        restore(
-            &data,
-            GUILD,
-            &call,
-            &snap(61_000, false, false, false),
-            |id, _| {
-                *dead.lock().unwrap() = Some(id);
-                async { SeekOutcome::Failed }
-            },
-        )
+        restore(&data, GUILD, &snap(61_000, false, false, false), |id, _| {
+            *dead.lock().unwrap() = Some(id);
+            async { SeekOutcome::Failed }
+        })
         .await
         .unwrap();
         let ids: Vec<_> = data
@@ -994,18 +945,11 @@ mod tests {
     #[tokio::test]
     async fn a_timed_out_seek_leaves_the_track_where_it_is() {
         let (data, _rx) = data_with_audit();
-        let call = offline_call();
         let first = std::sync::Mutex::new(None);
-        restore(
-            &data,
-            GUILD,
-            &call,
-            &snap(61_000, false, false, false),
-            |id, _| {
-                *first.lock().unwrap() = Some(id);
-                async { SeekOutcome::TimedOut }
-            },
-        )
+        restore(&data, GUILD, &snap(61_000, false, false, false), |id, _| {
+            *first.lock().unwrap() = Some(id);
+            async { SeekOutcome::TimedOut }
+        })
         .await
         .unwrap();
         let ids: Vec<_> = data
@@ -1023,14 +967,9 @@ mod tests {
     #[tokio::test]
     async fn repeat_paused_and_autoplay_come_back() {
         let (data, mut rx) = data_with_audit();
-        let call = offline_call();
-        restore(
-            &data,
-            GUILD,
-            &call,
-            &snap(0, true, true, true),
-            |_, _| async { SeekOutcome::Done },
-        )
+        restore(&data, GUILD, &snap(0, true, true, true), |_, _| async {
+            SeekOutcome::Done
+        })
         .await
         .unwrap();
         let actions: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
@@ -1050,13 +989,9 @@ mod tests {
         );
         assert!(data.get_autoplay(GUILD).await);
         let (data, _rx) = data_with_audit();
-        restore(
-            &data,
-            GUILD,
-            &offline_call(),
-            &snap(0, false, false, false),
-            |_, _| async { SeekOutcome::Done },
-        )
+        restore(&data, GUILD, &snap(0, false, false, false), |_, _| async {
+            SeekOutcome::Done
+        })
         .await
         .unwrap();
         assert!(!data.get_autoplay(GUILD).await);
@@ -1065,13 +1000,9 @@ mod tests {
     #[tokio::test]
     async fn the_restore_is_recorded_as_the_bot_resuming() {
         let (data, mut rx) = data_with_audit();
-        restore(
-            &data,
-            GUILD,
-            &offline_call(),
-            &snap(0, false, false, false),
-            |_, _| async { SeekOutcome::Done },
-        )
+        restore(&data, GUILD, &snap(0, false, false, false), |_, _| async {
+            SeekOutcome::Done
+        })
         .await
         .unwrap();
         let first = rx.try_recv().expect("an audit event");

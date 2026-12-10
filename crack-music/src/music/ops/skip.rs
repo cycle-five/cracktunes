@@ -1,5 +1,5 @@
 //! Skips: what plays changes, so they settle `NowPlaying`.
-use super::{begin, Arc, Call, Done, Failure, Mutex, OpCx, OpRefused, QueueGuard, Settle};
+use super::{begin, Done, Failure, OpCx, OpRefused, QueueGuard, Settle};
 use crate::{
     music::connected::get_voice_channel_for_user,
     music::{
@@ -53,8 +53,8 @@ pub async fn skip(
     count: usize,
     expect: Option<uuid::Uuid>,
 ) -> Result<Done<Skipped>, OpRefused> {
-    let (g, call) = begin(cx).await?;
-    skip_on(&g, &call, count, expect).await
+    let g = begin(cx).await?;
+    skip_on(&g, count, expect).await
 }
 
 #[expect(
@@ -63,21 +63,19 @@ pub async fn skip(
 )]
 pub(crate) async fn skip_on(
     g: &QueueGuard,
-    call: &Arc<Mutex<Call>>,
     count: usize,
     expect: Option<uuid::Uuid>,
 ) -> Result<Done<Skipped>, OpRefused> {
     let queue = g.queue();
     let (was, now, count) = {
-        let handler = call.lock().await;
         let was = queue.current().ok_or(OpRefused::NothingPlaying)?;
         if expect.is_some_and(|id| id != was.id) {
             return Err(OpRefused::Stale);
         }
         let count = count.max(1).min(queue.len());
-        drain_after_current(g, &handler, count - 1);
+        drain_after_current(g, count - 1).await;
         // `force_skip_top_track` has no `Err` path today.
-        force_skip_top_track(g, &handler)
+        force_skip_top_track(g)
             .await
             .map_err(|_| OpRefused::Failed(Failure::Skip))?;
         (was, queue.current(), count)
@@ -91,7 +89,7 @@ pub(crate) async fn skip_on(
             count,
         },
         settle: Settle::NowPlaying,
-        call: Some(call.clone()),
+        connected: true,
     })
 }
 
@@ -130,16 +128,16 @@ pub async fn voteskip(cx: &OpCx, voter: UserId) -> Result<Done<Vote>, OpRefused>
             .filter(|v| v.channel_id == Some(bot_channel))
             .count()
     };
-    let (g, call) = begin(cx).await?;
+    let g = begin(cx).await?;
     if g.queue().is_empty() {
         return Err(OpRefused::NothingPlaying);
     }
     match cast_vote(&cx.data, cx.guild_id, voter, skip_threshold(in_channel)).await {
-        Ok(()) => Ok(skip_on(&g, &call, 1, None).await?.map(Vote::Skipped)),
+        Ok(()) => Ok(skip_on(&g, 1, None).await?.map(Vote::Skipped)),
         Err(missing) => Ok(Done {
             outcome: Vote::Voted { missing },
             settle: Settle::Nothing,
-            call: Some(call),
+            connected: true,
         }),
     }
 }
@@ -151,9 +149,9 @@ mod test {
 
     #[tokio::test]
     async fn skip_one_plays_the_next_and_settles_now_playing() {
-        let (data, call, ids, mut rx) = queue_of(3).await;
+        let (data, ids, mut rx) = queue_of(3).await;
         let g = guard(&data).await;
-        let done = skip_on(&g, &call, 1, None).await.unwrap();
+        let done = skip_on(&g, 1, None).await.unwrap();
         assert_eq!(*done.settle(), Settle::NowPlaying);
         assert_eq!(done.outcome().now.as_ref().map(|t| t.id), Some(ids[1]));
         assert_eq!(ids_of(&data).await, ids[1..].to_vec());
@@ -165,17 +163,17 @@ mod test {
 
     #[tokio::test]
     async fn skip_n_drains_then_skips() {
-        let (data, call, ids, _) = queue_of(5).await;
+        let (data, ids, _) = queue_of(5).await;
         let g = guard(&data).await;
-        let _ = skip_on(&g, &call, 3, None).await.unwrap();
+        let _ = skip_on(&g, 3, None).await.unwrap();
         assert_eq!(ids_of(&data).await, ids[3..].to_vec());
     }
 
     #[tokio::test]
     async fn skipping_more_than_queued_empties_it() {
-        let (data, call, _, _) = queue_of(2).await;
+        let (data, _, _) = queue_of(2).await;
         let g = guard(&data).await;
-        let done = skip_on(&g, &call, 9, None).await.unwrap();
+        let done = skip_on(&g, 9, None).await.unwrap();
         assert!(ids_of(&data).await.is_empty());
         assert_eq!(done.outcome().count, 2);
         assert!(done.outcome().now.is_none());
@@ -183,9 +181,9 @@ mod test {
 
     #[tokio::test]
     async fn skipping_zero_skips_one() {
-        let (data, call, ids, _) = queue_of(3).await;
+        let (data, ids, _) = queue_of(3).await;
         let g = guard(&data).await;
-        let done = skip_on(&g, &call, 0, None).await.unwrap();
+        let done = skip_on(&g, 0, None).await.unwrap();
         assert_eq!(done.outcome().count, 1);
         assert_eq!(done.outcome().now.as_ref().map(|t| t.id), Some(ids[1]));
         assert_eq!(ids_of(&data).await, ids[1..].to_vec());
@@ -193,9 +191,9 @@ mod test {
 
     #[tokio::test]
     async fn a_stale_expect_skips_nothing() {
-        let (data, call, ids, mut rx) = queue_of(3).await;
+        let (data, ids, mut rx) = queue_of(3).await;
         let g = guard(&data).await;
-        let got = skip_on(&g, &call, 1, Some(ids[1])).await;
+        let got = skip_on(&g, 1, Some(ids[1])).await;
         assert!(matches!(got, Err(OpRefused::Stale)));
         assert_eq!(ids_of(&data).await, ids);
         assert!(recorded(&mut rx).is_empty());
@@ -203,18 +201,18 @@ mod test {
 
     #[tokio::test]
     async fn the_current_expect_skips() {
-        let (data, call, ids, _) = queue_of(2).await;
+        let (data, ids, _) = queue_of(2).await;
         let g = guard(&data).await;
-        let _ = skip_on(&g, &call, 1, Some(ids[0])).await.unwrap();
+        let _ = skip_on(&g, 1, Some(ids[0])).await.unwrap();
         assert_eq!(ids_of(&data).await, vec![ids[1]]);
     }
 
     #[tokio::test]
     async fn skipping_an_empty_queue_is_nothing_playing() {
-        let (data, call, _, _) = queue_of(0).await;
+        let (data, _, _) = queue_of(0).await;
         let g = guard(&data).await;
         assert!(matches!(
-            skip_on(&g, &call, 1, None).await,
+            skip_on(&g, 1, None).await,
             Err(OpRefused::NothingPlaying)
         ));
     }
@@ -268,9 +266,9 @@ mod test {
 
     #[tokio::test]
     async fn skip_names_the_track_it_skipped() {
-        let (data, call, ids, _) = queue_of(3).await;
+        let (data, ids, _) = queue_of(3).await;
         let g = guard(&data).await;
-        let done = skip_on(&g, &call, 1, Some(ids[0])).await.unwrap();
+        let done = skip_on(&g, 1, Some(ids[0])).await.unwrap();
         let s = done.outcome();
         assert_eq!(s.skipped.as_ref().map(|t| t.id), Some(ids[0]));
         assert_eq!(

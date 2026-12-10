@@ -14,7 +14,6 @@ use serenity::futures::StreamExt;
 use songbird::Event;
 use songbird::EventContext;
 use songbird::EventHandler;
-use songbird::Songbird;
 use std::sync::atomic;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -37,26 +36,23 @@ pub async fn defend(
     #[description = "Role to defend against"] role: serenity::all::Role,
 ) -> Result<(), Error> {
     let guild_id = ctx.guild_id().unwrap();
-    let songbird = ctx.data().songbird.clone();
-    let call = songbird
-        .get(guild_id)
-        .ok_or(CrackedError::WrongVoiceChannel)?;
+    let voice = ctx.data().voices.of(guild_id);
 
     let next_action = Arc::new(atomic::AtomicU16::new(0));
     let handler = DefendHandler {
         ctx: Arc::new(ctx.serenity_context().clone()),
         http: Arc::new(ctx.http().clone()),
-        manager: songbird.clone(),
         role: role.clone(),
         guild_id: Some(guild_id),
         next_action: Arc::clone(&next_action),
     };
 
-    crate::handlers::add_global_handler(
-        &mut *call.lock().await,
-        Event::Periodic(Duration::from_secs(N), None),
-        handler,
-    );
+    if !voice
+        .add_handler(Event::Periodic(Duration::from_secs(N), None), handler)
+        .await
+    {
+        return Err(CrackedError::WrongVoiceChannel.into());
+    }
 
     let data = ctx.data();
     type_map.insert::<AtomicU16Key>(next_action);
@@ -86,7 +82,6 @@ pub async fn cancel(ctx: Context<'_>) -> Result<(), Error> {
 pub struct DefendHandler {
     pub ctx: Arc<SerenityContext>,
     pub http: Arc<Http>,
-    pub manager: Arc<Songbird>,
     pub role: serenity::all::Role,
     pub guild_id: Option<serenity::all::GuildId>,
     pub next_action: Arc<atomic::AtomicU16>,

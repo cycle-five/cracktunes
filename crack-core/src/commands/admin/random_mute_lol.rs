@@ -5,9 +5,8 @@ use crate::Error;
 use async_trait::async_trait;
 use rand::RngExt;
 use serenity::all::{Context as SerenityContext, GuildId, User};
-use songbird::{Call, Event, EventContext, EventHandler};
+use songbird::{Event, EventContext, EventHandler};
 use std::{sync::Arc, time::Duration};
-use tokio::sync::Mutex;
 
 /// Randomly mute a user in the server.
 #[poise::command(
@@ -27,29 +26,29 @@ pub async fn random_mute(
     // and then it is deleted.
 
     let guild_id = ctx.guild_id().unwrap();
-    let songbird = ctx.data().songbird.clone();
-    let call = crate::commands::connected_call(&songbird, guild_id, None)
+    let voice = ctx.data().voices.of(guild_id);
+    voice
+        .channel()
         .await
         .ok_or(CrackedError::WrongVoiceChannel)?;
 
     let handler = RandomMuteHandler {
         ctx: Arc::new(ctx.serenity_context().clone()),
-        call: call.clone(),
         user,
         guild_id,
     };
 
-    crate::handlers::add_global_handler(
-        &mut *call.lock().await,
-        Event::Periodic(Duration::from_secs(n.unwrap_or(2)), None),
-        handler,
-    );
+    voice
+        .add_handler(
+            Event::Periodic(Duration::from_secs(n.unwrap_or(2)), None),
+            handler,
+        )
+        .await;
     Ok(())
 }
 
 pub struct RandomMuteHandler {
     pub ctx: Arc<SerenityContext>,
-    pub call: Arc<Mutex<Call>>,
     pub user: User,
     pub guild_id: GuildId,
 }

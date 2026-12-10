@@ -11,9 +11,7 @@ use crate::messaging::render::RenderCx;
 use crate::messaging::render::Rendered;
 use crate::Data;
 use serenity::all::{Cache, GenericChannelId, GuildId, Http, MessageId, MessageLink};
-use songbird::Call;
 use std::sync::Arc;
-use tokio::sync::Mutex;
 
 pub use super::transport::{DiscordTransport, Transport, TransportError};
 
@@ -271,9 +269,7 @@ pub async fn announce(
 
 /// Show what is playing now.
 ///
-/// 🔑 Lock order: the queue is read (it takes the Call lock to learn the voice
-/// channel) before the slot lock in [`update`]. Callers must not hold a Call
-/// lock themselves.
+/// 🔑 Lock order: the queue is read before the slot lock in [`update`].
 pub async fn show_now_playing(
     data: &Data,
     http: Arc<Http>,
@@ -288,7 +284,7 @@ pub async fn show_now_playing(
 /// the cache; without the floor the status would be edited in place *above*
 /// it. Pass `None` for an ephemeral reply: it is not a channel message.
 ///
-/// 🔑 The same lock order as [`show_now_playing`]: hold no Call lock.
+/// 🔑 The same lock order as [`show_now_playing`].
 pub async fn show_now_playing_after(
     data: &Data,
     http: Arc<Http>,
@@ -302,7 +298,7 @@ pub async fn show_now_playing_after(
 /// [`show_now_playing_after`] over any [`Transport`], so a test can read
 /// what is sent.
 ///
-/// 🔑 The same lock order as [`show_now_playing`]: hold no Call lock.
+/// 🔑 The same lock order as [`show_now_playing`].
 pub(crate) async fn show_now_playing_on(
     data: &Data,
     transport: &dyn Transport,
@@ -338,9 +334,9 @@ pub(crate) async fn show_now_playing_on(
 /// Bring the screen in line with a change to the server's now-playing buttons
 /// setting. Off takes the buttons off the status on screen now, leaving its
 /// embed; on re-renders the status, buttons and all, when something is playing
-/// (`call`). Best effort: a failure is logged.
+/// (`connected`). Best effort: a failure is logged.
 ///
-/// 🔑 The same lock order as [`show_now_playing`]: hold no Call lock.
+/// 🔑 The same lock order as [`show_now_playing`].
 ///
 /// Known race: a status re-render that read the setting just before a flip can
 /// post its card after this ran, so the screen may be wrong until the next
@@ -351,11 +347,11 @@ pub(crate) async fn buttons_switched(
     transport: &dyn Transport,
     guild: GuildId,
     on: bool,
-    call: Option<&Arc<Mutex<Call>>>,
+    connected: bool,
 ) {
     if on {
-        // Connected: with no call there is nothing playing to show.
-        if call.is_some() {
+        // Connected: when not in voice there is nothing playing to show.
+        if connected {
             show_now_playing_on(data, transport, guild, None).await;
         }
         return;
@@ -1009,7 +1005,7 @@ mod tests {
         use crate::music::ops::test_support::queue_on;
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let data = crate::Data::default();
-            let (_call, _ids) = queue_on(&data.music_data(), 1).await;
+            let _ids = queue_on(&data.music_data(), 1).await;
             note_command_channel(&data, GUILD, ch(10)).await;
             let t = FakeTransport::default();
 
@@ -1043,7 +1039,7 @@ mod tests {
         use crate::music::ops::test_support::queue_on;
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let data = crate::Data::default();
-            let (_call, _ids) = queue_on(&data.music_data(), 1).await;
+            let _ids = queue_on(&data.music_data(), 1).await;
             buttons_off(&data).await;
             note_command_channel(&data, GUILD, ch(10)).await;
             let t = FakeTransport::default();
@@ -1070,7 +1066,7 @@ mod tests {
         let data = crate::Data::default();
         track_status(&data, Phase::Playing).await;
         let t = FakeTransport::default();
-        buttons_switched(&data, &t, GUILD, false, None).await;
+        buttons_switched(&data, &t, GUILD, false, false).await;
         assert_eq!(t.ops(), vec![Op::ClearComponents(10, 500)]);
     }
 
@@ -1079,9 +1075,9 @@ mod tests {
     async fn off_with_a_finished_or_empty_status_does_nothing() {
         let data = crate::Data::default();
         let t = FakeTransport::default();
-        buttons_switched(&data, &t, GUILD, false, None).await;
+        buttons_switched(&data, &t, GUILD, false, false).await;
         track_status(&data, Phase::Finished).await;
-        buttons_switched(&data, &t, GUILD, false, None).await;
+        buttons_switched(&data, &t, GUILD, false, false).await;
         assert!(t.ops().is_empty());
     }
 
@@ -1093,7 +1089,7 @@ mod tests {
         track_status(&data, Phase::Playing).await;
         let t = FakeTransport::default();
         *t.edit_error.lock().unwrap() = Some(TransportError::Other("Unknown Message".into()));
-        buttons_switched(&data, &t, GUILD, false, None).await;
+        buttons_switched(&data, &t, GUILD, false, false).await;
         assert_eq!(t.ops(), vec![Op::ClearComponents(10, 500)]);
     }
 
@@ -1102,7 +1098,7 @@ mod tests {
         let data = crate::Data::default();
         track_status(&data, Phase::Playing).await;
         let t = FakeTransport::default();
-        buttons_switched(&data, &t, GUILD, true, None).await;
+        buttons_switched(&data, &t, GUILD, true, false).await;
         assert!(t.ops().is_empty());
     }
 
@@ -1112,10 +1108,10 @@ mod tests {
         use crate::music::ops::test_support::queue_on;
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let data = crate::Data::default();
-            let (call, _ids) = queue_on(&data.music_data(), 1).await;
+            let _ids = queue_on(&data.music_data(), 1).await;
             note_command_channel(&data, GUILD, ch(10)).await;
             let t = FakeTransport::default();
-            buttons_switched(&data, &t, GUILD, true, Some(&call)).await;
+            buttons_switched(&data, &t, GUILD, true, true).await;
             assert_eq!(t.ops(), vec![Op::Send(10)]);
             let sent = t.sent.lock().unwrap();
             let row =

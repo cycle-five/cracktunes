@@ -30,7 +30,6 @@ use rspotify::model::TrackId;
 // ------------------------------------------------------------------
 use serenity::small_fixed_array::FixedString;
 use serenity::small_fixed_array::ValidLength;
-use songbird::Call;
 use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::str::FromStr;
@@ -48,7 +47,6 @@ pub type ArcMutDMap<K, V> = Arc<Mutex<HashMap<K, V>>>;
 pub type Error = Box<dyn StdError + Send + Sync>;
 // pub type CrackedResult<T> = Result<T, crack_core::CrackedError>;
 // pub type CrackedHowResult<T> = anyhow::Result<T, crack_core::CrackedError>;
-pub type SongbirdCall = Arc<Mutex<Call>>;
 
 // ------------------------------------------------------------------
 // Public Re-exports
