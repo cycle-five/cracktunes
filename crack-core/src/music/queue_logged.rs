@@ -11,7 +11,11 @@ use crate::{
     errors::{verify, CrackedError},
     handlers::track_end::update_queue_messages,
     http_utils::{self, CacheHttpExt},
-    messaging::{courier, message::CrackedMessage, transport::DiscordTransport},
+    messaging::{
+        courier::{self, PoiseReplies, ReplySink},
+        message::CrackedMessage,
+        render::RenderCx,
+    },
     music::{audit::Actor, NewQueryType, PlaybackOwner, QueueGuard},
     poise_ext::ContextExt,
     Context as CrackContext, Error,
@@ -291,12 +295,26 @@ const QUEUE_BATCH_SIZE: usize = 24;
 /// long playlist used to stall the load waiting on 429 backoff.
 const PROGRESS_EDIT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// Where a playlist's progress line is edited: the placeholder reply, by
-/// its channel and id.
-fn progress_transport(ctx: &CrackContext<'_>) -> DiscordTransport {
-    DiscordTransport {
-        http: ctx.serenity_context().http.clone(),
-        cache: ctx.serenity_context().cache.clone(),
+/// A playlist's progress line: how far the load has got, then the count once
+/// every batch is in.
+fn progress_line(queued: usize, total: usize) -> CrackedMessage {
+    if queued >= total {
+        CrackedMessage::Other(format!("Queued {total} additional tracks."))
+    } else {
+        CrackedMessage::Other(format!("Queuing playlist... {queued}/{total}"))
+    }
+}
+
+/// Write a playlist's progress onto the placeholder reply, through the reply
+/// itself.
+///
+/// 🪤 Never by channel and message id: a private reply is not a channel
+/// message, Discord answers `Unknown Message`, and the line then sits unchanged
+/// until the load ends. A failed edit is logged and must not abort the load.
+async fn show_progress<S: ReplySink>(sink: &S, reply: &S::Handle, queued: usize, total: usize) {
+    let line = progress_line(queued, total);
+    if let Err(e) = courier::edit_reply_on(sink, reply, &line, &RenderCx::now()).await {
+        tracing::warn!("Failed to update queue progress message: {e:?}");
     }
 }
 
@@ -308,7 +326,7 @@ pub async fn queue_keyword_list_back(
     ctx: CrackContext<'_>,
     call: Arc<Mutex<Call>>,
     queries: Vec<QueryType>,
-    msg: &Message,
+    reply: &poise::ReplyHandle<'_>,
 ) -> Result<(), Error> {
     let (first, rest) = queries
         .split_first()
@@ -325,7 +343,6 @@ pub async fn queue_keyword_list_back(
     let total = rest.len();
     let mut queued = 0usize;
     let mut last_edit = std::time::Instant::now();
-    let transport = progress_transport(&ctx);
 
     for chunk in rest.chunks(QUEUE_BATCH_SIZE) {
         queue_vec_query_type(ctx, call.clone(), chunk.to_vec(), Mode::End).await?;
@@ -334,22 +351,7 @@ pub async fn queue_keyword_list_back(
         let is_last = queued >= total;
         if is_last || last_edit.elapsed() >= PROGRESS_EDIT_INTERVAL {
             last_edit = std::time::Instant::now();
-            let description = if is_last {
-                format!("Queued {total} additional tracks.")
-            } else {
-                format!("Queuing playlist... {queued}/{total}")
-            };
-            // A failed progress edit must not abort the load.
-            if let Err(e) = courier::edit_message(
-                &transport,
-                msg.channel_id,
-                msg.id,
-                &CrackedMessage::Other(description),
-            )
-            .await
-            {
-                tracing::warn!("Failed to update queue progress message: {e:?}");
-            }
+            show_progress(&PoiseReplies(ctx), reply, queued, total).await;
         }
     }
     Ok(())
@@ -364,7 +366,7 @@ pub async fn queue_resolved_list_back(
     ctx: CrackContext<'_>,
     call: Arc<Mutex<Call>>,
     tracks: Vec<ResolvedTrack<'static>>,
-    msg: &Message,
+    reply: &poise::ReplyHandle<'_>,
 ) -> Result<(), Error> {
     let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
     // A user queued something, so autoplay's buffered picks -- chosen from
@@ -418,7 +420,6 @@ pub async fn queue_resolved_list_back(
     let total = rest.len();
     let mut queued = 0usize;
     let mut last_edit = std::time::Instant::now();
-    let transport = progress_transport(&ctx);
 
     for chunk in rest.chunks(QUEUE_BATCH_SIZE) {
         // Same reasoning as the first batch above: guard held across the
@@ -448,21 +449,7 @@ pub async fn queue_resolved_list_back(
         let is_last = queued >= total;
         if is_last || last_edit.elapsed() >= PROGRESS_EDIT_INTERVAL {
             last_edit = std::time::Instant::now();
-            let description = if is_last {
-                format!("Queued {total} additional tracks.")
-            } else {
-                format!("Queuing playlist... {queued}/{total}")
-            };
-            if let Err(e) = courier::edit_message(
-                &transport,
-                msg.channel_id,
-                msg.id,
-                &CrackedMessage::Other(description),
-            )
-            .await
-            {
-                tracing::warn!("Failed to update queue progress message: {e:?}");
-            }
+            show_progress(&PoiseReplies(ctx), reply, queued, total).await;
         }
     }
     Ok(())
@@ -1074,5 +1061,35 @@ mod metrics_tests {
             Some(1)
         );
         assert!(c.series().iter().all(|(n, _)| n != names::TRACK_FAILURES));
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::show_progress;
+    use crate::messaging::test_support::{FakeReplies, ReplyOp};
+
+    /// The line is edited through the reply, which is the only way a private
+    /// reply can be edited at all.
+    #[tokio::test]
+    async fn playlist_progress_is_written_to_the_reply_itself() {
+        let replies = FakeReplies::default();
+
+        show_progress(&replies, &7, 24, 49).await;
+        show_progress(&replies, &7, 49, 49).await;
+
+        assert_eq!(
+            replies.ops(),
+            vec![
+                ReplyOp::EditHandle {
+                    handle: 7,
+                    text: "Queuing playlist... 24/49".to_string(),
+                },
+                ReplyOp::EditHandle {
+                    handle: 7,
+                    text: "Queued 49 additional tracks.".to_string(),
+                },
+            ]
+        );
     }
 }
