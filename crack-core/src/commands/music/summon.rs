@@ -1,4 +1,4 @@
-use crate::commands::{cmd_check_music, do_join, help, sub_help as help};
+use crate::commands::{cmd_check_music, do_join, help};
 use crate::{
     connection::get_voice_channel_for_user_summon,
     errors::CrackedError,
@@ -36,17 +36,24 @@ pub async fn summon(
 }
 
 /// Summon a bot to a specific voice channel.
+// 🪤 No `subcommands(..)` here. poise registers a slash command's options only
+// when it has no subcommands, so the `help` subcommand this once carried meant
+// Discord was never told about `channel` or `channel_id_str`: the command had
+// no slot to name a channel in, and every run arrived with neither.
+// `commands::test::no_slash_command_loses_its_arguments_to_subcommands` holds
+// that for every command.
 #[poise::command(
     category = "Music",
     slash_command,
     prefix_command,
     check = "cmd_check_music",
-    subcommands("help"),
     guild_only
 )]
 pub async fn summonchannel(
     ctx: Context<'_>,
-    #[description = "Channel to summon the bot to."] channel: Option<Channel>,
+    #[description = "Channel to summon the bot to."]
+    #[channel_types("Voice", "Stage")]
+    channel: Option<Channel>,
     #[description = "Channel Id of the channel to summon the bot to."] channel_id_str: Option<
         String,
     >,
@@ -61,7 +68,8 @@ pub async fn summonchannel(
 /// bot somewhere the caller is *not*; both options are optional only because
 /// Discord cannot say "one of these two". With neither given it used to fall
 /// back to the caller's channel, like `/summon`, and so answered "We are not
-/// in the same voice channel!" to exactly the person it was written for.
+/// in the same voice channel!" to exactly the person it was written for --
+/// every time, while the options were not registered at all.
 fn named_channel(
     channel: Option<Channel>,
     channel_id_str: Option<String>,

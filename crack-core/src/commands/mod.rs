@@ -192,6 +192,34 @@ pub async fn register(ctx: Context<'_>) -> Result<(), Error> {
 mod test {
     use super::commands_to_register;
 
+    /// A slash command that takes arguments must not also have subcommands.
+    ///
+    /// poise registers a command's parameters only when it has no subcommands
+    /// (`create_as_slash_command`), and Discord cannot invoke the parent of a
+    /// subcommand anyway. So the arguments are dropped: `/summonchannel` was
+    /// registered with no option at all, because of a prefix-only `help`
+    /// subcommand, and nobody could tell it which channel.
+    #[test]
+    fn no_slash_command_loses_its_arguments_to_subcommands() {
+        fn check(command: &crate::Command, path: &str, lost: &mut Vec<String>) {
+            let path = format!("{path}/{}", command.name);
+            if command.slash_action.is_some()
+                && !command.parameters.is_empty()
+                && !command.subcommands.is_empty()
+            {
+                lost.push(path.clone());
+            }
+            for sub in &command.subcommands {
+                check(sub, &path, lost);
+            }
+        }
+        let mut lost = Vec::new();
+        for command in commands_to_register() {
+            check(&command, "", &mut lost);
+        }
+        assert!(lost.is_empty(), "arguments never registered: {lost:?}");
+    }
+
     /// Every command we register must be invocable as a slash or context-menu
     /// command.
     ///

@@ -14,10 +14,12 @@ checks both.
 
 ### Fixed
 
-- `/summonchannel` with no channel given answered "We are not in the same voice
-  channel!" unless you were already sitting in a voice channel, and then joined
-  yours. It is the command for sending the bot to a channel you are not in, so
-  it now asks which channel instead. `/summon` still comes to you.
+- `/summonchannel` had nowhere to say which channel. Its two options were never
+  registered with Discord, so every run arrived with no channel, and the bot
+  answered "We are not in the same voice channel!" unless you were already in
+  one. The command now shows a voice channel picker and a channel id option.
+- `/summonchannel` with neither option filled now asks which channel, instead of
+  falling back to the one you are in. `/summon` still comes to you.
 
 ## v0.52.1 (2026-12-10)
 
