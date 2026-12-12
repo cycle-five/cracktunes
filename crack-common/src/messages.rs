@@ -151,6 +151,8 @@ pub const LOOP_DISABLED: &str = "🔁 Disabled loop!";
 pub const LOOP_ENABLED: &str = "🔁 Enabled loop!";
 pub const NO_AUTO_ROLE: &str = "⚠️ No auto role set for this server!";
 pub const NO_CHANNEL_ID: &str = "⚠️ No GenericChannelId Found!";
+pub const NO_SUMMON_CHANNEL: &str =
+    "⚠️ Tell me which voice channel to join: pick one, or give its id.";
 pub const NO_DATABASE_POOL: &str = "⚠️ No Database Pool Found!";
 pub const NO_GUILD_CACHED: &str = "⚠️ No Cached Guild Found!";
 pub const NO_GUILD_ID: &str = "⚠️ No GuildId Found!";

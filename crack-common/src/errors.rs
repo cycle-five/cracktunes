@@ -12,8 +12,8 @@ use crate::messages::{
     FAIL_PLAYLIST_FETCH, FAIL_RESUME, FAIL_TO_SET_CHANNEL_SIZE, FAIL_URL_NOT_ALLOWED,
     FAIL_WRONG_CHANNEL, GUILD_ONLY, LYRA_LISTING_UNREADABLE_PREFIX, LYRA_LISTING_UNREADABLE_SUFFIX,
     MISSING_PERMS_FIX, NOT_IN_MUSIC_CHANNEL, NO_CHANNEL_ID, NO_DATABASE_POOL, NO_GUILD_CACHED,
-    NO_GUILD_ID, NO_GUILD_SETTINGS, NO_METADATA, NO_PLAY_LOGGED, NO_USER_AUTOPLAY, QUEUE_IS_EMPTY,
-    ROLE_NOT_FOUND, SPOTIFY_AUTH_FAILED, UNAUTHORIZED_USER,
+    NO_GUILD_ID, NO_GUILD_SETTINGS, NO_METADATA, NO_PLAY_LOGGED, NO_SUMMON_CHANNEL,
+    NO_USER_AUTOPLAY, QUEUE_IS_EMPTY, ROLE_NOT_FOUND, SPOTIFY_AUTH_FAILED, UNAUTHORIZED_USER,
 };
 use std::borrow::Cow;
 pub use std::error::Error as StdError;
@@ -80,6 +80,8 @@ pub enum CrackedError {
     NotInMusicChannel(GenericChannelId),
     NotConnected,
     NoChannelId,
+    /// `/summonchannel` was run without naming a channel.
+    NoSummonChannel,
     NotImplemented,
     NoTrackName,
     InvalidId(crack_types::discord::IdError),
@@ -234,6 +236,7 @@ impl Display for CrackedError {
                 channel_id.mention()
             )),
             Self::NoChannelId => f.write_str(NO_CHANNEL_ID),
+            Self::NoSummonChannel => f.write_str(NO_SUMMON_CHANNEL),
             Self::NotConnected => f.write_str(FAIL_NO_VOICE_CONNECTION),
             Self::NotImplemented => f.write_str(FAIL_NOT_IMPLEMENTED),
             Self::NoTrackName => f.write_str("No track name"),
