@@ -1,4 +1,4 @@
-use crate::commands::{cmd_check_music, do_join, help, sub_help as help};
+use crate::commands::{cmd_check_music, do_join, help};
 use crate::{
     connection::get_voice_channel_for_user_summon,
     errors::CrackedError,
@@ -27,42 +27,60 @@ pub async fn summon(
     if help {
         return help::wrapper(ctx).await;
     }
-    summon_internal(ctx, None, None).await
+    // `/summon` means "come to me", so the caller's own channel is the target.
+    let channel_id = {
+        let guild = ctx.guild().ok_or(CrackedError::NoGuildCached)?;
+        get_voice_channel_for_user_summon(&guild, &ctx.get_user_id())?
+    };
+    summon_internal(ctx, channel_id).await
 }
 
 /// Summon a bot to a specific voice channel.
+// 🪤 No `subcommands(..)` here. poise registers a slash command's options only
+// when it has no subcommands, so the `help` subcommand this once carried meant
+// Discord was never told about `channel` or `channel_id_str`: the command had
+// no slot to name a channel in, and every run arrived with neither.
+// `commands::test::no_slash_command_loses_its_arguments_to_subcommands` holds
+// that for every command.
 #[poise::command(
     category = "Music",
     slash_command,
     prefix_command,
     check = "cmd_check_music",
-    subcommands("help"),
     guild_only
 )]
 pub async fn summonchannel(
     ctx: Context<'_>,
-    #[description = "Channel to summon the bot to."] channel: Option<Channel>,
+    #[description = "Channel to summon the bot to."]
+    #[channel_types("Voice", "Stage")]
+    channel: Option<Channel>,
     #[description = "Channel Id of the channel to summon the bot to."] channel_id_str: Option<
         String,
     >,
 ) -> Result<(), Error> {
-    summon_internal(ctx, channel, channel_id_str).await
+    let channel_id = named_channel(channel, channel_id_str)?;
+    summon_internal(ctx, channel_id).await
 }
 
-/// Internal method to handle summonging the bot to a voice channel.
-pub async fn summon_internal(
-    ctx: Context<'_>,
+/// The channel `/summonchannel` was told to join.
+///
+/// 🪤 Never the caller's own voice channel. This command exists to send the
+/// bot somewhere the caller is *not*; both options are optional only because
+/// Discord cannot say "one of these two". With neither given it used to fall
+/// back to the caller's channel, like `/summon`, and so answered "We are not
+/// in the same voice channel!" to exactly the person it was written for --
+/// every time, while the options were not registered at all.
+fn named_channel(
     channel: Option<Channel>,
     channel_id_str: Option<String>,
-) -> Result<(), Error> {
-    let guild_id = ctx.guild_id().ok_or(CrackedError::GuildOnly)?;
-    let guild = ctx.guild().ok_or(CrackedError::NoGuildCached)?.clone();
-    let user_id = ctx.get_user_id();
+) -> Result<ChannelId, Error> {
+    parse_channel_id(channel, channel_id_str)?.ok_or_else(|| CrackedError::NoSummonChannel.into())
+}
 
-    let channel_id = match parse_channel_id(channel, channel_id_str)? {
-        Some(id) => id,
-        None => get_voice_channel_for_user_summon(&guild, &user_id)?,
-    };
+/// Bring the bot into `channel_id`. Where the caller is sitting is not asked
+/// here: each command decides its own target before calling.
+pub async fn summon_internal(ctx: Context<'_>, channel_id: ChannelId) -> Result<(), Error> {
+    let guild_id = ctx.guild_id().ok_or(CrackedError::GuildOnly)?;
 
     // 🪤 This must ask for a *connected* call, not merely a registered one.
     // songbird keeps the Call after a failed join or a forced disconnect, and
@@ -146,8 +164,24 @@ fn parse_channel_id(
 
 #[cfg(test)]
 mod test {
-    use crate::commands::music::summon::parse_channel_id;
+    use crate::commands::music::summon::{named_channel, parse_channel_id};
+    use crate::errors::CrackedError;
     use serenity::model::id::ChannelId;
+
+    /// `/summonchannel` with no channel is refused for the missing channel,
+    /// and a named one is the target whatever room the caller is in.
+    #[test]
+    fn summonchannel_never_falls_back_to_the_callers_channel() {
+        let err = named_channel(None, None).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<CrackedError>(),
+            Some(&CrackedError::NoSummonChannel)
+        );
+        assert_eq!(
+            named_channel(None, Some("123".to_string())).unwrap(),
+            ChannelId::new(123)
+        );
+    }
 
     #[test]
     fn test_parse_channel_id() {
