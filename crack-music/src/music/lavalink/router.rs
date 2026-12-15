@@ -1,20 +1,21 @@
 //! The per-track choice between songbird and Lavalink.
 //!
-//! [`RoutedPlayer`] is the guild's one [`Player`] as the queue sees it. Each
-//! track goes to one of two players by its link and the [`Route`]; the queue
-//! never knows which. Moving from songbird to Lavalink lends the voice session
-//! to the node; moving back releases it. A YouTube track that songbird could
-//! not open because of a login or age gate, even after the residential proxy
-//! retries, is played again on Lavalink once.
+//! [`RoutedPlayer`] is the guild's one [`Player`] as the queue sees it; the
+//! queue never knows which backend plays a track. Under the default
+//! [`Route::Fallback`], songbird plays every track. A track that songbird
+//! could not start (it failed before it ever played, after songbird's own
+//! residential proxy retries) is played again on Lavalink, once, under the
+//! same queue entry. The next track goes back to songbird. A track that broke
+//! off after it started is never moved: no backend switch mid-track.
+//! Moving to Lavalink lends the voice session to the node; moving back
+//! releases it.
 
 use super::Route;
-use crate::{
-    music::{
-        player::{PlayLink, PlayRequest, Player, PlayerEvent, Progress},
-        view::{EndKind, Ending, TrackGone},
-    },
-    proxy::gate::is_gate_error,
+use crate::music::{
+    player::{PlayLink, PlayRequest, Player, PlayerEvent, Progress},
+    view::{EndKind, Ending, TrackGone},
 };
+use crack_common::failure::FailReason;
 use serenity::async_trait;
 use std::{
     collections::{HashMap, HashSet},
@@ -70,37 +71,15 @@ struct State {
     /// songbird's `Errored` for a track that may yet be retried on Lavalink.
     held: HashMap<Uuid, Ending>,
     retried: HashSet<Uuid>,
-}
-
-/// Whether `url` is a YouTube link.
-#[must_use]
-pub fn is_youtube(url: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(url) else {
-        return false;
-    };
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    let host = host.trim_start_matches("www.").trim_start_matches("m.");
-    matches!(
-        host,
-        "youtube.com" | "youtu.be" | "music.youtube.com" | "youtube-nocookie.com"
-    )
+    /// Tracks songbird reported playable: they never move to Lavalink.
+    started: HashSet<Uuid>,
 }
 
 impl Route {
-    /// Whether this route sends `link` to Lavalink when the node is ready.
+    /// Whether this route starts tracks on Lavalink when the node is ready.
     #[must_use]
-    pub fn wants_lavalink(self, link: &PlayLink) -> bool {
-        match self {
-            Self::Off | Self::Fallback => false,
-            Self::All => true,
-            Self::Youtube => match link {
-                PlayLink::Search(_) => true,
-                PlayLink::Url(url) => is_youtube(url),
-                PlayLink::Direct(_) => false,
-            },
-        }
+    pub fn wants_lavalink(self) -> bool {
+        matches!(self, Self::All)
     }
 }
 
@@ -160,8 +139,8 @@ impl RoutedPlayer {
         let _ = self.events.send(event);
     }
 
-    fn backend_for(&self, link: &PlayLink) -> Backend {
-        if !self.route.wants_lavalink(link) {
+    fn backend_for(&self) -> Backend {
+        if !self.route.wants_lavalink() {
             return Backend::Songbird;
         }
         if self.lavalink.ready() {
@@ -188,6 +167,7 @@ impl RoutedPlayer {
         st.tracks.remove(&id);
         st.held.remove(&id);
         st.retried.remove(&id);
+        st.started.remove(&id);
         if st.current == Some(id) {
             st.current = None;
         }
@@ -200,18 +180,22 @@ impl RoutedPlayer {
         self.send(event);
     }
 
-    /// The link to retry `id` on Lavalink with, if its failure allows it.
+    /// The link to retry `id` on Lavalink with, if its failure allows it:
+    /// songbird could not start the current track (it never played), the
+    /// track is not a Discord attachment, and it has not been retried.
     fn retry_link(&self, id: Uuid, ending: &Ending) -> Option<(PlayLink, Option<f32>)> {
-        let EndKind::Failed { error, .. } = &ending.kind else {
+        let EndKind::Failed { reason, .. } = &ending.kind else {
             return None;
         };
-        if self.route == Route::Off || !is_gate_error(error) || !self.lavalink.ready() {
+        let before_start = matches!(reason, FailReason::Open | FailReason::Format);
+        if self.route == Route::Off || !before_start || !self.lavalink.ready() {
             return None;
         }
         let st = self.st();
         let track = st.tracks.get(&id)?;
         let retriable = st.current == Some(id)
             && track.backend == Backend::Songbird
+            && !st.started.contains(&id)
             && !st.retried.contains(&id)
             && !matches!(track.link, PlayLink::Direct(_));
         retriable.then(|| (track.link.clone(), track.volume))
@@ -238,13 +222,16 @@ impl RoutedPlayer {
                 self.forget(id);
                 self.send(PlayerEvent::Ended(id, ending));
             },
-            playable @ PlayerEvent::Playable(_) => self.send(playable),
+            PlayerEvent::Playable(id) => {
+                self.st().started.insert(id);
+                self.send(PlayerEvent::Playable(id));
+            },
         }
     }
 
-    /// Play `id` again on Lavalink: songbird hit a login or age gate.
+    /// Play `id` again on Lavalink: songbird could not start it.
     async fn retry(&self, id: Uuid, link: PlayLink, volume: Option<f32>) {
-        tracing::info!(%id, "songbird hit a YouTube gate; trying the track on Lavalink");
+        tracing::info!(%id, "songbird could not start the track; trying it on Lavalink");
         {
             let mut st = self.st();
             st.held.remove(&id);
@@ -270,7 +257,7 @@ impl RoutedPlayer {
 #[async_trait]
 impl Player for RoutedPlayer {
     async fn play(&self, req: PlayRequest) {
-        let backend = self.backend_for(&req.link);
+        let backend = self.backend_for();
         {
             let mut st = self.st();
             st.tracks.insert(
@@ -300,7 +287,7 @@ impl Player for RoutedPlayer {
     }
 
     async fn prepare(&self, req: PlayRequest) {
-        let backend = self.backend_for(&req.link);
+        let backend = self.backend_for();
         self.st().tracks.insert(
             req.id,
             Routed {
@@ -531,78 +518,44 @@ mod tests {
         out
     }
 
-    #[test]
-    fn youtube_links_are_recognised() {
-        for url in [
-            YT,
-            "https://youtu.be/dQw4w9WgXcQ",
-            "https://music.youtube.com/watch?v=x",
-            "https://m.youtube.com/watch?v=x",
-            "https://www.youtube-nocookie.com/embed/x",
-        ] {
-            assert!(is_youtube(url), "{url}");
-        }
-        for url in [
-            "https://soundcloud.com/a/b",
-            "https://notyoutube.com/watch",
-            "https://youtube.com.evil.example/watch",
-            "not a url",
-        ] {
-            assert!(!is_youtube(url), "{url}");
-        }
+    fn broke_off(player: &FakePlayer, id: Uuid) {
+        let ending = Ending {
+            play_time: Duration::from_secs(30),
+            position: Duration::from_secs(30),
+            kind: EndKind::Failed {
+                reason: FailReason::BrokeOff,
+                error: "connection reset".to_owned(),
+            },
+        };
+        player.emit(PlayerEvent::Errored(id, ending.clone()));
+        player.emit(PlayerEvent::Ended(id, ending));
     }
 
     #[test]
-    fn routes_choose_by_link() {
-        let yt = PlayLink::Url(YT.into());
-        let search = PlayLink::Search("song".into());
-        let file = PlayLink::Direct("https://cdn.discordapp.com/a.mp3".into());
-        let other = PlayLink::Url("https://soundcloud.com/a/b".into());
-        assert!(Route::Youtube.wants_lavalink(&yt));
-        assert!(Route::Youtube.wants_lavalink(&search));
-        assert!(!Route::Youtube.wants_lavalink(&file));
-        assert!(!Route::Youtube.wants_lavalink(&other));
-        assert!(Route::All.wants_lavalink(&file));
-        for link in [&yt, &search, &file, &other] {
-            assert!(!Route::Fallback.wants_lavalink(link));
-            assert!(!Route::Off.wants_lavalink(link));
-        }
+    fn only_route_all_starts_tracks_on_lavalink() {
+        assert!(Route::All.wants_lavalink());
+        assert!(!Route::Fallback.wants_lavalink());
+        assert!(!Route::Off.wants_lavalink());
+        assert_eq!(Route::default(), Route::Fallback);
     }
 
     #[tokio::test]
-    async fn a_youtube_track_plays_on_lavalink_and_a_file_on_songbird() {
-        let mut rig = rig(Route::Youtube, true);
+    async fn songbird_plays_youtube_by_default_even_with_the_node_up() {
+        let mut rig = rig(Route::Fallback, true);
         let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
         rig.router.play(request(a, PlayLink::Url(YT.into()))).await;
-        assert_eq!(played(&rig.lavalink.inner), vec![a]);
-        assert!(played(&rig.songbird).is_empty());
-        // The queue stops it, then plays a file: the voice goes back first.
-        rig.router.stop(a).await;
-        assert_eq!(rig.lavalink.inner.calls().last(), Some(&FakeCall::Stop(a)));
         rig.router
-            .play(request(
-                b,
-                PlayLink::Direct("https://cdn.discordapp.com/a.mp3".into()),
-            ))
+            .play(request(b, PlayLink::Search("song".into())))
             .await;
-        assert_eq!(rig.lavalink.releases.load(Ordering::SeqCst), 1);
-        assert_eq!(played(&rig.songbird), vec![b]);
-        // The stop's end reaches the queue.
-        let events = drain(&mut rig).await;
-        assert!(matches!(&events[..], [PlayerEvent::Ended(id, _)] if *id == a));
-    }
-
-    #[tokio::test]
-    async fn a_node_that_is_down_leaves_everything_to_songbird() {
-        let rig = rig(Route::All, false);
-        let id = Uuid::new_v4();
-        rig.router.play(request(id, PlayLink::Url(YT.into()))).await;
-        assert_eq!(played(&rig.songbird), vec![id]);
+        assert_eq!(played(&rig.songbird), vec![a, b]);
         assert!(played(&rig.lavalink.inner).is_empty());
+        rig.songbird.playable(b);
+        rig.songbird.finish(b, Duration::from_secs(3));
+        assert_eq!(drain(&mut rig).await.len(), 2);
     }
 
     #[tokio::test]
-    async fn a_gated_songbird_track_is_retried_on_lavalink_once() {
+    async fn a_track_songbird_cannot_start_is_retried_on_lavalink_once() {
         let mut rig = rig(Route::Fallback, true);
         let id = Uuid::new_v4();
         rig.router.play(request(id, PlayLink::Url(YT.into()))).await;
@@ -620,13 +573,83 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn other_songbird_failures_pass_through() {
+    async fn any_failure_to_start_falls_back_not_only_gates() {
+        let mut rig = rig(Route::Fallback, true);
+        let id = Uuid::new_v4();
+        rig.router
+            .play(request(id, PlayLink::Search("song".into())))
+            .await;
+        rig.songbird.fail(id, "HTTP Error 403: Forbidden");
+        assert!(drain(&mut rig).await.is_empty());
+        assert_eq!(played(&rig.lavalink.inner), vec![id]);
+    }
+
+    #[tokio::test]
+    async fn after_a_retry_the_next_track_is_songbird_again() {
+        let mut rig = rig(Route::Fallback, true);
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        rig.router.play(request(a, PlayLink::Url(YT.into()))).await;
+        rig.songbird.fail(a, GATE);
+        assert!(drain(&mut rig).await.is_empty());
+        assert!(rig.lavalink.holds_voice());
+        rig.lavalink.inner.playable(a);
+        rig.lavalink.inner.finish(a, Duration::from_secs(200));
+        let events = drain(&mut rig).await;
+        assert!(
+            matches!(&events[..], [PlayerEvent::Playable(_), PlayerEvent::Ended(i, _)] if *i == a)
+        );
+        // The queue plays the next one: the voice goes back to songbird.
+        rig.router.play(request(b, PlayLink::Url(YT.into()))).await;
+        assert_eq!(rig.lavalink.releases.load(Ordering::SeqCst), 1);
+        assert_eq!(played(&rig.songbird), vec![a, b]);
+        assert_eq!(played(&rig.lavalink.inner), vec![a]);
+    }
+
+    #[tokio::test]
+    async fn a_track_that_broke_off_mid_play_is_not_moved() {
         let mut rig = rig(Route::Fallback, true);
         let id = Uuid::new_v4();
         rig.router.play(request(id, PlayLink::Url(YT.into()))).await;
-        rig.songbird.fail(id, "HTTP Error 404: Not Found");
-        assert_eq!(drain(&mut rig).await.len(), 2);
+        rig.songbird.playable(id);
+        broke_off(&rig.songbird, id);
+        assert_eq!(drain(&mut rig).await.len(), 3);
         assert!(played(&rig.lavalink.inner).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_started_track_that_then_fails_to_open_is_not_moved() {
+        // An open failure after playable (a loop's replay, say) is mid-track.
+        let mut rig = rig(Route::Fallback, true);
+        let id = Uuid::new_v4();
+        rig.router.play(request(id, PlayLink::Url(YT.into()))).await;
+        rig.songbird.playable(id);
+        rig.songbird.fail(id, GATE);
+        assert_eq!(drain(&mut rig).await.len(), 3);
+        assert!(played(&rig.lavalink.inner).is_empty());
+    }
+
+    #[tokio::test]
+    async fn attachments_and_a_down_node_do_not_fall_back() {
+        let mut up = rig(Route::Fallback, true);
+        let id = Uuid::new_v4();
+        up.router
+            .play(request(
+                id,
+                PlayLink::Direct("https://cdn.discordapp.com/a.mp3".into()),
+            ))
+            .await;
+        up.songbird.fail(id, "HTTP Error 404: Not Found");
+        assert_eq!(drain(&mut up).await.len(), 2);
+
+        let mut down = rig(Route::Fallback, false);
+        let id = Uuid::new_v4();
+        down.router
+            .play(request(id, PlayLink::Url(YT.into())))
+            .await;
+        down.songbird.fail(id, GATE);
+        assert_eq!(drain(&mut down).await.len(), 2);
+        assert!(played(&down.lavalink.inner).is_empty());
+        assert!(played(&up.lavalink.inner).is_empty());
     }
 
     #[tokio::test]
@@ -640,15 +663,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn route_all_plays_on_lavalink_and_a_down_node_leaves_it_to_songbird() {
+        let up = rig(Route::All, true);
+        let id = Uuid::new_v4();
+        up.router.play(request(id, PlayLink::Url(YT.into()))).await;
+        assert_eq!(played(&up.lavalink.inner), vec![id]);
+        assert!(played(&up.songbird).is_empty());
+
+        let down = rig(Route::All, false);
+        let id = Uuid::new_v4();
+        down.router
+            .play(request(id, PlayLink::Url(YT.into())))
+            .await;
+        assert_eq!(played(&down.songbird), vec![id]);
+        assert!(played(&down.lavalink.inner).is_empty());
+    }
+
+    #[tokio::test]
     async fn songbird_does_not_prepare_under_a_lent_voice() {
-        let rig = rig(Route::Youtube, true);
+        let mut rig = rig(Route::Fallback, true);
         let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
         rig.router.play(request(a, PlayLink::Url(YT.into()))).await;
+        rig.songbird.fail(a, GATE);
+        assert!(drain(&mut rig).await.is_empty());
+        rig.songbird.clear_calls();
         rig.router
-            .prepare(request(
-                b,
-                PlayLink::Direct("https://cdn.discordapp.com/a.mp3".into()),
-            ))
+            .prepare(request(b, PlayLink::Url(YT.into())))
             .await;
         assert!(!rig
             .songbird
@@ -659,9 +699,12 @@ mod tests {
 
     #[tokio::test]
     async fn controls_follow_the_current_track() {
-        let rig = rig(Route::Youtube, true);
+        let mut rig = rig(Route::Fallback, true);
         let id = Uuid::new_v4();
         rig.router.play(request(id, PlayLink::Url(YT.into()))).await;
+        rig.songbird.fail(id, GATE);
+        assert!(drain(&mut rig).await.is_empty());
+        rig.songbird.clear_calls();
         rig.router.pause().await;
         rig.router.resume().await;
         assert!(rig.lavalink.inner.calls().contains(&FakeCall::Pause));

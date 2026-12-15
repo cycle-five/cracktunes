@@ -14,7 +14,7 @@
 //! | `LAVALINK_PORT` | default `2333` |
 //! | `LAVALINK_PASSWORD` | the node's password (a secret) |
 //! | `LAVALINK_SECURE` | `true` for `https`/`wss` |
-//! | `LAVALINK_ROUTE` | `youtube` (default), `fallback`, `all` or `off`; see [`Route`] |
+//! | `LAVALINK_ROUTE` | `fallback` (default), `all` or `off`; see [`Route`] |
 
 pub mod model;
 pub mod node;
@@ -39,14 +39,12 @@ use std::sync::{Arc, OnceLock};
 pub enum Route {
     /// Never Lavalink.
     Off,
-    /// songbird plays everything; a YouTube track songbird cannot open
-    /// because of a login or age gate is played again on Lavalink.
-    Fallback,
-    /// YouTube links and searches play on Lavalink; attachments and other
-    /// links on songbird. songbird's gate failures fall back as above.
+    /// songbird plays every track; a track songbird cannot start is played
+    /// again on Lavalink, once, and the next track is songbird's again.
     #[default]
-    Youtube,
-    /// Everything plays on Lavalink.
+    Fallback,
+    /// Everything plays on Lavalink, for testing the node; songbird's
+    /// failures do not fall back.
     All,
 }
 
@@ -56,11 +54,10 @@ impl std::str::FromStr for Route {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "off" | "none" | "false" => Ok(Self::Off),
-            "fallback" => Ok(Self::Fallback),
-            "youtube" | "" => Ok(Self::Youtube),
+            "fallback" | "" => Ok(Self::Fallback),
             "all" => Ok(Self::All),
             other => Err(format!(
-                "LAVALINK_ROUTE must be off, fallback, youtube or all, not {other:?}"
+                "LAVALINK_ROUTE must be fallback, off or all, not {other:?}"
             )),
         }
     }
@@ -86,7 +83,7 @@ pub fn settings_from(env: impl Fn(&str) -> Option<String>) -> Option<LavalinkSet
     };
     let route = env("LAVALINK_ROUTE").map_or(Ok(Route::default()), |r| r.parse());
     let route = route.unwrap_or_else(|error| {
-        tracing::warn!("{error}; using youtube");
+        tracing::warn!("{error}; using fallback");
         Route::default()
     });
     let secure = env("LAVALINK_SECURE")
@@ -180,18 +177,18 @@ mod tests {
         let plain = settings(&[("LAVALINK_HOST", "lavalink")]).expect("settings");
         assert_eq!(plain.node.port, 2333);
         assert!(!plain.node.secure);
-        assert_eq!(plain.route, Route::Youtube);
+        assert_eq!(plain.route, Route::Fallback);
         let set = settings(&[
             ("LAVALINK_HOST", "node.example"),
             ("LAVALINK_PORT", "443"),
             ("LAVALINK_SECURE", "true"),
-            ("LAVALINK_ROUTE", "Fallback"),
+            ("LAVALINK_ROUTE", "All"),
             ("LAVALINK_PASSWORD", "hunter2"),
         ])
         .expect("settings");
         assert_eq!(set.node.port, 443);
         assert!(set.node.secure);
-        assert_eq!(set.route, Route::Fallback);
+        assert_eq!(set.route, Route::All);
         assert!(!format!("{set:?}").contains("hunter2"));
     }
 
@@ -204,6 +201,6 @@ mod tests {
         ])
         .expect("settings");
         assert_eq!(bad.node.port, 2333);
-        assert_eq!(bad.route, Route::Youtube);
+        assert_eq!(bad.route, Route::Fallback);
     }
 }
