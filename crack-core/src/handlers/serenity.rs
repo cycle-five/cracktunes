@@ -287,6 +287,10 @@ impl SerenityHandler {
 
         ctx.set_activity(Some(ActivityData::listening(DEFAULT_ACTIVITY)));
 
+        // The Lavalink node's websocket needs the bot's user id; it is opened
+        // once per process and reconnects by itself (#398).
+        crack_music::music::lavalink::start(ready.user.id);
+
         // Sync THIS build's command list to Discord. The registration mode
         // decides the set: every command globally, or only `/register`.
         //

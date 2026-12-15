@@ -33,7 +33,7 @@ rand = "0.10"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 url = "2.5"
-uuid = "1"
+uuid = { version = "1", features = ["serde"] }
 regex = "1.11"
 scraper = "0.20"
 crack-common = { path = "../crack-common" }
@@ -51,6 +51,9 @@ serenity = { workspace = true }
 songbird = { workspace = true }
 tokio = { workspace = true }
 symphonia = { workspace = true }
+# The Lavalink node's websocket. The same 0.28 and features serenity already
+# builds, so it adds no crate.
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 
 [dependencies.rusty_ytdl]
 version = "0.7.4"

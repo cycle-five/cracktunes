@@ -63,7 +63,33 @@ enum Backing {
 #[derive(Clone)]
 pub struct Voices {
     backing: Backing,
+    /// Guilds whose voice session is lent to another player (Lavalink): the
+    /// call stays registered and joined, but its driver is disconnected.
+    lent: Arc<dashmap::DashSet<GuildId>>,
 }
+
+/// One guild's Discord voice session, as another player needs it to connect
+/// in songbird's place. The token is a secret: `Debug` leaves it out.
+#[derive(Clone, PartialEq, Eq)]
+pub struct VoiceSession {
+    pub endpoint: String,
+    pub session_id: String,
+    pub token: String,
+    pub channel: ChannelId,
+}
+
+impl std::fmt::Debug for VoiceSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VoiceSession")
+            .field("endpoint", &self.endpoint)
+            .field("session_id", &self.session_id)
+            .field("channel", &self.channel)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How long [`Voice::reclaim_session`] waits for songbird to reconnect.
+const RECLAIM_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// One guild's voice connection. Never a `Call`.
 #[derive(Clone)]
@@ -95,6 +121,7 @@ impl Voices {
     pub fn new(config: songbird::Config) -> Self {
         Self {
             backing: Backing::Manager(Songbird::serenity_from_config(config)),
+            lent: Arc::default(),
         }
     }
 
@@ -192,6 +219,7 @@ impl Voices {
                 call: Arc::new(Mutex::new(call)),
                 channel,
             },
+            lent: Arc::default(),
         }
     }
 
@@ -369,6 +397,8 @@ impl Voice {
             },
             VoiceState::Absent | VoiceState::Unconnected(None) => None,
         };
+        // Whoever borrowed the session loses it with the call.
+        self.voices.lent.remove(&self.guild);
         match &self.voices.backing {
             Backing::Manager(manager) => manager.remove(self.guild).await.map(|()| channel),
             // Tests: the one standalone call is not registered anywhere, so
@@ -425,6 +455,74 @@ impl Voice {
         })
         .await
         .is_some()
+    }
+
+    /// Lend this guild's voice session to another player (Lavalink): read
+    /// the connection, then disconnect songbird's driver from it, keeping the
+    /// call joined. `None`, and nothing changed, if there is no complete
+    /// connection to lend. Lending a lent session lends it again.
+    ///
+    /// 🪤 While lent, a voice server move makes songbird connect again on its
+    /// own (`Call::update_server`), which takes the session back from the
+    /// borrower; the borrower sees its voice socket close and gives it back.
+    pub async fn lend_session(&self) -> Option<VoiceSession> {
+        let session = self
+            .with(|call| {
+                let info = call.current_connection()?.clone();
+                let driver: &mut Driver = call;
+                driver.leave();
+                Some(VoiceSession {
+                    endpoint: info.endpoint,
+                    session_id: info.session_id,
+                    token: info.token,
+                    channel: ChannelId::new(info.channel_id.get()),
+                })
+            })
+            .await
+            .flatten()?;
+        self.voices.lent.insert(self.guild);
+        Some(session)
+    }
+
+    /// Take a lent session back: songbird's driver connects to the call's
+    /// current connection again. The borrower must have let go first. `true`
+    /// if songbird is connected again (or nothing was lent); `false` if the
+    /// reconnect failed or took longer than ten seconds. Either way the
+    /// session is no longer counted as lent.
+    pub async fn reclaim_session(&self) -> bool {
+        if self.voices.lent.remove(&self.guild).is_none() {
+            return true;
+        }
+        let connecting = self
+            .with(|call| {
+                let info = call.current_connection()?.clone();
+                let driver: &mut Driver = call;
+                Some(driver.connect(info))
+            })
+            .await
+            .flatten();
+        let Some(connecting) = connecting else {
+            tracing::warn!(guild = %self.guild, "no voice connection to take back from Lavalink");
+            return false;
+        };
+        // Awaited without the call's lock: the gateway events need it.
+        match tokio::time::timeout(RECLAIM_WITHIN, connecting).await {
+            Ok(Ok(())) => true,
+            Ok(Err(error)) => {
+                tracing::warn!(guild = %self.guild, %error, "songbird could not take the voice session back");
+                false
+            },
+            Err(_) => {
+                tracing::warn!(guild = %self.guild, "songbird took too long to take the voice session back");
+                false
+            },
+        }
+    }
+
+    /// Whether this guild's voice session is lent to another player.
+    #[must_use]
+    pub fn is_lent(&self) -> bool {
+        self.voices.lent.contains(&self.guild)
     }
 
     /// For the songbird player and the theme only. `None` if no call is
@@ -510,7 +608,7 @@ pub(crate) fn add_guarded_global<H: EventHandler + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::{VoiceState, Voices};
+    use super::{VoiceSession, VoiceState, Voices};
     use serenity::{
         all::{ChannelId, GuildId},
         async_trait,
@@ -611,5 +709,36 @@ mod tests {
             Voices::offline().of(GuildId::new(1)).on_driver(|_| 7).await,
             Some(7)
         );
+    }
+
+    #[tokio::test]
+    async fn a_call_with_no_connection_lends_nothing() {
+        let v = Voices::offline().of(GuildId::new(1));
+        assert_eq!(v.lend_session().await, None);
+        assert!(!v.is_lent());
+        // Nothing lent: nothing to take back, and that is not a failure.
+        assert!(v.reclaim_session().await);
+    }
+
+    #[tokio::test]
+    async fn a_session_never_prints_its_token() {
+        let session = VoiceSession {
+            endpoint: "e".into(),
+            session_id: "s".into(),
+            token: "secret-token".into(),
+            channel: ChannelId::new(9),
+        };
+        assert!(!format!("{session:?}").contains("secret-token"));
+    }
+
+    #[tokio::test]
+    async fn leaving_forgets_a_lent_session() {
+        let voices = Voices::new(songbird::Config::default());
+        let v = voices.of(GuildId::new(1));
+        voices.lent.insert(GuildId::new(1));
+        assert!(v.is_lent());
+        voices.register(GuildId::new(1));
+        let _ = v.leave().await;
+        assert!(!v.is_lent());
     }
 }

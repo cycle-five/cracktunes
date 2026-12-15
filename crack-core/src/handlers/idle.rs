@@ -68,8 +68,15 @@ impl EventHandler for IdleHandler {
         //     None => return Some(Event::Cancel),
         // };
 
-        // Any playing track counts, whether in the queue or beside it.
-        let bot_is_playing = any_track_playing(ctx);
+        // Any playing track counts, whether in the queue or beside it. While
+        // Lavalink holds the voice, songbird plays nothing: the queue says
+        // whether its current track (on Lavalink) is playing.
+        let bot_is_playing = any_track_playing(ctx) || {
+            data.voices.of(self.guild_id).is_lent() && {
+                let queue = data.queues.get(self.guild_id);
+                queue.has_current() && !queue.paused()
+            }
+        };
 
         // if there's a track playing, then reset the counter
         if bot_is_playing {

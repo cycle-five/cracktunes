@@ -6,6 +6,7 @@ mod autoplay_probe;
 pub mod connected;
 pub mod disconnect;
 pub mod guild_queue;
+pub mod lavalink;
 pub mod lease;
 pub mod ops;
 pub mod perms;

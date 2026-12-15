@@ -10,6 +10,24 @@ checks both.
 
 ## Unreleased
 
+## v0.53.0 (2026-12-15)
+
+### Added
+
+- Lavalink as a second player beside songbird, chosen per track (#398). Set
+  `LAVALINK_HOST` (and `LAVALINK_PASSWORD`, `LAVALINK_PORT`,
+  `LAVALINK_SECURE`) to use a Lavalink v4 node. By default YouTube links and
+  searches play on Lavalink and everything else on songbird; `LAVALINK_ROUTE`
+  can be `fallback`, `all` or `off` instead. A YouTube track that songbird
+  cannot open because of a login or age gate is played again on Lavalink.
+  While the node is down, everything plays on songbird. Without
+  `LAVALINK_HOST` nothing changes.
+
+### Changed
+
+- A walk-on theme bought while a track plays on Lavalink is refunded as
+  unplayable: themes are mixed by songbird, which is not connected then.
+
 ## v0.52.3 (2026-12-15)
 
 ### Fixed
