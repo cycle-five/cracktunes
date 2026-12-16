@@ -105,9 +105,21 @@ ADD ./data /data
 # The `--version` is a build-time assertion, not a nicety: it is what turns
 # picking the wrong build back into a failed build rather than a bot that
 # cannot play anything.
-RUN curl -sSL --fail --output /usr/local/bin/yt-dlp https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_musllinux \
+#
+# 🪤 Pinned, NOT `releases/latest`. The image builds with the GitHub Actions
+# layer cache, and a RUN line whose text never changes is a cache hit forever:
+# "latest" was fetched once and replayed into every later image. v0.52.2, built
+# 2026-12-12, still shipped 2026.10.26, whose JS challenge solver (ejs 0.8.0)
+# YouTube's player had broken on 2026-11-23 (yt-dlp#18123): every resolve
+# warned "n challenge solving failed", and stream URLs came back 403. Bumping
+# these two ARGs changes the layer, so the cache cannot hold a stale copy.
+# Take both values from the release's SHA2-256SUMS.
+ARG YT_DLP_VERSION=2026.12.12
+ARG YT_DLP_SHA256=ef3fa2279d4376927febe79aecae088d51b5ee45497c026f7cde650d3f0afbdc
+RUN curl -sSL --fail --output /usr/local/bin/yt-dlp "https://github.com/yt-dlp/yt-dlp/releases/download/${YT_DLP_VERSION}/yt-dlp_musllinux" \
+  && echo "${YT_DLP_SHA256}  /usr/local/bin/yt-dlp" | sha256sum -c - \
   && chmod +x /usr/local/bin/yt-dlp \
-  && /usr/local/bin/yt-dlp --version
+  && test "$(/usr/local/bin/yt-dlp --version)" = "${YT_DLP_VERSION}"
 # Copy the binary from the builder stage
 COPY --from=builder /app/target/dist/cracktunes /app/app
 # Copy the start script from the builder stage
