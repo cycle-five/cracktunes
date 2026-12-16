@@ -10,6 +10,20 @@ checks both.
 
 ## Unreleased
 
+## v0.52.3 (2026-12-15)
+
+### Fixed
+
+- Some YouTube tracks failed to start with "403 Forbidden", one after another.
+  The image carried yt-dlp 2026.10.26, which can no longer solve the JavaScript
+  challenges in YouTube's current player, so every lookup warned "n challenge
+  solving failed" and could hand back stream addresses YouTube then refused.
+  The image now ships yt-dlp 2026.12.12, which solves them again.
+- The image build had kept reusing that old yt-dlp: it downloaded "latest", and
+  the build cache replayed the first download into every later image. yt-dlp is
+  now pinned to a version and checked against its published SHA-256, so each
+  update is a deliberate bump that the cache cannot skip.
+
 ## v0.52.2 (2026-12-12)
 
 ### Fixed
