@@ -15,6 +15,7 @@ use crate::messaging::transport::{Transport, TransportError};
 use crate::Data;
 use crack_music::music::view::{EndKind, TrackEnded};
 use serenity::all::{GenericChannelId, GuildId, MessageId};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -123,12 +124,16 @@ pub async fn report(
 
 /// The ended tracks that ended in error, with their titles.
 pub fn failures(ended: &[TrackEnded]) -> Vec<Failure> {
+    let mut seen = HashSet::new();
     ended
         .iter()
         .filter_map(|t| {
             let EndKind::Failed { reason, error } = &t.ending.kind else {
                 return None;
             };
+            if !seen.insert(t.entry.id) {
+                return None;
+            }
             // The full error stays here, in the log.
             tracing::info!("track {} failed: {error}", t.entry.id);
             Some(Failure {
@@ -428,5 +433,47 @@ mod tests {
             ended(2, EndKind::Stopped),
         ]);
         assert_eq!(got, vec![failed("t0", FailReason::Format)]);
+    }
+
+    #[test]
+    fn a_repeated_failed_track_is_reported_once_in_order() {
+        use crack_music::music::view::{Ending, QueueEntry};
+        let ended = |n: u128, title: &str, reason: FailReason| TrackEnded {
+            entry: QueueEntry {
+                id: uuid::Uuid::from_u128(n),
+                meta: Some(songbird::input::AuxMetadata {
+                    title: Some(title.to_owned()),
+                    ..Default::default()
+                }),
+                requester: None,
+            },
+            ending: Ending {
+                play_time: Duration::ZERO,
+                position: Duration::ZERO,
+                kind: EndKind::Failed {
+                    reason,
+                    error: "boom".to_owned(),
+                },
+            },
+        };
+
+        let same = ended(0, "Pass That Dutch", FailReason::Open);
+        assert_eq!(
+            failures(&[same.clone(), same.clone()]),
+            vec![failed("Pass That Dutch", FailReason::Open)]
+        );
+
+        // Order is kept, later repeats are dropped, and distinct queue entries
+        // sharing a title are both reported.
+        let b = ended(1, "Other", FailReason::Format);
+        let c = ended(2, "Other", FailReason::BrokeOff);
+        assert_eq!(
+            failures(&[same.clone(), b, same, c]),
+            vec![
+                failed("Pass That Dutch", FailReason::Open),
+                failed("Other", FailReason::Format),
+                failed("Other", FailReason::BrokeOff),
+            ]
+        );
     }
 }
