@@ -10,6 +10,12 @@ checks both.
 
 ## Unreleased
 
+### Fixed
+
+- A track that failed to play could appear twice in the "Couldn't play" notice
+  when the player reported its end more than once in the same event. Each failed
+  queue entry is now listed at most once (#638).
+
 ## v0.52.3 (2026-12-15)
 
 ### Fixed
