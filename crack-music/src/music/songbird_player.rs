@@ -60,6 +60,12 @@ pub(crate) fn input_for(link: &PlayLink, http: &reqwest::Client) -> Result<Input
         // 🔒 `new_search`, never `new`: its `ytsearch1:` prefix keeps search
         // text starting with `-` from being read as a yt-dlp option.
         PlayLink::Search(text) => YoutubeDl::new_search(http.clone(), text.clone()).into(),
+        // The router never sends this to songbird; refuse rather than guess.
+        PlayLink::Lavalink(_) => {
+            return Err(CrackedError::Other(
+                "a Lavalink-only link cannot play on songbird",
+            ))
+        },
     })
 }
 

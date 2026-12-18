@@ -139,6 +139,23 @@ impl RoutedPlayer {
         let _ = self.events.send(event);
     }
 
+    /// Where a track starts, and the link to start it with. A
+    /// [`PlayLink::Lavalink`] track goes to the node whatever the route (the
+    /// resolvers already failed it), as `Route::All` sends every track; when
+    /// the node cannot take it, it is an ordinary link for songbird.
+    fn place(&self, link: PlayLink) -> (Backend, PlayLink) {
+        match link {
+            PlayLink::Lavalink(url) if self.route != Route::Off && self.lavalink.ready() => {
+                (Backend::Lavalink, PlayLink::Lavalink(url))
+            },
+            PlayLink::Lavalink(url) => {
+                tracing::warn!("the Lavalink node cannot take the track; playing on songbird");
+                (Backend::Songbird, PlayLink::Url(url))
+            },
+            link => (self.backend_for(), link),
+        }
+    }
+
     fn backend_for(&self) -> Backend {
         if !self.route.wants_lavalink() {
             return Backend::Songbird;
@@ -256,8 +273,9 @@ impl RoutedPlayer {
 
 #[async_trait]
 impl Player for RoutedPlayer {
-    async fn play(&self, req: PlayRequest) {
-        let backend = self.backend_for();
+    async fn play(&self, mut req: PlayRequest) {
+        let (backend, link) = self.place(req.link.clone());
+        req.link = link;
         {
             let mut st = self.st();
             st.tracks.insert(
@@ -286,8 +304,9 @@ impl Player for RoutedPlayer {
         }
     }
 
-    async fn prepare(&self, req: PlayRequest) {
-        let backend = self.backend_for();
+    async fn prepare(&self, mut req: PlayRequest) {
+        let (backend, link) = self.place(req.link.clone());
+        req.link = link;
         self.st().tracks.insert(
             req.id,
             Routed {
@@ -695,6 +714,72 @@ mod tests {
             .calls()
             .iter()
             .any(|c| matches!(c, FakeCall::Prepare { .. })));
+    }
+
+    #[tokio::test]
+    async fn a_lavalink_link_starts_on_the_node_without_a_songbird_attempt() {
+        let mut rig = rig(Route::Fallback, true);
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        rig.router
+            .play(request(a, PlayLink::Lavalink(YT.into())))
+            .await;
+        assert_eq!(played(&rig.lavalink.inner), vec![a]);
+        assert!(played(&rig.songbird).is_empty());
+        // It is one queue entry: its end is the queue's, and a failure on the
+        // node is not retried anywhere.
+        rig.lavalink.inner.fail(a, GATE);
+        let events = drain(&mut rig).await;
+        assert_eq!(events.len(), 2);
+        assert!(matches!(&events[1], PlayerEvent::Ended(i, _) if *i == a));
+        assert!(played(&rig.songbird).is_empty());
+        // The next track goes back to songbird, which takes the voice back.
+        rig.router.play(request(b, PlayLink::Url(YT.into()))).await;
+        assert_eq!(rig.lavalink.releases.load(Ordering::SeqCst), 1);
+        assert_eq!(played(&rig.songbird), vec![b]);
+    }
+
+    #[tokio::test]
+    async fn a_lavalink_link_is_prepared_on_the_node_too() {
+        let rig = rig(Route::Fallback, true);
+        let id = Uuid::new_v4();
+        rig.router
+            .prepare(request(id, PlayLink::Lavalink(YT.into())))
+            .await;
+        assert!(rig
+            .lavalink
+            .inner
+            .calls()
+            .iter()
+            .any(|c| matches!(c, FakeCall::Prepare { .. })));
+        assert!(!rig
+            .songbird
+            .calls()
+            .iter()
+            .any(|c| matches!(c, FakeCall::Prepare { .. })));
+    }
+
+    #[tokio::test]
+    async fn a_lavalink_link_without_a_node_is_a_plain_link_for_songbird() {
+        let down = rig(Route::Fallback, false);
+        let id = Uuid::new_v4();
+        down.router
+            .play(request(id, PlayLink::Lavalink(YT.into())))
+            .await;
+        assert_eq!(played(&down.songbird), vec![id]);
+        assert!(played(&down.lavalink.inner).is_empty());
+        let played_link = down.songbird.calls().into_iter().find_map(|c| match c {
+            FakeCall::Play { link, .. } => Some(link),
+            _ => None,
+        });
+        assert_eq!(played_link, Some(PlayLink::Url(YT.into())));
+
+        let off = rig(Route::Off, true);
+        let id = Uuid::new_v4();
+        off.router
+            .play(request(id, PlayLink::Lavalink(YT.into())))
+            .await;
+        assert_eq!(played(&off.songbird), vec![id]);
+        assert!(played(&off.lavalink.inner).is_empty());
     }
 
     #[tokio::test]

@@ -14,6 +14,11 @@ pub enum PlayLink {
     Direct(String),
     /// Search text for yt-dlp's `ytsearch1:`.
     Search(String),
+    /// An http(s) link only a Lavalink node can play: songbird could not
+    /// resolve it, the node did. The router starts it on the node without a
+    /// songbird attempt; it falls back to [`PlayLink::Url`] when the node is
+    /// not there to take it. Never given to songbird.
+    Lavalink(String),
 }
 
 /// An already-resolved input a player may use once instead of the link.

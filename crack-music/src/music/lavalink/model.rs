@@ -35,6 +35,9 @@ pub struct TrackInfo {
     pub title: String,
     #[serde(default)]
     pub uri: Option<String>,
+    /// The thumbnail, when the source has one.
+    #[serde(default)]
+    pub artwork_url: Option<String>,
     pub source_name: String,
 }
 
