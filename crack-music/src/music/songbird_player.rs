@@ -242,7 +242,8 @@ fn theme_track(input: Input, uuid: Uuid, volume: f32) -> Track {
 /// input if it has one, else its link through [`input_for`], then the
 /// refused-stream retry. A link yt-dlp must not be given yields a track that
 /// was never started (every control of it answers [`TrackGone`]), and so does
-/// a guild with no call registered.
+/// a guild with no call registered, and one whose voice Lavalink holds (#398:
+/// a theme bought then is refunded as unplayable).
 #[expect(
     clippy::disallowed_methods,
     reason = "a walk-on theme is mixed beside the queue on purpose; the one place a track plays outside the queue"
@@ -253,6 +254,15 @@ pub async fn play_theme_beside_queue(
     uuid: Uuid,
     volume: f32,
 ) -> PlayingTrack {
+    if voice.is_lent() {
+        // Lavalink holds the voice: songbird has no connection to mix a theme
+        // into. The theme is never started, so it reads as unplayable.
+        tracing::info!(%uuid, "a theme cannot play while Lavalink holds the voice");
+        return PlayingTrack::new(Arc::new(ThemeControl {
+            id: uuid,
+            handle: None,
+        }));
+    }
     let NewEntry { source, .. } = track.into_new_entry();
     let warm = source.warm.and_then(|warm| warm.take::<Input>().ok());
     let input = match warm {

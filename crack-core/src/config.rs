@@ -351,7 +351,7 @@ pub async fn poise_framework(
         voices: voices.clone(),
         queues: crack_music::music::guild_queue::Queues::new(
             voices.clone(),
-            crack_music::music::songbird_player::SongbirdPlayer::factory(
+            crack_music::music::lavalink::player_factory(
                 voices.clone(),
                 crate::http_utils::get_client().clone(),
             ),

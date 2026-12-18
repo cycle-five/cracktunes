@@ -10,6 +10,24 @@ checks both.
 
 ## Unreleased
 
+## v0.53.0 (2026-12-17)
+
+### Added
+
+- Lavalink as a fallback player beside songbird, chosen per track (#398).
+  Set `LAVALINK_HOST` (and `LAVALINK_PASSWORD`, `LAVALINK_PORT`,
+  `LAVALINK_SECURE`) to use a Lavalink v4 node. songbird still plays every
+  track; a track songbird cannot start (an age or login gate, or any other
+  failure before it plays) is played again on Lavalink, once, and the next
+  track is songbird's again. A track never moves mid-play. `LAVALINK_ROUTE`
+  can be `all` (everything on Lavalink, for testing the node) or `off`.
+  Without `LAVALINK_HOST` nothing changes.
+
+### Changed
+
+- A walk-on theme bought while a fallback track plays on Lavalink is
+  refunded as unplayable: themes are mixed by songbird, which is not connected then.
+
 ## v0.52.3 (2026-12-15)
 
 ### Fixed

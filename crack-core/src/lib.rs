@@ -557,10 +557,7 @@ impl Default for DataInner {
         #[cfg(not(test))]
         let queues = crack_music::music::guild_queue::Queues::new(
             voices.clone(),
-            crack_music::music::songbird_player::SongbirdPlayer::factory(
-                voices.clone(),
-                http_client.clone(),
-            ),
+            crack_music::music::lavalink::player_factory(voices.clone(), http_client.clone()),
         );
         Self {
             start_time: SystemTime::now(),
