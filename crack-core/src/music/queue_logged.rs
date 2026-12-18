@@ -133,6 +133,21 @@ fn lavalink_link(query: &QueryType) -> Option<&str> {
     }
 }
 
+/// Where a listener can donate a throwaway Google account to the Lavalink
+/// pool. Unset or blank leaves the link out of [`rescue_notice`].
+const DONATE_URL_VAR: &str = "LAVALINK_DONATE_URL";
+
+/// What the user is told when the node took a link YouTube refused the bot.
+fn rescue_notice(donate_url: Option<&str>) -> String {
+    let ask = "YouTube blocked your link, but our new lavalink-ops system figured it out. \
+               If you appreciate this, please consider sacrificing your throwaway Google \
+               account on the altar of free music";
+    match donate_url.map(str::trim).filter(|u| !u.is_empty()) {
+        Some(url) => format!("{ask} here: <{url}>"),
+        None => format!("{ask}."),
+    }
+}
+
 /// A queue entry for a link both resolvers failed on, from the Lavalink node,
 /// when one is configured, connected and the route is not `off`. `None`
 /// leaves the caller to return the original resolve error; the node's own
@@ -151,7 +166,15 @@ async fn rescue_on_lavalink(ctx: CrackContext<'_>, query: &QueryType) -> Option<
     )
     .await
     {
-        Ok(ready) => Some(ready),
+        Ok(ready) => {
+            // A lost notice must not cost the user the track.
+            let donate = std::env::var(DONATE_URL_VAR).ok();
+            let notice = CrackedMessage::Other(rescue_notice(donate.as_deref()));
+            if let Err(e) = courier::reply(ctx, notice).await {
+                tracing::warn!("could not send the Lavalink rescue notice: {e}");
+            }
+            Some(ready)
+        },
         Err(reason) => {
             tracing::warn!("Lavalink could not take {url} either: {reason}");
             None
@@ -1159,6 +1182,21 @@ mod lavalink_rescue_tests {
             QueryType::None,
         ] {
             assert_eq!(lavalink_link(&other), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn the_rescue_notice_carries_the_donation_link_when_one_is_set() {
+        let with = rescue_notice(Some(" https://example.test/donate "));
+        assert!(with.starts_with("YouTube blocked your link"), "{with}");
+        assert!(
+            with.ends_with("here: <https://example.test/donate>"),
+            "{with}"
+        );
+        for none in [None, Some(""), Some("  ")] {
+            let without = rescue_notice(none);
+            assert!(without.ends_with("altar of free music."), "{without}");
+            assert!(!without.contains("here"), "{without}");
         }
     }
 }
