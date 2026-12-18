@@ -10,6 +10,15 @@ checks both.
 
 ## Unreleased
 
+## v0.53.2 (2026-12-18)
+
+### Added
+
+- When the Lavalink node takes a link YouTube refused the bot, the user is
+  told so, and asked to consider donating a throwaway Google account to the
+  pool. `LAVALINK_DONATE_URL` adds a link to the message; unset leaves it
+  out.
+
 ## v0.53.1 (2026-12-18)
 
 ### Fixed
