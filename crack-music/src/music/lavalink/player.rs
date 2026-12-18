@@ -57,7 +57,7 @@ impl SessionLender for Voice {
 #[must_use]
 pub fn identifier(link: &PlayLink) -> String {
     match link {
-        PlayLink::Url(url) | PlayLink::Direct(url) => url.clone(),
+        PlayLink::Url(url) | PlayLink::Direct(url) | PlayLink::Lavalink(url) => url.clone(),
         // 🔒 The prefix keeps search text from being read as a link.
         PlayLink::Search(text) => format!("ytsearch:{text}"),
     }
@@ -734,6 +734,7 @@ pub(super) mod fakes {
                 is_stream: false,
                 title: "t".into(),
                 uri: None,
+                artwork_url: None,
                 source_name: "youtube".into(),
             },
             user_data: UserData::default(),

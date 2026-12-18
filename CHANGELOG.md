@@ -10,6 +10,23 @@ checks both.
 
 ## Unreleased
 
+## v0.53.1 (2026-12-18)
+
+### Fixed
+
+- A fresh `/play` of an age-gated YouTube link never reached the Lavalink
+  node. Both resolvers failed on it, so the command returned the error and
+  nothing was queued for the fallback to retry; the fallback only ever
+  fired for a track restored from a saved queue. When a single YouTube video
+  link cannot be resolved and a Lavalink node is connected (and
+  `LAVALINK_ROUTE` is not `off`), the node is now asked to load it, and the
+  track is queued from what the node reports (title, author, length,
+  thumbnail) and starts on Lavalink directly, with no songbird attempt first.
+  It is one queue entry like any other, and the next track goes back to
+  songbird. If the node is not configured, not connected, or cannot load the
+  link either, the original error is shown as before. Searches, playlists
+  and other sources are unchanged.
+
 ## v0.53.0 (2026-12-17)
 
 ### Added

@@ -123,6 +123,42 @@ async fn resolve_many_noted(
     Ok((sources, tracks))
 }
 
+/// The link a YouTube video query names, if the Lavalink node may be asked
+/// for it when both resolvers fail: a single video link on YouTube's hosts.
+/// Searches, playlists, files and other sites are not.
+fn lavalink_link(query: &QueryType) -> Option<&str> {
+    match query {
+        QueryType::VideoLink(url) if source_of_url(url) == Source::Youtube => Some(url),
+        _ => None,
+    }
+}
+
+/// A queue entry for a link both resolvers failed on, from the Lavalink node,
+/// when one is configured, connected and the route is not `off`. `None`
+/// leaves the caller to return the original resolve error; the node's own
+/// reason is logged (it carries no secret).
+async fn rescue_on_lavalink(ctx: CrackContext<'_>, query: &QueryType) -> Option<TrackReadyData> {
+    let url = lavalink_link(query)?;
+    let (node, route) = crack_music::music::lavalink::active()?;
+    let user_id = ctx.author().id;
+    let username = ctx.user_id_to_username_or_default(user_id).await;
+    match crack_music::music::lavalink::rescue::rescue(
+        node.as_ref(),
+        route,
+        url,
+        Some(user_id),
+        Some(username),
+    )
+    .await
+    {
+        Ok(ready) => Some(ready),
+        Err(reason) => {
+            tracing::warn!("Lavalink could not take {url} either: {reason}");
+            None
+        },
+    }
+}
+
 /// Takes a query and returns a track that is ready to be played, along with relevant metadata.
 pub async fn ready_query(
     ctx: CrackContext<'_>,
@@ -222,6 +258,23 @@ pub async fn queue_track_back(
             Some(ready_query(ctx, query_type.clone()).await)
         },
     };
+    // Both resolvers failed: the Lavalink node may still play it (a signed-in
+    // account, a residential IP). The user keeps the original error otherwise.
+    let rescued = match &fallback {
+        Some(Err(_)) => rescue_on_lavalink(ctx, query_type).await,
+        _ => None,
+    };
+    if let Some(ready_track) = rescued {
+        crack_metrics::track_resolved(source, ResolveOutcome::Ok, begin.elapsed());
+        ctx.send_track_metadata_write_msg(&ready_track);
+        let guard = ctx
+            .data()
+            .lock_queue(guild_id, PlaybackOwner::Free, Actor::from_ctx(&ctx))
+            .await?;
+        let queued = _queue_track_ready_back(&guard, ready_track).await?;
+        note_started([source], guild_id);
+        return Ok(queued);
+    }
     // One resolve per user track: the final outcome over both attempts' wall time.
     note_resolve_attempts(source, &attempt, fallback.as_ref(), begin.elapsed());
     let resolved = match (attempt, fallback) {
@@ -1078,5 +1131,34 @@ mod progress_tests {
                 },
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod lavalink_rescue_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_youtube_video_link_goes_to_the_node() {
+        let yt = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        assert_eq!(
+            lavalink_link(&QueryType::VideoLink(yt.to_owned())),
+            Some(yt)
+        );
+        let short = "https://youtu.be/dQw4w9WgXcQ";
+        assert_eq!(
+            lavalink_link(&QueryType::VideoLink(short.to_owned())),
+            Some(short)
+        );
+        for other in [
+            QueryType::VideoLink("https://soundcloud.com/a/b".to_owned()),
+            QueryType::VideoLink("https://cdn.discordapp.com/a.mp3".to_owned()),
+            QueryType::Keywords("never gonna".to_owned()),
+            QueryType::YoutubeSearch("never gonna".to_owned()),
+            QueryType::PlaylistLink("https://www.youtube.com/playlist?list=PL1".to_owned()),
+            QueryType::None,
+        ] {
+            assert_eq!(lavalink_link(&other), None, "{other:?}");
+        }
     }
 }

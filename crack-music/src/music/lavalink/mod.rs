@@ -19,6 +19,7 @@
 pub mod model;
 pub mod node;
 pub mod player;
+pub mod rescue;
 pub mod router;
 
 pub use node::{Node, NodeApi, NodeConfig, NodePassword};
@@ -122,6 +123,13 @@ pub fn configured(http: &reqwest::Client) -> Option<(Arc<Node>, Route)> {
         ))
     })
     .clone()
+}
+
+/// The process's node and route if [`configured`] has already set them up
+/// (the player factory does, at startup) and Lavalink is on; never starts it.
+#[must_use]
+pub fn active() -> Option<(Arc<Node>, Route)> {
+    NODE.get().cloned().flatten()
 }
 
 /// Connect the configured node's websocket as the bot `user`, once. Does
