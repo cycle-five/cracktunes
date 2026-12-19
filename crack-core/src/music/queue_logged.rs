@@ -542,9 +542,27 @@ const PROGRESS_EDIT_INTERVAL: std::time::Duration = std::time::Duration::from_se
 /// every batch is in.
 fn progress_line(queued: usize, total: usize) -> CrackedMessage {
     if queued >= total {
-        CrackedMessage::Other(format!("Queued {total} additional tracks."))
+        CrackedMessage::Other(format!("Queued {} tracks.", total + 1))
     } else {
-        CrackedMessage::Other(format!("Queuing playlist... {queued}/{total}"))
+        CrackedMessage::Other(format!(
+            "Queued {} tracks. Loading the rest… {queued}/{total}",
+            total + 1
+        ))
+    }
+}
+
+/// A list's reply once its first track is in: said at once, while the rest
+/// still loads behind it.
+fn queued_at_once_line(total: usize) -> CrackedMessage {
+    CrackedMessage::Other(format!("Queued {total} tracks. Loading the rest…"))
+}
+
+/// Say a list is queued as soon as its first track is. A failed edit is logged
+/// and must not abort the load.
+async fn show_queued_at_once<S: ReplySink>(sink: &S, reply: &S::Handle, total: usize) {
+    let line = queued_at_once_line(total);
+    if let Err(e) = courier::edit_reply_on(sink, reply, &line, &RenderCx::now()).await {
+        tracing::warn!("Failed to say the list is queued: {e:?}");
     }
 }
 
@@ -590,6 +608,9 @@ pub async fn queue_keyword_list_back(
     }
 
     let total = rest.len();
+    // The first track is in and the order is settled: say so now rather than
+    // when the last batch lands.
+    show_queued_at_once(&PoiseReplies(ctx), reply, total + 1).await;
     let mut queued = 0usize;
     let mut last_edit = std::time::Instant::now();
 
@@ -670,6 +691,9 @@ pub async fn queue_resolved_list_back(
     }
 
     let total = rest.len();
+    // The first track is in and the order is settled: say so now rather than
+    // when the last batch lands.
+    show_queued_at_once(&PoiseReplies(ctx), reply, total + 1).await;
     let mut queued = 0usize;
     let mut last_edit = std::time::Instant::now();
 
@@ -1322,8 +1346,24 @@ mod metrics_tests {
 
 #[cfg(test)]
 mod progress_tests {
-    use super::show_progress;
+    use super::{show_progress, show_queued_at_once};
     use crate::messaging::test_support::{FakeReplies, ReplyOp};
+
+    /// Said once the first track is in, with the whole list's count.
+    #[tokio::test]
+    async fn a_list_says_it_is_queued_before_the_rest_loads() {
+        let replies = FakeReplies::default();
+
+        show_queued_at_once(&replies, &7, 27).await;
+
+        assert_eq!(
+            replies.ops(),
+            vec![ReplyOp::EditHandle {
+                handle: 7,
+                text: "Queued 27 tracks. Loading the rest…".to_string(),
+            }]
+        );
+    }
 
     /// The line is edited through the reply, which is the only way a private
     /// reply can be edited at all.
@@ -1339,11 +1379,11 @@ mod progress_tests {
             vec![
                 ReplyOp::EditHandle {
                     handle: 7,
-                    text: "Queuing playlist... 24/49".to_string(),
+                    text: "Queued 50 tracks. Loading the rest… 24/49".to_string(),
                 },
                 ReplyOp::EditHandle {
                     handle: 7,
-                    text: "Queued 49 additional tracks.".to_string(),
+                    text: "Queued 50 tracks.".to_string(),
                 },
             ]
         );
