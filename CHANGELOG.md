@@ -10,6 +10,41 @@ checks both.
 
 ## Unreleased
 
+## v0.54.0 (2026-12-19)
+
+### Added
+
+- `/play` now reserves a place in the queue and replies at once, before the
+  link or search has resolved. Until it does, the entry shows as "loading…"
+  in the queue. If the lookup fails, the entry is removed and the reply says
+  so. If someone removes the track while it is still loading, that is
+  reported as removed.
+- A round-robin play mode. `/playmode` sets it per server: `linear` (the
+  default, tracks play in the order queued, as before) or `round_robin` (one
+  lane per person, and turns rotate between them). `QUEUE_PLAY_MODE` sets the
+  bot-wide default for servers that have not chosen: `linear` or
+  `round_robin`; unset or anything else means `linear`. The `/gp` game always
+  plays linear.
+- The queue is now organised in blocks. Every `/play` creates a block, and a
+  block remembers the tracks it has played (up to 200 per server). There is no
+  "previous" or block command yet.
+- The `reserve` action in the audit log, for a `/play` that took its place.
+
+### Changed
+
+- A playlist stays one block while it loads, so its tracks stay together.
+- A track moved within the queue joins the block it lands in.
+- Shuffling in round-robin mode stays within blocks.
+- `/skip` and vote-skip, while the only thing at the front of the queue is
+  still loading, answer "nothing playing" and leave the loading entry.
+- The saved queue keeps its blocks, and is saved in play order.
+
+### Notes
+
+- One migration adds a nullable `play_mode` column to `guild_settings`. Run the
+  migrate image before the bot starts. Rolling back to v0.53.2 on the migrated
+  database is safe.
+
 ## v0.53.2 (2026-12-18)
 
 ### Added
