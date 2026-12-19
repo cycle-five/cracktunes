@@ -12,7 +12,7 @@ use crate::commands::voice_or_join_author;
 use crate::commands::{cmd_check_music, help};
 use crate::music::query::{query_type_from_url, ResolvedQuery};
 use crate::music::query_modes::QueryModes;
-use crate::music::queue::{get_mode, get_msg, query_is_blank, queue_track_back};
+use crate::music::queue::{get_mode, get_msg, query_is_blank, queue_track_back, PlayTrace};
 use crate::music::NewQueryType;
 use crate::CrackedResult;
 use crate::{
@@ -23,7 +23,7 @@ use crate::{
     messaging::courier,
     messaging::format::{duration_text, escape, http_url, TrackLabel},
     messaging::interface::now_playing_card,
-    messaging::messages::TRACK_UNTITLED,
+    messaging::messages::{PLAY_REMOVED_WHILE_LOADING, TRACK_UNTITLED},
     messaging::placeholder::{discard_on_err, Placeholder},
     messaging::render::{render, RenderCx, Rendered},
     messaging::transport::DiscordTransport,
@@ -39,14 +39,14 @@ use crate::{
 use ::serenity::all::CreateAutocompleteResponse;
 use ::serenity::all::{CommandInteraction, Message};
 use crack_model::{Card, Footer};
-use crack_music::music::guild_queue::GuildQueue;
+use crack_music::music::guild_queue::{GuildQueue, Place};
 use crack_music::music::view::{Playback, QueueEntry, QueueView};
 use crack_types::QueryType;
 use crack_types::{search_result_to_aux_metadata, Mode, NewAuxMetadata};
 use poise::{serenity_prelude as serenity, ReplyHandle};
 use std::borrow::Cow;
 use std::collections::HashSet;
-use std::{cmp::Ordering, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
 /// Get the guild name.
@@ -406,63 +406,48 @@ fn empty_queue_card() -> Card {
 /// What the play reply says: the track queued and when it plays, the
 /// playlist queued (in words, never its variant name), or what is playing.
 ///
+/// `queued` is the id this command added and where it asked to go (`Next`
+/// keeps the "top" label, `Back` the "queue" one), `None` for a playlist or
+/// a search.
+/// The card is "Now playing" when that id is the front of the queue, and
+/// "Queued" with the wait ahead of it otherwise. An id no longer in the queue
+/// (a skip got there first) says what is playing.
+///
 /// `playback` is asked only by the branches that use it: a playlist or empty
 /// queue reply must not wait on the driver.
 pub async fn build_play_message(
     queue: &QueueView,
     playback: impl AsyncFnOnce() -> Option<Playback>,
-    mode: Mode,
+    queued: Option<(Uuid, Place)>,
     query_type: NewQueryType,
 ) -> CrackedMessage {
-    match queue.len().cmp(&1) {
-        Ordering::Greater => {
-            let NewQueryType(query_type) = query_type;
-            match (query_type, mode) {
-                (
-                    QueryType::VideoLink(_) | QueryType::Keywords(_) | QueryType::NewYoutubeDl(_),
-                    Mode::Next,
-                ) => {
-                    tracing::error!("QueryType::VideoLink|Keywords|NewYoutubeDl, mode: Mode::Next");
-                    let wait = calculate_time_until_play(queue, playback().await, mode).await;
-                    queued(PLAY_TOP, &queue.entries[1], wait)
-                },
-                (
-                    QueryType::VideoLink(_) | QueryType::Keywords(_) | QueryType::NewYoutubeDl(_),
-                    Mode::End,
-                ) => {
-                    tracing::error!("QueryType::VideoLink|Keywords|NewYoutubeDl, mode: Mode::End");
-                    let wait = calculate_time_until_play(queue, playback().await, mode).await;
-                    queued(PLAY_QUEUE, &queue.entries[queue.len() - 1], wait)
-                },
-                (QueryType::PlaylistLink(_) | QueryType::KeywordList(_), y) => {
-                    tracing::error!(
-                        "QueryType::PlaylistLink|QueryType::KeywordList, mode: {:?}",
-                        y
-                    );
-                    CrackedMessage::PlaylistQueued
-                },
-                (QueryType::File(_x_), y) => {
-                    tracing::error!("QueryType::File, mode: {:?}", y);
-                    now_playing(&queue.entries[0], playback().await)
-                },
-                (QueryType::YoutubeSearch(_x), y) => {
-                    tracing::error!("QueryType::YoutubeSearch, mode: {:?}", y);
-                    now_playing(&queue.entries[0], playback().await)
-                },
-                (x, y) => {
-                    tracing::error!("{:?} {:?} {:?}", x, y, mode);
-                    now_playing(&queue.entries[0], playback().await)
-                },
-            }
+    let Some(front) = queue.current() else {
+        tracing::warn!("No tracks in queue, this only happens when an interactive search is done with an empty queue.");
+        return CrackedMessage::Card(Box::new(empty_queue_card()));
+    };
+    let NewQueryType(query_type) = query_type;
+    match queued {
+        Some((id, _)) if id != front.id => match queue.entries.iter().find(|e| e.id == id) {
+            Some(track) => {
+                let wait = time_until(queue, playback().await, id);
+                let author = match queued {
+                    Some((_, Place::Next)) => PLAY_TOP,
+                    _ => PLAY_QUEUE,
+                };
+                self::queued(author, track, wait)
+            },
+            None => now_playing(front, playback().await),
         },
-        Ordering::Equal => {
-            tracing::warn!("Only one track in queue, just playing it.");
-            now_playing(&queue.entries[0], playback().await)
+        Some(_) => now_playing(front, playback().await),
+        None if queue.len() > 1
+            && matches!(
+                query_type,
+                QueryType::PlaylistLink(_) | QueryType::KeywordList(_)
+            ) =>
+        {
+            CrackedMessage::PlaylistQueued
         },
-        Ordering::Less => {
-            tracing::warn!("No tracks in queue, this only happens when an interactive search is done with an empty queue.");
-            CrackedMessage::Card(Box::new(empty_queue_card()))
-        },
+        None => now_playing(front, playback().await),
     }
 }
 
@@ -476,11 +461,11 @@ pub async fn build_play_message(
 pub async fn build_play_reply(
     queue: &QueueView,
     playback: impl AsyncFnOnce() -> Option<Playback>,
-    mode: Mode,
+    queued: Option<(Uuid, Place)>,
     query_type: NewQueryType,
     text: Option<&TextPerms>,
 ) -> Rendered {
-    let msg = build_play_message(queue, playback, mode, query_type).await;
+    let msg = build_play_message(queue, playback, queued, query_type).await;
     with_notice(render(&msg, &RenderCx::now()), degraded_delivery(text))
 }
 
@@ -506,13 +491,34 @@ fn with_notice(mut out: Rendered, notice: Option<NoticeDelivery>) -> Rendered {
     }
 }
 
+/// Whether the now-playing status follows a `/play`'s reply.
+///
+/// A single track posts it when the entry it filled is the current entry; a
+/// track removed before it loaded posts nothing. Playlists and searches add no
+/// single entry, and post it when they started a song in an idle bot.
+fn post_status(
+    queued: Option<Uuid>,
+    removed: bool,
+    queue_now: &QueueView,
+    was_empty: bool,
+) -> bool {
+    match queued {
+        Some(id) => queue_now
+            .entries
+            .first()
+            .is_some_and(|front| front.id == id),
+        None if removed => false,
+        None => crate::messaging::status::play_started_song(was_empty, queue_now.len()),
+    }
+}
+
 /// What `/play` knows once its placeholder has become the reply.
 struct FilledReply {
     shortfall: Option<ListingShortfall>,
-    was_empty: bool,
+    /// Whether the now-playing status follows the reply.
+    post_status: bool,
     /// Whether `match_mode` put a track in the queue.
     outcome: PlayOutcome,
-    queue_len: usize,
     after_query_type: std::time::Instant,
     after_move_on: std::time::Instant,
     after_refetch_queue: std::time::Instant,
@@ -566,7 +572,14 @@ async fn fill_search_reply(
 
     // FIXME: Super hacky, fix this shit.
     // This is actually where the track gets queued into the internal queue, it's the main work function.
-    match_mode(ctx, mode, query_type.clone(), search_msg.clone()).await?;
+    match_mode(
+        ctx,
+        mode,
+        query_type.clone(),
+        search_msg.clone(),
+        &mut watch.trace,
+    )
+    .await?;
 
     let after_move_on = std::time::Instant::now();
 
@@ -588,18 +601,35 @@ async fn fill_search_reply(
         crate::music::perms::resolve(ctx.cache(), gid, ctx.channel_id(), ctx.author().id)
             .map(|p| p.text)
     });
-    let reply = build_play_reply(
+    // The track this command added is the one it reserved: known by id, not
+    // found by what is new. A playlist or a search adds no single track the
+    // reply is about.
+    let queued_id = watch.trace.queued;
+    let reply = if watch.trace.removed {
+        render(
+            &CrackedMessage::Other(PLAY_REMOVED_WHILE_LOADING.to_string()),
+            &RenderCx::now(),
+        )
+    } else {
+        build_play_reply(
+            &queue_now,
+            async || match queue_now.entries.first() {
+                // The first entry's own state, even if a skip has since moved on.
+                Some(first) => queue.playback_of(first.id).await,
+                None => None,
+            },
+            queued_id,
+            query_type,
+            text_perms.as_ref(),
+        )
+        .await
+    };
+    let post_status = post_status(
+        queued_id.map(|(id, _)| id),
+        watch.trace.removed,
         &queue_now,
-        async || match queue_now.entries.first() {
-            // The first entry's own state, even if a skip has since moved on.
-            Some(first) => queue.playback_of(first.id).await,
-            None => None,
-        },
-        mode,
-        query_type,
-        text_perms.as_ref(),
-    )
-    .await;
+        was_empty,
+    );
 
     let after_embed = std::time::Instant::now();
 
@@ -607,12 +637,12 @@ async fn fill_search_reply(
 
     Ok(FilledReply {
         shortfall,
-        was_empty,
-        outcome: queued_outcome(
+        post_status,
+        outcome: play_outcome(
+            watch.trace,
             watch.before.as_ref().unwrap_or(&HashSet::new()),
             &queue_now.ids(),
         ),
-        queue_len: queue_now.len(),
         after_query_type,
         after_move_on,
         after_refetch_queue,
@@ -638,6 +668,23 @@ pub fn queued_outcome(before: &HashSet<Uuid>, after: &HashSet<Uuid>) -> PlayOutc
     }
 }
 
+/// What a `/play` queued. The single-track path knows exactly: its place was
+/// removed (nothing queued, whatever else landed meanwhile) or filled. Only a
+/// path that reserved nothing (a playlist) falls back to the id diff.
+pub fn play_outcome(
+    trace: PlayTrace,
+    before: &HashSet<Uuid>,
+    after: &HashSet<Uuid>,
+) -> PlayOutcome {
+    if trace.removed {
+        PlayOutcome::NothingQueued
+    } else if trace.queued.is_some() {
+        PlayOutcome::Queued
+    } else {
+        queued_outcome(before, after)
+    }
+}
+
 /// What `play_core` saw of the queue, kept outside its body so a late error
 /// can still say whether anything was queued.
 #[derive(Default)]
@@ -645,6 +692,8 @@ pub struct QueueWatch {
     queue: Option<Arc<GuildQueue>>,
     /// The track ids just before `match_mode` ran.
     before: Option<HashSet<Uuid>>,
+    /// What the single-track path reserved, and whether it was removed.
+    trace: PlayTrace,
 }
 
 impl QueueWatch {
@@ -653,7 +702,7 @@ impl QueueWatch {
         match (&self.queue, &self.before) {
             (Some(queue), Some(before)) => {
                 let now = queue.view().await.ids();
-                queued_outcome(before, &now)
+                play_outcome(self.trace, before, &now)
             },
             _ => PlayOutcome::NothingQueued,
         }
@@ -796,9 +845,8 @@ async fn play_body(
     // in `fill_search_reply`, and its error takes the placeholder down with it.
     let FilledReply {
         shortfall,
-        was_empty,
+        post_status,
         outcome,
-        queue_len,
         after_query_type: _after_query_type,
         after_move_on: _after_move_on,
         after_refetch_queue: _after_refetch_queue,
@@ -836,7 +884,7 @@ async fn play_body(
 
     // A `/play` that started a song is a now-playing moment. The status follows
     // the reply, so a visible reply ends up directly above it.
-    if crate::messaging::status::play_started_song(was_empty, queue_len) {
+    if post_status {
         // The floor is the newest visible reply -- the footnote if one was
         // sent, else the search reply edited into the result -- because its
         // gateway echo may not have reached the cache yet. An ephemeral reply
@@ -952,6 +1000,7 @@ async fn match_mode(
     query_type: NewQueryType,
     //search_msg: &'a mut ReplyHandle<'a>,
     search_msg: ReplyHandle<'_>,
+    trace: &mut PlayTrace,
 ) -> CrackedResult<()> {
     tracing::info!("mode: {:?}", mode);
 
@@ -960,7 +1009,7 @@ async fn match_mode(
     // let ctx = Arc::new(ctx.clone());
     match mode {
         Mode::Search => {
-            let res = query_type.mode_search(ctx).await?;
+            let res = query_type.mode_search(ctx, &search_msg, trace).await?;
             if res.is_empty() {
                 Err(CrackedError::Other("No results found!"))
             } else {
@@ -970,17 +1019,18 @@ async fn match_mode(
         Mode::DownloadMKV => query_type.mode_download(ctx, false).await.map(|_| ()),
         Mode::DownloadMP3 => query_type.mode_download(ctx, true).await.map(|_| ()),
         Mode::End => query_type
-            .mode_end(ctx, search_msg.clone())
+            .mode_end(ctx, search_msg.clone(), trace)
             .await
             .map(|_| ()),
         Mode::Next => query_type
-            .mode_next(ctx, search_msg.clone())
+            .mode_next(ctx, search_msg.clone(), trace)
             .await
             .map(|_| ()),
         Mode::Jump => query_type.mode_jump(ctx).await.map(|_| ()),
-        Mode::All | Mode::Reverse | Mode::Shuffle => {
-            query_type.mode_rest(ctx, search_msg).await.map(|_| ())
-        },
+        Mode::All | Mode::Reverse | Mode::Shuffle => query_type
+            .mode_rest(ctx, search_msg, trace)
+            .await
+            .map(|_| ()),
     }
 }
 
@@ -1054,40 +1104,31 @@ async fn match_mode(
 //     tracing::info!("mode: {:?}", mode);
 // }
 
-/// How long until the track just queued plays: what is left of the one
-/// playing, plus the length of each track between them. `None` when any of
-/// those lengths is unknown (a live stream, a track nothing measured), since
-/// an estimate built on a guess is worse than none.
-async fn calculate_time_until_play(
-    queue: &QueueView,
-    playback: Option<Playback>,
-    mode: Mode,
-) -> Option<Duration> {
-    let playing = queue.current()?;
+/// How long until entry `id` plays: what is left of the one playing, plus the
+/// length of each entry listed before `id`. `None` when `id` is not queued, or
+/// when any length that counts is unknown (a live stream, a track nothing
+/// measured, one that rounds to zero): an estimate built on a guess is worse
+/// than none.
+///
+/// 🔑 `queue.entries` is in play order, so "before" is what plays before, in
+/// either mode. 🪤 A pending entry has no length yet and counts as zero, so
+/// while places are held ahead of it the estimate is the least it can be.
+fn time_until(queue: &QueueView, playback: Option<Playback>, id: Uuid) -> Option<Duration> {
+    let at = queue.entries.iter().position(|e| e.id == id)?;
+    if at == 0 {
+        return Some(Duration::ZERO);
+    }
+    let known = |e: &QueueEntry| {
+        if e.pending {
+            return Some(Duration::ZERO);
+        }
+        e.duration().filter(|d| d.as_secs() > 0)
+    };
     // `None`: a driver that does not answer reads as "just started".
     let elapsed = playback.map_or(Duration::ZERO, |p| p.position);
-    let between = match mode {
-        // The new track is next: nothing is between them.
-        Mode::Next => &[][..],
-        // The new track is last: everything but the two ends is between.
-        _ => queue.entries.get(1..queue.len() - 1).unwrap_or_default(),
-    };
-    let lengths = between.iter().map(QueueEntry::duration).collect::<Vec<_>>();
-    time_until_play(playing.duration(), elapsed, &lengths)
-}
-
-/// The wait before a new track: the rest of the one playing (`elapsed` into
-/// `playing`), plus every length in `between`. `None` if any length is
-/// unknown or rounds to zero, the same rule as `format::duration_text`.
-fn time_until_play(
-    playing: Option<Duration>,
-    elapsed: Duration,
-    between: &[Option<Duration>],
-) -> Option<Duration> {
-    let known = |d: Option<Duration>| d.filter(|d| d.as_secs() > 0);
-    let mut wait = known(playing)?.saturating_sub(elapsed);
-    for length in between {
-        wait = wait.checked_add(known(*length)?)?;
+    let mut wait = known(&queue.entries[0])?.saturating_sub(elapsed);
+    for entry in &queue.entries[1..at] {
+        wait = wait.checked_add(known(entry)?)?;
     }
     Some(wait)
 }
@@ -1268,7 +1309,7 @@ mod degraded_notice_wiring_tests {
         let out = build_play_reply(
             &QueueView::default(),
             async || None,
-            Mode::End,
+            None,
             NewQueryType(QueryType::Keywords("anything".to_string())),
             text,
         )
@@ -1294,7 +1335,7 @@ mod degraded_notice_wiring_tests {
         let out = build_play_reply(
             &QueueView::default(),
             async || None,
-            Mode::End,
+            None,
             NewQueryType(QueryType::Keywords("anything".to_string())),
             Some(&perms(TEXT_REQUIRED - Permissions::EMBED_LINKS)),
         )
@@ -1368,81 +1409,239 @@ mod degraded_notice_wiring_tests {
 #[cfg(test)]
 mod time_until_play_tests {
     use super::*;
-    use crate::music::audit::{Actor, BotReason};
-    use crate::music::ops::test_support::GUILD;
-    use crate::music::queue::enqueue_input_back;
-    use crate::music::PlaybackOwner;
-    use crate::{Data, DataInner};
-    use crack_music::music::player::PlaySource;
+    use crack_music::music::view::Requester;
     use songbird::input::AuxMetadata;
 
-    /// An offline queue whose tracks have these lengths, in seconds.
-    async fn queue_of(lengths: &[Option<u64>]) -> (Arc<GuildQueue>, QueueView) {
-        let data = Data(Arc::new(DataInner::default()));
-        let guard = data
-            .lock_queue(GUILD, PlaybackOwner::Free, Actor::bot(BotReason::Autopause))
-            .await
-            .unwrap();
-        for (i, length) in lengths.iter().enumerate() {
-            let metadata = AuxMetadata {
-                title: Some(format!("t{i}")),
+    fn s(secs: u64) -> Option<Duration> {
+        Some(Duration::from_secs(secs))
+    }
+
+    /// A ready entry of this length in seconds (`None`: nobody measured it).
+    fn entry(n: u128, length: Option<u64>) -> QueueEntry {
+        QueueEntry::new(
+            Uuid::from_u128(n),
+            Some(AuxMetadata {
+                title: Some(format!("t{n}")),
                 duration: length.map(Duration::from_secs),
                 ..Default::default()
-            };
-            let source = PlaySource::url(format!("https://example.invalid/{i}"));
-            enqueue_input_back(&guard, source, Some(metadata), None).await;
+            }),
+            Some(Requester::Auto),
+        )
+    }
+
+    /// A place held for a track still resolving: a title and nothing else.
+    fn pending(n: u128) -> QueueEntry {
+        QueueEntry {
+            pending: true,
+            meta: Some(AuxMetadata {
+                title: Some(format!("t{n}")),
+                ..Default::default()
+            }),
+            ..entry(n, None)
         }
-        let own = data.queue(GUILD);
-        let view = own.view().await;
-        (own, view)
     }
 
-    /// The wait for the last track of `lengths`, bounded: `get_info` never
-    /// answers on an offline call, and the reply must not wait for it.
-    async fn wait_for(lengths: &[Option<u64>], mode: Mode) -> Option<Duration> {
-        let (own, queue) = queue_of(lengths).await;
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let playing = own.playback().await;
-            calculate_time_until_play(&queue, playing, mode).await
+    fn view(entries: Vec<QueueEntry>) -> QueueView {
+        QueueView {
+            channel: None,
+            entries,
+        }
+    }
+
+    fn at(position: u64) -> Option<Playback> {
+        Some(Playback {
+            position: Duration::from_secs(position),
+            play_time: Duration::from_secs(position),
+            playing: true,
+            paused: false,
+            looping: false,
         })
-        .await
-        .expect("calculate_time_until_play outlived its bound")
     }
 
-    /// Each track ahead counts its own length. It used to count the playing
-    /// track's length for every one of them, so a live stream in the middle
-    /// went unnoticed. (Offline, the playing track reads as just started.)
-    // Paused clock: `get_info` never answers on an offline call, so each read
-    // waits out `TRACK_INFO_TIMEOUT`; paused, tokio skips straight to it.
-    #[tokio::test(start_paused = true)]
-    async fn the_wait_adds_up_each_track_ahead() {
-        assert_eq!(
-            wait_for(&[Some(100), Some(30), Some(10)], Mode::End).await,
-            Some(Duration::from_secs(130))
+    fn id(n: u128) -> Uuid {
+        Uuid::from_u128(n)
+    }
+
+    /// A single track posts the status when the entry it filled is the
+    /// current one -- not by whether the queue was empty before.
+    #[test]
+    fn the_status_follows_a_fill_of_the_current_entry() {
+        let q = view(vec![entry(1, Some(60)), entry(2, Some(60))]);
+        // Filled the front: the status, even though the queue was not empty.
+        assert!(post_status(Some(id(1)), false, &q, false));
+        // Filled behind the playing track: no status.
+        assert!(!post_status(Some(id(2)), false, &q, true));
+        // Removed before it loaded: nothing to announce.
+        assert!(!post_status(None, true, &q, true));
+    }
+
+    /// Playlists add no single entry and keep the old test: they started a
+    /// song in an idle bot.
+    #[test]
+    fn a_playlist_still_posts_the_status_when_it_started_a_song() {
+        let q = view(vec![entry(1, Some(60)), entry(2, Some(60))]);
+        assert!(post_status(None, false, &q, true));
+        assert!(!post_status(None, false, &q, false));
+        assert!(!post_status(None, false, &view(vec![]), true));
+    }
+
+    /// The reply for a place removed while it loaded says so, in words.
+    #[test]
+    fn a_removed_track_is_told_so() {
+        let text = render(
+            &CrackedMessage::Other(PLAY_REMOVED_WHILE_LOADING.to_string()),
+            &RenderCx::now(),
         );
-        assert_eq!(
-            wait_for(&[Some(100), None, Some(10)], Mode::End).await,
-            None
-        );
-        // Queued next: only the playing track is ahead of it.
-        assert_eq!(
-            wait_for(&[Some(100), None, Some(10)], Mode::Next).await,
-            Some(Duration::from_secs(100))
-        );
+        assert!(format!("{text:?}").contains("That track was removed before it loaded."));
+    }
+
+    /// Entries are in play order, so what is ahead of `id` is what is listed
+    /// before it: what is left of the front, then each track in between.
+    #[test]
+    fn time_until_sums_what_is_ahead_in_play_order() {
+        let queue = view(vec![
+            entry(1, Some(100)),
+            entry(2, Some(30)),
+            entry(3, Some(10)),
+        ]);
+        assert_eq!(time_until(&queue, at(40), id(3)), s(60 + 30));
+        // The track that sits second waits only for the front.
+        assert_eq!(time_until(&queue, at(40), id(2)), s(60));
+        // A driver that does not answer reads as "just started".
+        assert_eq!(time_until(&queue, None, id(3)), s(130));
+    }
+
+    /// A place still resolving has no length, and is not a reason to give no
+    /// estimate: it adds nothing, so the estimate is the least it can be.
+    #[test]
+    fn time_until_counts_pending_as_zero() {
+        let queue = view(vec![entry(1, Some(100)), pending(2), entry(3, Some(10))]);
+        assert_eq!(time_until(&queue, None, id(3)), s(100));
+        // A pending front is the same: nothing of it is left to wait for.
+        let queue = view(vec![pending(1), entry(2, Some(30)), entry(3, Some(10))]);
+        assert_eq!(time_until(&queue, None, id(3)), s(30));
+    }
+
+    #[test]
+    fn time_until_of_the_current_is_zero() {
+        let queue = view(vec![entry(1, Some(100)), entry(2, Some(30))]);
+        assert_eq!(time_until(&queue, at(40), id(1)), s(0));
+        assert_eq!(time_until(&queue, None, id(9)), None, "an id not queued");
+    }
+
+    /// "Estimated time until play: ∞" (a live stream playing) and "00:00" (a
+    /// length nobody knew) were both computed from an unknown length.
+    #[test]
+    fn an_unknown_length_ahead_means_no_estimate() {
+        let ahead = |lengths: &[Option<u64>]| {
+            let entries = lengths
+                .iter()
+                .zip(1..)
+                .map(|(l, n)| entry(n, *l))
+                .collect::<Vec<_>>();
+            let last = id(entries.len() as u128);
+            time_until(&view(entries), None, last)
+        };
+        assert_eq!(ahead(&[None, Some(10)]), None);
+        assert_eq!(ahead(&[Some(100), None, Some(10)]), None);
+        assert_eq!(ahead(&[Some(100), Some(0), Some(10)]), None);
+        assert_eq!(ahead(&[Some(0), Some(10)]), None);
+    }
+
+    #[test]
+    fn the_estimate_is_what_is_left_of_the_playing_track_plus_the_rest() {
+        let queue = view(vec![
+            entry(1, Some(100)),
+            entry(2, Some(30)),
+            entry(3, Some(5)),
+            entry(4, Some(1)),
+        ]);
+        assert_eq!(time_until(&queue, at(40), id(4)), s(95));
+        // A position past the reported end (it happens) is not a panic.
+        assert_eq!(time_until(&queue, at(130), id(3)), s(30));
+    }
+
+    /// The card says "Now playing" for the front and "Queued" for the rest,
+    /// whichever mode put the track where it is.
+    #[tokio::test]
+    async fn the_card_is_now_playing_only_for_the_front() {
+        let queue = view(vec![entry(1, Some(100)), entry(2, Some(273))]);
+        let card = |queued: (Uuid, Place)| {
+            let queue = queue.clone();
+            async move {
+                build_play_message(
+                    &queue,
+                    async || at(10),
+                    Some(queued),
+                    NewQueryType(QueryType::Keywords("x".into())),
+                )
+                .await
+            }
+        };
+        assert!(matches!(
+            card((id(1), Place::Back)).await,
+            CrackedMessage::NowPlayingCard(_)
+        ));
+        match card((id(2), Place::Back)).await {
+            CrackedMessage::Queued(card) => {
+                assert_eq!(card.label.title.as_deref(), Some("t2"));
+                assert_eq!(card.wait, s(90));
+                assert_eq!(card.author, PLAY_QUEUE);
+            },
+            other => panic!("not a queued card: {other:?}"),
+        }
+    }
+
+    /// 🪤 `/play next` says "top", every other queued reply "queue": a linear
+    /// guild saw the "top" label before this took ids, and still must.
+    #[tokio::test]
+    async fn the_queued_card_keeps_the_label_of_where_it_went() {
+        let queue = view(vec![entry(1, Some(100)), entry(2, Some(30))]);
+        let author = |at: Place| {
+            let queue = queue.clone();
+            async move {
+                match build_play_message(
+                    &queue,
+                    async || None,
+                    Some((id(2), at)),
+                    NewQueryType(QueryType::Keywords("x".into())),
+                )
+                .await
+                {
+                    CrackedMessage::Queued(card) => card.author,
+                    other => panic!("not a queued card: {other:?}"),
+                }
+            }
+        };
+        assert_eq!(author(Place::Next).await, PLAY_TOP);
+        assert_eq!(author(Place::Back).await, PLAY_QUEUE);
+    }
+
+    /// A reply for a track a skip has since taken off the queue says what
+    /// plays, not nothing.
+    #[tokio::test]
+    async fn a_track_no_longer_queued_falls_back_to_what_is_playing() {
+        let queue = view(vec![entry(1, Some(100))]);
+        let msg = build_play_message(
+            &queue,
+            async || at(10),
+            Some((id(7), Place::Back)),
+            NewQueryType(QueryType::Keywords("x".into())),
+        )
+        .await;
+        assert!(matches!(msg, CrackedMessage::NowPlayingCard(_)));
     }
 
     /// The queued reply, end to end: the card is the new track's, with its
     /// length and the wait ahead of it; behind a live stream, the length only.
-    // Paused clock: `get_info` never answers on an offline call, so each read
-    // waits out `TRACK_INFO_TIMEOUT`; paused, tokio skips straight to it.
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_queued_reply_says_the_new_tracks_length_and_its_wait() {
         let footer = |lengths: &'static [Option<u64>]| async move {
-            let (own, queue) = queue_of(lengths).await;
+            let entries: Vec<_> = lengths.iter().zip(1..).map(|(l, n)| entry(n, *l)).collect();
             let out = build_play_reply(
-                &queue,
-                async || own.playback().await,
-                Mode::End,
+                &view(entries),
+                async || None,
+                Some((id(2), Place::Back)),
                 NewQueryType(QueryType::Keywords("anything".into())),
                 None,
             )
@@ -1452,7 +1651,7 @@ mod time_until_play_tests {
             )
             .unwrap();
             assert_eq!(v["author"]["name"], PLAY_QUEUE);
-            assert_eq!(v["title"], "t1");
+            assert_eq!(v["title"], "t2");
             v["footer"]["text"].as_str().map(str::to_owned)
         };
         assert_eq!(
@@ -1462,32 +1661,6 @@ mod time_until_play_tests {
         assert_eq!(
             footer(&[None, Some(273)]).await.as_deref(),
             Some("Track duration: 4:33")
-        );
-    }
-
-    /// "Estimated time until play: ∞" (a live stream playing) and "00:00" (a
-    /// length nobody knew) were both computed from an unknown length.
-    #[test]
-    fn an_unknown_length_ahead_means_no_estimate() {
-        let s = |secs| Some(Duration::from_secs(secs));
-        assert_eq!(time_until_play(None, Duration::ZERO, &[]), None);
-        assert_eq!(time_until_play(s(100), Duration::ZERO, &[None]), None);
-        assert_eq!(time_until_play(s(100), Duration::ZERO, &[s(0)]), None);
-        assert_eq!(time_until_play(s(0), Duration::ZERO, &[]), None);
-    }
-
-    #[test]
-    fn the_estimate_is_what_is_left_of_the_playing_track_plus_the_rest() {
-        let s = |secs| Some(Duration::from_secs(secs));
-        assert_eq!(time_until_play(s(100), Duration::from_secs(40), &[]), s(60));
-        assert_eq!(
-            time_until_play(s(100), Duration::from_secs(40), &[s(30), s(5)]),
-            s(95)
-        );
-        // A position past the reported end (it happens) is not a panic.
-        assert_eq!(
-            time_until_play(s(100), Duration::from_secs(130), &[s(30)]),
-            s(30)
         );
     }
 }
@@ -1584,7 +1757,7 @@ mod tests {
         let out = build_play_reply(
             &queue,
             async || own.playback().await,
-            Mode::End,
+            None,
             NewQueryType(QueryType::PlaylistLink(
                 "https://www.youtube.com/playlist?list=x".into(),
             )),
@@ -1623,6 +1796,31 @@ mod tests {
         assert_eq!(
             play_settlement(&Err(failed(PlayOutcome::NothingQueued))),
             Settlement::Refund
+        );
+    }
+
+    #[test]
+    fn a_removed_place_is_nothing_queued_even_if_another_track_landed() {
+        let trace = PlayTrace {
+            queued: None,
+            removed: true,
+        };
+        // Someone else's track (a new id) landed in the same window.
+        assert_eq!(
+            play_outcome(trace, &ids(&[1]), &ids(&[1, 2])),
+            PlayOutcome::NothingQueued
+        );
+        let filled = PlayTrace {
+            queued: Some((Uuid::from_u128(5), Place::Back)),
+            removed: false,
+        };
+        assert_eq!(
+            play_outcome(filled, &ids(&[1]), &ids(&[1])),
+            PlayOutcome::Queued
+        );
+        assert_eq!(
+            play_outcome(PlayTrace::default(), &ids(&[1]), &ids(&[1, 2])),
+            PlayOutcome::Queued
         );
     }
 

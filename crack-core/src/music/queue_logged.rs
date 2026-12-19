@@ -3,8 +3,8 @@
 //! primitives they call stay in `queue.rs`, which re-exports this file.
 
 use super::queue::{
-    _queue_track_ready_back, enqueue_resolved_tracks_at, enqueue_resolved_tracks_back,
-    queue_resolved_track_back, queue_track_ready_front, TrackReadyData,
+    build_track, enqueue_resolved_tracks_at, enqueue_resolved_tracks_back, new_track, ListLoad,
+    QueuedTrack, TrackReadyData,
 };
 use crate::music::from_ctx::ActorFromCtx;
 use crate::{
@@ -21,10 +21,13 @@ use crate::{
     Context as CrackContext, Error,
 };
 use crack_metrics::{FailureReason, ResolveOutcome, Source};
+use crack_music::music::guild_queue::{Place, Reservation};
+use crack_music::music::ops::{self, Filled};
 use crack_music::music::player::PlaySource;
-use crack_music::music::view::{QueueEntry, QueueView};
+use crack_music::music::view::{QueueEntry, QueueView, Requester};
+use crack_music::music::MusicData;
 use crack_testing::{CrackTrackClient, ResolvedTrack};
-use crack_types::{Mode, NewAuxMetadata, QueryType};
+use crack_types::{NewAuxMetadata, QueryType};
 use serenity::all::GuildId;
 use serenity::all::Message;
 
@@ -211,61 +214,154 @@ pub async fn ready_query(
     })
 }
 
-/// Pushes a track to the front of the queue.
+/// The longest label a pending entry shows.
+pub const LABEL_MAX: usize = 80;
+
+/// `s` as a label: at most [`LABEL_MAX`] characters, the cut marked with `…`.
+#[must_use]
+pub fn truncate_label(s: &str) -> String {
+    if s.chars().count() <= LABEL_MAX {
+        return s.to_owned();
+    }
+    s.chars()
+        .take(LABEL_MAX - 1)
+        .chain(std::iter::once('…'))
+        .collect()
+}
+
+/// What a pending entry is called while its track resolves: the link, the
+/// keywords or the file name, cut to [`LABEL_MAX`].
+#[must_use]
+pub fn label_of(query: &QueryType) -> String {
+    let raw = match query {
+        QueryType::VideoLink(text)
+        | QueryType::PlaylistLink(text)
+        | QueryType::Keywords(text)
+        | QueryType::YoutubeSearch(text) => text.clone(),
+        QueryType::KeywordList(list) => format!("{} tracks", list.len()),
+        QueryType::File(file) => file.filename.to_string(),
+        QueryType::NewYoutubeDl((_, metadata)) => metadata
+            .title
+            .clone()
+            .or_else(|| metadata.source_url.clone())
+            .unwrap_or_else(|| "track".to_owned()),
+        QueryType::None => "track".to_owned(),
+    };
+    truncate_label(&raw)
+}
+
+/// What a `/play` learned while its track resolved, for the reply and the
+/// shop's refund.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PlayTrace {
+    /// The entry this command reserved and where it asked it to go.
+    pub queued: Option<(uuid::Uuid, Place)>,
+    /// The reserved place was removed before the track loaded.
+    pub removed: bool,
+}
+
+/// How a resolved track ended up in the place that was held for it.
+#[derive(Debug, Clone)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one value per /play, read once; the entry is `ops::Filled`'s, verbatim"
+)]
+pub enum PlayedInto {
+    /// Queued where the place was.
+    Queued(QueueEntry),
+    /// The place was removed while the track resolved: nothing was queued.
+    Removed,
+    /// A game owns playback: the place was given up.
+    GameInProgress,
+}
+
+/// What a query resolved to, before it becomes a queue entry.
+enum Resolution {
+    Ready(Box<TrackReadyData>),
+    Resolved(Box<ResolvedTrack<'static>>),
+}
+
+/// Hold a place in the queue for `query_type`, labelled with it, until the
+/// track is known. The lease is held for this and no longer.
 ///
-/// Not itself in the guard-parameter group ([`queue_track_ready_front`] is):
-/// `ready_query` is the slow leg (it can hit the network), so the guard is
-/// acquired here internally, after readying completes, and held only for the
-/// enqueue that follows. A guard taken by the caller before this call would
-/// wrap the whole readying step, which is exactly the "second /play waits out
-/// the first one's resolution" shape the funnel exists to avoid.
-pub async fn queue_track_front(
+/// Dropping the reservation unfilled gives the place up.
+///
+/// # Errors
+/// A game owns playback, or the command is not in a guild.
+pub async fn reserve_track(
     ctx: CrackContext<'_>,
     query_type: &QueryType,
-) -> Result<QueueView, CrackedError> {
+    at: Place,
+) -> Result<Reservation, CrackedError> {
     let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
     // A user queued something, so autoplay's buffered picks -- chosen from
     // what played before -- no longer apply (Ruling 49).
     ctx.data().autoplay_buffer.clear(guild_id);
-    let source = source_of(query_type);
-    let begin = std::time::Instant::now();
-    let readied = ready_query(ctx, query_type.clone()).await;
-    note_resolve(source, &readied, begin.elapsed());
-    let ready_track = readied?;
-    // Logged BEFORE the guard is taken and before `ready_track` is moved into
-    // the enqueue below. The send is a non-blocking channel push, so it costs
-    // the play path nothing.
-    ctx.send_track_metadata_write_msg(&ready_track);
     let guard = ctx
         .data()
         .lock_queue(guild_id, PlaybackOwner::Free, Actor::from_ctx(&ctx))
         .await?;
-    let q = queue_track_ready_front(&guard, ready_track).await?;
-    note_started([source], guild_id);
-    Ok(q)
+    Ok(hold(&guard, ctx.author().id, query_type, at).await)
 }
 
-/// Pushes a track to the front of the queue.
+/// The reservation itself, under a lease already held: one pending entry
+/// labelled with `query_type`, asked for by `user`.
+async fn hold(
+    guard: &QueueGuard,
+    user: serenity::all::UserId,
+    query_type: &QueryType,
+    at: Place,
+) -> Reservation {
+    ops::reserve(guard, Requester::User(user), label_of(query_type), at).await
+}
+
+/// Put what a resolve produced into the place `r` holds, or give the place up
+/// when it failed. The error is returned as it came.
 ///
-/// Not itself in the guard-parameter group ([`queue_resolved_track_back`] and
-/// [`_queue_track_ready_back`] are): this function resolves the query
-/// internally, and resolution is the slow leg (8-15s cold via `ct_client`, or
-/// the `ready_query` fallback). The guard is acquired here, after resolution
-/// completes on whichever branch was taken, and held only for the enqueue.
-/// Requiring an externally-supplied guard instead would make the caller hold
-/// playback exclusion for the whole resolution, which is the "second /play
-/// waits out the first one's resolve" shape the funnel exists to avoid.
-#[tracing::instrument(skip(ctx))]
-pub async fn queue_track_back(
+/// Takes the lease itself (as `actor`), so the caller holds none while it
+/// resolves.
+///
+/// # Errors
+/// `track` was an error, or the lease was refused for a reason other than a
+/// game.
+pub async fn settle(
+    data: &MusicData,
+    actor: Actor,
+    r: Reservation,
+    track: Result<QueuedTrack, CrackedError>,
+) -> Result<PlayedInto, CrackedError> {
+    let track = match track {
+        Ok(track) => track,
+        Err(e) => {
+            ops::fail(r).await;
+            return Err(e);
+        },
+    };
+    Ok(match ops::fill(data, actor, r, track).await? {
+        Filled::Queued(entry) => PlayedInto::Queued(entry),
+        Filled::Gone => PlayedInto::Removed,
+        Filled::GameInProgress => PlayedInto::GameInProgress,
+    })
+}
+
+/// A track from the link-first resolver, ready to queue.
+fn track_of_ready(ready: TrackReadyData) -> QueuedTrack {
+    let TrackReadyData {
+        source,
+        metadata,
+        user_id,
+        ..
+    } = ready;
+    new_track(source, Some(metadata.into()), user_id)
+}
+
+/// Resolve for the back of the queue: `ct_client`, then the `ready_query`
+/// fallback, then the Lavalink node.
+async fn resolve_back(
     ctx: CrackContext<'_>,
     query_type: &QueryType,
-) -> Result<QueueView, CrackedError> {
+) -> Result<Resolution, CrackedError> {
     let user_id = ctx.author().id;
-    let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
-    // A user queued something, so autoplay's buffered picks -- chosen from
-    // what played before -- no longer apply (Ruling 49).
-    ctx.data().autoplay_buffer.clear(guild_id);
-
     let source = source_of(query_type);
     let begin = std::time::Instant::now();
     let attempt = ctx.data().ct_client.resolve_track(query_type.clone()).await;
@@ -287,69 +383,162 @@ pub async fn queue_track_back(
         Some(Err(_)) => rescue_on_lavalink(ctx, query_type).await,
         _ => None,
     };
-    if let Some(ready_track) = rescued {
+    if let Some(ready) = rescued {
         crack_metrics::track_resolved(source, ResolveOutcome::Ok, begin.elapsed());
-        ctx.send_track_metadata_write_msg(&ready_track);
-        let guard = ctx
-            .data()
-            .lock_queue(guild_id, PlaybackOwner::Free, Actor::from_ctx(&ctx))
-            .await?;
-        let queued = _queue_track_ready_back(&guard, ready_track).await?;
-        note_started([source], guild_id);
-        return Ok(queued);
+        return Ok(Resolution::Ready(Box::new(ready)));
     }
     // One resolve per user track: the final outcome over both attempts' wall time.
     note_resolve_attempts(source, &attempt, fallback.as_ref(), begin.elapsed());
-    let resolved = match (attempt, fallback) {
-        (Ok(resolved), _) => resolved.with_user_id(user_id),
-        (Err(_), Some(readied)) => {
-            let ready_track = readied?;
-            // 🪤 This branch RETURNS, so the send below never runs for it. A
-            // play that fell back to `ready_query` is still a play and must be
-            // logged here, or the fallback path stays silently unlogged exactly
-            // as it was before this fix.
-            ctx.send_track_metadata_write_msg(&ready_track);
-            let guard = ctx
-                .data()
-                .lock_queue(guild_id, PlaybackOwner::Free, Actor::from_ctx(&ctx))
-                .await?;
-            let queued = _queue_track_ready_back(&guard, ready_track).await?;
-            note_started([source], guild_id);
-            return Ok(queued);
-        },
+    match (attempt, fallback) {
+        (Ok(resolved), _) => Ok(Resolution::Resolved(Box::new(
+            resolved.with_user_id(user_id),
+        ))),
+        (Err(_), Some(readied)) => Ok(Resolution::Ready(Box::new(readied?))),
         // The fallback runs exactly when the first attempt failed.
-        (Err(_), None) => return Err(CrackedError::Other("no fallback after a failed resolve")),
-    };
-    let after_ready = std::time::Instant::now();
-    // 🪤 `ready_track` is NOT in scope here -- it exists only in the fallback
-    // branch above, which returns. This leg goes `ct_client` -> ResolvedTrack
-    // and never builds one, which is why this path needs its own sender.
-    ctx.send_resolved_metadata_write_msg(&resolved);
-    let after_send = std::time::Instant::now();
-    //let queue = queue_track_ready_back(call, ready_track).await;
-    let guard = ctx
-        .data()
-        .lock_queue(guild_id, PlaybackOwner::Free, Actor::from_ctx(&ctx))
-        .await?;
-    let queue =
-        queue_resolved_track_back(&guard, resolved, http_utils::get_client_old().clone()).await;
-    if queue.is_ok() {
-        note_started([source], guild_id);
+        (Err(_), None) => Err(CrackedError::Other("no fallback after a failed resolve")),
     }
-    let after_queue = std::time::Instant::now();
-    tracing::warn!(
-        r#"
-            after_ready: {:?}
-            after_send: {:?}
-            after_queue: {:?}
-            total: {:?}
-        "#,
-        after_ready.duration_since(begin),
-        after_send.duration_since(after_ready),
-        after_queue.duration_since(after_send),
-        after_queue.duration_since(begin)
-    );
-    queue
+}
+
+/// Resolve for the front of the queue: `ready_query` only.
+async fn resolve_front(
+    ctx: CrackContext<'_>,
+    query_type: &QueryType,
+) -> Result<Resolution, CrackedError> {
+    let begin = std::time::Instant::now();
+    let readied = ready_query(ctx, query_type.clone()).await;
+    note_resolve(source_of(query_type), &readied, begin.elapsed());
+    Ok(Resolution::Ready(Box::new(readied?)))
+}
+
+/// Resolve `query_type` and put the track in the place `r` holds.
+///
+/// The resolve is the slow leg (8-15s cold via `ct_client`, or the
+/// `ready_query` fallback) and runs with no lease held: the lease is taken
+/// again only for the fill. On an error the place is given up and the error
+/// returned.
+///
+/// # Errors
+/// The query could not be resolved, or the track could not be queued.
+pub async fn queue_into(
+    ctx: CrackContext<'_>,
+    query_type: &QueryType,
+    r: Reservation,
+) -> Result<PlayedInto, CrackedError> {
+    let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
+    // As when the place was reserved: autoplay may have refilled its buffer
+    // while the track resolved.
+    ctx.data().autoplay_buffer.clear(guild_id);
+    let source = source_of(query_type);
+    let resolution = match r.at() {
+        Place::Back => resolve_back(ctx, query_type).await,
+        Place::Next => resolve_front(ctx, query_type).await,
+    };
+    // Logged before the fill, and whether or not it succeeds: a play that
+    // fell back, or was rescued, is still a play. The send is a non-blocking
+    // channel push.
+    let queued = match resolution {
+        Err(e) => Err(e),
+        Ok(Resolution::Ready(ready)) => {
+            ctx.send_track_metadata_write_msg(&ready);
+            Ok(track_of_ready(*ready))
+        },
+        Ok(Resolution::Resolved(resolved)) => {
+            ctx.send_resolved_metadata_write_msg(&resolved);
+            build_track(&resolved, http_utils::get_client_old())
+        },
+    };
+    let played = settle(&ctx.data().music_data(), Actor::from_ctx(&ctx), r, queued).await;
+    match &played {
+        Ok(PlayedInto::Queued(_)) => note_started([source], guild_id),
+        // The place was given up or removed: if that emptied the queue, the
+        // guild still gets its end-of-queue handling.
+        Err(_) | Ok(PlayedInto::Removed) => lost_place(ctx, guild_id).await,
+        Ok(PlayedInto::GameInProgress) => {},
+    }
+    played
+}
+
+/// A reservation failed or was found removed: end-of-queue handling if
+/// nothing is left to play.
+async fn lost_place(ctx: CrackContext<'_>, guild_id: GuildId) {
+    let handler = crate::handlers::TrackEndHandler {
+        guild_id,
+        data: ctx.data(),
+        cache: ctx.serenity_context().cache.clone(),
+        http: ctx.serenity_context().http.clone(),
+    };
+    handler.after_lost_place().await;
+}
+
+/// `/play`'s single track: reserve a place, say so on `reply`, resolve, fill.
+/// What happened is left in `trace`.
+///
+/// # Errors
+/// As [`reserve_track`] and [`queue_into`]; a game that owns playback is
+/// [`CrackedError::GameInProgress`].
+pub async fn reserve_and_resolve(
+    ctx: CrackContext<'_>,
+    query_type: &QueryType,
+    at: Place,
+    reply: &poise::ReplyHandle<'_>,
+    trace: &mut PlayTrace,
+) -> Result<(), CrackedError> {
+    let r = reserve_track(ctx, query_type, at).await?;
+    let queued = (r.id(), r.at());
+    let pending = CrackedMessage::QueuedPending {
+        label: label_of(query_type),
+    };
+    // A lost edit must not cost the user the track.
+    if let Err(e) =
+        courier::edit_reply_on(&PoiseReplies(ctx), reply, &pending, &RenderCx::now()).await
+    {
+        tracing::warn!("Failed to show the pending track: {e:?}");
+    }
+    match queue_into(ctx, query_type, r).await? {
+        PlayedInto::Queued(_) => trace.queued = Some(queued),
+        PlayedInto::Removed => trace.removed = true,
+        PlayedInto::GameInProgress => return Err(CrackedError::GameInProgress),
+    }
+    Ok(())
+}
+
+/// Queue a track at the front of the queue, resolving it first. No reply is
+/// edited: for the callers that have none.
+///
+/// # Errors
+/// As [`reserve_and_resolve`].
+pub async fn queue_track_front(
+    ctx: CrackContext<'_>,
+    query_type: &QueryType,
+) -> Result<QueueView, CrackedError> {
+    let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
+    let r = reserve_track(ctx, query_type, Place::Next).await?;
+    finish_unshown(queue_into(ctx, query_type, r).await?)?;
+    Ok(ctx.data().queue(guild_id).view().await)
+}
+
+/// Queue a track at the back of the queue, resolving it first. No reply is
+/// edited: for the callers that have none.
+///
+/// # Errors
+/// As [`reserve_and_resolve`].
+pub async fn queue_track_back(
+    ctx: CrackContext<'_>,
+    query_type: &QueryType,
+) -> Result<QueueView, CrackedError> {
+    let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
+    let r = reserve_track(ctx, query_type, Place::Back).await?;
+    finish_unshown(queue_into(ctx, query_type, r).await?)?;
+    Ok(ctx.data().queue(guild_id).view().await)
+}
+
+/// For a caller with nowhere to say it: a game is an error, a place removed
+/// meanwhile is just nothing queued.
+fn finish_unshown(played: PlayedInto) -> Result<(), CrackedError> {
+    match played {
+        PlayedInto::GameInProgress => Err(CrackedError::GameInProgress),
+        PlayedInto::Queued(_) | PlayedInto::Removed => Ok(()),
+    }
 }
 
 /// How many queries to resolve and enqueue per progress step.
@@ -397,13 +586,20 @@ pub async fn queue_keyword_list_back(
     queries: Vec<QueryType>,
     reply: &poise::ReplyHandle<'_>,
 ) -> Result<(), Error> {
+    let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
     let (first, rest) = queries
         .split_first()
         .ok_or(CrackedError::Other("queries.first()"))?;
+    // One block for the whole list; it stops loading when this ends, on any
+    // path out.
+    let mut load = ListLoad::new(
+        ctx.data().queue(guild_id),
+        truncate_label(&format!("{} tracks", queries.len())),
+    );
 
     // Get audio going before doing anything else -- the user should hear the
     // first track while the rest of the playlist is still being resolved.
-    queue_vec_query_type(ctx, vec![first.clone()], Mode::End).await?;
+    queue_vec_query_type(ctx, vec![first.clone()], &mut load).await?;
 
     if rest.is_empty() {
         return Ok(());
@@ -414,7 +610,7 @@ pub async fn queue_keyword_list_back(
     let mut last_edit = std::time::Instant::now();
 
     for chunk in rest.chunks(QUEUE_BATCH_SIZE) {
-        queue_vec_query_type(ctx, chunk.to_vec(), Mode::End).await?;
+        queue_vec_query_type(ctx, chunk.to_vec(), &mut load).await?;
         queued += chunk.len();
 
         let is_last = queued >= total;
@@ -434,6 +630,7 @@ pub async fn queue_keyword_list_back(
 pub async fn queue_resolved_list_back(
     ctx: CrackContext<'_>,
     tracks: Vec<ResolvedTrack<'static>>,
+    label: &str,
     reply: &poise::ReplyHandle<'_>,
 ) -> Result<(), Error> {
     let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
@@ -455,6 +652,9 @@ pub async fn queue_resolved_list_back(
     // head that gets enqueued first.
     ctx.send_resolved_metadata_write_msgs(&tracks);
 
+    // One block for the whole playlist; it stops loading when this ends, on
+    // any path out.
+    let mut load = ListLoad::new(ctx.data().queue(guild_id), truncate_label(label));
     let rest = tracks.split_off(1);
     // Hold the guard across the enqueue AND the snapshot read right after it,
     // closing the window a concurrent command's insert could otherwise land
@@ -466,7 +666,7 @@ pub async fn queue_resolved_list_back(
         .data()
         .lock_queue(guild_id, PlaybackOwner::Free, Actor::from_ctx(&ctx))
         .await?;
-    let first = enqueue_resolved_tracks_back(&guard, tracks, client.clone()).await?;
+    let first = load.add(&guard, tracks, client.clone()).await?;
     note_started(
         std::iter::repeat_n(Source::Youtube, first.count()),
         guild_id,
@@ -497,7 +697,7 @@ pub async fn queue_resolved_list_back(
             .data()
             .lock_queue(guild_id, PlaybackOwner::Free, Actor::from_ctx(&ctx))
             .await?;
-        let inserted = enqueue_resolved_tracks_back(&guard, chunk.to_vec(), client.clone()).await?;
+        let inserted = load.add(&guard, chunk.to_vec(), client.clone()).await?;
         note_started(
             std::iter::repeat_n(Source::Youtube, inserted.count()),
             guild_id,
@@ -529,9 +729,8 @@ pub async fn queue_resolved_list_back(
 ///
 /// Deliberately takes already-resolved tracks rather than doing the
 /// `resolve_track_many` itself: resolution is the slow leg, and a caller must
-/// do it before acquiring `guard`, not while holding it. [`queue_vec_query_type`]
-/// and [`queue_query_list_offset`]'s low-queue branch are the two callers, and
-/// each resolves on its own schedule before reaching here.
+/// do it before acquiring `guard`, not while holding it. [`queue_query_list_offset`]'s
+/// low-queue branch is the only caller, and it resolves before reaching here.
 ///
 /// Deliberately does NOT call `update_queue_messages` itself: that is a
 /// Discord HTTP round trip, and `guard` -- borrowed here, owned by the caller
@@ -555,7 +754,7 @@ async fn enqueue_resolved_and_snapshot(
     Ok(ctx.data().queue(guild_id).entries())
 }
 
-/// Queue a list of keywords to be played with an offset.
+/// Queue one chunk of a list of keywords into `load`'s block.
 ///
 /// Resolves first, then acquires a [`QueueGuard`] and holds it only across
 /// the enqueue and its snapshot -- never across the resolve above (the slow
@@ -563,7 +762,7 @@ async fn enqueue_resolved_and_snapshot(
 pub async fn queue_vec_query_type(
     ctx: CrackContext<'_>,
     queries: Vec<QueryType>,
-    _mode: Mode,
+    load: &mut ListLoad,
 ) -> Result<(), Error> {
     let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
     // A user queued something, so autoplay's buffered picks -- chosen from
@@ -588,7 +787,11 @@ pub async fn queue_vec_query_type(
         .data()
         .lock_queue(guild_id, PlaybackOwner::Free, Actor::from_ctx(&ctx))
         .await?;
-    let snapshot = enqueue_resolved_and_snapshot(&guard, ctx, resolved).await?;
+    load.add(&guard, resolved, http_utils::get_client_old().clone())
+        .await?;
+    // The whole queue, not what this call added -- `update_queue_messages`
+    // redraws the whole queue message. See #333.
+    let snapshot = ctx.data().queue(guild_id).entries();
     note_started(sources, guild_id);
     drop(guard);
     update_queue_messages(
@@ -745,30 +948,36 @@ mod play_history_wiring_tests {
     /// THE PINNED SURFACE. Adding a `pub async fn queue_*`/`enqueue_*` without
     /// adding it here fails `the_enqueue_surface_is_exactly_what_we_reviewed`.
     const SURFACE: &[(&str, Expect)] = &[
-        ("queue_track_front", Logs),
-        ("queue_track_back", Logs),
+        ("queue_into", Logs),
+        ("queue_track_front", Delegates("queue_into")),
+        ("queue_track_back", Delegates("queue_into")),
         ("queue_resolved_list_back", Logs),
         ("queue_vec_query_type", Logs),
         ("queue_query_list_offset", Logs),
         ("queue_keyword_list_back", Delegates("queue_vec_query_type")),
         (
             "queue_track_ready_front",
-            Primitive("caller: queue_track_front"),
+            Primitive("no production caller: /play reserves and fills instead"),
         ),
         (
             "queue_resolved_track_back",
-            Primitive("caller: queue_track_back"),
+            Primitive("no production caller: /play reserves and fills instead"),
         ),
         (
             "enqueue_resolved_tracks_back",
-            Primitive(
-                "callers: queue_vec_query_type, queue_resolved_list_back, ops::add \
-                 (which sends its own play-log message)",
-            ),
+            Primitive("callers: ops::add (which sends its own play-log message)"),
+        ),
+        (
+            "enqueue_resolved_tracks_into",
+            Primitive("callers: queue_vec_query_type, queue_resolved_list_back, via ListLoad"),
         ),
         (
             "enqueue_resolved_tracks_at",
             Primitive("caller: queue_query_list_offset"),
+        ),
+        (
+            "enqueue_saved_runs",
+            Primitive("caller: resume::restore, a resumed queue is not a new play"),
         ),
         (
             "enqueue_resolved_track_next",
@@ -1198,5 +1407,127 @@ mod lavalink_rescue_tests {
             assert!(without.ends_with("altar of free music."), "{without}");
             assert!(!without.contains("here"), "{without}");
         }
+    }
+}
+
+#[cfg(test)]
+mod reserve_tests {
+    //! The reserve-then-fill half of `/play`, over a queue with no Discord:
+    //! what a listener sees while the track resolves, and what is left when
+    //! it does not.
+    use super::*;
+    use crate::commands::music::doplay::{queued_outcome, PlayOutcome};
+    use crack_music::music::ops::test_support::{test_music_data, titled, GUILD};
+    use serenity::all::UserId;
+
+    const USER: UserId = UserId::new(9);
+
+    fn actor() -> Actor {
+        Actor::web(USER, "test")
+    }
+
+    async fn lease(data: &MusicData) -> QueueGuard {
+        data.lock_queue(GUILD, PlaybackOwner::Free, actor())
+            .await
+            .expect("no game owns playback")
+    }
+
+    fn resolved(title: &str) -> QueuedTrack {
+        new_track(
+            PlaySource::url(format!("https://example.invalid/{title}")),
+            Some(titled(title)),
+            Some(USER),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_reserved_track_shows_in_the_queue_before_it_resolves() {
+        let data = test_music_data();
+        let query = QueryType::Keywords("some obscure song".to_owned());
+        let guard = lease(&data).await;
+        let r = hold(&guard, USER, &query, Place::Back).await;
+        drop(guard);
+        let view = data.queues.get(GUILD).view().await;
+        assert_eq!(view.entries.len(), 1);
+        let entry = &view.entries[0];
+        assert!(entry.pending, "the place is held, not yet a track");
+        assert_eq!(entry.id, r.id());
+        assert_eq!(entry.title(), Some("some obscure song"));
+        assert_eq!(entry.requester, Some(Requester::User(USER)));
+    }
+
+    #[test]
+    fn the_label_is_truncated_to_80() {
+        let long = "x".repeat(200);
+        let label = truncate_label(&long);
+        assert_eq!(label.chars().count(), LABEL_MAX);
+        assert_eq!(LABEL_MAX, 80);
+        assert!(label.ends_with('…'));
+        // Exactly 80 is not cut; characters are counted, not bytes.
+        let exact = "é".repeat(80);
+        assert_eq!(truncate_label(&exact), exact);
+        assert_eq!(label_of(&QueryType::Keywords(long.clone())), label);
+        assert_eq!(
+            label_of(&QueryType::VideoLink("https://youtu.be/abc".into())),
+            "https://youtu.be/abc"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_resolve_leaves_no_entry() {
+        let data = test_music_data();
+        let guard = lease(&data).await;
+        let r = hold(&guard, USER, &QueryType::Keywords("k".into()), Place::Back).await;
+        drop(guard);
+        let failed = settle(&data, actor(), r, Err(CrackedError::Other("no luck"))).await;
+        assert_eq!(
+            failed.unwrap_err().to_string(),
+            "no luck",
+            "the original error"
+        );
+        assert!(data.queues.get(GUILD).view().await.entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_resolved_track_fills_the_place_it_held() {
+        let data = test_music_data();
+        let guard = lease(&data).await;
+        let first = hold(&guard, USER, &QueryType::Keywords("a".into()), Place::Back).await;
+        let second = hold(&guard, USER, &QueryType::Keywords("b".into()), Place::Back).await;
+        let (first_id, second_id) = (first.id(), second.id());
+        drop(guard);
+        // The second resolves first. It keeps its id, and being the only
+        // ready entry it plays; the first stays in line, still pending.
+        let played = settle(&data, actor(), second, Ok(resolved("B"))).await;
+        let Ok(PlayedInto::Queued(entry)) = played else {
+            panic!("expected a fill: {played:?}");
+        };
+        assert_eq!(entry.id, second_id);
+        let view = data.queues.get(GUILD).view().await;
+        let state: Vec<_> = view.entries.iter().map(|e| (e.id, e.pending)).collect();
+        assert_eq!(state, [(second_id, false), (first_id, true)]);
+    }
+
+    /// A paid play whose place was removed while it resolved queued nothing:
+    /// the shop refunds.
+    #[tokio::test]
+    async fn a_track_removed_while_pending_was_never_queued() {
+        let data = test_music_data();
+        let before = data.queues.get(GUILD).view().await.ids();
+        let guard = lease(&data).await;
+        let r = hold(&guard, USER, &QueryType::Keywords("k".into()), Place::Back).await;
+        let id = r.id();
+        // While it resolves the reservation is in the queue, which counts.
+        drop(guard);
+        let during = data.queues.get(GUILD).view().await.ids();
+        assert_eq!(queued_outcome(&before, &during), PlayOutcome::Queued);
+        let guard = lease(&data).await;
+        assert!(crack_music::music::queue::remove_by_id(&guard, id).await);
+        drop(guard);
+        let played = settle(&data, actor(), r, Ok(resolved("k"))).await;
+        assert!(matches!(played, Ok(PlayedInto::Removed)), "{played:?}");
+        let after = data.queues.get(GUILD).view().await.ids();
+        assert!(after.is_empty(), "what was resolved is dropped");
+        assert_eq!(queued_outcome(&before, &after), PlayOutcome::NothingQueued);
     }
 }

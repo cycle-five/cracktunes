@@ -26,14 +26,14 @@ use crate::{
         LOOP_DISABLED, LOOP_ENABLED, MUTED, NO_AUTO_ROLE, OLD_VOLUME, ONETWOFT, OWNERS_ONLY,
         PAGINATION_COMPLETE, PASSWORD_PWNED, PASSWORD_SAFE, PAUSED, PHONE_NUMBER_INFO_ERROR,
         PLAYLIST_CREATED, PLAY_ALL_FAILED, PLAY_FAILED_BLOCKED_DOMAIN, PLAY_LOG, PLAY_PLAYLIST,
-        PREFIXES, PREMIUM, PREMIUM_PLUG, PREMIUM_THANKS, QUEUE_NOW_PLAYING, REMOVED_QUEUE_MULTIPLE,
-        RESUMED, ROLE_CREATED, ROLE_DELETED, ROLE_NOT_FOUND, SEARCHING, SEEKED, SEEK_FAIL,
-        SHUFFLED_SUCCESS, SKIPPED, SKIPPED_ALL, SKIPPED_TO, SKIP_VOTE_EMOJI, SKIP_VOTE_MISSING,
-        SKIP_VOTE_USER, SONG_MOVED, SONG_MOVED_FROM, SONG_MOVED_TO, SPOTIFY_LISTING_SHORT,
-        STATUS_FINISHED_TITLE, STOPPED, SUBCOMMAND_NOT_FOUND, TEXT_CHANNEL_CREATED, TIMEOUT,
-        UNBANNED, UNDEAFENED, UNDEAFENED_FAIL, UNMUTED, UNTIL, VERSION, VERSION_LATEST,
-        VERSION_LATEST_HASH, VOICE_CHANNEL_CREATED, VOLUME, VOTE_TOPGG_NOT_VOTED, VOTE_TOPGG_VOTED,
-        WAYBACK_SNAPSHOT,
+        PLAY_QUEUED_PENDING, PREFIXES, PREMIUM, PREMIUM_PLUG, PREMIUM_THANKS, PROGRESS_LOADING,
+        QUEUE_NOW_PLAYING, REMOVED_QUEUE_MULTIPLE, RESUMED, ROLE_CREATED, ROLE_DELETED,
+        ROLE_NOT_FOUND, SEARCHING, SEEKED, SEEK_FAIL, SHUFFLED_SUCCESS, SKIPPED, SKIPPED_ALL,
+        SKIPPED_TO, SKIP_VOTE_EMOJI, SKIP_VOTE_MISSING, SKIP_VOTE_USER, SONG_MOVED,
+        SONG_MOVED_FROM, SONG_MOVED_TO, SPOTIFY_LISTING_SHORT, STATUS_FINISHED_TITLE, STOPPED,
+        SUBCOMMAND_NOT_FOUND, TEXT_CHANNEL_CREATED, TIMEOUT, UNBANNED, UNDEAFENED, UNDEAFENED_FAIL,
+        UNMUTED, UNTIL, VERSION, VERSION_LATEST, VERSION_LATEST_HASH, VOICE_CHANNEL_CREATED,
+        VOLUME, VOTE_TOPGG_NOT_VOTED, VOTE_TOPGG_VOTED, WAYBACK_SNAPSHOT,
     },
 };
 
@@ -285,6 +285,10 @@ pub enum CrackedMessage {
     },
     Echo(Box<EchoLine>),
     Queued(Box<QueuedCard>),
+    /// A `/play` that holds its place in the queue while the track resolves.
+    QueuedPending {
+        label: String,
+    },
     ControlEchoesOn,
     ControlEchoesOff,
     ButtonOutOfDate,
@@ -298,6 +302,18 @@ pub enum CrackedMessage {
     Room(Box<dyn crate::render::Payload>),
     /// A mod log entry, rendered by `modlog::event::render`.
     ModLog(Box<dyn crate::render::Payload>),
+    /// What `/playmode` reports: the mode in force, and whether it is the
+    /// bot's default rather than the server's own choice.
+    PlayModeIs {
+        mode: String,
+        is_default: bool,
+    },
+    /// `/playmode` changed it. `is_default`: the server now follows the bot's
+    /// default.
+    PlayModeSet {
+        mode: String,
+        is_default: bool,
+    },
 }
 
 impl CrackedMessage {
@@ -488,6 +504,12 @@ impl Display for CrackedMessage {
             Self::TrackFailed { listed, more } => f.write_str(&failure::render_text(listed, *more)),
             Self::Echo(line) => f.write_str(&line.line()),
             Self::Queued(card) => f.write_str(card.author),
+            Self::QueuedPending { label } => f.write_str(&format!(
+                "{} **{}** • {}",
+                PLAY_QUEUED_PENDING,
+                crate::format::escape(label),
+                PROGRESS_LOADING
+            )),
             Self::Summon { room } => {
                 f.write_str(&format!("{} **{}**!", JOINING, Mention::Room(room.clone())))
             },
@@ -638,6 +660,12 @@ impl Display for CrackedMessage {
             Self::GpVoteFullAlready => f.write_str(GP_VOTEFULL_ALREADY),
             Self::EphemeralRepliesOn => f.write_str(crate::messages::EPHEMERAL_REPLIES_ON),
             Self::EphemeralRepliesOff => f.write_str(crate::messages::EPHEMERAL_REPLIES_OFF),
+            Self::PlayModeIs { mode, is_default } => {
+                f.write_str(&crate::messages::play_mode_is(mode, *is_default))
+            },
+            Self::PlayModeSet { mode, is_default } => {
+                f.write_str(&crate::messages::play_mode_set(mode, *is_default))
+            },
             Self::ControlEchoesOn => f.write_str(crate::messages::CONTROL_ECHOES_ON),
             Self::ControlEchoesOff => f.write_str(crate::messages::CONTROL_ECHOES_OFF),
             Self::ButtonOutOfDate => f.write_str(crate::messages::BUTTON_OUT_OF_DATE),
@@ -707,6 +735,38 @@ mod test {
             CrackedMessage::EphemeralRepliesOff.to_string(),
             EPHEMERAL_REPLIES_OFF
         );
+    }
+
+    #[test]
+    fn play_mode_messages_name_the_mode_and_who_chose_it() {
+        let own = CrackedMessage::PlayModeIs {
+            mode: "round_robin".into(),
+            is_default: false,
+        }
+        .to_string();
+        assert!(own.contains("round_robin"), "{own}");
+        assert!(own.contains("this server's choice"), "{own}");
+
+        let default = CrackedMessage::PlayModeIs {
+            mode: "linear".into(),
+            is_default: true,
+        }
+        .to_string();
+        assert!(default.contains("linear"), "{default}");
+        assert!(default.contains("the bot's default"), "{default}");
+
+        let set = CrackedMessage::PlayModeSet {
+            mode: "round_robin".into(),
+            is_default: false,
+        }
+        .to_string();
+        assert!(set.contains("round_robin"), "{set}");
+        let reset = CrackedMessage::PlayModeSet {
+            mode: "linear".into(),
+            is_default: true,
+        }
+        .to_string();
+        assert!(reset.contains("the bot's default"), "{reset}");
     }
 
     #[test]
@@ -1050,6 +1110,20 @@ mod test {
         assert_eq!(CrackedMessage::CrackedRed("x".into()).colour(), red);
         assert_eq!(CrackedMessage::Other("x".into()).colour(), 15_844_367);
         assert_eq!(CrackedMessage::Pong.colour(), 3_447_003);
+    }
+
+    #[test]
+    fn a_pending_play_says_queued_the_label_and_loading() {
+        let text = CrackedMessage::QueuedPending {
+            label: "a *bold* song".into(),
+        }
+        .to_string();
+        assert!(text.starts_with("📃 Queued"), "{text}");
+        assert!(
+            text.contains("a \\*bold\\* song"),
+            "the label is escaped: {text}"
+        );
+        assert!(text.ends_with("loading…"), "{text}");
     }
 
     #[test]

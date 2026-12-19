@@ -10,14 +10,15 @@
 
 use crate::music::{
     ops::TRACK_INFO_TIMEOUT,
+    play_order::{play_order, PlayMode},
     player::{
         PlayLink, PlayRequest, PlaySource, Player, PlayerEvent, PlayerFactory, Progress, Warm,
     },
     playing::{QueueListener, TrackListener},
     queue::preload_from_metadata,
     view::{
-        Playback, QueueEntry, QueueView, SeekOutcome, SignalKind, TrackEnded, TrackGone,
-        TrackSignal, Watch,
+        BlockView, EndKind, Playback, QueueEntry, QueueView, Requester, SeekOutcome, SignalKind,
+        TrackEnded, TrackGone, TrackSignal, Watch,
     },
     voice::{Voice, Voices},
 };
@@ -25,6 +26,7 @@ use dashmap::DashMap;
 use futures::FutureExt;
 use rand::RngExt;
 use serenity::all::GuildId;
+use songbird::input::AuxMetadata;
 use std::{
     any::Any,
     collections::{HashMap, VecDeque},
@@ -42,10 +44,132 @@ pub struct NewEntry {
     pub source: PlaySource,
 }
 
-struct Item {
+/// What one request is, when it queues its tracks.
+pub struct NewBlock {
+    pub owner: Requester,
+    pub label: String,
+    /// More tracks may follow through [`GuildQueue::append_to`].
+    pub loading: bool,
+}
+
+impl NewBlock {
+    /// The default description of `entries`: owned by the first one's
+    /// requester (autoplay's if it has none), labelled with its title, else
+    /// its link, else "track"; not loading.
+    #[must_use]
+    pub fn of(entries: &[NewEntry]) -> Self {
+        let first = entries.first().map(|n| &n.entry);
+        Self {
+            owner: first.and_then(|e| e.requester).unwrap_or(Requester::Auto),
+            label: first
+                .and_then(|e| e.title().or_else(|| e.url()))
+                .unwrap_or("track")
+                .to_string(),
+            loading: false,
+        }
+    }
+}
+
+/// Where a reserved place goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// After everything queued.
+    Back,
+    /// As the next to play (in `round_robin`, in front of the owner's own
+    /// lane).
+    Next,
+}
+
+/// A place held in the queue for a track still being resolved. Dropping it
+/// without a fill gives the place up, so a resolve that fails, panics or is
+/// cancelled leaves nothing behind.
+#[derive(Debug)]
+pub struct Reservation {
+    queue: Arc<GuildQueue>,
+    id: Uuid,
+    block: Uuid,
+    at: Place,
+}
+
+impl Reservation {
+    /// The id of the entry, which the filled track keeps.
+    #[must_use]
+    pub fn id(&self) -> Uuid {
+        self.id
+    }
+
+    /// The block the entry was reserved in.
+    #[must_use]
+    pub fn block(&self) -> Uuid {
+        self.block
+    }
+
+    /// Where the place was asked for.
+    #[must_use]
+    pub fn at(&self) -> Place {
+        self.at
+    }
+
+    pub(crate) fn queue(&self) -> &Arc<GuildQueue> {
+        &self.queue
+    }
+}
+
+impl Drop for Reservation {
+    /// 🔑 Only a still-pending entry is removed: after a fill, or after the
+    /// entry was removed by someone else, this does nothing.
+    fn drop(&mut self) {
+        // A poisoned lock must not turn a drop into a second panic.
+        let mut st = self
+            .queue
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.queue.fail_in(&mut st, self.id);
+    }
+}
+
+/// How many played tracks the queue keeps, across all its blocks.
+pub const PLAYED_CAP: usize = 200;
+
+/// A track a block has played: what readers saw, and how to play it again.
+struct Played {
     entry: QueueEntry,
     link: PlayLink,
+}
+
+/// The record of what one request queued; its tracks are the items that carry
+/// its id.
+struct Block {
+    id: Uuid,
+    owner: Requester,
+    label: String,
+    loading: bool,
+    /// Oldest first.
+    played: Vec<Played>,
+}
+
+/// A skipped current entry that has left the list but whose `Ended` has not
+/// come yet: where it will be recorded once it does.
+struct Skipped {
+    block: Uuid,
+    link: PlayLink,
+}
+
+struct Item {
+    entry: QueueEntry,
+    /// The block this track belongs to.
+    block: Uuid,
+    /// How to play it. `None`: a pending entry, a place held for a track
+    /// still being resolved, which is never played or prepared.
+    link: Option<PlayLink>,
     warm: Option<Warm>,
+}
+
+impl Item {
+    fn ready(&self) -> bool {
+        self.link.is_some()
+    }
 }
 
 struct Watcher {
@@ -57,8 +181,15 @@ struct Watcher {
 struct State {
     /// `[0]` is the current entry.
     entries: VecDeque<Item>,
+    /// In the order they were made.
+    blocks: Vec<Block>,
     /// Left the list, but the player has not yet said its `Ended`.
     departing: HashMap<Uuid, QueueEntry>,
+    /// The departing entries that were skipped, which are kept as played
+    /// when their `Ended` comes. 🪤 Their block must outlive the removal.
+    skipped: HashMap<Uuid, Skipped>,
+    /// The ids of all played tracks, oldest first; bounded by [`PLAYED_CAP`].
+    history: VecDeque<Uuid>,
     watchers: HashMap<Uuid, Vec<Watcher>>,
     listeners: Vec<Arc<dyn QueueListener>>,
     paused: bool,
@@ -68,6 +199,110 @@ struct State {
     playing: Option<Uuid>,
     /// The entry the player holds as next.
     prepared: Option<Uuid>,
+    /// The mode in force: `chosen`, or linear while a game owns playback.
+    mode: PlayMode,
+    /// The mode the guild asked for.
+    chosen: PlayMode,
+    /// A `/gp` game owns playback: the queue plays linear until it ends.
+    game: bool,
+    /// A track ended and left only loading entries, and nothing has played
+    /// since: if they are all lost, the queue ran dry and needs its
+    /// end-of-queue handling (see [`GuildQueue::take_ran_dry`]).
+    dry: bool,
+    /// The requesters with a turn, in the order each first had an item.
+    turns: Vec<Requester>,
+}
+
+impl State {
+    /// The owner of the lane `block` belongs to.
+    fn owner_of(&self, block: Uuid) -> Requester {
+        self.blocks
+            .iter()
+            .find(|b| b.id == block)
+            .map_or(Requester::Auto, |b| b.owner)
+    }
+
+    /// Storage indices in play order; `[0]` is always `0`, the current entry.
+    fn order(&self) -> Vec<usize> {
+        if self.mode == PlayMode::Linear {
+            return (0..self.entries.len()).collect();
+        }
+        let owners: Vec<Requester> = self
+            .entries
+            .iter()
+            .map(|i| self.owner_of(i.block))
+            .collect();
+        play_order(&owners, &self.turns, self.mode)
+    }
+
+    /// The storage index a new block of `owner` goes in at play-order
+    /// `index`: never ahead of the current entry. In `round_robin`, index 1
+    /// is in front of the owner's own lane (the storage end if it has none).
+    fn slot(&self, index: usize, owner: Requester) -> usize {
+        let len = self.entries.len();
+        if len == 0 {
+            0
+        } else if self.mode == PlayMode::RoundRobin && index <= 1 {
+            (1..len)
+                .find(|&at| self.owner_of(self.entries[at].block) == owner)
+                .unwrap_or(len)
+        } else if index >= len {
+            len
+        } else {
+            self.order()[index.max(1)]
+        }
+    }
+
+    /// The storage index of the entry that plays next: the first ready one
+    /// of play order after the current entry. 🔑 A pending entry is never
+    /// next while something ready waits behind it.
+    fn next_up(&self) -> Option<usize> {
+        self.order()
+            .into_iter()
+            .skip(1)
+            .find(|&at| self.entries[at].ready())
+    }
+
+    /// With a pending entry in front, the first ready one of play order
+    /// takes the front; the pending one stays first upcoming. 🔑 Nothing
+    /// ready: the front stays pending and nothing plays.
+    fn settle_front(&mut self) {
+        if self.entries.front().is_none_or(Item::ready) {
+            return;
+        }
+        if let Some(item) = self.next_up().and_then(|at| self.entries.remove(at)) {
+            self.entries.push_front(item);
+        }
+    }
+
+    /// Keep `turns` to the owners that have an item (the current entry's
+    /// counts), adding the ones that gained one, in storage order, at the end.
+    fn sync_turns(&mut self) {
+        let owners: Vec<Requester> = self
+            .entries
+            .iter()
+            .map(|i| self.owner_of(i.block))
+            .collect();
+        self.turns.retain(|t| owners.contains(t));
+        for owner in owners {
+            if !self.turns.contains(&owner) {
+                self.turns.push(owner);
+            }
+        }
+    }
+
+    /// The current entry leaves the list, and the first of the play order
+    /// (worked out before it left) takes storage `[0]`. 🔑 So the entry that
+    /// is playing is always the front of the storage, whatever the mode.
+    fn advance(&mut self) -> Option<Item> {
+        let next = self.next_up();
+        let gone = self.entries.pop_front()?;
+        if let Some(item) = next.and_then(|n| self.entries.remove(n - 1)) {
+            self.entries.push_front(item);
+        }
+        self.sync_turns();
+        Some(gone)
+    }
 }
 
 /// What the driver does to the player, in order.
@@ -91,6 +326,7 @@ enum Announce {
 }
 
 pub struct GuildQueue {
+    guild: GuildId,
     state: Mutex<State>,
     player: Arc<dyn Player>,
     voice: Voice,
@@ -115,6 +351,7 @@ impl GuildQueue {
         let (announce, announce_rx) = mpsc::unbounded_channel();
         let player = factory(guild, events_tx);
         let queue = Arc::new(Self {
+            guild,
             state: Mutex::new(State::default()),
             player: player.clone(),
             voice,
@@ -124,6 +361,12 @@ impl GuildQueue {
         tokio::spawn(drive(Arc::downgrade(&queue), player, cmd_rx, events_rx));
         tokio::spawn(listen(Arc::downgrade(&queue), announce_rx));
         queue
+    }
+
+    /// The guild this queue belongs to.
+    #[must_use]
+    pub fn guild(&self) -> GuildId {
+        self.guild
     }
 
     fn st(&self) -> MutexGuard<'_, State> {
@@ -152,9 +395,75 @@ impl GuildQueue {
         self.st().entries.front().map(|i| i.entry.clone())
     }
 
-    /// `[0]` is the current entry.
+    /// In play order; `[0]` is the current entry.
     #[must_use]
     pub fn entries(&self) -> Vec<QueueEntry> {
+        let st = self.st();
+        st.order()
+            .into_iter()
+            .map(|at| st.entries[at].entry.clone())
+            .collect()
+    }
+
+    /// Every block, in the play order of its first remaining item; blocks with
+    /// none come last, oldest first.
+    #[must_use]
+    pub fn blocks(&self) -> Vec<BlockView> {
+        let st = self.st();
+        let mut rank = vec![0; st.entries.len()];
+        for (play, storage) in st.order().into_iter().enumerate() {
+            rank[storage] = play;
+        }
+        let mut views: Vec<(usize, BlockView)> = st
+            .blocks
+            .iter()
+            .map(|b| {
+                let remaining: Vec<Uuid> = st
+                    .entries
+                    .iter()
+                    .filter(|i| i.block == b.id)
+                    .map(|i| i.entry.id)
+                    .collect();
+                let first = (0..st.entries.len())
+                    .filter(|&at| st.entries[at].block == b.id)
+                    .map(|at| rank[at])
+                    .min()
+                    .unwrap_or(usize::MAX);
+                let view = BlockView {
+                    id: b.id,
+                    owner: b.owner,
+                    label: b.label.clone(),
+                    loading: b.loading,
+                    played: b.played.iter().map(|p| p.entry.clone()).collect(),
+                    remaining,
+                };
+                (first, view)
+            })
+            .collect();
+        views.sort_by_key(|(first, _)| *first);
+        views.into_iter().map(|(_, view)| view).collect()
+    }
+
+    /// The block `entry` belongs to; `None` if it is not in the list.
+    #[must_use]
+    pub fn block_of(&self, entry: Uuid) -> Option<Uuid> {
+        self.st()
+            .entries
+            .iter()
+            .find(|i| i.entry.id == entry)
+            .map(|i| i.block)
+    }
+
+    #[must_use]
+    pub fn mode(&self) -> PlayMode {
+        self.st().mode
+    }
+
+    /// Every entry in storage order, `[0]` the current one. Only tests need
+    /// it: nothing saves or shows storage order.
+    #[cfg(test)]
+    #[must_use]
+    pub fn stored(&self) -> Vec<QueueEntry> {
         self.st().entries.iter().map(|i| i.entry.clone()).collect()
     }
 
@@ -215,6 +524,7 @@ impl GuildQueue {
         let st = self.st();
         st.entries
             .front()
+            .filter(|i| i.ready())
             .map(|i| (i.entry.id, st.paused, st.looping))
     }
 
@@ -269,57 +579,383 @@ impl GuildQueue {
 
     // ---- changes ----
 
-    pub(crate) fn push_back(&self, new: Vec<NewEntry>) -> Vec<QueueEntry> {
+    /// Queue `new` at the back as one new block; the block's id and the
+    /// entries added.
+    pub(crate) fn push_back(&self, block: NewBlock, new: Vec<NewEntry>) -> (Uuid, Vec<QueueEntry>) {
         let mut st = self.st();
         let len = st.entries.len();
-        self.insert_locked(&mut st, len, new)
+        self.insert_new_block(&mut st, len, block, new)
     }
 
-    pub(crate) fn insert_at(&self, index: usize, new: Vec<NewEntry>) -> Vec<QueueEntry> {
+    /// Queue `new` at play-order `index` (never ahead of the current entry)
+    /// as one new block; the block's id and the entries added. In
+    /// `round_robin`, index 1 is the front of the owner's own lane.
+    pub(crate) fn insert_at(
+        &self,
+        index: usize,
+        block: NewBlock,
+        new: Vec<NewEntry>,
+    ) -> (Uuid, Vec<QueueEntry>) {
+        let mut st = self.st();
+        let at = st.slot(index, block.owner);
+        self.insert_new_block(&mut st, at, block, new)
+    }
+
+    /// Hold a place for a track still being resolved: a new block of its own
+    /// owned by `owner`, labelled `label`, with one pending entry at the
+    /// back or in the `Next` slot. The block is not `loading` (the spec's
+    /// draft said it was): a one-track block has nothing more to load, and a
+    /// loading flag would keep the block alive after the entry is removed or
+    /// failed. The place is given up when the
+    /// reservation is dropped without a fill.
+    pub(crate) fn reserve(
+        self: &Arc<Self>,
+        owner: Requester,
+        label: String,
+        at: Place,
+    ) -> Reservation {
+        let mut st = self.st();
+        let index = match at {
+            Place::Back => st.entries.len(),
+            Place::Next => 1,
+        };
+        let slot = st.slot(index, owner);
+        let (id, block) = (Uuid::new_v4(), Uuid::new_v4());
+        let meta = AuxMetadata {
+            title: Some(label.clone()),
+            ..AuxMetadata::default()
+        };
+        st.blocks.push(Block {
+            id: block,
+            owner,
+            label,
+            loading: false,
+            played: Vec::new(),
+        });
+        st.entries.insert(
+            slot,
+            Item {
+                entry: QueueEntry {
+                    pending: true,
+                    ..QueueEntry::new(id, Some(meta), Some(owner))
+                },
+                block,
+                link: None,
+                warm: None,
+            },
+        );
+        st.sync_turns();
+        self.reconcile(&mut st, None);
+        drop(st);
+        Reservation {
+            queue: self.clone(),
+            id,
+            block,
+            at,
+        }
+    }
+
+    /// Turn the pending entry `id` into `new`, keeping its id and place.
+    /// `false`: there is no such pending entry (it was removed, or already
+    /// filled), and nothing is added.
+    pub(crate) fn fill(&self, id: Uuid, new: NewEntry) -> bool {
+        let mut st = self.st();
+        let Some(item) = st
+            .entries
+            .iter_mut()
+            .find(|i| i.entry.id == id && !i.ready())
+        else {
+            return false;
+        };
+        item.entry = QueueEntry::new(id, new.entry.meta, new.entry.requester);
+        item.link = Some(new.source.link);
+        item.warm = new.source.warm;
+        self.reconcile(&mut st, None);
+        true
+    }
+
+    /// Give up the pending entry `id`; nothing is announced. `false`: there
+    /// is no such pending entry.
+    pub(crate) fn fail(&self, id: Uuid) -> bool {
+        let mut st = self.st();
+        self.fail_in(&mut st, id)
+    }
+
+    fn fail_in(&self, st: &mut State, id: Uuid) -> bool {
+        let Some(at) = st
+            .entries
+            .iter()
+            .position(|i| i.entry.id == id && !i.ready())
+        else {
+            return false;
+        };
+        let taken = self.take_out(st, at, false);
+        self.reconcile(st, None);
+        taken.is_some()
+    }
+
+    /// Add `new` to `block`, directly after its last remaining item, so a
+    /// later insert never lands in the middle of it. With none left it goes
+    /// to the end. An unknown block gets a new block at the end: tracks are
+    /// never dropped.
+    pub(crate) fn append_to(&self, block: Uuid, new: Vec<NewEntry>) -> Vec<QueueEntry> {
+        let mut st = self.st();
+        if !st.blocks.iter().any(|b| b.id == block) {
+            let len = st.entries.len();
+            let description = NewBlock::of(&new);
+            return self.insert_new_block(&mut st, len, description, new).1;
+        }
+        let index = st
+            .entries
+            .iter()
+            .rposition(|i| i.block == block)
+            .map_or(st.entries.len(), |last| last + 1);
+        self.insert_locked(&mut st, index, block, new)
+    }
+
+    /// Add `new` to `block` at the very end of the list, wherever the block's
+    /// other items are: unlike [`append_to`](Self::append_to) it moves
+    /// nothing, so a list rebuilt item by item keeps its order. An unknown
+    /// block gets a new block at the end: tracks are never dropped.
+    pub(crate) fn push_back_into(&self, block: Uuid, new: Vec<NewEntry>) -> Vec<QueueEntry> {
         let mut st = self.st();
         let len = st.entries.len();
-        // The current entry stays first while there is one.
-        let index = if len == 0 { 0 } else { index.clamp(1, len) };
-        self.insert_locked(&mut st, index, new)
+        if st.blocks.iter().any(|b| b.id == block) {
+            self.insert_locked(&mut st, len, block, new)
+        } else {
+            let description = NewBlock::of(&new);
+            self.insert_new_block(&mut st, len, description, new).1
+        }
     }
 
-    fn insert_locked(&self, st: &mut State, index: usize, new: Vec<NewEntry>) -> Vec<QueueEntry> {
+    /// The block takes no more tracks.
+    pub(crate) fn finish_block(&self, block: Uuid) {
+        // Called from a drop: a poisoned lock must not become a second panic.
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(b) = st.blocks.iter_mut().find(|b| b.id == block) {
+            b.loading = false;
+        }
+        self.forget_if_done(&mut st, block);
+    }
+
+    fn insert_new_block(
+        &self,
+        st: &mut State,
+        index: usize,
+        block: NewBlock,
+        new: Vec<NewEntry>,
+    ) -> (Uuid, Vec<QueueEntry>) {
+        let id = Uuid::new_v4();
+        st.blocks.push(Block {
+            id,
+            owner: block.owner,
+            label: block.label,
+            loading: block.loading,
+            played: Vec::new(),
+        });
+        let added = self.insert_locked(st, index, id, new);
+        (id, added)
+    }
+
+    fn insert_locked(
+        &self,
+        st: &mut State,
+        index: usize,
+        block: Uuid,
+        new: Vec<NewEntry>,
+    ) -> Vec<QueueEntry> {
         let added: Vec<QueueEntry> = new.iter().map(|n| n.entry.clone()).collect();
         for (offset, n) in new.into_iter().enumerate() {
             st.entries.insert(
                 index + offset,
                 Item {
                     entry: n.entry,
-                    link: n.source.link,
+                    block,
+                    link: Some(n.source.link),
                     warm: n.source.warm,
                 },
             );
         }
+        // An empty insert into a block that is not loading leaves nothing.
+        self.forget_if_done(st, block);
+        st.sync_turns();
         self.reconcile(st, None);
         added
     }
 
-    pub(crate) fn remove_at(&self, index: usize) -> Option<QueueEntry> {
+    /// Drop `block` when nothing can come of it: not loading, no item left,
+    /// no skipped entry still to be recorded, and nothing played.
+    fn forget_if_done(&self, st: &mut State, block: Uuid) {
+        let held = st.entries.iter().any(|i| i.block == block)
+            || st.skipped.values().any(|s| s.block == block);
+        st.blocks
+            .retain(|b| b.id != block || b.loading || held || !b.played.is_empty());
+    }
+
+    /// Keep `entry` as played by its block, forgetting the oldest played
+    /// track of the queue if there are too many. A block that is gone keeps
+    /// nothing.
+    fn record_played(&self, st: &mut State, block: Uuid, entry: QueueEntry, link: PlayLink) {
+        // A `/gp` game's clips are not music the guild played.
+        if st.game {
+            return;
+        }
+        let Some(b) = st.blocks.iter_mut().find(|b| b.id == block) else {
+            return;
+        };
+        st.history.push_back(entry.id);
+        b.played.push(Played { entry, link });
+        while st.history.len() > PLAYED_CAP {
+            let Some(oldest) = st.history.pop_front() else {
+                break;
+            };
+            let owner = st
+                .blocks
+                .iter_mut()
+                .find(|b| b.played.iter().any(|p| p.entry.id == oldest));
+            if let Some(owner) = owner {
+                owner.played.retain(|p| p.entry.id != oldest);
+                let id = owner.id;
+                self.forget_if_done(st, id);
+            }
+        }
+    }
+
+    /// Whether the queue ran dry: a track ended while only loading entries
+    /// followed, nothing has played since, and none is left. True once; the
+    /// caller then gives the guild its end-of-queue handling. A guild that
+    /// was idle before a reservation never reports it.
+    pub fn take_ran_dry(&self) -> bool {
         let mut st = self.st();
-        let (entry, stop) = self.take_out(&mut st, index)?;
+        let dry = st.dry && st.entries.is_empty();
+        if dry {
+            st.dry = false;
+        }
+        dry
+    }
+
+    /// The track the queue played most recently, if any is still remembered.
+    #[must_use]
+    pub fn last_played(&self) -> Option<QueueEntry> {
+        let st = self.st();
+        let id = *st.history.back()?;
+        st.blocks
+            .iter()
+            .flat_map(|b| b.played.iter())
+            .find(|p| p.entry.id == id)
+            .map(|p| p.entry.clone())
+    }
+
+    /// Bring back the track its block last played, as the current entry.
+    /// With no history in the current entry's block, the queue's most
+    /// recently played track comes back instead. The old current entry stays
+    /// in the list, next in line; it is stopped and will play again.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the first caller is a later task")
+    )]
+    pub(crate) fn previous(&self) -> Option<QueueEntry> {
+        let mut st = self.st();
+        let own = st
+            .entries
+            .front()
+            .and_then(|i| st.blocks.iter().find(|b| b.id == i.block))
+            .and_then(|b| b.played.last().map(|p| (b.id, p.entry.id)));
+        let (block, id) = own.or_else(|| {
+            let id = *st.history.back()?;
+            let b = st
+                .blocks
+                .iter()
+                .find(|b| b.played.iter().any(|p| p.entry.id == id))?;
+            Some((b.id, id))
+        })?;
+        let b = st.blocks.iter_mut().find(|b| b.id == block)?;
+        let at = b.played.iter().position(|p| p.entry.id == id)?;
+        let played = b.played.remove(at);
+        st.history.retain(|h| *h != id);
+        // A pending front was never playing: nothing to stop.
+        let stop = st.entries.front().filter(|i| i.ready()).map(|i| i.entry.id);
+        let entry = played.entry.clone();
+        st.entries.push_front(Item {
+            entry: played.entry,
+            block,
+            link: Some(played.link),
+            warm: None,
+        });
+        st.sync_turns();
         self.reconcile(&mut st, stop);
         Some(entry)
     }
 
+    pub(crate) fn remove_at(&self, index: usize) -> Option<QueueEntry> {
+        let mut st = self.st();
+        let at = *st.order().get(index)?;
+        let (entry, stop) = self.take_out(&mut st, at, false)?;
+        self.reconcile(&mut st, stop);
+        Some(entry)
+    }
+
+    /// The entry and the play-order index it had.
     pub(crate) fn remove_by_id(&self, id: Uuid) -> Option<(QueueEntry, usize)> {
         let mut st = self.st();
-        let index = st.entries.iter().position(|i| i.entry.id == id)?;
-        let (entry, stop) = self.take_out(&mut st, index)?;
+        let at = st.entries.iter().position(|i| i.entry.id == id)?;
+        let index = st.order().iter().position(|&s| s == at)?;
+        let (entry, stop) = self.take_out(&mut st, at, false)?;
         self.reconcile(&mut st, stop);
         Some((entry, index))
     }
 
-    /// Take `index` out of the list. The current entry departs (and must be
+    /// Take storage `index` out of the list. The current entry departs (and must be
     /// stopped); an upcoming one is forgotten. No reconcile.
-    fn take_out(&self, st: &mut State, index: usize) -> Option<(QueueEntry, Option<Uuid>)> {
-        let item = st.entries.remove(index)?;
+    ///
+    /// 🪤 `skipped` marks a departing entry to be kept as played when it
+    /// ends; the block is kept for it, since the removal may be the block's
+    /// last item.
+    fn take_out(
+        &self,
+        st: &mut State,
+        index: usize,
+        skipped: bool,
+    ) -> Option<(QueueEntry, Option<Uuid>)> {
+        self.take_out_with(st, index, skipped, true)
+    }
+
+    /// [`Self::take_out`]; with `sync` false the caller syncs the turns once
+    /// after a bulk removal (and before taking the front, which reads them).
+    fn take_out_with(
+        &self,
+        st: &mut State,
+        index: usize,
+        skipped: bool,
+        sync: bool,
+    ) -> Option<(QueueEntry, Option<Uuid>)> {
+        let item = if index == 0 {
+            st.advance()?
+        } else {
+            let item = st.entries.remove(index)?;
+            if sync {
+                st.sync_turns();
+            }
+            item
+        };
         let entry = item.entry.clone();
-        if index == 0 {
+        // 🪤 A pending entry never played: nothing to stop, nothing to wait
+        // for, nothing to record or announce, even as the front.
+        let playing = index == 0 && item.ready();
+        if let (true, true, Some(link)) = (playing, skipped, item.link) {
+            st.skipped.insert(
+                entry.id,
+                Skipped {
+                    block: item.block,
+                    link,
+                },
+            );
+        }
+        self.forget_if_done(st, item.block);
+        if playing {
             st.departing.insert(entry.id, entry.clone());
             Some((entry.clone(), Some(entry.id)))
         } else {
@@ -328,19 +964,34 @@ impl GuildQueue {
         }
     }
 
+    /// Move the entry at play-order `at` so it ends at play-order `to`, and
+    /// into the block it lands in: the one of the entry it goes in front of
+    /// (the last entry, when moved to the end).
     pub(crate) fn move_entry(&self, at: usize, to: usize) -> Option<QueueEntry> {
         let mut st = self.st();
         // The current entry neither moves nor is moved over.
         let (at, to) = (at.max(1), to.max(1));
-        let item = st.entries.remove(at)?;
+        let from = *st.order().get(at)?;
+        let mut item = st.entries.remove(from)?;
         let entry = item.entry.clone();
-        let to = to.min(st.entries.len());
-        st.entries.insert(to, item);
+        let old_block = item.block;
+        // The list without the item: `to` is the entry it goes in front of.
+        let order = st.order();
+        let (target, place) = if to < order.len() {
+            (order[to], order[to])
+        } else {
+            let last = *order.last()?;
+            (last, last + 1)
+        };
+        item.block = st.entries[target].block;
+        st.entries.insert(place, item);
+        self.forget_if_done(&mut st, old_block);
+        st.sync_turns();
         self.reconcile(&mut st, None);
         Some(entry)
     }
 
-    /// Remove `range` (clamped); returns how many were removed.
+    /// Remove play-order `range` (clamped); returns how many were removed.
     pub(crate) fn drain(&self, range: Range<usize>) -> usize {
         let mut st = self.st();
         let len = st.entries.len();
@@ -348,30 +999,82 @@ impl GuildQueue {
         if start >= end {
             return 0;
         }
+        // Latest first, so the current entry goes last.
+        let order = st.order();
+        let doomed: Vec<Uuid> = order[start..end]
+            .iter()
+            .map(|&at| st.entries[at].entry.id)
+            .collect();
         let mut stop = None;
-        for index in (start..end).rev() {
-            if let Some((_, s)) = self.take_out(&mut st, index) {
+        for id in doomed.iter().rev() {
+            let Some(at) = st.entries.iter().position(|i| i.entry.id == *id) else {
+                continue;
+            };
+            if at == 0 {
+                st.sync_turns();
+            }
+            if let Some((_, s)) = self.take_out_with(&mut st, at, false, false) {
                 stop = stop.or(s);
             }
         }
+        st.sync_turns();
         self.reconcile(&mut st, stop);
         end - start
     }
 
     /// Returns how many were reordered; fewer than two changes nothing.
+    /// `linear` shuffles every upcoming entry; `round_robin` shuffles inside
+    /// each block (a block with one upcoming entry has nothing to shuffle).
     pub(crate) fn shuffle_upcoming(&self) -> usize {
         let mut st = self.st();
-        let upcoming = st.entries.len().saturating_sub(1);
-        if upcoming < 2 {
-            return 0;
-        }
-        fisher_yates(&mut st.entries.make_contiguous()[1..], rand::rng());
+        let shuffled = match st.mode {
+            PlayMode::Linear => {
+                let upcoming = st.entries.len().saturating_sub(1);
+                if upcoming < 2 {
+                    return 0;
+                }
+                fisher_yates(&mut st.entries.make_contiguous()[1..], rand::rng());
+                upcoming
+            },
+            PlayMode::RoundRobin => {
+                // The storage slots each block holds, in first-seen order.
+                let mut slots: Vec<(Uuid, Vec<usize>)> = Vec::new();
+                for (at, item) in st.entries.iter().enumerate().skip(1) {
+                    let block = item.block;
+                    match slots.iter_mut().find(|(b, _)| *b == block) {
+                        Some((_, held)) => held.push(at),
+                        None => slots.push((block, vec![at])),
+                    }
+                }
+                let mut shuffled = 0;
+                let mut rng = rand::rng();
+                for (_, held) in slots.iter().filter(|(_, held)| held.len() >= 2) {
+                    fisher_yates_swaps(held.len(), &mut rng, |a, b| {
+                        st.entries.swap(held[a], held[b]);
+                    });
+                    shuffled += held.len();
+                }
+                if shuffled == 0 {
+                    return 0;
+                }
+                shuffled
+            },
+        };
         self.reconcile(&mut st, None);
-        upcoming
+        shuffled
     }
 
+    /// The current entry departs and, when it ends, is kept as played.
+    /// `None`: nothing is playing. 🔑 A pending front is not playing, so it
+    /// is left in place: a skip never takes away a place that was only held.
     pub(crate) fn skip_current(&self) -> Option<QueueEntry> {
-        self.remove_at(0)
+        let mut st = self.st();
+        if !st.entries.front().is_some_and(Item::ready) {
+            return None;
+        }
+        let (entry, stop) = self.take_out(&mut st, 0, true)?;
+        self.reconcile(&mut st, stop);
+        Some(entry)
     }
 
     /// Empty the queue; returns how many were queued.
@@ -380,18 +1083,45 @@ impl GuildQueue {
         let len = st.entries.len();
         let mut stop = None;
         for index in (0..len).rev() {
-            if let Some((_, s)) = self.take_out(&mut st, index) {
+            if index == 0 {
+                st.sync_turns();
+            }
+            if let Some((_, s)) = self.take_out_with(&mut st, index, false, false) {
                 stop = stop.or(s);
             }
         }
+        st.sync_turns();
+        st.dry = false;
         self.reconcile(&mut st, stop);
         len
+    }
+
+    /// Play in `mode` from now on (once any game is over, when one owns
+    /// playback). Storage is never reordered; the entry that plays next is
+    /// chosen again. Outside `music::ops`, use `ops::set_mode`.
+    pub(crate) fn set_mode(&self, mode: PlayMode) {
+        let mut st = self.st();
+        st.chosen = mode;
+        st.mode = if st.game { PlayMode::Linear } else { mode };
+        self.reconcile(&mut st, None);
+    }
+
+    /// A game starts or stops owning playback: linear while it does, the
+    /// guild's chosen mode again the moment it stops.
+    pub(crate) fn set_game(&self, game: bool) {
+        let mut st = self.st();
+        if st.game == game {
+            return;
+        }
+        st.game = game;
+        st.mode = if game { PlayMode::Linear } else { st.chosen };
+        self.reconcile(&mut st, None);
     }
 
     /// `false`: nothing is current.
     pub(crate) fn set_paused(&self, paused: bool) -> bool {
         let mut st = self.st();
-        if st.entries.is_empty() {
+        if st.playing.is_none() {
             return false;
         }
         if st.paused != paused {
@@ -404,7 +1134,7 @@ impl GuildQueue {
     /// `false`: nothing is current.
     pub(crate) fn set_looping(&self, on: bool) -> bool {
         let mut st = self.st();
-        if st.entries.is_empty() {
+        if st.playing.is_none() {
             return false;
         }
         if st.looping != on {
@@ -432,7 +1162,11 @@ impl GuildQueue {
         let (tx, rx) = oneshot::channel();
         {
             let st = self.st();
-            if st.entries.front().is_none_or(|i| i.entry.id != id) {
+            if st
+                .entries
+                .front()
+                .is_none_or(|i| i.entry.id != id || !i.ready())
+            {
                 return SeekOutcome::Failed;
             }
             self.send(Cmd::Barrier(tx));
@@ -496,47 +1230,60 @@ impl GuildQueue {
         let _ = self.cmds.send(cmd);
     }
 
-    fn request(id: Uuid, item: &mut Item, volume: Option<f32>) -> PlayRequest {
-        PlayRequest {
+    /// What the player is told to play; `None` for a pending entry.
+    fn request(id: Uuid, item: &mut Item, volume: Option<f32>) -> Option<PlayRequest> {
+        Some(PlayRequest {
             id,
-            link: item.link.clone(),
+            link: item.link.clone()?,
             warm: item.warm.take(),
             volume,
             preload_at: preload_from_metadata(item.entry.meta.as_ref()),
-        }
+        })
     }
 
     /// Bring the player in line with the list, in this order: `Stop(old
     /// current)` if `stop`; `Play(new current)`; `ForgetPrepared`;
-    /// `Prepare(entries[1])`.
+    /// `Prepare(play-order [1])`.
     fn reconcile(&self, st: &mut State, stop: Option<Uuid>) {
         if let Some(old) = stop {
             self.send(Cmd::Stop(old));
         }
+        st.settle_front();
         let volume = st.volume;
-        let current = st.entries.front().map(|i| i.entry.id);
+        // 🔑 A pending front is not playing: nothing is current until a
+        // ready entry is.
+        let current = st.entries.front().filter(|i| i.ready()).map(|i| i.entry.id);
         if current != st.playing {
             st.playing = current;
             st.paused = false;
             st.looping = false;
             if let Some(id) = current {
+                st.dry = false;
                 if st.prepared == Some(id) {
                     // The player uses its prepared track as it is.
                     st.prepared = None;
                 }
-                if let Some(item) = st.entries.front_mut() {
-                    self.send(Cmd::Play(Self::request(id, item, volume)));
+                if let Some(request) = st
+                    .entries
+                    .front_mut()
+                    .and_then(|item| Self::request(id, item, volume))
+                {
+                    self.send(Cmd::Play(request));
                 }
             }
         }
-        let next = st.entries.get(1).map(|i| i.entry.id);
+        let next_at = st.next_up();
+        let next = next_at.map(|at| st.entries[at].entry.id);
         if st.prepared.is_some() && st.prepared != next {
             st.prepared = None;
             self.send(Cmd::ForgetPrepared);
         }
         if let (Some(id), None) = (next, st.prepared) {
-            if let Some(item) = st.entries.get_mut(1) {
-                self.send(Cmd::Prepare(Self::request(id, item, volume)));
+            if let Some(request) = next_at
+                .and_then(|at| st.entries.get_mut(at))
+                .and_then(|item| Self::request(id, item, volume))
+            {
+                self.send(Cmd::Prepare(request));
                 st.prepared = Some(id);
             }
         }
@@ -548,12 +1295,25 @@ impl GuildQueue {
         match event {
             PlayerEvent::Ended(id, ending) => {
                 let entry = if st.entries.front().is_some_and(|i| i.entry.id == id) {
-                    let Some(item) = st.entries.pop_front() else {
+                    let Some(item) = st.advance() else {
                         return;
                     };
+                    if let (EndKind::Finished, Some(link)) = (&ending.kind, item.link) {
+                        self.record_played(&mut st, item.block, item.entry.clone(), link);
+                    }
+                    self.forget_if_done(&mut st, item.block);
                     self.reconcile(&mut st, None);
+                    // Only loading entries are left: the end-of-queue
+                    // handling waits for them.
+                    st.dry = st.playing.is_none() && !st.entries.is_empty();
                     item.entry
                 } else if let Some(entry) = st.departing.remove(&id) {
+                    if let Some(skipped) = st.skipped.remove(&id) {
+                        if !matches!(ending.kind, EndKind::Failed { .. }) {
+                            self.record_played(&mut st, skipped.block, entry.clone(), skipped.link);
+                        }
+                        self.forget_if_done(&mut st, skipped.block);
+                    }
                     entry
                 } else {
                     return;
@@ -578,14 +1338,22 @@ impl GuildQueue {
     }
 }
 
-fn fisher_yates<T, R>(values: &mut [T], mut rng: R)
+fn fisher_yates<T, R>(values: &mut [T], rng: R)
 where
     R: rand::Rng + Sized,
 {
-    let mut index = values.len();
+    fisher_yates_swaps(values.len(), rng, |a, b| values.swap(a, b));
+}
+
+/// The swaps of a Fisher-Yates shuffle of `len` places.
+fn fisher_yates_swaps<R>(len: usize, mut rng: R, mut swap: impl FnMut(usize, usize))
+where
+    R: rand::Rng + Sized,
+{
+    let mut index = len;
     while index >= 2 {
         index -= 1;
-        values.swap(index, rng.random_range(0..(index + 1)));
+        swap(index, rng.random_range(0..(index + 1)));
     }
 }
 
@@ -780,6 +1548,11 @@ impl Queues {
         self.map.get(&guild).map_or(0, |q| q.len())
     }
 
+    /// The guild's queue if one exists, without making one.
+    pub(crate) fn existing(&self, guild: GuildId) -> Option<Arc<GuildQueue>> {
+        self.map.get(&guild).map(|q| q.clone())
+    }
+
     /// Drop the guild's queue. Publishes nothing.
     pub fn discard(&self, guild: GuildId) {
         self.map.remove(&guild);
@@ -790,7 +1563,7 @@ impl Queues {
 mod tests {
     use super::*;
     use crate::music::player::{FakeCall, FakePlayer};
-    use crate::music::view::{EndKind, Ending};
+    use crate::music::view::Ending;
     use serenity::async_trait;
     use songbird::input::AuxMetadata;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -807,22 +1580,24 @@ mod tests {
 
     fn entry(title: &str) -> NewEntry {
         NewEntry {
-            entry: QueueEntry {
-                id: Uuid::new_v4(),
-                meta: Some(AuxMetadata {
+            entry: QueueEntry::new(
+                Uuid::new_v4(),
+                Some(AuxMetadata {
                     title: Some(title.to_string()),
                     duration: Some(SECS(200)),
                     ..AuxMetadata::default()
                 }),
-                requester: None,
-            },
+                None,
+            ),
             source: PlaySource::url(format!("https://example.invalid/{title}")),
         }
     }
 
     /// Push entries titled by `titles`; their ids.
     fn push(q: &GuildQueue, titles: &[&str]) -> Vec<Uuid> {
-        q.push_back(titles.iter().map(|t| entry(t)).collect())
+        let new: Vec<NewEntry> = titles.iter().map(|t| entry(t)).collect();
+        q.push_back(NewBlock::of(&new), new)
+            .1
             .iter()
             .map(|e| e.id)
             .collect()
@@ -915,6 +1690,307 @@ mod tests {
                 FakeCall::Prepare { id: v[1] },
             ]
         );
+    }
+
+    fn loading(label: &str) -> NewBlock {
+        NewBlock {
+            owner: Requester::Auto,
+            label: label.into(),
+            loading: true,
+        }
+    }
+
+    fn block_of_new(new: &[NewEntry]) -> NewBlock {
+        NewBlock::of(new)
+    }
+
+    #[tokio::test]
+    async fn one_insert_makes_one_block() {
+        let (q, _fake) = queue();
+        let v = push(&q, &["a", "b", "c"]);
+        let blocks = q.blocks();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].remaining, v);
+        assert!(!blocks[0].loading);
+        assert_eq!(blocks[0].label, "a");
+        assert_eq!(blocks[0].owner, Requester::Auto);
+        assert_eq!(q.block_of(v[1]), Some(blocks[0].id));
+    }
+
+    #[tokio::test]
+    async fn two_inserts_make_two_blocks() {
+        let (q, _fake) = queue();
+        let a = push(&q, &["a1", "a2"]);
+        let b = push(&q, &["b1"]);
+        let blocks = q.blocks();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].remaining, a);
+        assert_eq!(blocks[1].remaining, b);
+        assert_ne!(blocks[0].id, blocks[1].id);
+    }
+
+    #[tokio::test]
+    async fn append_to_follows_the_blocks_last_item() {
+        let (q, _fake) = queue();
+        let p_new = vec![entry("p1"), entry("p2")];
+        let (p, p_added) = q.push_back(loading("p"), p_new);
+        let s = push(&q, &["s1"]);
+        let p3 = q.append_to(p, vec![entry("p3")]);
+        let want: Vec<Uuid> = p_added
+            .iter()
+            .chain(&p3)
+            .map(|e| e.id)
+            .chain(s.iter().copied())
+            .collect();
+        assert_eq!(ids(&q), want);
+        let blocks = q.blocks();
+        assert_eq!(blocks[0].id, p);
+        assert_eq!(blocks[0].remaining.len(), 3);
+        assert!(blocks[0].loading);
+    }
+
+    #[tokio::test]
+    async fn append_to_a_block_with_nothing_left_goes_to_the_end() {
+        let (q, _fake) = queue();
+        let (p, p_added) = q.push_back(loading("p"), vec![entry("p1"), entry("p2")]);
+        let s = push(&q, &["s1", "s2"]);
+        for e in &p_added {
+            q.remove_by_id(e.id).expect("queued");
+        }
+        assert_eq!(ids(&q), s);
+        let p3 = q.append_to(p, vec![entry("p3")]);
+        assert_eq!(ids(&q), vec![s[0], s[1], p3[0].id]);
+        let block = q.blocks().into_iter().find(|b| b.id == p).expect("kept");
+        assert_eq!(block.remaining, vec![p3[0].id]);
+    }
+
+    #[tokio::test]
+    async fn append_to_an_unknown_block_makes_a_new_block_at_the_end() {
+        let (q, _fake) = queue();
+        let a = push(&q, &["a"]);
+        let added = q.append_to(Uuid::new_v4(), vec![entry("x"), entry("y")]);
+        assert_eq!(added.len(), 2);
+        assert_eq!(ids(&q), vec![a[0], added[0].id, added[1].id]);
+        let blocks = q.blocks();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[1].remaining, vec![added[0].id, added[1].id]);
+    }
+
+    #[tokio::test]
+    async fn a_finished_empty_block_is_dropped() {
+        let (q, _fake) = queue();
+        let a = push(&q, &["a"]);
+        let (p, added) = q.push_back(loading("p"), vec![entry("p1")]);
+        q.remove_by_id(added[0].id).expect("queued");
+        // Still loading: kept, empty, last.
+        let blocks = q.blocks();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[1].id, p);
+        assert!(blocks[1].remaining.is_empty());
+        q.finish_block(p);
+        let blocks = q.blocks();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].remaining, a);
+    }
+
+    #[tokio::test]
+    async fn a_block_ends_with_its_last_track_unless_it_played_something() {
+        let (q, fake) = queue();
+        let v = push(&q, &["a"]);
+        q.settled().await;
+        fake.fail(v[0], "broken");
+        q.settled().await;
+        assert!(q.blocks().is_empty());
+    }
+
+    fn played_ids(q: &GuildQueue) -> Vec<Vec<Uuid>> {
+        q.blocks()
+            .iter()
+            .map(|b| b.played.iter().map(|e| e.id).collect())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_finished_track_is_kept_on_its_block() {
+        let (q, fake) = queue();
+        let v = push(&q, &["a", "b"]);
+        q.settled().await;
+        fake.finish(v[0], SECS(200));
+        q.settled().await;
+        let blocks = q.blocks();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(
+            blocks[0].played.iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![v[0]]
+        );
+        assert_eq!(blocks[0].remaining, vec![v[1]]);
+    }
+
+    #[tokio::test]
+    async fn a_skipped_track_is_kept() {
+        let (q, _fake) = queue();
+        let v = push(&q, &["a"]);
+        q.settled().await;
+        // The block's only item: the block must outlive the removal.
+        q.skip_current();
+        q.settled().await;
+        assert_eq!(played_ids(&q), vec![vec![v[0]]]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_track_is_not_kept() {
+        let (q, fake) = queue();
+        let v = push(&q, &["a", "b"]);
+        q.settled().await;
+        fake.fail(v[0], "broken");
+        q.settled().await;
+        assert_eq!(played_ids(&q), vec![Vec::<Uuid>::new()]);
+    }
+
+    #[tokio::test]
+    async fn a_stopped_queue_keeps_nothing_new() {
+        let (q, fake) = queue();
+        let v = push(&q, &["a", "b"]);
+        q.settled().await;
+        fake.finish(v[0], SECS(200));
+        q.settled().await;
+        q.stop_all();
+        q.settled().await;
+        // Only what was played before the stop remains.
+        assert_eq!(played_ids(&q), vec![vec![v[0]]]);
+    }
+
+    #[tokio::test]
+    async fn a_removed_current_track_is_not_kept_and_its_end_is_harmless() {
+        let (q, _fake) = queue();
+        let v = push(&q, &["a"]);
+        q.settled().await;
+        // Removing the only item drops the block while `a` is departing.
+        q.remove_at(0);
+        assert!(q.blocks().is_empty());
+        q.settled().await;
+        assert!(q.blocks().is_empty());
+        assert!(q.previous().is_none());
+        assert!(!ids(&q).contains(&v[0]));
+    }
+
+    #[tokio::test]
+    async fn a_skipped_track_that_fails_while_leaving_is_not_kept() {
+        let (q, fake) = queue();
+        fake.auto_end_on_stop(false);
+        let v = push(&q, &["a"]);
+        q.settled().await;
+        q.skip_current();
+        fake.fail(v[0], "broken");
+        q.settled().await;
+        assert!(q.blocks().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_game_clip_is_not_kept_as_played() {
+        let (q, fake) = queue();
+        q.set_game(true);
+        let v = push(&q, &["clip"]);
+        q.settled().await;
+        fake.finish(v[0], SECS(1));
+        q.settled().await;
+        assert!(played_ids(&q).iter().all(Vec::is_empty));
+        assert!(q.last_played().is_none());
+        assert!(q.previous().is_none());
+    }
+
+    #[tokio::test]
+    async fn the_last_played_track_is_remembered() {
+        let (q, fake) = queue();
+        let v = push(&q, &["a"]);
+        q.settled().await;
+        fake.finish(v[0], SECS(1));
+        q.settled().await;
+        assert_eq!(q.last_played().map(|e| e.id), Some(v[0]));
+    }
+
+    #[tokio::test]
+    async fn history_is_capped_across_the_queue() {
+        let (q, fake) = queue();
+        let mut all = Vec::new();
+        for n in 0..PLAYED_CAP + 5 {
+            let v = push(&q, &[&format!("t{n}")]);
+            q.settled().await;
+            fake.finish(v[0], SECS(1));
+            q.settled().await;
+            all.push(v[0]);
+        }
+        let kept: Vec<Uuid> = q
+            .blocks()
+            .iter()
+            .flat_map(|b| b.played.iter().map(|e| e.id))
+            .collect();
+        assert_eq!(kept.len(), PLAYED_CAP);
+        assert_eq!(kept, all[5..].to_vec());
+        // The blocks of the five oldest are gone with them.
+        assert_eq!(q.blocks().len(), PLAYED_CAP);
+    }
+
+    #[tokio::test]
+    async fn previous_brings_back_the_blocks_last_played() {
+        let (q, fake) = queue();
+        let v = push(&q, &["a", "b", "c"]);
+        q.settled().await;
+        fake.finish(v[0], SECS(200));
+        q.settled().await;
+        let back = q.previous().expect("a was played");
+        assert_eq!(back.id, v[0]);
+        q.settled().await;
+        assert_eq!(ids(&q), v);
+        assert!(q.blocks()[0].played.is_empty());
+        let calls = fake.calls();
+        let tail: Vec<&FakeCall> = calls
+            .iter()
+            .filter(|c| matches!(c, FakeCall::Stop(_) | FakeCall::Play { .. }))
+            .collect();
+        assert_eq!(tail[tail.len() - 2], &FakeCall::Stop(v[1]));
+        assert!(
+            matches!(tail[tail.len() - 1], FakeCall::Play { id, link, .. }
+            if *id == v[0] && *link == PlayLink::Url("https://example.invalid/a".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn previous_with_no_history_is_none() {
+        let (q, _fake) = queue();
+        assert!(q.previous().is_none());
+        push(&q, &["a"]);
+        assert!(q.previous().is_none());
+    }
+
+    #[tokio::test]
+    async fn previous_falls_back_to_the_queues_most_recent() {
+        let (q, fake) = queue();
+        let a = push(&q, &["a"]);
+        let b = push(&q, &["b"]);
+        q.settled().await;
+        fake.finish(a[0], SECS(1));
+        q.settled().await;
+        // `b` is current; its block has played nothing, `a`'s block has.
+        let back = q.previous().expect("the queue played a");
+        assert_eq!(back.id, a[0]);
+        q.settled().await;
+        assert_eq!(ids(&q), vec![a[0], b[0]]);
+    }
+
+    #[tokio::test]
+    async fn the_player_sees_the_same_commands_as_before() {
+        let (q, fake) = queue();
+        let new = vec![entry("a"), entry("b")];
+        let (_, added) = q.insert_at(5, block_of_new(&new), new);
+        let c = q.push_back(loading("c"), vec![entry("c")]).1;
+        q.settled().await;
+        assert_eq!(play_of(&fake.calls()), vec![added[0].id]);
+        assert_eq!(
+            fake.calls().last(),
+            Some(&FakeCall::Prepare { id: added[1].id })
+        );
+        assert_eq!(ids(&q), vec![added[0].id, added[1].id, c[0].id]);
     }
 
     #[tokio::test]
@@ -1061,7 +2137,8 @@ mod tests {
             (
                 "insert",
                 Box::new(|q| {
-                    q.insert_at(1, vec![entry("e")]);
+                    let new = vec![entry("e")];
+                    q.insert_at(1, NewBlock::of(&new), new);
                 }),
             ),
             (
@@ -1394,6 +2471,583 @@ mod tests {
         queues.get(a).settled().await;
         assert_eq!(fa.calls().len(), 1);
         assert!(queues.fake_player(b).calls().is_empty());
+    }
+
+    // ---- round-robin ----
+
+    fn user(n: u64) -> Requester {
+        Requester::User(serenity::all::UserId::new(n))
+    }
+
+    /// Queue `titles` as one block asked for by `who`.
+    fn push_by(q: &GuildQueue, who: Requester, titles: &[&str]) -> Vec<Uuid> {
+        let new: Vec<NewEntry> = titles
+            .iter()
+            .map(|t| {
+                let mut n = entry(t);
+                n.entry.requester = Some(who);
+                n
+            })
+            .collect();
+        q.push_back(NewBlock::of(&new), new)
+            .1
+            .iter()
+            .map(|e| e.id)
+            .collect()
+    }
+
+    fn stored_ids(q: &GuildQueue) -> Vec<Uuid> {
+        q.stored().iter().map(|e| e.id).collect()
+    }
+
+    /// a1 a2 a3 (A), b1 (B), c1 c2 (C), in round-robin.
+    fn worked_example() -> (Arc<GuildQueue>, Arc<FakePlayer>, [Vec<Uuid>; 3]) {
+        let (q, fake) = queue();
+        q.set_mode(PlayMode::RoundRobin);
+        let a = push_by(&q, user(10), &["a1", "a2", "a3"]);
+        let b = push_by(&q, user(20), &["b1"]);
+        let c = push_by(&q, user(30), &["c1", "c2"]);
+        (q, fake, [a, b, c])
+    }
+
+    #[tokio::test]
+    async fn round_robin_plays_the_worked_example() {
+        let (q, fake, [a, b, c]) = worked_example();
+        let want = vec![a[0], b[0], c[0], a[1], c[1], a[2]];
+        assert_eq!(ids(&q), want);
+        assert_eq!(q.len(), 6);
+        assert_eq!(q.current().map(|e| e.id), Some(a[0]));
+        for id in &want {
+            q.settled().await;
+            fake.finish(*id, SECS(1));
+        }
+        q.settled().await;
+        assert_eq!(play_of(&fake.calls()), want);
+        assert!(q.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_newcomer_joins_the_end_of_the_round() {
+        let (q, _fake) = queue();
+        q.set_mode(PlayMode::RoundRobin);
+        let a = push_by(&q, user(10), &["a1", "a2"]);
+        let b = push_by(&q, user(20), &["b1"]);
+        assert_eq!(ids(&q), vec![a[0], b[0], a[1]]);
+        let c = push_by(&q, user(30), &["c1"]);
+        assert_eq!(ids(&q), vec![a[0], b[0], c[0], a[1]]);
+    }
+
+    #[tokio::test]
+    async fn play_next_is_the_front_of_your_own_lane() {
+        let (q, _fake, [a, b, c]) = worked_example();
+        let mut n = entry("a-next");
+        n.entry.requester = Some(user(10));
+        let next = n.entry.id;
+        q.insert_at(1, NewBlock::of(std::slice::from_ref(&n)), vec![n]);
+        // Storage: before A's first upcoming item. Play: A's next turn.
+        assert_eq!(
+            stored_ids(&q),
+            vec![a[0], next, a[1], a[2], b[0], c[0], c[1]]
+        );
+        assert_eq!(ids(&q), vec![a[0], b[0], c[0], next, c[1], a[1], a[2]]);
+    }
+
+    #[tokio::test]
+    async fn play_next_for_an_owner_with_no_upcoming_goes_to_the_storage_end() {
+        let (q, _fake) = queue();
+        q.set_mode(PlayMode::RoundRobin);
+        let a = push_by(&q, user(10), &["a1"]);
+        let b = push_by(&q, user(20), &["b1", "b2"]);
+        let mut n = entry("a-next");
+        n.entry.requester = Some(user(10));
+        let next = n.entry.id;
+        q.insert_at(1, NewBlock::of(std::slice::from_ref(&n)), vec![n]);
+        assert_eq!(stored_ids(&q), vec![a[0], b[0], b[1], next]);
+        assert_eq!(ids(&q), vec![a[0], b[0], next, b[1]]);
+    }
+
+    #[tokio::test]
+    async fn a_moved_track_joins_the_block_it_lands_in() {
+        for mode in [PlayMode::Linear, PlayMode::RoundRobin] {
+            let (q, _fake) = queue();
+            q.set_mode(mode);
+            let a = push_by(&q, user(10), &["a1", "a2", "a3"]);
+            let b = push_by(&q, user(20), &["b1"]);
+            let c = push_by(&q, user(30), &["c1", "c2"]);
+            let before = ids(&q);
+            let at = before.iter().position(|i| *i == a[2]).unwrap();
+            // Where c2 stands once a3 is out of the list.
+            let to = before
+                .iter()
+                .filter(|i| **i != a[2])
+                .position(|i| *i == c[1])
+                .unwrap();
+            let moved = q.move_entry(at, to).expect("moved");
+            assert_eq!(moved.id, a[2]);
+            assert_eq!(q.block_of(a[2]), q.block_of(c[1]), "{mode}");
+            assert_ne!(q.block_of(a[2]), q.block_of(a[1]), "{mode}");
+            let after = ids(&q);
+            assert_eq!(after.iter().position(|i| *i == a[2]), Some(to), "{mode}");
+            assert_eq!(
+                after.iter().position(|i| *i == c[1]),
+                Some(to + 1),
+                "{mode}"
+            );
+            assert_eq!(after.len(), 6);
+            assert_eq!(q.current().map(|e| e.id), Some(a[0]));
+            // Its requester is unchanged.
+            assert_eq!(
+                q.entries().iter().find(|e| e.id == a[2]).unwrap().requester,
+                Some(user(10))
+            );
+            let _ = b;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_track_moved_to_the_end_joins_the_block_before_it() {
+        let (q, _fake) = queue();
+        q.set_mode(PlayMode::RoundRobin);
+        let a = push_by(&q, user(10), &["a1", "a2"]);
+        let b = push_by(&q, user(20), &["b1"]);
+        assert!(q.move_entry(2, 99).is_some());
+        assert_eq!(ids(&q), vec![a[0], b[0], a[1]]);
+        assert_eq!(q.block_of(a[1]), q.block_of(b[0]));
+        assert_eq!(stored_ids(&q), vec![a[0], b[0], a[1]]);
+    }
+
+    #[tokio::test]
+    async fn round_robin_shuffle_stays_inside_each_block() {
+        let (q, _fake) = queue();
+        q.set_mode(PlayMode::RoundRobin);
+        push_by(&q, user(10), &["a1", "a2", "a3", "a4", "a5"]);
+        push_by(&q, user(20), &["b1", "b2", "b3", "b4"]);
+        push_by(&q, user(30), &["c1", "c2", "c3"]);
+        let slots = |q: &GuildQueue| -> Vec<Option<Uuid>> {
+            stored_ids(q).iter().map(|id| q.block_of(*id)).collect()
+        };
+        let remaining = |q: &GuildQueue| -> Vec<Vec<Uuid>> {
+            q.blocks()
+                .into_iter()
+                .map(|b| {
+                    let mut r = b.remaining;
+                    r.sort();
+                    r
+                })
+                .collect()
+        };
+        let (stored0, slots0, remaining0) = (stored_ids(&q), slots(&q), remaining(&q));
+        let mut changed = false;
+        for _ in 0..10 {
+            assert_eq!(q.shuffle_upcoming(), 4 + 4 + 3);
+            assert_eq!(slots(&q), slots0, "every slot still holds its block's item");
+            assert_eq!(remaining(&q), remaining0);
+            assert_eq!(stored_ids(&q)[0], stored0[0]);
+            changed |= stored_ids(&q) != stored0;
+        }
+        assert!(changed, "ten shuffles left the order alone");
+    }
+
+    #[tokio::test]
+    async fn switching_mode_keeps_storage_and_the_current_track() {
+        let (q, fake) = queue();
+        let a = push_by(&q, user(10), &["a1", "a2", "a3"]);
+        let b = push_by(&q, user(20), &["b1"]);
+        q.settled().await;
+        let stored = stored_ids(&q);
+        fake.clear_calls();
+        q.set_mode(PlayMode::RoundRobin);
+        q.settled().await;
+        assert_eq!(q.mode(), PlayMode::RoundRobin);
+        assert_eq!(stored_ids(&q), stored);
+        assert_eq!(q.current().map(|e| e.id), Some(a[0]));
+        // Play-order [1] went from a2 to b1: the player is re-prepared.
+        assert_eq!(
+            fake.calls(),
+            vec![FakeCall::ForgetPrepared, FakeCall::Prepare { id: b[0] }]
+        );
+        fake.clear_calls();
+        q.set_mode(PlayMode::RoundRobin);
+        q.settled().await;
+        assert!(fake.calls().is_empty());
+        q.set_mode(PlayMode::Linear);
+        q.settled().await;
+        assert_eq!(stored_ids(&q), stored);
+        assert_eq!(
+            fake.calls(),
+            vec![FakeCall::ForgetPrepared, FakeCall::Prepare { id: a[1] }]
+        );
+    }
+
+    #[tokio::test]
+    async fn switching_mode_with_the_same_next_track_sends_nothing() {
+        let (q, fake) = queue();
+        push_by(&q, user(10), &["a1", "a2"]);
+        q.settled().await;
+        fake.clear_calls();
+        q.set_mode(PlayMode::RoundRobin);
+        q.settled().await;
+        assert!(fake.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn skip_and_remove_ranges_clamp_in_round_robin() {
+        let (q, _fake, [a, ..]) = worked_example();
+        assert_eq!(q.drain(1..99), 5);
+        assert_eq!(ids(&q), vec![a[0]]);
+        let (q, _fake, _) = worked_example();
+        assert!(q.remove_at(99).is_none());
+        assert_eq!(q.len(), 6);
+        assert_eq!(q.drain(40..99), 0);
+    }
+
+    #[tokio::test]
+    async fn remove_at_and_remove_by_id_use_play_order() {
+        let (q, _fake, [a, b, c]) = worked_example();
+        // Play order a1 b1 c1 a2 c2 a3: index 3 is a2.
+        assert_eq!(q.remove_at(3).map(|e| e.id), Some(a[1]));
+        assert_eq!(ids(&q), vec![a[0], b[0], c[0], a[2], c[1]]);
+        assert_eq!(
+            q.remove_by_id(c[1]).map(|(e, at)| (e.id, at)),
+            Some((c[1], 4))
+        );
+        assert_eq!(ids(&q), vec![a[0], b[0], c[0], a[2]]);
+    }
+
+    #[tokio::test]
+    async fn a_skipped_current_hands_over_to_the_first_of_the_play_order() {
+        let (q, fake, [a, b, c]) = worked_example();
+        q.settled().await;
+        fake.clear_calls();
+        assert_eq!(q.skip_current().map(|e| e.id), Some(a[0]));
+        q.settled().await;
+        assert_eq!(q.current().map(|e| e.id), Some(b[0]));
+        // b1 was prepared, so it plays as it is; c1 is next.
+        assert_eq!(play_of(&fake.calls()), vec![b[0]]);
+        assert_eq!(ids(&q), vec![b[0], c[0], a[1], c[1], a[2]]);
+        assert_eq!(stored_ids(&q)[0], b[0]);
+    }
+
+    #[tokio::test]
+    async fn an_owner_who_runs_out_then_returns_goes_to_the_end() {
+        let (q, fake) = queue();
+        q.set_mode(PlayMode::RoundRobin);
+        let a = push_by(&q, user(10), &["a1", "a2"]);
+        let b = push_by(&q, user(20), &["b1"]);
+        let c = push_by(&q, user(30), &["c1", "c2"]);
+        // a1 b1 c1 a2 c2: finish a1 and b1, so c1 is current and B has run out.
+        for id in [a[0], b[0]] {
+            q.settled().await;
+            fake.finish(id, SECS(1));
+        }
+        q.settled().await;
+        assert_eq!(q.current().map(|e| e.id), Some(c[0]));
+        let b2 = push_by(&q, user(20), &["b2"]);
+        // B took its turn and left, so it queues behind A and C's round.
+        assert_eq!(ids(&q), vec![c[0], b2[0], a[1], c[1]]);
+    }
+
+    // ---- pending entries and reservations ----
+
+    fn has_prepare(calls: &[FakeCall]) -> bool {
+        calls.iter().any(|c| matches!(c, FakeCall::Prepare { .. }))
+    }
+
+    #[tokio::test]
+    async fn a_reservation_holds_its_place_and_fill_keeps_the_id() {
+        let (q, _fake) = queue();
+        let v = push(&q, &["a", "b"]);
+        let back = q.reserve(user(1), "back".into(), Place::Back);
+        let next = q.reserve(user(1), "next".into(), Place::Next);
+        assert_eq!(ids(&q), vec![v[0], next.id(), v[1], back.id()]);
+        assert_ne!(back.block(), next.block());
+        assert!(q.fill(back.id(), entry("c")));
+        assert_eq!(ids(&q), vec![v[0], next.id(), v[1], back.id()]);
+        let filled = &q.entries()[3];
+        assert_eq!((filled.title(), filled.pending), (Some("c"), false));
+        assert_eq!(q.block_of(back.id()), Some(back.block()));
+    }
+
+    /// A track ends with `n` loading entries behind it.
+    async fn ended_with_pending(n: usize) -> (Arc<GuildQueue>, Vec<Reservation>) {
+        let (q, fake) = queue();
+        let v = push(&q, &["a"]);
+        q.settled().await;
+        let rs: Vec<Reservation> = (0..n)
+            .map(|_| q.reserve(user(1), "x".into(), Place::Back))
+            .collect();
+        fake.finish(v[0], SECS(1));
+        q.settled().await;
+        (q, rs)
+    }
+
+    #[tokio::test]
+    async fn an_idle_guild_never_runs_dry_from_a_lost_reservation() {
+        let (q, _fake) = queue();
+        let r = q.reserve(user(1), "x".into(), Place::Back);
+        assert!(q.fail(r.id()));
+        assert!(!q.take_ran_dry());
+    }
+
+    #[tokio::test]
+    async fn a_track_ending_into_a_lost_reservation_runs_dry_once() {
+        let (q, rs) = ended_with_pending(1).await;
+        assert!(q.fail(rs[0].id()));
+        assert!(q.take_ran_dry());
+        assert!(!q.take_ran_dry());
+    }
+
+    #[tokio::test]
+    async fn the_queue_runs_dry_when_the_last_of_two_reservations_is_lost() {
+        let (q, rs) = ended_with_pending(2).await;
+        assert!(q.fail(rs[0].id()));
+        assert!(!q.take_ran_dry());
+        assert!(q.fail(rs[1].id()));
+        assert!(q.take_ran_dry());
+        assert!(!q.take_ran_dry());
+    }
+
+    #[tokio::test]
+    async fn a_filled_reservation_after_the_end_does_not_run_dry() {
+        let (q, rs) = ended_with_pending(1).await;
+        assert!(q.fill(rs[0].id(), entry("x")));
+        q.settled().await;
+        assert!(!q.take_ran_dry());
+        assert!(q.remove_at(0).is_some());
+        assert!(!q.take_ran_dry());
+    }
+
+    #[tokio::test]
+    async fn a_pending_front_plays_nothing_until_filled() {
+        let (q, fake) = queue();
+        let r = q.reserve(user(1), "x".into(), Place::Back);
+        q.settled().await;
+        assert!(fake.calls().is_empty());
+        assert!(q.playback().await.is_none());
+        assert!(!q.set_paused(true));
+        assert!(q.fill(r.id(), entry("x")));
+        q.settled().await;
+        assert_eq!(play_of(&fake.calls()), vec![r.id()]);
+        assert_eq!(q.current().map(|e| e.id), Some(r.id()));
+    }
+
+    #[tokio::test]
+    async fn a_ready_track_plays_ahead_of_a_pending_front() {
+        let (q, fake) = queue();
+        let p = q.reserve(user(1), "p".into(), Place::Back);
+        let r = push(&q, &["r"])[0];
+        q.settled().await;
+        assert_eq!(play_of(&fake.calls()), vec![r]);
+        assert_eq!(ids(&q), vec![r, p.id()]);
+        assert!(!has_prepare(&fake.calls()));
+        assert!(q.fill(p.id(), entry("p")));
+        q.settled().await;
+        assert!(fake.calls().contains(&FakeCall::Prepare { id: p.id() }));
+    }
+
+    #[tokio::test]
+    async fn a_pending_next_is_not_prepared() {
+        let (q, fake) = queue();
+        let v = push(&q, &["a"]);
+        let p = q.reserve(user(1), "p".into(), Place::Back);
+        q.settled().await;
+        assert_eq!(play_of(&fake.calls()), vec![v[0]]);
+        assert!(!has_prepare(&fake.calls()));
+        assert!(q.fill(p.id(), entry("p")));
+        q.settled().await;
+        assert!(fake.calls().contains(&FakeCall::Prepare { id: p.id() }));
+    }
+
+    #[tokio::test]
+    async fn a_ready_track_behind_a_pending_next_plays_first_in_both_modes() {
+        for mode in [PlayMode::Linear, PlayMode::RoundRobin] {
+            let (q, fake) = queue();
+            q.set_mode(mode);
+            let a = push_by(&q, user(1), &["a"])[0];
+            let p = q.reserve(user(1), "p".into(), Place::Back);
+            let c = push_by(&q, user(1), &["c"])[0];
+            q.settled().await;
+            assert!(
+                fake.calls().contains(&FakeCall::Prepare { id: c }),
+                "{mode}"
+            );
+            fake.clear_calls();
+            fake.finish(a, SECS(1));
+            q.settled().await;
+            assert_eq!(play_of(&fake.calls()), vec![c], "{mode}");
+            assert_eq!(ids(&q), vec![c, p.id()], "{mode}");
+        }
+    }
+
+    #[tokio::test]
+    async fn removing_a_pending_current_announces_nothing() {
+        let (q, fake) = queue();
+        let heard = Arc::new(Heard::default());
+        q.add_listener(heard.clone());
+        let r = q.reserve(user(1), "x".into(), Place::Back);
+        assert_eq!(q.remove_at(0).map(|e| e.id), Some(r.id()));
+        q.settled().await;
+        assert!(q.is_empty());
+        assert!(heard.ended().is_empty());
+        assert!(fake.calls().is_empty());
+        assert!(q.st().departing.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stopping_a_pending_current_announces_nothing() {
+        let (q, fake) = queue();
+        let heard = Arc::new(Heard::default());
+        q.add_listener(heard.clone());
+        let r = q.reserve(user(1), "y".into(), Place::Back);
+        assert_eq!(q.stop_all(), 1);
+        drop(r);
+        q.settled().await;
+        assert!(heard.ended().is_empty() && fake.calls().is_empty());
+        assert!(q.st().departing.is_empty() && q.st().skipped.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fill_after_removal_is_false_and_adds_nothing() {
+        let (q, fake) = queue();
+        // removed by id
+        let r = q.reserve(user(1), "a".into(), Place::Back);
+        assert!(q.remove_by_id(r.id()).is_some());
+        assert!(!q.fill(r.id(), entry("a")));
+        // emptied by stop_all
+        let r = q.reserve(user(1), "b".into(), Place::Back);
+        q.stop_all();
+        assert!(!q.fill(r.id(), entry("b")));
+        // skipped as the current entry
+        let r = q.reserve(user(1), "c".into(), Place::Back);
+        q.remove_at(0);
+        assert!(!q.fill(r.id(), entry("c")));
+        // removed behind a playing track
+        let v = push(&q, &["d"]);
+        let r = q.reserve(user(1), "e".into(), Place::Back);
+        q.remove_at(1);
+        assert!(!q.fill(r.id(), entry("e")));
+        q.settled().await;
+        assert_eq!(ids(&q), v);
+        assert_eq!(play_of(&fake.calls()), v);
+        assert!(q.st().departing.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dropping_an_unfilled_reservation_removes_it() {
+        let (q, fake) = queue();
+        let v = push(&q, &["a"]);
+        let r = q.reserve(user(1), "p".into(), Place::Back);
+        assert_eq!(q.len(), 2);
+        drop(r);
+        q.settled().await;
+        assert_eq!(ids(&q), v);
+        assert!(q.blocks().iter().all(|b| b.label != "p"));
+        assert!(!has_prepare(&fake.calls()));
+    }
+
+    #[tokio::test]
+    async fn dropping_a_filled_one_does_not() {
+        let (q, _fake) = queue();
+        let r = q.reserve(user(1), "p".into(), Place::Back);
+        let id = r.id();
+        assert!(q.fill(id, entry("p")));
+        drop(r);
+        assert_eq!(ids(&q), vec![id]);
+    }
+
+    #[tokio::test]
+    async fn fail_removes_and_drops_the_empty_block() {
+        let (q, _fake) = queue();
+        let v = push(&q, &["a"]);
+        let r = q.reserve(user(1), "p".into(), Place::Back);
+        assert_eq!(q.blocks().len(), 2);
+        assert!(q.fail(r.id()));
+        assert_eq!(ids(&q), v);
+        assert_eq!(q.blocks().len(), 1);
+        assert!(!q.fail(r.id()));
+        assert!(!q.fail(v[0]), "a ready entry is not failed");
+        assert_eq!(ids(&q), v);
+    }
+
+    #[tokio::test]
+    async fn skipping_a_pending_front_refuses_and_keeps_the_place() {
+        let (q, fake) = queue();
+        let heard = Arc::new(Heard::default());
+        q.add_listener(heard.clone());
+        let r = q.reserve(user(1), "x".into(), Place::Back);
+        assert!(q.skip_current().is_none());
+        q.settled().await;
+        assert_eq!(ids(&q), vec![r.id()]);
+        assert!(heard.ended().is_empty() && fake.calls().is_empty());
+        assert!(q.st().departing.is_empty() && q.st().skipped.is_empty());
+        // The place is still there to fill.
+        assert!(q.fill(r.id(), entry("x")));
+        q.settled().await;
+        assert_eq!(play_of(&fake.calls()), vec![r.id()]);
+    }
+
+    #[tokio::test]
+    async fn a_reserved_block_is_not_loading_and_is_forgotten_after_fail() {
+        let (q, _fake) = queue();
+        let r = q.reserve(user(1), "x".into(), Place::Back);
+        let blocks = q.blocks();
+        assert_eq!(blocks.len(), 1);
+        assert!(!blocks[0].loading);
+        assert_eq!(blocks[0].id, r.block());
+        assert!(q.fail(r.id()));
+        assert!(q.blocks().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dropping_a_reservation_survives_a_poisoned_lock() {
+        let (q, _fake) = queue();
+        let r = q.reserve(user(1), "x".into(), Place::Back);
+        let q2 = q.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = q2.state.lock().unwrap();
+            panic!("poison the queue state");
+        })
+        .join();
+        drop(r);
+        assert!(q
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_pending_entry_is_marked_in_the_view() {
+        let (q, _fake) = queue();
+        let v = push(&q, &["a"]);
+        let r = q.reserve(user(1), "my label".into(), Place::Back);
+        let entries = q.entries();
+        assert!(!entries[0].pending);
+        assert!(entries[1].pending);
+        assert_eq!(entries[1].id, r.id());
+        assert_eq!(entries[1].title(), Some("my label"));
+        assert_eq!(entries[1].duration(), None);
+        assert_eq!(entries[1].requester, Some(user(1)));
+        assert_eq!(entries[0].id, v[0]);
+        let view = q.view().await;
+        assert!(view.upcoming()[0].pending);
+    }
+
+    #[tokio::test]
+    async fn pending_entries_take_turns_in_round_robin() {
+        let (q, fake) = queue();
+        q.set_mode(PlayMode::RoundRobin);
+        let a = push_by(&q, user(10), &["a1", "a2"]);
+        let p = q.reserve(user(20), "b".into(), Place::Back);
+        let c = push_by(&q, user(10), &["a3"]);
+        // B's pending entry holds B's turn between A's tracks.
+        assert_eq!(ids(&q), vec![a[0], p.id(), a[1], c[0]]);
+        q.settled().await;
+        assert!(!fake.calls().contains(&FakeCall::Prepare { id: p.id() }));
+        assert!(q.fill(p.id(), entry("b")));
+        q.settled().await;
+        assert!(fake.calls().contains(&FakeCall::Prepare { id: p.id() }));
     }
 
     #[test]

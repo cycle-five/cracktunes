@@ -402,14 +402,14 @@ mod tests {
     fn only_errored_tracks_are_failures() {
         use crack_music::music::view::{Ending, QueueEntry};
         let ended = |n: u128, kind| TrackEnded {
-            entry: QueueEntry {
-                id: uuid::Uuid::from_u128(n),
-                meta: Some(songbird::input::AuxMetadata {
+            entry: QueueEntry::new(
+                uuid::Uuid::from_u128(n),
+                Some(songbird::input::AuxMetadata {
                     title: Some(format!("t{n}")),
                     ..Default::default()
                 }),
-                requester: None,
-            },
+                None,
+            ),
             ending: Ending {
                 play_time: Duration::ZERO,
                 position: Duration::ZERO,

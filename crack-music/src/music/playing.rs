@@ -121,6 +121,7 @@ impl PlayingTrack {
 mod test {
     use super::*;
     use crate::music::{
+        guild_queue::NewBlock,
         ops::test_support::{fake_player, test_music_data, titled, GUILD},
         player::{FakeCall, PlaySource},
         queue::new_track,
@@ -142,18 +143,17 @@ mod test {
     fn two() -> (crate::music::MusicData, Arc<GuildQueue>, [PlayingTrack; 2]) {
         let data = test_music_data();
         let queue = data.queues.get(GUILD);
-        let entries = queue.push_back(
-            ["a", "b"]
-                .map(|t| {
-                    new_track(
-                        PlaySource::url(format!("https://example.invalid/{t}")),
-                        Some(titled(t)),
-                        None,
-                    )
-                    .into_new_entry()
-                })
-                .into(),
-        );
+        let new: Vec<_> = ["a", "b"]
+            .map(|t| {
+                new_track(
+                    PlaySource::url(format!("https://example.invalid/{t}")),
+                    Some(titled(t)),
+                    None,
+                )
+                .into_new_entry()
+            })
+            .into();
+        let entries = queue.push_back(NewBlock::of(&new), new).1;
         let tracks = [0, 1].map(|i| PlayingTrack::of_queue_entry(queue.clone(), entries[i].id));
         (data, queue, tracks)
     }

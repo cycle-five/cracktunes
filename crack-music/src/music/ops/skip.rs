@@ -68,7 +68,10 @@ pub(crate) async fn skip_on(
 ) -> Result<Done<Skipped>, OpRefused> {
     let queue = g.queue();
     let (was, now, count) = {
-        let was = queue.current().ok_or(OpRefused::NothingPlaying)?;
+        let was = queue
+            .current()
+            .filter(|e| !e.pending)
+            .ok_or(OpRefused::NothingPlaying)?;
         if expect.is_some_and(|id| id != was.id) {
             return Err(OpRefused::Stale);
         }
@@ -78,7 +81,8 @@ pub(crate) async fn skip_on(
         force_skip_top_track(g)
             .await
             .map_err(|_| OpRefused::Failed(Failure::Skip))?;
-        (was, queue.current(), count)
+        // A loading entry behind it is not "now playing".
+        (was, queue.current().filter(|e| !e.pending), count)
     };
     let skipped = Some(TrackSummary::from(&was));
     let now = now.as_ref().map(TrackSummary::from);
@@ -129,7 +133,7 @@ pub async fn voteskip(cx: &OpCx, voter: UserId) -> Result<Done<Vote>, OpRefused>
             .count()
     };
     let g = begin(cx).await?;
-    if g.queue().is_empty() {
+    if g.queue().current().is_none_or(|e| e.pending) {
         return Err(OpRefused::NothingPlaying);
     }
     match cast_vote(&cx.data, cx.guild_id, voter, skip_threshold(in_channel)).await {
@@ -159,6 +163,38 @@ mod test {
             recorded(&mut rx).as_slice(),
             [Action::Skip { track: Some(_) }]
         ));
+    }
+
+    #[tokio::test]
+    async fn skipping_a_pending_front_is_nothing_playing_and_changes_nothing() {
+        use crate::music::{guild_queue::Place, view::Requester};
+        let (data, _, mut rx) = queue_of(0).await;
+        let g = guard(&data).await;
+        let r = g
+            .queue()
+            .reserve(Requester::Auto, "later".into(), Place::Back);
+        let behind = g
+            .queue()
+            .reserve(Requester::Auto, "behind".into(), Place::Back);
+        recorded(&mut rx);
+        assert!(matches!(
+            skip_on(&g, 2, None).await,
+            Err(OpRefused::NothingPlaying)
+        ));
+        assert_eq!(ids_of(&data).await, vec![r.id(), behind.id()]);
+        assert!(recorded(&mut rx).is_empty());
+    }
+
+    #[tokio::test]
+    async fn skipping_to_a_loading_entry_names_nothing_as_now_playing() {
+        use crate::music::{guild_queue::Place, view::Requester};
+        let (data, _, _) = queue_of(1).await;
+        let g = guard(&data).await;
+        let _loading = g
+            .queue()
+            .reserve(Requester::Auto, "later".into(), Place::Back);
+        let done = skip_on(&g, 1, None).await.unwrap();
+        assert!(done.outcome().now.is_none());
     }
 
     #[tokio::test]
@@ -234,6 +270,7 @@ mod test {
             url: Some("https://e/x".into()),
             duration: None,
             requester: None,
+            pending: false,
         };
         assert!(matches!(
             Skipped {

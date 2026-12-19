@@ -35,9 +35,23 @@ pub struct QueueEntry {
     pub meta: Option<AuxMetadata>,
     /// `None`: could not be read.
     pub requester: Option<Requester>,
+    /// A place held for a track still being resolved: it has no duration, and
+    /// its title is the request's label.
+    pub pending: bool,
 }
 
 impl QueueEntry {
+    /// A ready entry: its track is known and can play.
+    #[must_use]
+    pub fn new(id: Uuid, meta: Option<AuxMetadata>, requester: Option<Requester>) -> Self {
+        Self {
+            id,
+            meta,
+            requester,
+            pending: false,
+        }
+    }
+
     #[must_use]
     pub fn title(&self) -> Option<&str> {
         self.meta.as_ref()?.title.as_deref()
@@ -61,6 +75,20 @@ impl QueueEntry {
             Requester::User(u) => Some(u),
         }
     }
+}
+
+/// A block as readers see it: what one request queued.
+#[derive(Debug, Clone)]
+pub struct BlockView {
+    pub id: Uuid,
+    pub owner: Requester,
+    pub label: String,
+    /// More tracks may still be added to it.
+    pub loading: bool,
+    /// The tracks it has played, oldest first.
+    pub played: Vec<QueueEntry>,
+    /// The ids of the tracks it still holds, in queue order.
+    pub remaining: Vec<Uuid>,
 }
 
 /// What the current track is doing.

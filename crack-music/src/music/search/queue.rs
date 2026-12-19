@@ -62,6 +62,7 @@ mod test {
             url: url.map(str::to_owned),
             duration: Some(Duration::from_secs(n as u64)),
             requester: None,
+            pending: false,
         }
     }
 

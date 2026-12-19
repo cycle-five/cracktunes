@@ -5,8 +5,8 @@
 //! handled once. Before this, `SkipTo` printed "Skipped to **!" for a track
 //! with an empty title, and `/play` printed "Track duration: 00:00".
 use crate::messages::{
-    PROGRESS_ENDS, PROGRESS_ON_REPEAT, PROGRESS_PAUSED, PROGRESS_PAUSED_AT, PROGRESS_REPEATING,
-    PROGRESS_STARTED, TRACK_UNTITLED,
+    PROGRESS_ENDS, PROGRESS_LOADING, PROGRESS_ON_REPEAT, PROGRESS_PAUSED, PROGRESS_PAUSED_AT,
+    PROGRESS_REPEATING, PROGRESS_STARTED, TRACK_UNTITLED,
 };
 use songbird::input::AuxMetadata;
 use std::time::Duration;
@@ -148,6 +148,8 @@ pub enum Progress {
     /// Playing on repeat (songbird's `LoopState::Infinite`, or `Finite` with
     /// loops left): it does not end when its length runs out, so no end time.
     Repeating { duration: Option<Duration> },
+    /// A place held for a track still being resolved: nothing to measure yet.
+    Loading,
 }
 
 /// The progress line. Playing with a known length: `4:33 · ends <t:…:R>`,
@@ -178,6 +180,7 @@ pub fn progress_text(p: &Progress, now_unix: i64) -> String {
             position: Some(position),
         } => format!("{PROGRESS_PAUSED_AT} {}", clock(position)),
         Progress::Paused { position: None } => PROGRESS_PAUSED.to_owned(),
+        Progress::Loading => PROGRESS_LOADING.to_owned(),
         Progress::Repeating { duration } => match duration_text(duration) {
             Some(d) => format!("{d} · {PROGRESS_ON_REPEAT}"),
             None => PROGRESS_REPEATING.to_owned(),

@@ -5,7 +5,7 @@ use crate::messaging::discord;
 use crate::messaging::format::{
     duration_text, http_url, Progress, TrackLabel, FIELD_MAX, INLINE_TITLE_MAX,
 };
-use crate::messaging::messages::UNKNOWN;
+use crate::messaging::messages::{PROGRESS_LOADING, UNKNOWN};
 use crate::messaging::messages::{
     QUEUE_NOTHING_IS_PLAYING, QUEUE_NOW_PLAYING, QUEUE_NO_SONGS, QUEUE_PAGE, QUEUE_PAGE_OF,
     QUEUE_UP_NEXT,
@@ -155,6 +155,7 @@ async fn create_queue_page(tracks: &[QueueEntry], page: usize) -> String {
         entries.push(QueueLine {
             number: i + start_idx + 1,
             label: TrackLabel::from_metadata(&metadata),
+            pending: t.pending,
             requester,
         });
     }
@@ -171,6 +172,8 @@ async fn create_queue_page(tracks: &[QueueEntry], page: usize) -> String {
 struct QueueLine {
     number: usize,
     label: TrackLabel,
+    /// Still resolving: "loading…" stands where its length would.
+    pending: bool,
     requester: UserId,
 }
 
@@ -190,7 +193,7 @@ impl QueueLine {
         format!(
             "{}. {} • {}\n",
             self.number,
-            track_text(&label),
+            track_text(&label, self.pending),
             requesting_user_to_string(&self.requester.to_ref()),
         )
     }
@@ -233,14 +236,18 @@ fn fit_page(entries: &[QueueLine]) -> String {
 }
 
 /// A queued track: `[**title**](url) • 4:33`. The link and the length are
-/// each left out when unknown; a length is never `00:00`.
-fn track_text(label: &TrackLabel) -> String {
+/// each left out when unknown; a length is never `00:00`. A `pending` track
+/// has no length yet and says so.
+fn track_text(label: &TrackLabel, pending: bool) -> String {
+    let length = if pending {
+        Some(PROGRESS_LOADING.to_owned())
+    } else {
+        duration_text(label.duration)
+    };
     format!(
         "{}{}",
         label.linked(INLINE_TITLE_MAX),
-        duration_text(label.duration)
-            .map(|d| format!(" • {d}"))
-            .unwrap_or_default(),
+        length.map(|d| format!(" • {d}")).unwrap_or_default(),
     )
 }
 
@@ -251,10 +258,10 @@ pub async fn create_queue_embed(tracks: &[QueueEntry], page: usize) -> Card {
         // Only a web URL: an empty or relative one is left out, not logged.
         let thumbnail = http_url(metadata.thumbnail.as_deref());
         let label = TrackLabel::from_metadata(&metadata);
-        let mut description = track_text(&label);
+        let mut description = track_text(&label, first.pending);
         if description.chars().count() > FIELD_MAX {
             // As in "Up next": the title alone, never a cut link.
-            description = track_text(&TrackLabel { url: None, ..label });
+            description = track_text(&TrackLabel { url: None, ..label }, first.pending);
         }
         (description, thumbnail)
     } else {
@@ -299,7 +306,11 @@ fn read_card(track: &QueueEntry, playback: Option<Playback>) -> (NowPlayingCard,
     let metadata = track.meta.clone().unwrap_or_default();
     let requester = track.requester_id().map(|u| u.to_ref());
     let label = TrackLabel::from_metadata(&metadata);
-    let progress = progress_of(playback.as_ref(), label.duration);
+    let progress = if track.pending {
+        Progress::Loading
+    } else {
+        progress_of(playback.as_ref(), label.duration)
+    };
     let flags = crate::music::remote::flags_of_playback(playback.as_ref());
     (
         NowPlayingCard {
@@ -846,6 +857,32 @@ mod test {
 
         assert_eq!(page, "1. **(untitled)** • <@9>\n");
         assert!(!page.contains("00:00"), "{page}");
+    }
+
+    /// A place still resolving reads as its title and "loading…" where the
+    /// length goes, in "Up next" and on the "Now playing" line.
+    #[tokio::test]
+    async fn a_pending_line_says_loading() {
+        use crack_music::music::view::Requester;
+        let pending = |title: &str| crack_music::music::view::QueueEntry {
+            pending: true,
+            ..crack_music::music::view::QueueEntry::new(
+                uuid::Uuid::new_v4(),
+                Some(songbird::input::AuxMetadata {
+                    title: Some(title.into()),
+                    ..Default::default()
+                }),
+                Some(Requester::User(serenity::model::id::UserId::new(9))),
+            )
+        };
+        let tracks = vec![pending("Front label"), pending("Queued label")];
+
+        let page = super::create_queue_page(&tracks, 0).await;
+        assert_eq!(page, "1. **Queued label** • loading… • <@9>\n");
+
+        let embed = super::create_queue_embed(&tracks, 0).await;
+        let wire = serde_json::to_string(&super::discord::embed(&embed)).unwrap();
+        assert!(wire.contains("**Front label** • loading…"), "{wire}");
     }
 
     /// The queue title is third-party text: escaped, not trusted as markdown.

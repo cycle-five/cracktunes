@@ -342,6 +342,12 @@ pub struct GuildSettings {
     /// keeps them from being reached by a button.
     #[serde(default = "default_true")]
     pub now_playing_buttons: bool,
+    /// The queue's play mode, as `PlayMode` spells it (`linear` or
+    /// `round_robin`). `None`: the guild has not chosen, so the bot's default
+    /// applies. A string here because crack-music depends on this crate;
+    /// crack-core parses it.
+    #[serde(default)]
+    pub play_mode: Option<String>,
     #[serde(default = "allow_all_domains_default")]
     pub allow_all_domains: Option<bool>,
     pub allowed_domains: HashSet<String>,
@@ -382,6 +388,7 @@ impl PartialEq for GuildSettings {
             && self.ephemeral_replies == other.ephemeral_replies
             && self.control_echoes == other.control_echoes
             && self.now_playing_buttons == other.now_playing_buttons
+            && self.play_mode == other.play_mode
             && self.allow_all_domains == other.allow_all_domains
             && self.allowed_domains == other.allowed_domains
             && self.banned_domains == other.banned_domains
@@ -460,6 +467,7 @@ impl TryFrom<GuildSettingsRead> for GuildSettings {
         settings.ephemeral_replies = settings_db.ephemeral_replies;
         settings.control_echoes = settings_db.control_echoes;
         settings.now_playing_buttons = settings_db.now_playing_buttons;
+        settings.play_mode = settings_db.play_mode;
         settings.autoplay = true; //settings_db.autoplay;
         settings.allow_all_domains = Some(settings_db.allow_all_domains);
         settings.allowed_domains = settings_db.allowed_domains.into_iter().collect();
@@ -511,6 +519,7 @@ impl GuildSettings {
             ephemeral_replies: false,
             control_echoes: true,
             now_playing_buttons: true,
+            play_mode: None,
             allow_all_domains: Some(DEFAULT_ALLOW_ALL_DOMAINS),
             allowed_domains,
             banned_domains: HashSet::new(),
@@ -1122,6 +1131,7 @@ mod test {
             ephemeral_replies: false,
             control_echoes: true,
             now_playing_buttons: true,
+            play_mode: None,
         }
     }
 
@@ -1176,6 +1186,39 @@ mod test {
     }
 
     #[test]
+    fn a_new_guild_has_chosen_no_play_mode() {
+        assert_eq!(
+            GuildSettings::new(GuildId::new(123).to_ref(), None, None).play_mode,
+            None
+        );
+    }
+
+    #[test]
+    fn a_database_row_carries_its_play_mode() {
+        let mut stored = row(5, vec![]);
+        stored.play_mode = Some("round_robin".to_string());
+        assert_eq!(
+            GuildSettings::try_from(stored)
+                .unwrap()
+                .play_mode
+                .as_deref(),
+            Some("round_robin")
+        );
+        assert_eq!(
+            GuildSettings::try_from(row(5, vec![])).unwrap().play_mode,
+            None
+        );
+    }
+
+    #[test]
+    fn settings_differing_only_in_play_mode_are_not_equal() {
+        let default = GuildSettings::new(GuildId::new(123).to_ref(), None, None);
+        let mut chosen = default.clone();
+        chosen.play_mode = Some("linear".to_string());
+        assert_ne!(default, chosen);
+    }
+
+    #[test]
     fn ephemeral_replies_are_off_by_default() {
         assert!(!GuildSettings::new(GuildId::new(123).to_ref(), None, None).ephemeral_replies);
     }
@@ -1210,6 +1253,7 @@ mod test {
             ephemeral_replies: true,
             control_echoes: true,
             now_playing_buttons: true,
+            play_mode: None,
         };
 
         assert!(GuildSettings::try_from(row).unwrap().ephemeral_replies);
@@ -1235,6 +1279,7 @@ mod test {
             ephemeral_replies: false,
             control_echoes: true,
             now_playing_buttons: false,
+            play_mode: None,
         };
         assert!(!GuildSettings::try_from(row).unwrap().now_playing_buttons);
     }
@@ -1292,6 +1337,7 @@ mod test {
             ephemeral_replies: false,
             control_echoes: false,
             now_playing_buttons: true,
+            play_mode: None,
         };
         assert!(!GuildSettings::try_from(row).unwrap().control_echoes);
     }

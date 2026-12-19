@@ -90,6 +90,8 @@ pub const PROGRESS_ENDS: &str = "ends";
 pub const PROGRESS_STARTED: &str = "Started";
 pub const PROGRESS_PAUSED_AT: &str = "Paused at";
 pub const PROGRESS_PAUSED: &str = "Paused";
+/// A place held for a track still being resolved, where its length goes.
+pub const PROGRESS_LOADING: &str = "loading…";
 /// After the length of a track on repeat, which has no end time to show.
 pub const PROGRESS_ON_REPEAT: &str = "on repeat";
 /// A track on repeat whose length is unknown.
@@ -182,6 +184,8 @@ pub const PLAY_ALL_FAILED: &str =
 pub const PLAY_PLAYLIST: &str = "📃 Added playlist to queue!";
 pub const PLAY_SEARCH: &str = "🔎 Searching...";
 pub const PLAY_QUEUE: &str = "📃 Added to queue!";
+pub const PLAY_QUEUED_PENDING: &str = "📃 Queued";
+pub const PLAY_REMOVED_WHILE_LOADING: &str = "That track was removed before it loaded.";
 pub const PLAY_TOP: &str = "📃 Added to top!";
 pub const PLAY_LOG: &str = "🎵 Last Played Songs";
 pub const PREFIXES: &str = "Prefixes";
@@ -231,6 +235,42 @@ pub const STATUS_FINISHED_TITLE: &str = "⏹️ Finished";
 pub const STATUS_FINISHED_DESCRIPTION: &str = "Nothing is playing. Use /play to start again.";
 pub const EPHEMERAL_REPLIES_ON: &str = "🙈 /play, /skip and /nowplaying now reply privately.";
 pub const EPHEMERAL_REPLIES_OFF: &str = "👀 /play, /skip and /nowplaying now reply in the channel.";
+
+/// What each play mode does, for `/playmode`.
+fn play_mode_blurb(mode: &str) -> &'static str {
+    match mode {
+        "round_robin" => "Each person's tracks take turns.",
+        _ => "Tracks play in the order they were added.",
+    }
+}
+
+/// The `/playmode` report: the mode in force and who chose it.
+#[must_use]
+pub fn play_mode_is(mode: &str, is_default: bool) -> String {
+    let chosen = if is_default {
+        "the bot's default"
+    } else {
+        "this server's choice"
+    };
+    format!(
+        "🔀 This server plays in **{mode}** mode ({chosen}). {}",
+        play_mode_blurb(mode)
+    )
+}
+
+/// The `/playmode` confirmation after a change.
+#[must_use]
+pub fn play_mode_set(mode: &str, is_default: bool) -> String {
+    let how = if is_default {
+        "now follows the bot's default: "
+    } else {
+        "now plays in "
+    };
+    format!(
+        "🔀 This server {how}**{mode}** mode. {}",
+        play_mode_blurb(mode)
+    )
+}
 pub const CONTROL_ECHOES_ON: &str =
     "📣 Button and dashboard controls now post a line in the channel.";
 pub const CONTROL_ECHOES_OFF: &str =

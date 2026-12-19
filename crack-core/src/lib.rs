@@ -401,6 +401,9 @@ pub struct DataInner {
     pub modlog: Arc<crate::modlog::registry::ModLogRegistry>,
     /// Per-server credits settings; see `economy::registry`.
     pub economy: Arc<crate::economy::registry::EconomyRegistry>,
+    /// The play mode a guild with no setting gets. Read once at startup from
+    /// `QUEUE_PLAY_MODE` (see `default_mode_from`); `linear` when it is unset.
+    pub play_mode_default: crack_music::music::play_order::PlayMode,
 }
 
 impl std::fmt::Debug for DataInner {
@@ -593,6 +596,7 @@ impl Default for DataInner {
             rooms: Default::default(),
             modlog: Default::default(),
             economy: Default::default(),
+            play_mode_default: Default::default(),
         }
     }
 }

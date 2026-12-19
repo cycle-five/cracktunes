@@ -137,12 +137,15 @@ mod test {
             )
             .await
             .unwrap();
-        guard.queue().push_back(vec![crate::music::queue::new_track(
+        let new = vec![crate::music::queue::new_track(
             crate::music::player::PlaySource::url("https://example.invalid/x"),
             None,
             None,
         )
-        .into_new_entry()]);
+        .into_new_entry()];
+        guard
+            .queue()
+            .push_back(crate::music::guild_queue::NewBlock::of(&new), new);
         drop(guard);
         assert!(disconnect(&data, G, Actor::bot(BotReason::Kicked))
             .await

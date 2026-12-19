@@ -87,6 +87,11 @@
         "ordinal": 16,
         "name": "now_playing_buttons",
         "type_info": "Bool"
+      },
+      {
+        "ordinal": 17,
+        "name": "play_mode",
+        "type_info": "Text"
       }
     ],
     "parameters": {
@@ -112,7 +117,8 @@
       false,
       false,
       false,
-      false
+      false,
+      true
     ]
   },
   "hash": "374c4475a6b580e810328ad775124a7e5d53912209d5ec8801b2bc9f2295c6b9"

@@ -5,7 +5,7 @@
 //! 🔑 The primitives edit the list and record; they never wait on the player.
 use crate::music::{
     audit::{track_ref_of, Action, AddAt},
-    guild_queue::NewEntry,
+    guild_queue::{GuildQueue, NewBlock, NewEntry},
     player::PlaySource,
     playing::PlayingTrack,
     view::{QueueEntry, QueueView, Requester, SeekOutcome, TrackGone},
@@ -60,9 +60,21 @@ pub async fn queue_resolved_track_back(
     // fixes every path.
     let track = build_track(&track_resolved, &http_client)?;
     let queue = guard.queue();
-    let added = queue.push_back(vec![track.0]);
+    let added = push_one(queue, track.0);
     record_add(guard, &added, AddAt::Back).await;
     Ok(view_in(guard.voice().channel().await, queue.entries()))
+}
+
+/// Queue one entry at the back, as a block of its own.
+fn push_one(queue: &GuildQueue, new: NewEntry) -> Vec<QueueEntry> {
+    let new = vec![new];
+    queue.push_back(NewBlock::of(&new), new).1
+}
+
+/// Queue one entry at index 1, as a block of its own.
+fn insert_one_next(queue: &GuildQueue, new: NewEntry) -> Vec<QueueEntry> {
+    let new = vec![new];
+    queue.insert_at(1, NewBlock::of(&new), new).1
 }
 
 /// Check that `resolved` has a link yt-dlp may be given, and say what to play.
@@ -168,9 +180,150 @@ pub async fn enqueue_resolved_tracks_back(
             Err(e) => tracing::warn!("Failed to enqueue {}: {e}", resolved.get_url()),
         }
     }
-    let entries = guard.queue().push_back(built);
+    let entries = guard.queue().push_back(NewBlock::of(&built), built).1;
     record_add(guard, &entries, AddAt::Back).await;
     Ok(Inserted { entries })
+}
+
+/// Queue one chunk of a playlist at the back, in the playlist's block.
+///
+/// `block` is `None` for the first chunk, which makes the block (labelled
+/// `label`, owned by the first track's requester, `loading`); later chunks
+/// pass the id this returned and land after the block's last track, however
+/// much was queued in between. The block stays `loading` until
+/// [`ListLoad`] ends it.
+///
+/// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
+/// guild. Takes no ctx and so cannot log; its caller sends the play-log
+/// messages.
+pub async fn enqueue_resolved_tracks_into(
+    guard: &QueueGuard,
+    block: Option<uuid::Uuid>,
+    label: &str,
+    tracks: Vec<ResolvedTrack<'static>>,
+    http_client: reqwest::Client,
+) -> Result<(uuid::Uuid, Inserted), CrackedError> {
+    let mut built = Vec::with_capacity(tracks.len());
+    for resolved in &tracks {
+        match build_track(resolved, &http_client) {
+            Ok(track) => built.push(track.0),
+            Err(e) => tracing::warn!("Failed to enqueue {}: {e}", resolved.get_url()),
+        }
+    }
+    let queue = guard.queue();
+    let (block, entries) = match block {
+        Some(block) => (block, queue.append_to(block, built)),
+        None => {
+            let mut new = NewBlock::of(&built);
+            new.label = label.to_owned();
+            new.loading = true;
+            queue.push_back(new, built)
+        },
+    };
+    record_add(guard, &entries, AddAt::Back).await;
+    Ok((block, Inserted { entries }))
+}
+
+/// A run of tracks that belong in one block, as a saved queue is rebuilt.
+pub struct SavedRun {
+    /// The block's id in the saved queue. Runs sharing one join one block,
+    /// adjacent or not; `None` is a block of its own.
+    pub saved_block: Option<uuid::Uuid>,
+    pub owner: Requester,
+    pub label: String,
+    pub tracks: Vec<ResolvedTrack<'static>>,
+}
+
+/// Queue `runs` at the back in the order given, each in its block: the first
+/// run of a saved block makes it, later ones join it where the list ends.
+/// `live` maps saved block ids to the blocks made here; pass the same map to
+/// every call of one rebuild. Recorded as one add.
+///
+/// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
+/// guild.
+pub async fn enqueue_saved_runs(
+    guard: &QueueGuard,
+    runs: Vec<SavedRun>,
+    live: &mut std::collections::HashMap<uuid::Uuid, uuid::Uuid>,
+    http_client: reqwest::Client,
+) -> Inserted {
+    let queue = guard.queue();
+    let mut added = Vec::new();
+    for run in runs {
+        let mut built = Vec::with_capacity(run.tracks.len());
+        for resolved in &run.tracks {
+            match build_track(resolved, &http_client) {
+                Ok(track) => built.push(track.0),
+                Err(e) => tracing::warn!("Failed to enqueue {}: {e}", resolved.get_url()),
+            }
+        }
+        if built.is_empty() {
+            continue;
+        }
+        match run.saved_block.and_then(|saved| live.get(&saved).copied()) {
+            Some(block) => added.extend(queue.push_back_into(block, built)),
+            None => {
+                let new = NewBlock {
+                    owner: run.owner,
+                    label: run.label,
+                    loading: false,
+                };
+                let (block, entries) = queue.push_back(new, built);
+                if let Some(saved) = run.saved_block {
+                    live.insert(saved, block);
+                }
+                added.extend(entries);
+            },
+        }
+    }
+    record_add(guard, &added, AddAt::Back).await;
+    Inserted { entries: added }
+}
+
+/// A playlist's block while its chunks come in: the first chunk makes it, the
+/// rest join it, and it stops `loading` when this is dropped -- after the last
+/// chunk, on an error, or when the command is cancelled.
+pub struct ListLoad {
+    queue: std::sync::Arc<GuildQueue>,
+    label: String,
+    block: Option<uuid::Uuid>,
+}
+
+impl ListLoad {
+    /// A playlist about to load into `queue`, shown as `label`.
+    #[must_use]
+    pub fn new(queue: std::sync::Arc<GuildQueue>, label: impl Into<String>) -> Self {
+        Self {
+            queue,
+            label: label.into(),
+            block: None,
+        }
+    }
+
+    /// Queue the next chunk. See [`enqueue_resolved_tracks_into`].
+    ///
+    /// # Errors
+    /// As [`enqueue_resolved_tracks_into`].
+    pub async fn add(
+        &mut self,
+        guard: &QueueGuard,
+        tracks: Vec<ResolvedTrack<'static>>,
+        http_client: reqwest::Client,
+    ) -> Result<Inserted, CrackedError> {
+        let (block, inserted) =
+            enqueue_resolved_tracks_into(guard, self.block, &self.label, tracks, http_client)
+                .await?;
+        self.block = Some(block);
+        Ok(inserted)
+    }
+}
+
+impl Drop for ListLoad {
+    fn drop(&mut self) {
+        if let Some(block) = self.block {
+            self.queue.finish_block(block);
+        }
+    }
 }
 
 /// Queue a batch of resolved tracks so the first lands at `offset` in the
@@ -186,17 +339,15 @@ pub async fn enqueue_resolved_tracks_at(
     offset: usize,
 ) -> Inserted {
     let queue = guard.queue();
-    let mut entries = Vec::with_capacity(tracks.len());
-    for (idx, resolved) in tracks.iter().enumerate() {
-        let track = match build_track(resolved, &http_client) {
-            Ok(track) => track,
-            Err(e) => {
-                tracing::warn!("Failed to build track {}: {e}", resolved.get_url());
-                continue;
-            },
-        };
-        entries.extend(queue.insert_at((idx + offset).min(queue.len()), vec![track.0]));
+    let mut built = Vec::with_capacity(tracks.len());
+    for resolved in &tracks {
+        match build_track(resolved, &http_client) {
+            Ok(track) => built.push(track.0),
+            Err(e) => tracing::warn!("Failed to build track {}: {e}", resolved.get_url()),
+        }
     }
+    // One block for the whole call, its tracks consecutive from `offset`.
+    let entries = queue.insert_at(offset, NewBlock::of(&built), built).1;
     record_add(guard, &entries, AddAt::Index(offset)).await;
     Inserted { entries }
 }
@@ -219,9 +370,9 @@ pub async fn enqueue_resolved_track_next(
     let queue = guard.queue();
     // Three or more entries once added: the new one goes to index 1.
     let mut added = if queue.len() >= 2 {
-        queue.insert_at(1, vec![built.0])
+        insert_one_next(queue, built.0)
     } else {
-        queue.push_back(vec![built.0])
+        push_one(queue, built.0)
     };
     record_add(guard, &added, AddAt::Front).await;
     added
@@ -266,11 +417,11 @@ pub fn new_track(
     requester: Option<UserId>,
 ) -> QueuedTrack {
     QueuedTrack(NewEntry {
-        entry: QueueEntry {
-            id: uuid::Uuid::new_v4(),
-            meta: metadata,
-            requester: Some(requester.map_or(Requester::Auto, Requester::from_stored)),
-        },
+        entry: QueueEntry::new(
+            uuid::Uuid::new_v4(),
+            metadata,
+            Some(requester.map_or(Requester::Auto, Requester::from_stored)),
+        ),
         source,
     })
 }
@@ -296,9 +447,9 @@ pub async fn queue_track_ready_front(
     // three or more entries once added, the new one goes to index 1; otherwise
     // it is already there or last.
     let added = if queue.len() >= 2 {
-        queue.insert_at(1, vec![track.0])
+        insert_one_next(queue, track.0)
     } else {
-        queue.push_back(vec![track.0])
+        push_one(queue, track.0)
     };
     record_add(guard, &added, AddAt::Front).await;
     // The snapshot from before the move, as this has always returned: the new
@@ -330,7 +481,7 @@ pub async fn _queue_track_ready_back(
     } = ready_track;
     let track = new_track(source, Some(metadata.into()), user_id);
     let queue = guard.queue();
-    let added = queue.push_back(vec![track.0]);
+    let added = push_one(queue, track.0);
     record_add(guard, &added, AddAt::Back).await;
     Ok(view_in(guard.voice().channel().await, queue.entries()))
 }
@@ -540,7 +691,7 @@ pub async fn enqueue_playing_back(
 ) -> PlayingTrack {
     let id = track.id();
     let queue = guard.queue();
-    let added = queue.push_back(vec![track.0]);
+    let added = push_one(queue, track.0);
     record_add(guard, &added, AddAt::Back).await;
     PlayingTrack::of_queue_entry(queue.clone(), id)
 }
@@ -565,7 +716,7 @@ pub async fn enqueue_input_back(
 ) -> QueueEntry {
     let track = new_track(source, metadata, None);
     let entry = track.0.entry.clone();
-    let added = guard.queue().push_back(vec![track.0]);
+    let added = push_one(guard.queue(), track.0);
     record_add(guard, &added, AddAt::Back).await;
     entry
 }
@@ -866,18 +1017,17 @@ mod test {
             .await
             .unwrap();
         let queue = guard.queue().clone();
-        queue.push_back(
-            (0..3)
-                .map(|i| {
-                    new_track(
-                        PlaySource::url(format!("https://example.invalid/{i}")),
-                        Some(titled(&format!("t{i}"))),
-                        None,
-                    )
-                    .into_new_entry()
-                })
-                .collect(),
-        );
+        let new: Vec<NewEntry> = (0..3)
+            .map(|i| {
+                new_track(
+                    PlaySource::url(format!("https://example.invalid/{i}")),
+                    Some(titled(&format!("t{i}"))),
+                    None,
+                )
+                .into_new_entry()
+            })
+            .collect();
+        queue.push_back(NewBlock::of(&new), new);
         tokio::time::timeout(Duration::from_secs(1), async {
             move_track(&guard, 2, 1).await;
             pause_queue(&guard).await.unwrap();
@@ -1148,6 +1298,96 @@ mod test {
             }
         );
         assert!(rx.try_recv().is_err(), "one record, not three");
+    }
+
+    fn playlist_tracks(names: &[&str]) -> Vec<ResolvedTrack<'static>> {
+        names
+            .iter()
+            .map(|n| {
+                ResolvedTrack::new(QueryType::VideoLink("https://example.invalid/x".to_owned()))
+                    .with_metadata(titled(n))
+            })
+            .collect()
+    }
+
+    fn titles_of(data: &MusicData) -> Vec<String> {
+        data.queues
+            .get(GUILD)
+            .entries()
+            .iter()
+            .map(|e| e.title().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    /// A playlist loads in chunks while other people queue: its tracks stay
+    /// together, ahead of what arrived between the chunks.
+    #[tokio::test]
+    async fn playlist_chunks_stay_together_when_another_track_arrives() {
+        let (data, _ids, _rx) = queue_of(0).await;
+        let mut load = ListLoad::new(data.queues.get(GUILD), "my playlist");
+        let http = reqwest::Client::new();
+        let guard = data
+            .lock_queue(GUILD, PlaybackOwner::Free, actor())
+            .await
+            .unwrap();
+        load.add(&guard, playlist_tracks(&["c1a", "c1b"]), http.clone())
+            .await
+            .unwrap();
+        drop(guard);
+        let guard = data
+            .lock_queue(GUILD, PlaybackOwner::Free, actor())
+            .await
+            .unwrap();
+        enqueue_resolved_tracks_back(&guard, playlist_tracks(&["foreign"]), http.clone())
+            .await
+            .unwrap();
+        drop(guard);
+        let guard = data
+            .lock_queue(GUILD, PlaybackOwner::Free, actor())
+            .await
+            .unwrap();
+        load.add(&guard, playlist_tracks(&["c2a"]), http)
+            .await
+            .unwrap();
+        drop(guard);
+        assert_eq!(titles_of(&data), ["c1a", "c1b", "c2a", "foreign"]);
+        let blocks = data.queues.get(GUILD).blocks();
+        assert_eq!(blocks.len(), 2, "the playlist is one block");
+        assert_eq!(blocks[0].label, "my playlist");
+        assert_eq!(blocks[0].remaining.len(), 3);
+        assert!(blocks[0].loading);
+    }
+
+    /// However the load ends -- the last chunk, an error, a cancelled command
+    /// -- dropping the load stops the block loading.
+    #[tokio::test]
+    async fn the_playlist_block_stops_loading_after_an_error() {
+        let (data, _ids, _rx) = queue_of(0).await;
+        let mut load = ListLoad::new(data.queues.get(GUILD), "pl");
+        let guard = data
+            .lock_queue(GUILD, PlaybackOwner::Free, actor())
+            .await
+            .unwrap();
+        load.add(&guard, playlist_tracks(&["a", "b"]), reqwest::Client::new())
+            .await
+            .unwrap();
+        drop(guard);
+        assert!(data.queues.get(GUILD).blocks()[0].loading);
+        // The next chunk's resolve failed: the command returns its error.
+        drop(load);
+        let blocks = data.queues.get(GUILD).blocks();
+        assert_eq!(blocks.len(), 1);
+        assert!(!blocks[0].loading);
+        assert_eq!(titles_of(&data), ["a", "b"]);
+    }
+
+    /// An error before the first chunk made no block, so there is nothing to
+    /// end and nothing left behind.
+    #[tokio::test]
+    async fn a_load_that_never_queued_leaves_no_block() {
+        let (data, _ids, _rx) = queue_of(0).await;
+        drop(ListLoad::new(data.queues.get(GUILD), "pl"));
+        assert!(data.queues.get(GUILD).blocks().is_empty());
     }
 
     /// The tracks land at the offset, in the order given, and the audit log

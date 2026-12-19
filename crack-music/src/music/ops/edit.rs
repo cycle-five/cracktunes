@@ -300,6 +300,7 @@ mod test {
             url: Some("https://x.test/a".into()),
             duration: None,
             requester: None,
+            pending: false,
         };
         assert_eq!(
             serde_json::to_string(&crack_common::discord::embed(&removed_embed(
@@ -325,6 +326,7 @@ mod test {
             url: None,
             duration: None,
             requester: None,
+            pending: false,
         };
         let _ = removed_embed(&blank, None);
     }
@@ -337,6 +339,7 @@ mod test {
             url: url.map(str::to_owned),
             duration: None,
             requester: None,
+            pending: false,
         };
         let json = serde_json::to_value(crack_common::discord::embed(&removed_embed(&first, None)))
             .unwrap();
@@ -352,6 +355,7 @@ mod test {
             url: None,
             duration: None,
             requester: None,
+            pending: false,
         };
         for (thumbnail, want) in [
             (

@@ -168,6 +168,12 @@ impl crate::music::MusicData {
         match self.playback_owners.entry(guild_id) {
             Entry::Vacant(slot) => {
                 slot.insert(owner);
+                // A guild with no queue yet gets the flag from its first lease.
+                if owner == PlaybackOwner::Game {
+                    if let Some(queue) = self.queues.existing(guild_id) {
+                        queue.set_game(true);
+                    }
+                }
                 Ok(())
             },
             Entry::Occupied(held) if *held.get() == owner => Ok(()),
@@ -181,7 +187,14 @@ impl crate::music::MusicData {
     /// no-op, not an error: the game-end paths are event-driven and each can
     /// arrive first.
     pub fn release_playback(&self, guild_id: GuildId) {
-        self.playback_owners.remove(&guild_id);
+        let released = self.playback_owners.remove(&guild_id);
+        // The queue goes back to the guild's own mode at once, not at the
+        // next lease.
+        if matches!(released, Some((_, PlaybackOwner::Game))) {
+            if let Some(queue) = self.queues.existing(guild_id) {
+                queue.set_game(false);
+            }
+        }
     }
 
     /// Acquire exclusive permission to mutate this guild's queue.
@@ -217,10 +230,12 @@ impl crate::music::MusicData {
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone();
 
+        let queue = self.queues.get(guild_id);
+        queue.set_game(self.playback_owner(guild_id) == PlaybackOwner::Game);
         Ok(QueueGuard {
             guild_id,
             actor,
-            queue: self.queues.get(guild_id),
+            queue,
             voice: self.voices.of(guild_id),
             audit_tx: self.audit_tx.clone(),
             _exclusion: lock.lock_owned().await,
@@ -253,6 +268,20 @@ mod test {
         assert_eq!(d.playback_owner(G), PlaybackOwner::Game);
         d.release_playback(G);
         assert_eq!(d.playback_owner(G), PlaybackOwner::Free);
+    }
+
+    #[tokio::test]
+    async fn a_game_plays_linear_and_its_end_restores_the_chosen_mode_at_once() {
+        use crate::music::play_order::PlayMode;
+        let d = data();
+        d.queues.get(G).set_mode(PlayMode::RoundRobin);
+        d.claim_playback(G, PlaybackOwner::Game).unwrap();
+        assert_eq!(d.queues.get(G).mode(), PlayMode::Linear);
+        // A choice made during the game waits for its end.
+        d.queues.get(G).set_mode(PlayMode::RoundRobin);
+        assert_eq!(d.queues.get(G).mode(), PlayMode::Linear);
+        d.release_playback(G);
+        assert_eq!(d.queues.get(G).mode(), PlayMode::RoundRobin);
     }
 
     #[tokio::test]

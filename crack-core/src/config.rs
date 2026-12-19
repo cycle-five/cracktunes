@@ -362,6 +362,9 @@ pub async fn poise_framework(
         gp_persist,
         audit_tx,
         musicreco,
+        play_mode_default: crack_music::music::play_order::default_mode_from(|key| {
+            std::env::var(key).ok()
+        }),
         ..Default::default()
     }));
     // Before the gateway connects, so no purchase of this process is older.
