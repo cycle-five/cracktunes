@@ -10,6 +10,13 @@ checks both.
 
 ## Unreleased
 
+### Fixed
+
+- The queue now says "Finished" (or autoplay continues) when the last track is
+  skipped while a `/play` is still loading and that load then fails. A
+  cancelled `/play` can no longer make a later failed `/play` announce
+  "Finished" on an idle server.
+
 ## v0.54.0 (2026-12-19)
 
 ### Added

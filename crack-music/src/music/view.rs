@@ -161,11 +161,25 @@ pub struct Ending {
     pub kind: EndKind,
 }
 
+/// What the queue held at the moment, under its lock, a track's end was
+/// recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Left {
+    /// No entries.
+    Nothing,
+    /// Only loading entries: nothing is playing.
+    Loading,
+    /// A ready entry is current.
+    Ready,
+}
+
 /// One track that ended, with what it was.
 #[derive(Debug, Clone)]
 pub struct TrackEnded {
     pub entry: QueueEntry,
     pub ending: Ending,
+    /// What the queue held when this end was recorded.
+    pub left: Left,
 }
 
 /// The moments of one track a listener can ask to hear about.

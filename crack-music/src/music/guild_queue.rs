@@ -17,8 +17,8 @@ use crate::music::{
     playing::{QueueListener, TrackListener},
     queue::preload_from_metadata,
     view::{
-        BlockView, EndKind, Playback, QueueEntry, QueueView, Requester, SeekOutcome, SignalKind,
-        TrackEnded, TrackGone, TrackSignal, Watch,
+        BlockView, EndKind, Left, Playback, QueueEntry, QueueView, Requester, SeekOutcome,
+        SignalKind, TrackEnded, TrackGone, TrackSignal, Watch,
     },
     voice::{Voice, Voices},
 };
@@ -205,9 +205,8 @@ struct State {
     chosen: PlayMode,
     /// A `/gp` game owns playback: the queue plays linear until it ends.
     game: bool,
-    /// A track ended and left only loading entries, and nothing has played
-    /// since: if they are all lost, the queue ran dry and needs its
-    /// end-of-queue handling (see [`GuildQueue::take_ran_dry`]).
+    /// Playback stopped while loading entries remained: the end of the
+    /// queue is owed if they are all lost (see [`GuildQueue::owe_end`]).
     dry: bool,
     /// The requesters with a turn, in the order each first had an item.
     turns: Vec<Requester>,
@@ -321,8 +320,20 @@ enum Cmd {
 /// What the listener task announces, in order.
 enum Announce {
     Ended(Box<TrackEnded>),
+    RanDry,
     Signal(Uuid, TrackSignal),
     Barrier(oneshot::Sender<()>),
+}
+
+/// The answer of [`GuildQueue::owe_end`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Owed {
+    /// Only loading entries: the end is announced if they are lost.
+    Marked,
+    /// A ready entry is current.
+    Playing,
+    /// No entries.
+    Empty,
 }
 
 pub struct GuildQueue {
@@ -824,17 +835,31 @@ impl GuildQueue {
         }
     }
 
-    /// Whether the queue ran dry: a track ended while only loading entries
-    /// followed, nothing has played since, and none is left. True once; the
-    /// caller then gives the guild its end-of-queue handling. A guild that
-    /// was idle before a reservation never reports it.
-    pub fn take_ran_dry(&self) -> bool {
+    /// Called when an end recorded [`Left::Nothing`] but the queue has
+    /// entries by now. Only loading entries: the end of the queue is owed if
+    /// they are lost (`Marked`). A ready current: it is playing. No entries:
+    /// the queue is empty.
+    pub fn owe_end(&self) -> Owed {
         let mut st = self.st();
-        let dry = st.dry && st.entries.is_empty();
-        if dry {
-            st.dry = false;
+        if st.entries.is_empty() {
+            Owed::Empty
+        } else if st.playing.is_some() {
+            Owed::Playing
+        } else {
+            st.dry = true;
+            Owed::Marked
         }
-        dry
+    }
+
+    /// What the queue holds now.
+    fn left(st: &State) -> Left {
+        if st.entries.is_empty() {
+            Left::Nothing
+        } else if st.playing.is_some() {
+            Left::Ready
+        } else {
+            Left::Loading
+        }
     }
 
     /// The track the queue played most recently, if any is still remembered.
@@ -1254,9 +1279,15 @@ impl GuildQueue {
         // ready entry is.
         let current = st.entries.front().filter(|i| i.ready()).map(|i| i.entry.id);
         if current != st.playing {
+            let stopped = st.playing.is_some() && current.is_none();
             st.playing = current;
             st.paused = false;
             st.looping = false;
+            // Playback stopped into loading entries: the end is owed if
+            // they are all lost.
+            if stopped && !st.entries.is_empty() {
+                st.dry = true;
+            }
             if let Some(id) = current {
                 st.dry = false;
                 if st.prepared == Some(id) {
@@ -1287,6 +1318,14 @@ impl GuildQueue {
                 st.prepared = Some(id);
             }
         }
+        // The last loading entry was lost after playback stopped into it.
+        // With a stopped track still departing, its `Ended` reports the end.
+        if st.dry && st.entries.is_empty() {
+            st.dry = false;
+            if st.departing.is_empty() {
+                let _ = self.announce.send(Announce::RanDry);
+            }
+        }
     }
 
     /// A player event, handled under the lock; maybe an announcement.
@@ -1303,9 +1342,6 @@ impl GuildQueue {
                     }
                     self.forget_if_done(&mut st, item.block);
                     self.reconcile(&mut st, None);
-                    // Only loading entries are left: the end-of-queue
-                    // handling waits for them.
-                    st.dry = st.playing.is_none() && !st.entries.is_empty();
                     item.entry
                 } else if let Some(entry) = st.departing.remove(&id) {
                     if let Some(skipped) = st.skipped.remove(&id) {
@@ -1318,9 +1354,12 @@ impl GuildQueue {
                 } else {
                     return;
                 };
-                let _ = self
-                    .announce
-                    .send(Announce::Ended(Box::new(TrackEnded { entry, ending })));
+                let left = Self::left(&st);
+                let _ = self.announce.send(Announce::Ended(Box::new(TrackEnded {
+                    entry,
+                    ending,
+                    left,
+                })));
             },
             PlayerEvent::Playable(id) => self.signal(&st, id, TrackSignal::Playable),
             PlayerEvent::Errored(id, ending) => {
@@ -1400,6 +1439,12 @@ async fn listen(queue: Weak<GuildQueue>, mut announcements: mpsc::UnboundedRecei
         match announcement {
             Announce::Barrier(done) => {
                 let _ = done.send(());
+            },
+            Announce::RanDry => {
+                let listeners = queue.st().listeners.clone();
+                for listener in listeners {
+                    guarded("queue listener", listener.ran_dry()).await;
+                }
             },
             Announce::Ended(ended) => {
                 let (listeners, watchers) = {
@@ -1618,11 +1663,17 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Heard(Mutex<Vec<TrackEnded>>);
+    struct Heard {
+        list: Mutex<Vec<TrackEnded>>,
+        dry: std::sync::atomic::AtomicUsize,
+    }
 
     impl Heard {
         fn ended(&self) -> Vec<TrackEnded> {
-            self.0.lock().unwrap().clone()
+            self.list.lock().unwrap().clone()
+        }
+        fn ran_dry(&self) -> usize {
+            self.dry.load(Ordering::SeqCst)
         }
         fn ids(&self) -> Vec<Uuid> {
             self.ended().iter().map(|e| e.entry.id).collect()
@@ -1632,7 +1683,10 @@ mod tests {
     #[async_trait]
     impl QueueListener for Heard {
         async fn tracks_ended(&self, ended: &[TrackEnded]) {
-            self.0.lock().unwrap().extend_from_slice(ended);
+            self.list.lock().unwrap().extend_from_slice(ended);
+        }
+        async fn ran_dry(&self) {
+            self.dry.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -2768,53 +2822,113 @@ mod tests {
         assert_eq!(q.block_of(back.id()), Some(back.block()));
     }
 
-    /// A track ends with `n` loading entries behind it.
-    async fn ended_with_pending(n: usize) -> (Arc<GuildQueue>, Vec<Reservation>) {
+    /// A listening queue with one ready track playing.
+    async fn playing_one() -> (Arc<GuildQueue>, Arc<FakePlayer>, Arc<Heard>, Uuid) {
         let (q, fake) = queue();
+        let heard = Arc::new(Heard::default());
+        q.add_listener(heard.clone());
         let v = push(&q, &["a"]);
         q.settled().await;
-        let rs: Vec<Reservation> = (0..n)
-            .map(|_| q.reserve(user(1), "x".into(), Place::Back))
-            .collect();
-        fake.finish(v[0], SECS(1));
-        q.settled().await;
-        (q, rs)
+        (q, fake, heard, v[0])
     }
 
     #[tokio::test]
-    async fn an_idle_guild_never_runs_dry_from_a_lost_reservation() {
+    async fn a_skip_into_a_failed_load_runs_dry_once() {
+        let (q, fake, heard, a) = playing_one().await;
+        let r = q.reserve(user(1), "x".into(), Place::Back);
+        assert!(q.skip_current().is_some());
+        fake.finish(a, SECS(1));
+        q.settled().await;
+        assert!(q.fail(r.id()));
+        q.settled().await;
+        let ended = heard.ended();
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].left, Left::Loading);
+        assert_eq!(heard.ran_dry(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_load_lost_before_the_skipped_track_ends_is_one_end() {
+        let (q, fake, heard, a) = playing_one().await;
+        let r = q.reserve(user(1), "x".into(), Place::Back);
+        assert!(q.skip_current().is_some());
+        assert!(q.fail(r.id()));
+        fake.finish(a, SECS(1));
+        q.settled().await;
+        let ended = heard.ended();
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].left, Left::Nothing);
+        assert_eq!(heard.ran_dry(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_reservation_after_the_end_runs_dry_once() {
+        let (q, fake, heard, a) = playing_one().await;
+        let r = q.reserve(user(1), "x".into(), Place::Back);
+        fake.finish(a, SECS(1));
+        q.settled().await;
+        assert_eq!(heard.ended()[0].left, Left::Loading);
+        drop(r);
+        q.settled().await;
+        assert_eq!(heard.ran_dry(), 1);
+        let r2 = q.reserve(user(1), "y".into(), Place::Back);
+        assert!(q.fail(r2.id()));
+        q.settled().await;
+        assert_eq!(heard.ran_dry(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_load_on_an_idle_queue_is_silent() {
         let (q, _fake) = queue();
+        let heard = Arc::new(Heard::default());
+        q.add_listener(heard.clone());
         let r = q.reserve(user(1), "x".into(), Place::Back);
         assert!(q.fail(r.id()));
-        assert!(!q.take_ran_dry());
-    }
-
-    #[tokio::test]
-    async fn a_track_ending_into_a_lost_reservation_runs_dry_once() {
-        let (q, rs) = ended_with_pending(1).await;
-        assert!(q.fail(rs[0].id()));
-        assert!(q.take_ran_dry());
-        assert!(!q.take_ran_dry());
-    }
-
-    #[tokio::test]
-    async fn the_queue_runs_dry_when_the_last_of_two_reservations_is_lost() {
-        let (q, rs) = ended_with_pending(2).await;
-        assert!(q.fail(rs[0].id()));
-        assert!(!q.take_ran_dry());
-        assert!(q.fail(rs[1].id()));
-        assert!(q.take_ran_dry());
-        assert!(!q.take_ran_dry());
-    }
-
-    #[tokio::test]
-    async fn a_filled_reservation_after_the_end_does_not_run_dry() {
-        let (q, rs) = ended_with_pending(1).await;
-        assert!(q.fill(rs[0].id(), entry("x")));
         q.settled().await;
-        assert!(!q.take_ran_dry());
+        assert_eq!(heard.ran_dry(), 0);
+        assert!(heard.ended().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_filled_load_after_the_end_does_not_run_dry() {
+        let (q, fake, heard, a) = playing_one().await;
+        let r = q.reserve(user(1), "x".into(), Place::Back);
+        fake.finish(a, SECS(1));
+        q.settled().await;
+        assert!(q.fill(r.id(), entry("x")));
+        q.settled().await;
+        assert_eq!(heard.ran_dry(), 0);
+        fake.finish(r.id(), SECS(1));
+        q.settled().await;
+        assert_eq!(heard.ran_dry(), 0);
+        assert_eq!(heard.ended()[1].left, Left::Nothing);
+    }
+
+    #[tokio::test]
+    async fn removing_the_last_loading_entry_runs_dry() {
+        let (q, fake, heard, a) = playing_one().await;
+        let _r = q.reserve(user(1), "x".into(), Place::Back);
+        fake.finish(a, SECS(1));
+        q.settled().await;
         assert!(q.remove_at(0).is_some());
-        assert!(!q.take_ran_dry());
+        q.settled().await;
+        assert_eq!(heard.ran_dry(), 1);
+    }
+
+    #[tokio::test]
+    async fn owe_end_marks_a_loading_only_queue() {
+        let (q, _fake) = queue();
+        let heard = Arc::new(Heard::default());
+        q.add_listener(heard.clone());
+        assert_eq!(q.owe_end(), Owed::Empty);
+        let r = q.reserve(user(1), "x".into(), Place::Back);
+        assert_eq!(q.owe_end(), Owed::Marked);
+        assert!(q.fail(r.id()));
+        q.settled().await;
+        assert_eq!(heard.ran_dry(), 1);
+        push(&q, &["a"]);
+        q.settled().await;
+        assert_eq!(q.owe_end(), Owed::Playing);
     }
 
     #[tokio::test]

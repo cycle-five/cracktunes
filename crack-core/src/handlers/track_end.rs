@@ -26,9 +26,10 @@ use ::serenity::{
 };
 use crack_metrics::EndOutcome;
 use crack_music::music::{
+    guild_queue::Owed,
     player::PlaySource,
     playing::QueueListener,
-    view::{EndKind, QueueEntry, TrackEnded},
+    view::{EndKind, Left, QueueEntry, TrackEnded},
 };
 use crack_types::NewAuxMetadata;
 use crack_types::QueryType;
@@ -77,34 +78,53 @@ pub enum TrackEndStatus {
     /// A `/gp` game owns playback.
     Nothing,
     /// The next track is still being resolved: it is neither announced nor
-    /// the end of the queue.
+    /// the end of the queue. The queue announces the end if the load is lost.
     Waiting,
+    /// The end recorded an empty queue, but entries have arrived since: ask
+    /// the queue ([`GuildQueue::owe_end`](crack_music::music::guild_queue::GuildQueue::owe_end)).
+    Owe,
 }
 
-/// Decide [`TrackEndStatus`] from the facts that matter. `next_pending` is
-/// read only when `next_exists`.
-pub fn track_end_status(
-    gp_active: bool,
-    next_exists: bool,
-    next_pending: bool,
-    autoplay: bool,
-) -> TrackEndStatus {
+/// What the live queue holds now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Live {
+    Empty,
+    /// Only loading entries.
+    Loading,
+    /// A ready entry is current.
+    Ready,
+}
+
+/// Decide [`TrackEndStatus`] from the facts that matter: `left` is what the
+/// queue held when the last track's end was recorded, `live` what it holds now.
+pub fn track_end_status(gp_active: bool, left: Left, live: Live, autoplay: bool) -> TrackEndStatus {
     if gp_active {
-        TrackEndStatus::Nothing
-    } else if next_exists && next_pending {
-        TrackEndStatus::Waiting
-    } else if next_exists {
-        TrackEndStatus::NowPlaying
-    } else if autoplay {
+        return TrackEndStatus::Nothing;
+    }
+    match (left, live) {
+        (Left::Ready, _) | (Left::Loading, Live::Ready) => TrackEndStatus::NowPlaying,
+        (Left::Loading, _) => TrackEndStatus::Waiting,
+        (Left::Nothing, Live::Empty) => queue_ended(autoplay),
+        (Left::Nothing, _) => TrackEndStatus::Owe,
+    }
+}
+
+/// The status of a queue that ran out.
+fn queue_ended(autoplay: bool) -> TrackEndStatus {
+    if autoplay {
         TrackEndStatus::Autoplay
     } else {
         TrackEndStatus::Finished
     }
 }
 
-/// Whether `status` means the queue ran out (announce "Finished" or autoplay).
-pub fn ends_the_queue(status: TrackEndStatus) -> bool {
-    matches!(status, TrackEndStatus::Finished | TrackEndStatus::Autoplay)
+/// What `queue` holds now.
+fn live_of(queue: &crack_music::music::guild_queue::GuildQueue) -> Live {
+    match queue.current() {
+        None => Live::Empty,
+        Some(e) if e.pending => Live::Loading,
+        Some(_) => Live::Ready,
+    }
 }
 
 /// Handle the end of a track.
@@ -244,26 +264,48 @@ impl QueueListener for TrackEndHandler {
             }
         }
 
-        let next = self.data.queue(self.guild_id).current();
-        let next_exists = next.is_some();
-        let next_pending = next.is_some_and(|e| e.pending);
-        match track_end_status(
+        let queue = self.data.queue(self.guild_id);
+        let left = tracks.last().map_or(Left::Nothing, |t| t.left);
+        let status = track_end_status(
             self.data.gp_is_active(self.guild_id),
-            next_exists,
-            next_pending,
+            left,
+            live_of(&queue),
             autoplay,
-        ) {
-            TrackEndStatus::Nothing | TrackEndStatus::Waiting => return,
-            TrackEndStatus::NowPlaying => {
-                self.show_now_playing().await;
-                return;
+        );
+        // The track that just ended seeds the next recommendation.
+        let ended: Option<QueueEntry> = tracks.first().map(|t| t.entry.clone());
+        let status = match status {
+            TrackEndStatus::Owe => match queue.owe_end() {
+                Owed::Marked => TrackEndStatus::Waiting,
+                Owed::Playing => TrackEndStatus::NowPlaying,
+                Owed::Empty => queue_ended(autoplay),
             },
-            status @ (TrackEndStatus::Finished | TrackEndStatus::Autoplay) => {
-                // The track that just ended seeds the next recommendation.
-                let ended: Option<QueueEntry> = tracks.first().map(|t| t.entry.clone());
+            other => other,
+        };
+        match status {
+            TrackEndStatus::Nothing | TrackEndStatus::Waiting | TrackEndStatus::Owe => {},
+            TrackEndStatus::NowPlaying => self.show_now_playing().await,
+            TrackEndStatus::Finished | TrackEndStatus::Autoplay => {
                 self.end_of_queue(status, music_channel, ended).await;
             },
         }
+    }
+
+    /// The queue's last loading entry was lost after playback stopped into
+    /// it: the end of the queue, unless a game owns playback or anything is
+    /// queued by now.
+    async fn ran_dry(&self) {
+        if self.data.gp_is_active(self.guild_id) {
+            return;
+        }
+        let queue = self.data.queue(self.guild_id);
+        if live_of(&queue) != Live::Empty {
+            return;
+        }
+        let autoplay = self.data.get_autoplay(self.guild_id).await;
+        let music_channel = self.data.get_music_channel(self.guild_id).await;
+        self.end_of_queue(queue_ended(autoplay), music_channel, queue.last_played())
+            .await;
     }
 }
 
@@ -271,7 +313,7 @@ impl TrackEndHandler {
     /// The queue ran out of tracks: say it finished, or ask autoplay for the
     /// next one. `status` is `Finished` or `Autoplay`; `ended` seeds the
     /// recommendation. Shared by a track ending on an empty queue and by a
-    /// loading entry that was lost ([`Self::after_lost_place`]).
+    /// loading entry that was lost ([`QueueListener::ran_dry`]).
     async fn end_of_queue(
         &self,
         status: TrackEndStatus,
@@ -322,32 +364,6 @@ impl TrackEndHandler {
                 self.show_finished_unless_playing().await;
             },
         }
-    }
-
-    /// A loading entry failed or was removed. If a track had ended into it and
-    /// that left nothing queued or playing, the guild gets the end-of-queue handling a track end gives:
-    /// "Finished", or autoplay. Anything else queued or playing: nothing.
-    pub async fn after_lost_place(&self) {
-        let queue = self.data.queue(self.guild_id);
-        // Only when a track ended while this place held the queue open: a
-        // guild that was idle before the `/play` hears nothing.
-        if !queue.take_ran_dry() {
-            return;
-        }
-        let autoplay = self.data.get_autoplay(self.guild_id).await;
-        let next = queue.current();
-        let status = track_end_status(
-            self.data.gp_is_active(self.guild_id),
-            next.is_some(),
-            next.is_some_and(|e| e.pending),
-            autoplay,
-        );
-        if !ends_the_queue(status) {
-            return;
-        }
-        let music_channel = self.data.get_music_channel(self.guild_id).await;
-        self.end_of_queue(status, music_channel, queue.last_played())
-            .await;
     }
 
     /// Where a notice goes: the music channel, else the voice channel's chat.
@@ -676,43 +692,53 @@ mod tests {
         );
     }
 
-    /// Every track end decides what the status shows. Until v0.13.0 anything
-    /// but autoplay returned before "Now playing" was ever posted.
+    /// Every row of what a track's end decides.
     #[test]
     fn a_track_ending_decides_what_the_status_shows() {
-        use super::{track_end_status, TrackEndStatus::*};
+        use super::{track_end_status, Live, TrackEndStatus::*};
+        use crack_music::music::view::Left;
 
-        assert_eq!(track_end_status(true, true, false, true), Nothing);
-        assert_eq!(track_end_status(true, false, false, false), Nothing);
-        assert_eq!(track_end_status(false, true, false, false), NowPlaying);
-        assert_eq!(track_end_status(false, true, false, true), NowPlaying);
-        assert_eq!(track_end_status(false, false, false, true), Autoplay);
-        assert_eq!(track_end_status(false, false, false, false), Finished);
-    }
-
-    /// A place held for a track still resolving is not announced as playing
-    /// and does not end the queue: not "finished", and no autoplay filler.
-    #[test]
-    fn a_lost_place_ends_the_queue_only_when_nothing_is_left() {
-        use TrackEndStatus::*;
-        // Nothing queued or playing: Finished, or autoplay when it is on.
-        assert!(ends_the_queue(track_end_status(false, false, false, false)));
-        assert!(ends_the_queue(track_end_status(false, false, false, true)));
-        // Something ready or still loading remains: stay quiet.
-        assert!(!ends_the_queue(track_end_status(false, true, false, true)));
-        assert!(!ends_the_queue(track_end_status(false, true, true, false)));
-        // A game owns playback.
-        assert!(!ends_the_queue(track_end_status(true, false, false, true)));
-        assert_eq!(track_end_status(false, false, false, false), Finished);
-    }
-
-    #[test]
-    fn a_pending_current_is_not_announced() {
-        use super::{track_end_status, TrackEndStatus::*};
-
-        assert_eq!(track_end_status(false, true, true, false), Waiting);
-        assert_eq!(track_end_status(false, true, true, true), Waiting);
-        // A game still owns playback first.
-        assert_eq!(track_end_status(true, true, true, false), Nothing);
+        // A game owns playback before anything else.
+        for left in [Left::Nothing, Left::Loading, Left::Ready] {
+            for live in [Live::Empty, Live::Loading, Live::Ready] {
+                assert_eq!(track_end_status(true, left, live, true), Nothing);
+            }
+        }
+        // A ready current at the end: now playing.
+        assert_eq!(
+            track_end_status(false, Left::Ready, Live::Ready, false),
+            NowPlaying
+        );
+        // Only loading entries at the end: wait, or play what became ready;
+        // never end the queue here.
+        assert_eq!(
+            track_end_status(false, Left::Loading, Live::Loading, true),
+            Waiting
+        );
+        assert_eq!(
+            track_end_status(false, Left::Loading, Live::Empty, true),
+            Waiting
+        );
+        assert_eq!(
+            track_end_status(false, Left::Loading, Live::Ready, false),
+            NowPlaying
+        );
+        // Nothing at the end: an empty queue ends; otherwise ask the queue.
+        assert_eq!(
+            track_end_status(false, Left::Nothing, Live::Empty, true),
+            Autoplay
+        );
+        assert_eq!(
+            track_end_status(false, Left::Nothing, Live::Empty, false),
+            Finished
+        );
+        assert_eq!(
+            track_end_status(false, Left::Nothing, Live::Loading, false),
+            Owe
+        );
+        assert_eq!(
+            track_end_status(false, Left::Nothing, Live::Ready, true),
+            Owe
+        );
     }
 }
