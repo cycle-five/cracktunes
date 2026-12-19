@@ -10,6 +10,15 @@ checks both.
 
 ## Unreleased
 
+## v0.54.2 (2026-12-19)
+
+### Fixed
+
+- `/play` of a playlist or album now says "Queued N tracks" as soon as its
+  first track is in, and keeps a count of the rest as they load. Before, the
+  reply stayed on "Searching…" until the first 24 tracks had loaded, which
+  could take a quarter of a minute.
+
 ## v0.54.1 (2026-12-19)
 
 ### Fixed
