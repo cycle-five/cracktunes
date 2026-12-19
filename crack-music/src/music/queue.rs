@@ -1068,6 +1068,46 @@ mod test {
         );
     }
 
+    /// Autopause runs after a track ends. When the next track is still
+    /// loading, the pause is armed and the track starts paused once filled.
+    #[tokio::test]
+    #[expect(clippy::disallowed_methods, reason = "test fixture")]
+    async fn autopause_holds_a_track_that_was_still_loading() {
+        let (data, ids, _rx) = queue_of(1).await;
+        let fake = fake_player(&data);
+        let queue = data.queues.get(GUILD);
+        queue.settled().await;
+        let reserved = queue.reserve(
+            crate::music::remote::Requester::Auto,
+            "x".into(),
+            crate::music::guild_queue::Place::Back,
+        );
+        fake.finish(ids[0], Duration::from_secs(1));
+        queue.settled().await;
+        fake.clear_calls();
+        let guard = data
+            .lock_queue(GUILD, PlaybackOwner::Free, actor())
+            .await
+            .unwrap();
+        pause_queue(&guard).await.unwrap();
+        drop(guard);
+        let new = new_track(
+            PlaySource::url("https://example.invalid/x".to_owned()),
+            Some(titled("x")),
+            None,
+        )
+        .into_new_entry();
+        assert!(queue.fill(reserved.id(), new));
+        queue.settled().await;
+        let calls = fake.calls();
+        let play = calls
+            .iter()
+            .position(|c| matches!(c, FakeCall::Play { .. }))
+            .expect("the filled track played");
+        assert_eq!(calls.get(play + 1), Some(&FakeCall::Pause), "{calls:?}");
+        assert!(queue.paused());
+    }
+
     /// `queue_track_ready_front`: three or more once added, the new track goes
     /// to index 1, and the view returned is the one from before the move.
     #[tokio::test]

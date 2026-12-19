@@ -188,6 +188,7 @@ mod test {
             url: None,
             duration_secs: None,
             requester: None,
+            pending: false,
         };
         QueueView::Playing {
             now: t(n),

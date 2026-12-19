@@ -10,6 +10,23 @@ checks both.
 
 ## Unreleased
 
+## v0.54.1 (2026-12-19)
+
+### Fixed
+
+- The queue now says "Finished" (or autoplay continues) when the last track is
+  skipped while a `/play` is still loading and that load then fails. A
+  cancelled `/play` can no longer make a later failed `/play` announce
+  "Finished" on an idle server.
+- Autopause now holds a track that was still loading when the previous one
+  ended: it starts paused once it has loaded, instead of playing on. `/pause`
+  while the next track is still loading now does the same.
+- Skipping the last two tracks in quick succession no longer posts "Finished"
+  (or starts autoplay) twice.
+- `/skip` no longer says it skipped everything while a track is still loading.
+- The dashboard queue marks a loading track as "loading…", with no link or
+  length, until it has loaded.
+
 ## v0.54.0 (2026-12-19)
 
 ### Added

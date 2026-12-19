@@ -29,6 +29,7 @@ ul.guilds a { color: var(--accent); font-weight: 600; }
 .track.now { border-color: var(--accent); }
 .title { flex: 1; min-width: 0; overflow-wrap: anywhere; color: var(--fg); text-decoration: none; }
 a.title:hover { text-decoration: underline; }
+.track.loading .title { color: var(--muted); font-style: italic; }
 .meta { color: var(--muted); font-size: 0.85rem; white-space: nowrap; }
 .handle { cursor: grab; color: var(--muted); user-select: none; touch-action: none; padding: 0 4px; }
 .sortable-ghost { opacity: 0.4; }

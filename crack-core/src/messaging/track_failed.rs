@@ -415,6 +415,7 @@ mod tests {
                 position: Duration::ZERO,
                 kind,
             },
+            left: crack_music::music::view::Left::Nothing,
         };
         let got = failures(&[
             ended(

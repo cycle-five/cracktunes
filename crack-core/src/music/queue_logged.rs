@@ -448,26 +448,10 @@ pub async fn queue_into(
         },
     };
     let played = settle(&ctx.data().music_data(), Actor::from_ctx(&ctx), r, queued).await;
-    match &played {
-        Ok(PlayedInto::Queued(_)) => note_started([source], guild_id),
-        // The place was given up or removed: if that emptied the queue, the
-        // guild still gets its end-of-queue handling.
-        Err(_) | Ok(PlayedInto::Removed) => lost_place(ctx, guild_id).await,
-        Ok(PlayedInto::GameInProgress) => {},
+    if let Ok(PlayedInto::Queued(_)) = &played {
+        note_started([source], guild_id);
     }
     played
-}
-
-/// A reservation failed or was found removed: end-of-queue handling if
-/// nothing is left to play.
-async fn lost_place(ctx: CrackContext<'_>, guild_id: GuildId) {
-    let handler = crate::handlers::TrackEndHandler {
-        guild_id,
-        data: ctx.data(),
-        cache: ctx.serenity_context().cache.clone(),
-        http: ctx.serenity_context().http.clone(),
-    };
-    handler.after_lost_place().await;
 }
 
 /// `/play`'s single track: reserve a place, say so on `reply`, resolve, fill.

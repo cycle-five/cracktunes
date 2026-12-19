@@ -2,6 +2,7 @@
 //! the conversion from crack-core's `QueueState`.
 
 use crack_core::guild::plan::Plan;
+use crack_core::messaging::messages::PROGRESS_LOADING;
 use crack_core::music::remote::{Control, QueueState, Requester, TrackSummary};
 use serde::{Deserialize, Serialize};
 use serenity::all::UserId;
@@ -20,6 +21,8 @@ pub struct TrackView {
     pub url: Option<String>,
     pub duration_secs: Option<u64>,
     pub requester: Option<String>,
+    /// Still resolving: the page marks the row and shows no link or length.
+    pub pending: bool,
 }
 
 /// A guild's queue as the page shows it. Sent whole, never as a diff: a
@@ -146,11 +149,19 @@ fn is_web_url(u: &str) -> bool {
 }
 
 fn track_view(t: TrackSummary, name_of: &impl Fn(UserId) -> Option<String>) -> TrackView {
+    let pending = t.pending;
     TrackView {
         id: t.id,
-        title: t.title.unwrap_or_else(|| "Unknown title".to_owned()),
-        url: t.url.filter(|u| is_web_url(u)),
-        duration_secs: t.duration.map(|d| d.as_secs()),
+        // A place still resolving reads "loading…" where its title would be,
+        // as the Discord queue does.
+        title: if pending {
+            PROGRESS_LOADING.to_owned()
+        } else {
+            t.title.unwrap_or_else(|| "Unknown title".to_owned())
+        },
+        url: t.url.filter(|u| !pending && is_web_url(u)),
+        duration_secs: t.duration.filter(|_| !pending).map(|d| d.as_secs()),
+        pending,
         requester: match t.requester {
             Some(Requester::Auto) => Some("(auto)".to_owned()),
             Some(Requester::User(u)) => name_of(u),
@@ -267,6 +278,25 @@ mod test {
         assert_eq!(upcoming[0].title, "Unknown title");
         assert_eq!(upcoming[0].requester.as_deref(), Some("(auto)"));
         assert_eq!(upcoming[1].requester, None, "an uncached user has no name");
+    }
+
+    #[test]
+    fn a_pending_track_reads_loading_with_no_link_or_length() {
+        let mut loading = t(2, Some("Queued label"), Some(Requester::Auto));
+        loading.pending = true;
+        let v = view_from_state(playing(vec![t(1, Some("A"), None), loading]), names);
+        let QueueView::Playing { upcoming, .. } = v else {
+            panic!("playing")
+        };
+        let row = &upcoming[0];
+        assert!(row.pending);
+        assert_eq!(row.title, "loading…");
+        assert_eq!((row.url.as_deref(), row.duration_secs), (None, None));
+        let json = serde_json::to_string(row).unwrap();
+        assert!(
+            json.contains("\"pending\":true") && !json.contains("href"),
+            "{json}"
+        );
     }
 
     #[test]

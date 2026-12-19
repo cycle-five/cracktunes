@@ -18,6 +18,8 @@ pub struct Skipped {
     pub skipped: Option<TrackSummary>,
     pub now: Option<TrackSummary>,
     pub count: usize,
+    /// After the skip the queue's current entry is still loading.
+    pub loading: bool,
 }
 
 /// A vote: counted, or it carried and the track was skipped.
@@ -40,6 +42,7 @@ impl Skipped {
                 url: t.url.clone(),
                 duration: t.duration,
             }),
+            None if self.loading => CrackedMessage::Skip,
             None if self.count > 1 => CrackedMessage::SkipAll,
             None => CrackedMessage::Skip,
         }
@@ -67,7 +70,7 @@ pub(crate) async fn skip_on(
     expect: Option<uuid::Uuid>,
 ) -> Result<Done<Skipped>, OpRefused> {
     let queue = g.queue();
-    let (was, now, count) = {
+    let (was, now, count, loading) = {
         let was = queue
             .current()
             .filter(|e| !e.pending)
@@ -82,7 +85,9 @@ pub(crate) async fn skip_on(
             .await
             .map_err(|_| OpRefused::Failed(Failure::Skip))?;
         // A loading entry behind it is not "now playing".
-        (was, queue.current().filter(|e| !e.pending), count)
+        let current = queue.current();
+        let loading = current.as_ref().is_some_and(|e| e.pending);
+        (was, current.filter(|e| !e.pending), count, loading)
     };
     let skipped = Some(TrackSummary::from(&was));
     let now = now.as_ref().map(TrackSummary::from);
@@ -91,6 +96,7 @@ pub(crate) async fn skip_on(
             skipped,
             now,
             count,
+            loading,
         },
         settle: Settle::NowPlaying,
         connected: true,
@@ -276,7 +282,8 @@ mod test {
             Skipped {
                 skipped: None,
                 now: Some(next),
-                count: 1
+                count: 1,
+                loading: false
             }
             .message(),
             CrackedMessage::SkipTo(_)
@@ -285,7 +292,8 @@ mod test {
             Skipped {
                 skipped: None,
                 now: None,
-                count: 1
+                count: 1,
+                loading: false
             }
             .message(),
             CrackedMessage::Skip
@@ -294,11 +302,27 @@ mod test {
             Skipped {
                 skipped: None,
                 now: None,
-                count: 2
+                count: 2,
+                loading: false
             }
             .message(),
             CrackedMessage::SkipAll
         ));
+    }
+
+    #[test]
+    fn skip_reply_with_a_loading_entry_left_is_not_skip_all() {
+        let said = |loading| {
+            Skipped {
+                skipped: None,
+                now: None,
+                count: 3,
+                loading,
+            }
+            .message()
+        };
+        assert!(matches!(said(true), CrackedMessage::Skip));
+        assert!(matches!(said(false), CrackedMessage::SkipAll));
     }
 
     #[tokio::test]

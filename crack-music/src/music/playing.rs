@@ -18,6 +18,10 @@ pub use crate::music::songbird_player::{any_track_playing, Guarded};
 pub trait QueueListener: Send + Sync + 'static {
     /// The tracks that ended: one at a time from the queue.
     async fn tracks_ended(&self, ended: &[TrackEnded]);
+
+    /// The queue's last loading entry was lost after playback had stopped
+    /// into it: the end of the queue is due.
+    async fn ran_dry(&self) {}
 }
 
 /// Hears the moments of one track it armed itself for.
