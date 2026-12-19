@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use sqlx::{types::Json, PgPool};
+use uuid::Uuid;
 
 /// One queued track, as much as a rebuild needs: what `build_track` plays and
 /// the queue shows, and who asked for it.
@@ -18,9 +19,20 @@ pub struct SnapshotTrack {
     /// Artwork link; rows written before this field existed read as `None`.
     #[serde(default)]
     pub thumbnail: Option<String>,
+    /// The block (one request's tracks) it was queued in. Tracks sharing an id
+    /// regroup into one block on restore, adjacent or not; rows written before
+    /// blocks existed read as `None` and restore as a block of their own.
+    #[serde(default)]
+    pub block: Option<Uuid>,
+    /// What the block was called.
+    #[serde(default)]
+    pub block_label: Option<String>,
+    /// Who the block belongs to, encoded as `requester` is (1 is autoplay).
+    #[serde(default)]
+    pub block_owner: Option<i64>,
 }
 
-/// A guild's queue at shutdown. Tracks are in play order, current first.
+/// A guild's queue at shutdown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueueSnapshot {
     pub guild_id: i64,
@@ -33,6 +45,9 @@ pub struct QueueSnapshot {
     pub paused: bool,
     pub looping: bool,
     pub autoplay: bool,
+    /// In play order, `[0]` the current track. Pending entries and played
+    /// history are not saved. Play order, not storage order: in round-robin
+    /// it is what keeps whose turn is next.
     pub tracks: Vec<SnapshotTrack>,
 }
 
@@ -126,10 +141,19 @@ mod tests {
             duration_secs: Some(200 + n),
             requester,
             thumbnail: None,
+            block: None,
+            block_label: None,
+            block_owner: None,
         }
     }
 
     fn snapshot(guild_id: i64) -> QueueSnapshot {
+        let in_block = |mut t: SnapshotTrack| {
+            t.block = Some(Uuid::from_u128(5));
+            t.block_label = Some("a playlist".into());
+            t.block_owner = Some(100);
+            t
+        };
         QueueSnapshot {
             guild_id,
             voice_channel_id: 10,
@@ -140,7 +164,11 @@ mod tests {
             paused: true,
             looping: false,
             autoplay: true,
-            tracks: vec![track(0, Some(100)), track(1, None), track(2, Some(300))],
+            tracks: vec![
+                in_block(track(0, Some(100))),
+                track(1, None),
+                in_block(track(2, Some(300))),
+            ],
         }
     }
 
@@ -211,6 +239,30 @@ mod tests {
     #[test]
     fn a_track_round_trips_through_json() {
         let t = track(3, Some(7));
+        let back: SnapshotTrack =
+            serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+        assert_eq!(back, t);
+    }
+
+    /// A row as written before blocks existed.
+    #[test]
+    fn an_old_row_without_block_fields_loads() {
+        let old = r#"[{"url":"https://www.youtube.com/watch?v=t0","title":"song 0",
+            "artist":null,"duration_secs":200,"requester":100}]"#;
+        let rows: Vec<SnapshotTrack> = serde_json::from_str(old).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].requester, Some(100));
+        assert_eq!(rows[0].block, None);
+        assert_eq!(rows[0].block_label, None);
+        assert_eq!(rows[0].block_owner, None);
+    }
+
+    #[test]
+    fn the_block_fields_round_trip_through_json() {
+        let mut t = track(3, Some(7));
+        t.block = Some(Uuid::from_u128(9));
+        t.block_label = Some("a playlist".into());
+        t.block_owner = Some(1);
         let back: SnapshotTrack =
             serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
         assert_eq!(back, t);

@@ -450,7 +450,9 @@ impl GuildQueue {
         self.st().mode
     }
 
-    /// Every entry in storage order, `[0]` the current one.
+    /// Every entry in storage order, `[0]` the current one. Only tests need
+    /// it: nothing saves or shows storage order.
+    #[cfg(test)]
     #[must_use]
     pub fn stored(&self) -> Vec<QueueEntry> {
         self.st().entries.iter().map(|i| i.entry.clone()).collect()
@@ -700,6 +702,21 @@ impl GuildQueue {
             .rposition(|i| i.block == block)
             .map_or(st.entries.len(), |last| last + 1);
         self.insert_locked(&mut st, index, block, new)
+    }
+
+    /// Add `new` to `block` at the very end of the list, wherever the block's
+    /// other items are: unlike [`append_to`](Self::append_to) it moves
+    /// nothing, so a list rebuilt item by item keeps its order. An unknown
+    /// block gets a new block at the end: tracks are never dropped.
+    pub(crate) fn push_back_into(&self, block: Uuid, new: Vec<NewEntry>) -> Vec<QueueEntry> {
+        let mut st = self.st();
+        let len = st.entries.len();
+        if st.blocks.iter().any(|b| b.id == block) {
+            self.insert_locked(&mut st, len, block, new)
+        } else {
+            let description = NewBlock::of(&new);
+            self.insert_new_block(&mut st, len, description, new).1
+        }
     }
 
     /// The block takes no more tracks.

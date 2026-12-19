@@ -224,6 +224,62 @@ pub async fn enqueue_resolved_tracks_into(
     Ok((block, Inserted { entries }))
 }
 
+/// A run of tracks that belong in one block, as a saved queue is rebuilt.
+pub struct SavedRun {
+    /// The block's id in the saved queue. Runs sharing one join one block,
+    /// adjacent or not; `None` is a block of its own.
+    pub saved_block: Option<uuid::Uuid>,
+    pub owner: Requester,
+    pub label: String,
+    pub tracks: Vec<ResolvedTrack<'static>>,
+}
+
+/// Queue `runs` at the back in the order given, each in its block: the first
+/// run of a saved block makes it, later ones join it where the list ends.
+/// `live` maps saved block ids to the blocks made here; pass the same map to
+/// every call of one rebuild. Recorded as one add.
+///
+/// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
+/// guild.
+pub async fn enqueue_saved_runs(
+    guard: &QueueGuard,
+    runs: Vec<SavedRun>,
+    live: &mut std::collections::HashMap<uuid::Uuid, uuid::Uuid>,
+    http_client: reqwest::Client,
+) -> Inserted {
+    let queue = guard.queue();
+    let mut added = Vec::new();
+    for run in runs {
+        let mut built = Vec::with_capacity(run.tracks.len());
+        for resolved in &run.tracks {
+            match build_track(resolved, &http_client) {
+                Ok(track) => built.push(track.0),
+                Err(e) => tracing::warn!("Failed to enqueue {}: {e}", resolved.get_url()),
+            }
+        }
+        if built.is_empty() {
+            continue;
+        }
+        match run.saved_block.and_then(|saved| live.get(&saved).copied()) {
+            Some(block) => added.extend(queue.push_back_into(block, built)),
+            None => {
+                let new = NewBlock {
+                    owner: run.owner,
+                    label: run.label,
+                    loading: false,
+                };
+                let (block, entries) = queue.push_back(new, built);
+                if let Some(saved) = run.saved_block {
+                    live.insert(saved, block);
+                }
+                added.extend(entries);
+            },
+        }
+    }
+    record_add(guard, &added, AddAt::Back).await;
+    Inserted { entries: added }
+}
+
 /// A playlist's block while its chunks come in: the first chunk makes it, the
 /// rest join it, and it stops `loading` when this is dropped -- after the last
 /// chunk, on an error, or when the command is cancelled.

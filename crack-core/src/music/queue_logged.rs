@@ -960,6 +960,10 @@ mod play_history_wiring_tests {
             Primitive("caller: queue_query_list_offset"),
         ),
         (
+            "enqueue_saved_runs",
+            Primitive("caller: resume::restore, a resumed queue is not a new play"),
+        ),
+        (
             "enqueue_resolved_track_next",
             Primitive("caller: ops::add, which sends its own play-log message"),
         ),
