@@ -12,7 +12,7 @@ use crate::commands::voice_or_join_author;
 use crate::commands::{cmd_check_music, help};
 use crate::music::query::{query_type_from_url, ResolvedQuery};
 use crate::music::query_modes::QueryModes;
-use crate::music::queue::{get_mode, get_msg, query_is_blank, queue_track_back};
+use crate::music::queue::{get_mode, get_msg, query_is_blank, queue_track_back, PlayTrace};
 use crate::music::NewQueryType;
 use crate::CrackedResult;
 use crate::{
@@ -23,7 +23,7 @@ use crate::{
     messaging::courier,
     messaging::format::{duration_text, escape, http_url, TrackLabel},
     messaging::interface::now_playing_card,
-    messaging::messages::TRACK_UNTITLED,
+    messaging::messages::{PLAY_REMOVED_WHILE_LOADING, TRACK_UNTITLED},
     messaging::placeholder::{discard_on_err, Placeholder},
     messaging::render::{render, RenderCx, Rendered},
     messaging::transport::DiscordTransport,
@@ -491,13 +491,34 @@ fn with_notice(mut out: Rendered, notice: Option<NoticeDelivery>) -> Rendered {
     }
 }
 
+/// Whether the now-playing status follows a `/play`'s reply.
+///
+/// A single track posts it when the entry it filled is the current entry; a
+/// track removed before it loaded posts nothing. Playlists and searches add no
+/// single entry, and post it when they started a song in an idle bot.
+fn post_status(
+    queued: Option<Uuid>,
+    removed: bool,
+    queue_now: &QueueView,
+    was_empty: bool,
+) -> bool {
+    match queued {
+        Some(id) => queue_now
+            .entries
+            .first()
+            .is_some_and(|front| front.id == id),
+        None if removed => false,
+        None => crate::messaging::status::play_started_song(was_empty, queue_now.len()),
+    }
+}
+
 /// What `/play` knows once its placeholder has become the reply.
 struct FilledReply {
     shortfall: Option<ListingShortfall>,
-    was_empty: bool,
+    /// Whether the now-playing status follows the reply.
+    post_status: bool,
     /// Whether `match_mode` put a track in the queue.
     outcome: PlayOutcome,
-    queue_len: usize,
     after_query_type: std::time::Instant,
     after_move_on: std::time::Instant,
     after_refetch_queue: std::time::Instant,
@@ -551,7 +572,14 @@ async fn fill_search_reply(
 
     // FIXME: Super hacky, fix this shit.
     // This is actually where the track gets queued into the internal queue, it's the main work function.
-    match_mode(ctx, mode, query_type.clone(), search_msg.clone()).await?;
+    match_mode(
+        ctx,
+        mode,
+        query_type.clone(),
+        search_msg.clone(),
+        &mut watch.trace,
+    )
+    .await?;
 
     let after_move_on = std::time::Instant::now();
 
@@ -573,37 +601,35 @@ async fn fill_search_reply(
         crate::music::perms::resolve(ctx.cache(), gid, ctx.channel_id(), ctx.author().id)
             .map(|p| p.text)
     });
-    // The track this command added, found by id: the one new entry. A playlist
-    // or a search adds no single track the reply is about.
-    let queued_id = match &query_type {
-        NewQueryType(
-            QueryType::VideoLink(_) | QueryType::Keywords(_) | QueryType::NewYoutubeDl(_),
-        ) => {
-            let before = watch.before.as_ref();
-            queue_now
-                .entries
-                .iter()
-                .find(|e| before.is_some_and(|b| !b.contains(&e.id)))
-                .map(|e| e.id)
-                .map(|id| match mode {
-                    Mode::Next => (id, Place::Next),
-                    _ => (id, Place::Back),
-                })
-        },
-        NewQueryType(_) => None,
+    // The track this command added is the one it reserved: known by id, not
+    // found by what is new. A playlist or a search adds no single track the
+    // reply is about.
+    let queued_id = watch.trace.queued;
+    let reply = if watch.trace.removed {
+        render(
+            &CrackedMessage::Other(PLAY_REMOVED_WHILE_LOADING.to_string()),
+            &RenderCx::now(),
+        )
+    } else {
+        build_play_reply(
+            &queue_now,
+            async || match queue_now.entries.first() {
+                // The first entry's own state, even if a skip has since moved on.
+                Some(first) => queue.playback_of(first.id).await,
+                None => None,
+            },
+            queued_id,
+            query_type,
+            text_perms.as_ref(),
+        )
+        .await
     };
-    let reply = build_play_reply(
+    let post_status = post_status(
+        queued_id.map(|(id, _)| id),
+        watch.trace.removed,
         &queue_now,
-        async || match queue_now.entries.first() {
-            // The first entry's own state, even if a skip has since moved on.
-            Some(first) => queue.playback_of(first.id).await,
-            None => None,
-        },
-        queued_id,
-        query_type,
-        text_perms.as_ref(),
-    )
-    .await;
+        was_empty,
+    );
 
     let after_embed = std::time::Instant::now();
 
@@ -611,12 +637,11 @@ async fn fill_search_reply(
 
     Ok(FilledReply {
         shortfall,
-        was_empty,
+        post_status,
         outcome: queued_outcome(
             watch.before.as_ref().unwrap_or(&HashSet::new()),
             &queue_now.ids(),
         ),
-        queue_len: queue_now.len(),
         after_query_type,
         after_move_on,
         after_refetch_queue,
@@ -649,6 +674,8 @@ pub struct QueueWatch {
     queue: Option<Arc<GuildQueue>>,
     /// The track ids just before `match_mode` ran.
     before: Option<HashSet<Uuid>>,
+    /// What the single-track path reserved, and whether it was removed.
+    trace: PlayTrace,
 }
 
 impl QueueWatch {
@@ -800,9 +827,8 @@ async fn play_body(
     // in `fill_search_reply`, and its error takes the placeholder down with it.
     let FilledReply {
         shortfall,
-        was_empty,
+        post_status,
         outcome,
-        queue_len,
         after_query_type: _after_query_type,
         after_move_on: _after_move_on,
         after_refetch_queue: _after_refetch_queue,
@@ -840,7 +866,7 @@ async fn play_body(
 
     // A `/play` that started a song is a now-playing moment. The status follows
     // the reply, so a visible reply ends up directly above it.
-    if crate::messaging::status::play_started_song(was_empty, queue_len) {
+    if post_status {
         // The floor is the newest visible reply -- the footnote if one was
         // sent, else the search reply edited into the result -- because its
         // gateway echo may not have reached the cache yet. An ephemeral reply
@@ -956,6 +982,7 @@ async fn match_mode(
     query_type: NewQueryType,
     //search_msg: &'a mut ReplyHandle<'a>,
     search_msg: ReplyHandle<'_>,
+    trace: &mut PlayTrace,
 ) -> CrackedResult<()> {
     tracing::info!("mode: {:?}", mode);
 
@@ -964,7 +991,7 @@ async fn match_mode(
     // let ctx = Arc::new(ctx.clone());
     match mode {
         Mode::Search => {
-            let res = query_type.mode_search(ctx).await?;
+            let res = query_type.mode_search(ctx, &search_msg, trace).await?;
             if res.is_empty() {
                 Err(CrackedError::Other("No results found!"))
             } else {
@@ -974,17 +1001,18 @@ async fn match_mode(
         Mode::DownloadMKV => query_type.mode_download(ctx, false).await.map(|_| ()),
         Mode::DownloadMP3 => query_type.mode_download(ctx, true).await.map(|_| ()),
         Mode::End => query_type
-            .mode_end(ctx, search_msg.clone())
+            .mode_end(ctx, search_msg.clone(), trace)
             .await
             .map(|_| ()),
         Mode::Next => query_type
-            .mode_next(ctx, search_msg.clone())
+            .mode_next(ctx, search_msg.clone(), trace)
             .await
             .map(|_| ()),
         Mode::Jump => query_type.mode_jump(ctx).await.map(|_| ()),
-        Mode::All | Mode::Reverse | Mode::Shuffle => {
-            query_type.mode_rest(ctx, search_msg).await.map(|_| ())
-        },
+        Mode::All | Mode::Reverse | Mode::Shuffle => query_type
+            .mode_rest(ctx, search_msg, trace)
+            .await
+            .map(|_| ()),
     }
 }
 
@@ -1414,6 +1442,39 @@ mod time_until_play_tests {
 
     fn id(n: u128) -> Uuid {
         Uuid::from_u128(n)
+    }
+
+    /// A single track posts the status when the entry it filled is the
+    /// current one -- not by whether the queue was empty before.
+    #[test]
+    fn the_status_follows_a_fill_of_the_current_entry() {
+        let q = view(vec![entry(1, Some(60)), entry(2, Some(60))]);
+        // Filled the front: the status, even though the queue was not empty.
+        assert!(post_status(Some(id(1)), false, &q, false));
+        // Filled behind the playing track: no status.
+        assert!(!post_status(Some(id(2)), false, &q, true));
+        // Removed before it loaded: nothing to announce.
+        assert!(!post_status(None, true, &q, true));
+    }
+
+    /// Playlists add no single entry and keep the old test: they started a
+    /// song in an idle bot.
+    #[test]
+    fn a_playlist_still_posts_the_status_when_it_started_a_song() {
+        let q = view(vec![entry(1, Some(60)), entry(2, Some(60))]);
+        assert!(post_status(None, false, &q, true));
+        assert!(!post_status(None, false, &q, false));
+        assert!(!post_status(None, false, &view(vec![]), true));
+    }
+
+    /// The reply for a place removed while it loaded says so, in words.
+    #[test]
+    fn a_removed_track_is_told_so() {
+        let text = render(
+            &CrackedMessage::Other(PLAY_REMOVED_WHILE_LOADING.to_string()),
+            &RenderCx::now(),
+        );
+        assert!(format!("{text:?}").contains("That track was removed before it loaded."));
     }
 
     /// Entries are in play order, so what is ahead of `id` is what is listed

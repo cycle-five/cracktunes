@@ -687,13 +687,6 @@ impl GuildQueue {
     /// later insert never lands in the middle of it. With none left it goes
     /// to the end. An unknown block gets a new block at the end: tracks are
     /// never dropped.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the first caller is the playlist path, a later task"
-        )
-    )]
     pub(crate) fn append_to(&self, block: Uuid, new: Vec<NewEntry>) -> Vec<QueueEntry> {
         let mut st = self.st();
         if !st.blocks.iter().any(|b| b.id == block) {
@@ -710,15 +703,12 @@ impl GuildQueue {
     }
 
     /// The block takes no more tracks.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the first caller is the playlist path, a later task"
-        )
-    )]
     pub(crate) fn finish_block(&self, block: Uuid) {
-        let mut st = self.st();
+        // Called from a drop: a poisoned lock must not become a second panic.
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(b) = st.blocks.iter_mut().find(|b| b.id == block) {
             b.loading = false;
         }

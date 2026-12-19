@@ -12,16 +12,17 @@ pub mod resume;
 pub use context::QueryContext;
 pub mod queue {
     pub use super::queue_logged::{
-        queue_keyword_list_back, queue_query_list_offset, queue_resolved_list_back,
-        queue_track_back, queue_track_front,
+        label_of, queue_into, queue_keyword_list_back, queue_query_list_offset,
+        queue_resolved_list_back, queue_track_back, queue_track_front, reserve_and_resolve,
+        reserve_track, settle, truncate_label, PlayTrace, PlayedInto, LABEL_MAX,
     };
     pub use crack_music::music::queue::{
         _queue_track_ready_back, build_track, enqueue_input_back, enqueue_playing_back,
-        enqueue_resolved_tracks_at, enqueue_resolved_tracks_back, force_skip_top_track, get_mode,
-        get_msg, new_track, pause_queue, play_theme_beside_queue, preload_from_metadata,
-        preload_time, query_is_blank, queue_resolved_track_back, queue_track_ready_front,
-        remove_at, remove_by_id, seek_current, set_current_volume, stop_queue, QueuedTrack,
-        TrackReadyData,
+        enqueue_resolved_tracks_at, enqueue_resolved_tracks_back, enqueue_resolved_tracks_into,
+        force_skip_top_track, get_mode, get_msg, new_track, pause_queue, play_theme_beside_queue,
+        preload_from_metadata, preload_time, query_is_blank, queue_resolved_track_back,
+        queue_track_ready_front, remove_at, remove_by_id, seek_current, set_current_volume,
+        stop_queue, ListLoad, QueuedTrack, TrackReadyData,
     };
 }
 pub mod query {
