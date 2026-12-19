@@ -32,6 +32,8 @@ pub struct TrackSummary {
     pub url: Option<String>,
     pub duration: Option<Duration>,
     pub requester: Option<Requester>,
+    /// A place held for a track still being resolved: no length yet.
+    pub pending: bool,
 }
 
 /// A guild's queue, as the dashboard may show it.
@@ -108,6 +110,7 @@ impl From<&QueueEntry> for TrackSummary {
             url: meta.and_then(|m| m.source_url.clone()),
             duration: meta.and_then(|m| m.duration),
             requester: entry.requester,
+            pending: entry.pending,
         }
     }
 }

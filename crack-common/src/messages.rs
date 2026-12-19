@@ -90,6 +90,8 @@ pub const PROGRESS_ENDS: &str = "ends";
 pub const PROGRESS_STARTED: &str = "Started";
 pub const PROGRESS_PAUSED_AT: &str = "Paused at";
 pub const PROGRESS_PAUSED: &str = "Paused";
+/// A place held for a track still being resolved, where its length goes.
+pub const PROGRESS_LOADING: &str = "loading…";
 /// After the length of a track on repeat, which has no end time to show.
 pub const PROGRESS_ON_REPEAT: &str = "on repeat";
 /// A track on repeat whose length is unknown.

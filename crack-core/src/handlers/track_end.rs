@@ -76,12 +76,23 @@ pub enum TrackEndStatus {
     Autoplay,
     /// A `/gp` game owns playback.
     Nothing,
+    /// The next track is still being resolved: it is neither announced nor
+    /// the end of the queue.
+    Waiting,
 }
 
-/// Decide [`TrackEndStatus`] from the three facts that matter.
-pub fn track_end_status(gp_active: bool, next_exists: bool, autoplay: bool) -> TrackEndStatus {
+/// Decide [`TrackEndStatus`] from the facts that matter. `next_pending` is
+/// read only when `next_exists`.
+pub fn track_end_status(
+    gp_active: bool,
+    next_exists: bool,
+    next_pending: bool,
+    autoplay: bool,
+) -> TrackEndStatus {
     if gp_active {
         TrackEndStatus::Nothing
+    } else if next_exists && next_pending {
+        TrackEndStatus::Waiting
     } else if next_exists {
         TrackEndStatus::NowPlaying
     } else if autoplay {
@@ -228,9 +239,16 @@ impl QueueListener for TrackEndHandler {
             }
         }
 
-        let next_exists = self.data.queue(self.guild_id).has_current();
-        match track_end_status(self.data.gp_is_active(self.guild_id), next_exists, autoplay) {
-            TrackEndStatus::Nothing => return,
+        let next = self.data.queue(self.guild_id).current();
+        let next_exists = next.is_some();
+        let next_pending = next.is_some_and(|e| e.pending);
+        match track_end_status(
+            self.data.gp_is_active(self.guild_id),
+            next_exists,
+            next_pending,
+            autoplay,
+        ) {
+            TrackEndStatus::Nothing | TrackEndStatus::Waiting => return,
             TrackEndStatus::NowPlaying => {
                 self.show_now_playing().await;
                 return;
@@ -622,11 +640,23 @@ mod tests {
     fn a_track_ending_decides_what_the_status_shows() {
         use super::{track_end_status, TrackEndStatus::*};
 
-        assert_eq!(track_end_status(true, true, true), Nothing);
-        assert_eq!(track_end_status(true, false, false), Nothing);
-        assert_eq!(track_end_status(false, true, false), NowPlaying);
-        assert_eq!(track_end_status(false, true, true), NowPlaying);
-        assert_eq!(track_end_status(false, false, true), Autoplay);
-        assert_eq!(track_end_status(false, false, false), Finished);
+        assert_eq!(track_end_status(true, true, false, true), Nothing);
+        assert_eq!(track_end_status(true, false, false, false), Nothing);
+        assert_eq!(track_end_status(false, true, false, false), NowPlaying);
+        assert_eq!(track_end_status(false, true, false, true), NowPlaying);
+        assert_eq!(track_end_status(false, false, false, true), Autoplay);
+        assert_eq!(track_end_status(false, false, false, false), Finished);
+    }
+
+    /// A place held for a track still resolving is not announced as playing
+    /// and does not end the queue: not "finished", and no autoplay filler.
+    #[test]
+    fn a_pending_current_is_not_announced() {
+        use super::{track_end_status, TrackEndStatus::*};
+
+        assert_eq!(track_end_status(false, true, true, false), Waiting);
+        assert_eq!(track_end_status(false, true, true, true), Waiting);
+        // A game still owns playback first.
+        assert_eq!(track_end_status(true, true, true, false), Nothing);
     }
 }

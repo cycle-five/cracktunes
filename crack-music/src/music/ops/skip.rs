@@ -257,6 +257,7 @@ mod test {
             url: Some("https://e/x".into()),
             duration: None,
             requester: None,
+            pending: false,
         };
         assert!(matches!(
             Skipped {

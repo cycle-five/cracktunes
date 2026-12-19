@@ -210,6 +210,7 @@ mod test {
             url: Some(format!("https://example.com/{n}")),
             duration: Some(Duration::from_secs(61)),
             requester,
+            pending: false,
         }
     }
 
