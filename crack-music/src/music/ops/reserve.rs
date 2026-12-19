@@ -57,6 +57,27 @@ pub async fn reserve(
     reservation
 }
 
+/// Hold a place for each of `labels` in one new block labelled `label`,
+/// owned by `owner`, at the back. Records one `Reserve` per place, as
+/// [`reserve`] does for one.
+pub async fn reserve_many(
+    guard: &QueueGuard,
+    owner: Requester,
+    label: String,
+    labels: Vec<String>,
+) -> Vec<Reservation> {
+    let reservations = guard.queue().reserve_many(owner, label, labels.clone());
+    for label in labels {
+        guard
+            .record(Action::Reserve {
+                label,
+                at: add_at(Place::Back),
+            })
+            .await;
+    }
+    reservations
+}
+
 /// Put `track` in the place `r` holds, keeping the id `r` has (not the
 /// track's own). Takes the lease itself, as `actor`, so the caller holds none
 /// while it resolves. Records an `Add`.
@@ -210,5 +231,30 @@ mod test {
         ));
         assert!(ids_of(&data).await.is_empty());
         assert!(recorded(&mut rx).is_empty());
+    }
+
+    #[tokio::test]
+    async fn reserve_many_holds_each_place_and_records_one_reserve_each() {
+        let (data, mut rx) = data();
+        let g = guard(&data).await;
+        let rs = reserve_many(
+            &g,
+            Requester::Auto,
+            "2 tracks".into(),
+            vec!["a".into(), "b".into()],
+        )
+        .await;
+        drop(g);
+        assert_eq!(
+            ids_of(&data).await,
+            rs.iter().map(|r| r.id()).collect::<Vec<_>>()
+        );
+        assert!(matches!(
+            &recorded(&mut rx)[..],
+            [
+                Action::Reserve { label: a, at: AddAt::Back },
+                Action::Reserve { label: b, at: AddAt::Back },
+            ] if a == "a" && b == "b"
+        ));
     }
 }

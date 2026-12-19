@@ -170,6 +170,24 @@ impl Item {
     fn ready(&self) -> bool {
         self.link.is_some()
     }
+
+    /// A place held in `block` for a track still being resolved, titled
+    /// `title`.
+    fn pending(title: String, block: Uuid, owner: Requester) -> Self {
+        let meta = AuxMetadata {
+            title: Some(title),
+            ..AuxMetadata::default()
+        };
+        Self {
+            entry: QueueEntry {
+                pending: true,
+                ..QueueEntry::new(Uuid::new_v4(), Some(meta), Some(owner))
+            },
+            block,
+            link: None,
+            warm: None,
+        }
+    }
 }
 
 struct Watcher {
@@ -655,11 +673,9 @@ impl GuildQueue {
             Place::Next => 1,
         };
         let slot = st.slot(index, owner);
-        let (id, block) = (Uuid::new_v4(), Uuid::new_v4());
-        let meta = AuxMetadata {
-            title: Some(label.clone()),
-            ..AuxMetadata::default()
-        };
+        let block = Uuid::new_v4();
+        let item = Item::pending(label.clone(), block, owner);
+        let id = item.entry.id;
         st.blocks.push(Block {
             id: block,
             owner,
@@ -667,18 +683,7 @@ impl GuildQueue {
             loading: false,
             played: Vec::new(),
         });
-        st.entries.insert(
-            slot,
-            Item {
-                entry: QueueEntry {
-                    pending: true,
-                    ..QueueEntry::new(id, Some(meta), Some(owner))
-                },
-                block,
-                link: None,
-                warm: None,
-            },
-        );
+        st.entries.insert(slot, item);
         st.sync_turns();
         self.reconcile(&mut st, None);
         drop(st);
@@ -688,6 +693,60 @@ impl GuildQueue {
             block,
             at,
         }
+    }
+
+    /// Hold a place for every track of a list still being resolved: one new
+    /// block labelled `label` owned by `owner`, with one pending entry per
+    /// element of `labels` (titled with it), together at the back and in
+    /// order. Every reservation is `Place::Back` in the same block; each
+    /// gives its place up when dropped without a fill. `labels` empty:
+    /// nothing is reserved and no block is made.
+    pub(crate) fn reserve_many(
+        self: &Arc<Self>,
+        owner: Requester,
+        label: String,
+        labels: Vec<String>,
+    ) -> Vec<Reservation> {
+        if labels.is_empty() {
+            return Vec::new();
+        }
+        let mut st = self.st();
+        let slot = st.slot(st.entries.len(), owner);
+        let block = Uuid::new_v4();
+        st.blocks.push(Block {
+            id: block,
+            owner,
+            label,
+            loading: false,
+            played: Vec::new(),
+        });
+        let mut ids = Vec::with_capacity(labels.len());
+        for (offset, title) in labels.into_iter().enumerate() {
+            let item = Item::pending(title, block, owner);
+            ids.push(item.entry.id);
+            st.entries.insert(slot + offset, item);
+        }
+        st.sync_turns();
+        self.reconcile(&mut st, None);
+        drop(st);
+        ids.into_iter()
+            .map(|id| Reservation {
+                queue: self.clone(),
+                id,
+                block,
+                at: Place::Back,
+            })
+            .collect()
+    }
+
+    /// Whether the entry `id` is in the queue and still waiting for its
+    /// track.
+    #[must_use]
+    pub fn is_pending(&self, id: Uuid) -> bool {
+        self.st()
+            .entries
+            .iter()
+            .any(|i| i.entry.id == id && !i.ready())
     }
 
     /// Turn the pending entry `id` into `new`, keeping its id and place.
@@ -2887,6 +2946,89 @@ mod tests {
         let v = push(&q, &["a"]);
         q.settled().await;
         (q, fake, heard, v[0])
+    }
+
+    #[tokio::test]
+    async fn a_list_reserves_one_block_of_pending_places_in_order() {
+        let (q, fake) = queue();
+        let rs = q.reserve_many(
+            user(1),
+            "3 tracks".into(),
+            vec!["a".into(), "b".into(), "c".into()],
+        );
+        q.settled().await;
+        assert_eq!(q.len(), 3);
+        let entries = q.entries();
+        assert!(entries.iter().all(|e| e.pending));
+        let titles: Vec<_> = entries
+            .iter()
+            .map(|e| e.meta.as_ref().and_then(|m| m.title.clone()).unwrap())
+            .collect();
+        assert_eq!(titles, ["a", "b", "c"]);
+        assert_eq!(q.blocks().len(), 1);
+        assert_eq!(q.blocks()[0].label, "3 tracks");
+        assert!(rs.iter().all(|r| r.block() == rs[0].block()));
+        assert!(rs.iter().all(|r| r.at() == Place::Back));
+        assert_eq!(rs.iter().map(Reservation::id).collect::<Vec<_>>(), ids(&q));
+        assert!(play_of(&fake.calls()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_list_plays_its_first_filled_place_and_never_a_pending_one() {
+        let (q, fake) = queue();
+        let rs = q.reserve_many(
+            user(1),
+            "list".into(),
+            vec!["a".into(), "b".into(), "c".into()],
+        );
+        assert!(q.fill(rs[0].id(), entry("a")));
+        q.settled().await;
+        assert_eq!(play_of(&fake.calls()), vec![rs[0].id()]);
+        assert!(q.skip_current().is_some());
+        q.settled().await;
+        assert_eq!(play_of(&fake.calls()), vec![rs[0].id()]);
+    }
+
+    #[tokio::test]
+    async fn dropping_every_reservation_leaves_no_entry_and_no_block() {
+        let (q, _fake) = queue();
+        let rs = q.reserve_many(user(1), "list".into(), vec!["a".into(), "b".into()]);
+        drop(rs);
+        q.settled().await;
+        assert_eq!(q.len(), 0);
+        assert!(q.blocks().is_empty());
+    }
+
+    #[tokio::test]
+    async fn round_robin_plays_another_owners_ready_track_while_a_list_loads() {
+        let (q, fake) = queue();
+        q.set_mode(PlayMode::RoundRobin);
+        let _rs = q.reserve_many(user(1), "list".into(), vec!["a".into(), "b".into()]);
+        let x = push_by(&q, user(2), &["x"]);
+        q.settled().await;
+        assert_eq!(play_of(&fake.calls()), x);
+    }
+
+    #[tokio::test]
+    async fn is_pending_follows_fill_and_removal() {
+        let (q, _fake) = queue();
+        let rs = q.reserve_many(user(1), "list".into(), vec!["a".into(), "b".into()]);
+        assert!(q.is_pending(rs[0].id()));
+        assert!(q.is_pending(rs[1].id()));
+        assert!(q.fill(rs[0].id(), entry("a")));
+        assert!(!q.is_pending(rs[0].id()));
+        assert!(q.remove_by_id(rs[1].id()).is_some());
+        assert!(!q.is_pending(rs[1].id()));
+        assert!(!q.is_pending(Uuid::new_v4()));
+    }
+
+    #[tokio::test]
+    async fn an_empty_list_reserves_nothing() {
+        let (q, _fake) = queue();
+        let rs = q.reserve_many(user(1), "none".into(), Vec::new());
+        assert!(rs.is_empty());
+        assert_eq!(q.len(), 0);
+        assert!(q.blocks().is_empty());
     }
 
     #[tokio::test]
