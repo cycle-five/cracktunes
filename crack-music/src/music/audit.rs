@@ -219,6 +219,11 @@ pub enum Action {
         label: String,
         at: AddAt,
     },
+    /// Read-only fallback for an action tag this build does not know (a row
+    /// written by a newer or older binary). It is never written: `emit`
+    /// refuses it.
+    #[serde(other)]
+    Unknown,
 }
 
 impl Action {
@@ -238,6 +243,7 @@ impl Action {
             Action::Repeat { .. } => "repeat",
             Action::Leave { .. } => "leave",
             Action::Reserve { .. } => "reserve",
+            Action::Unknown => "unknown",
         }
     }
 }
@@ -265,6 +271,10 @@ pub fn track_ref_of(entry: &crate::music::view::QueueEntry) -> TrackRef {
 /// drops the event with a warning, and with no writer (no database) the event
 /// goes to the log instead.
 pub fn emit(tx: Option<&mpsc::Sender<AuditEvent>>, event: AuditEvent) {
+    if event.action == Action::Unknown {
+        tracing::warn!("queue audit: refused to write the read-only unknown action");
+        return;
+    }
     match tx {
         Some(tx) => {
             if let Err(e) = tx.try_send(event) {
@@ -414,6 +424,30 @@ mod test {
             let tag: Tag = serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
             assert_eq!(tag.action, a.name());
         }
+    }
+
+    #[test]
+    fn an_unknown_action_tag_reads_as_unknown() {
+        let a: Action = serde_json::from_str(r#"{"action":"from_the_future","x":1}"#).unwrap();
+        assert_eq!(a, Action::Unknown);
+        assert_eq!(a.name(), "unknown");
+    }
+
+    #[test]
+    fn emit_never_writes_the_unknown_action() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut ev = AuditEvent {
+            at: chrono::Utc::now(),
+            guild_id: GuildId::new(1),
+            voice_channel: None,
+            actor: Actor::bot(BotReason::IdleTimeout),
+            action: Action::Unknown,
+        };
+        emit(Some(&tx), ev.clone());
+        assert!(rx.try_recv().is_err());
+        ev.action = Action::Pause;
+        emit(Some(&tx), ev);
+        assert!(rx.try_recv().is_ok());
     }
 
     #[test]

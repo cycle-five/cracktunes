@@ -199,7 +199,12 @@ struct State {
     playing: Option<Uuid>,
     /// The entry the player holds as next.
     prepared: Option<Uuid>,
+    /// The mode in force: `chosen`, or linear while a game owns playback.
     mode: PlayMode,
+    /// The mode the guild asked for.
+    chosen: PlayMode,
+    /// A `/gp` game owns playback: the queue plays linear until it ends.
+    game: bool,
     /// The requesters with a turn, in the order each first had an item.
     turns: Vec<Requester>,
 }
@@ -790,6 +795,10 @@ impl GuildQueue {
     /// track of the queue if there are too many. A block that is gone keeps
     /// nothing.
     fn record_played(&self, st: &mut State, block: Uuid, entry: QueueEntry, link: PlayLink) {
+        // A `/gp` game's clips are not music the guild played.
+        if st.game {
+            return;
+        }
         let Some(b) = st.blocks.iter_mut().find(|b| b.id == block) else {
             return;
         };
@@ -809,6 +818,18 @@ impl GuildQueue {
                 self.forget_if_done(st, id);
             }
         }
+    }
+
+    /// The track the queue played most recently, if any is still remembered.
+    #[must_use]
+    pub fn last_played(&self) -> Option<QueueEntry> {
+        let st = self.st();
+        let id = *st.history.back()?;
+        st.blocks
+            .iter()
+            .flat_map(|b| b.played.iter())
+            .find(|p| p.entry.id == id)
+            .map(|p| p.entry.clone())
     }
 
     /// Bring back the track its block last played, as the current entry.
@@ -882,11 +903,25 @@ impl GuildQueue {
         index: usize,
         skipped: bool,
     ) -> Option<(QueueEntry, Option<Uuid>)> {
+        self.take_out_with(st, index, skipped, true)
+    }
+
+    /// [`Self::take_out`]; with `sync` false the caller syncs the turns once
+    /// after a bulk removal (and before taking the front, which reads them).
+    fn take_out_with(
+        &self,
+        st: &mut State,
+        index: usize,
+        skipped: bool,
+        sync: bool,
+    ) -> Option<(QueueEntry, Option<Uuid>)> {
         let item = if index == 0 {
             st.advance()?
         } else {
             let item = st.entries.remove(index)?;
-            st.sync_turns();
+            if sync {
+                st.sync_turns();
+            }
             item
         };
         let entry = item.entry.clone();
@@ -958,10 +993,14 @@ impl GuildQueue {
             let Some(at) = st.entries.iter().position(|i| i.entry.id == *id) else {
                 continue;
             };
-            if let Some((_, s)) = self.take_out(&mut st, at, false) {
+            if at == 0 {
+                st.sync_turns();
+            }
+            if let Some((_, s)) = self.take_out_with(&mut st, at, false, false) {
                 stop = stop.or(s);
             }
         }
+        st.sync_turns();
         self.reconcile(&mut st, stop);
         end - start
     }
@@ -1027,19 +1066,37 @@ impl GuildQueue {
         let len = st.entries.len();
         let mut stop = None;
         for index in (0..len).rev() {
-            if let Some((_, s)) = self.take_out(&mut st, index, false) {
+            if index == 0 {
+                st.sync_turns();
+            }
+            if let Some((_, s)) = self.take_out_with(&mut st, index, false, false) {
                 stop = stop.or(s);
             }
         }
+        st.sync_turns();
         self.reconcile(&mut st, stop);
         len
     }
 
-    /// Play in `mode` from now on. Storage is never reordered; the entry that
-    /// plays next is chosen again.
-    pub fn set_mode(&self, mode: PlayMode) {
+    /// Play in `mode` from now on (once any game is over, when one owns
+    /// playback). Storage is never reordered; the entry that plays next is
+    /// chosen again. Outside `music::ops`, use `ops::set_mode`.
+    pub(crate) fn set_mode(&self, mode: PlayMode) {
         let mut st = self.st();
-        st.mode = mode;
+        st.chosen = mode;
+        st.mode = if st.game { PlayMode::Linear } else { mode };
+        self.reconcile(&mut st, None);
+    }
+
+    /// A game starts or stops owning playback: linear while it does, the
+    /// guild's chosen mode again the moment it stops.
+    pub(crate) fn set_game(&self, game: bool) {
+        let mut st = self.st();
+        if st.game == game {
+            return;
+        }
+        st.game = game;
+        st.mode = if game { PlayMode::Linear } else { st.chosen };
         self.reconcile(&mut st, None);
     }
 
@@ -1469,6 +1526,11 @@ impl Queues {
         self.map.get(&guild).map_or(0, |q| q.len())
     }
 
+    /// The guild's queue if one exists, without making one.
+    pub(crate) fn existing(&self, guild: GuildId) -> Option<Arc<GuildQueue>> {
+        self.map.get(&guild).map(|q| q.clone())
+    }
+
     /// Drop the guild's queue. Publishes nothing.
     pub fn discard(&self, guild: GuildId) {
         self.map.remove(&guild);
@@ -1800,6 +1862,29 @@ mod tests {
         fake.fail(v[0], "broken");
         q.settled().await;
         assert!(q.blocks().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_game_clip_is_not_kept_as_played() {
+        let (q, fake) = queue();
+        q.set_game(true);
+        let v = push(&q, &["clip"]);
+        q.settled().await;
+        fake.finish(v[0], SECS(1));
+        q.settled().await;
+        assert!(played_ids(&q).iter().all(Vec::is_empty));
+        assert!(q.last_played().is_none());
+        assert!(q.previous().is_none());
+    }
+
+    #[tokio::test]
+    async fn the_last_played_track_is_remembered() {
+        let (q, fake) = queue();
+        let v = push(&q, &["a"]);
+        q.settled().await;
+        fake.finish(v[0], SECS(1));
+        q.settled().await;
+        assert_eq!(q.last_played().map(|e| e.id), Some(v[0]));
     }
 
     #[tokio::test]

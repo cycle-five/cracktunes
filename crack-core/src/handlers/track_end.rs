@@ -102,6 +102,11 @@ pub fn track_end_status(
     }
 }
 
+/// Whether `status` means the queue ran out (announce "Finished" or autoplay).
+pub fn ends_the_queue(status: TrackEndStatus) -> bool {
+    matches!(status, TrackEndStatus::Finished | TrackEndStatus::Autoplay)
+}
+
 /// Handle the end of a track.
 #[async_trait]
 impl QueueListener for TrackEndHandler {
@@ -253,17 +258,30 @@ impl QueueListener for TrackEndHandler {
                 self.show_now_playing().await;
                 return;
             },
-            TrackEndStatus::Finished => {
-                self.show_finished().await;
-                return;
+            status @ (TrackEndStatus::Finished | TrackEndStatus::Autoplay) => {
+                // The track that just ended seeds the next recommendation.
+                let ended: Option<QueueEntry> = tracks.first().map(|t| t.entry.clone());
+                self.end_of_queue(status, music_channel, ended).await;
             },
-            TrackEndStatus::Autoplay => {},
         }
+    }
+}
 
-        // The track that just ended seeds the next recommendation. No database:
-        // neither YouTube's Mix nor Deezer needs one, so autoplay works without one.
-        let ended: Option<QueueEntry> = tracks.first().map(|t| t.entry.clone());
-
+impl TrackEndHandler {
+    /// The queue ran out of tracks: say it finished, or ask autoplay for the
+    /// next one. `status` is `Finished` or `Autoplay`; `ended` seeds the
+    /// recommendation. Shared by a track ending on an empty queue and by a
+    /// loading entry that was lost ([`Self::after_lost_place`]).
+    async fn end_of_queue(
+        &self,
+        status: TrackEndStatus,
+        music_channel: Option<GenericChannelId>,
+        ended: Option<QueueEntry>,
+    ) {
+        if status == TrackEndStatus::Finished {
+            self.show_finished().await;
+            return;
+        }
         // Where "autoplay off" is announced. The status message resolves its
         // own channel.
         let Some(channel) = self.notice_channel(music_channel).await else {
@@ -305,9 +323,28 @@ impl QueueListener for TrackEndHandler {
             },
         }
     }
-}
 
-impl TrackEndHandler {
+    /// A loading entry failed or was removed. If that left nothing queued or
+    /// playing, the guild gets the end-of-queue handling a track end gives:
+    /// "Finished", or autoplay. Anything else queued or playing: nothing.
+    pub async fn after_lost_place(&self) {
+        let autoplay = self.data.get_autoplay(self.guild_id).await;
+        let queue = self.data.queue(self.guild_id);
+        let next = queue.current();
+        let status = track_end_status(
+            self.data.gp_is_active(self.guild_id),
+            next.is_some(),
+            next.is_some_and(|e| e.pending),
+            autoplay,
+        );
+        if !ends_the_queue(status) {
+            return;
+        }
+        let music_channel = self.data.get_music_channel(self.guild_id).await;
+        self.end_of_queue(status, music_channel, queue.last_played())
+            .await;
+    }
+
     /// Where a notice goes: the music channel, else the voice channel's chat.
     /// `None` once the bot has left voice.
     ///
@@ -650,6 +687,20 @@ mod tests {
 
     /// A place held for a track still resolving is not announced as playing
     /// and does not end the queue: not "finished", and no autoplay filler.
+    #[test]
+    fn a_lost_place_ends_the_queue_only_when_nothing_is_left() {
+        use TrackEndStatus::*;
+        // Nothing queued or playing: Finished, or autoplay when it is on.
+        assert!(ends_the_queue(track_end_status(false, false, false, false)));
+        assert!(ends_the_queue(track_end_status(false, false, false, true)));
+        // Something ready or still loading remains: stay quiet.
+        assert!(!ends_the_queue(track_end_status(false, true, false, true)));
+        assert!(!ends_the_queue(track_end_status(false, true, true, false)));
+        // A game owns playback.
+        assert!(!ends_the_queue(track_end_status(true, false, false, true)));
+        assert_eq!(track_end_status(false, false, false, false), Finished);
+    }
+
     #[test]
     fn a_pending_current_is_not_announced() {
         use super::{track_end_status, TrackEndStatus::*};

@@ -21,7 +21,8 @@ checks both.
   reported as removed.
 - A round-robin play mode. `/playmode` sets it per server: `linear` (the
   default, tracks play in the order queued, as before) or `round_robin` (one
-  lane per person, and turns rotate between them). `QUEUE_PLAY_MODE` sets the
+  lane per person, and turns rotate between them), or `default`, which clears
+  the server's setting so it follows the bot default. `QUEUE_PLAY_MODE` sets the
   bot-wide default for servers that have not chosen: `linear` or
   `round_robin`; unset or anything else means `linear`. The `/gp` game always
   plays linear.
@@ -42,8 +43,14 @@ checks both.
 ### Notes
 
 - One migration adds a nullable `play_mode` column to `guild_settings`. Run the
-  migrate image before the bot starts. Rolling back to v0.53.2 on the migrated
-  database is safe.
+  migrate image before the bot starts.
+- Rolling back to v0.53.2 is safe for the new settings column and for saved
+  queues. v0.53.2 cannot read `reserve` audit rows, so `/auditlog` and the
+  dashboard history fail until they are removed. Run
+  `DELETE FROM queue_audit WHERE action = 'reserve';` after rolling back.
+  From this version on, an audit row with an action the bot does not know
+  shows as "did something this version does not know" instead of failing the
+  page.
 
 ## v0.53.2 (2026-12-18)
 

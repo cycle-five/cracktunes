@@ -76,6 +76,13 @@ impl Repeat {
     }
 }
 
+/// Make `mode` the guild's play mode. In force at once, or, while a game
+/// owns playback, when it ends. Records nothing: the mode is a setting, not a
+/// queue edit.
+pub fn set_mode(g: &QueueGuard, mode: crate::music::play_order::PlayMode) {
+    g.queue().set_mode(mode);
+}
+
 pub async fn pause(cx: &OpCx) -> Result<Done<Paused>, OpRefused> {
     let g = begin(cx).await?;
     pause_on(&g).await

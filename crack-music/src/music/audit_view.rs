@@ -114,6 +114,7 @@ pub fn what_text(a: &Action) -> String {
         Action::Repeat { on: false } => "repeat off".to_owned(),
         Action::Leave { discarded } => format!("left voice, {discarded} tracks discarded"),
         Action::Reserve { label, .. } => format!("reserved a place for {label}"),
+        Action::Unknown => "did something this version does not know".to_owned(),
     }
 }
 

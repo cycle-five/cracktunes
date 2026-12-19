@@ -638,7 +638,8 @@ async fn fill_search_reply(
     Ok(FilledReply {
         shortfall,
         post_status,
-        outcome: queued_outcome(
+        outcome: play_outcome(
+            watch.trace,
             watch.before.as_ref().unwrap_or(&HashSet::new()),
             &queue_now.ids(),
         ),
@@ -667,6 +668,23 @@ pub fn queued_outcome(before: &HashSet<Uuid>, after: &HashSet<Uuid>) -> PlayOutc
     }
 }
 
+/// What a `/play` queued. The single-track path knows exactly: its place was
+/// removed (nothing queued, whatever else landed meanwhile) or filled. Only a
+/// path that reserved nothing (a playlist) falls back to the id diff.
+pub fn play_outcome(
+    trace: PlayTrace,
+    before: &HashSet<Uuid>,
+    after: &HashSet<Uuid>,
+) -> PlayOutcome {
+    if trace.removed {
+        PlayOutcome::NothingQueued
+    } else if trace.queued.is_some() {
+        PlayOutcome::Queued
+    } else {
+        queued_outcome(before, after)
+    }
+}
+
 /// What `play_core` saw of the queue, kept outside its body so a late error
 /// can still say whether anything was queued.
 #[derive(Default)]
@@ -684,7 +702,7 @@ impl QueueWatch {
         match (&self.queue, &self.before) {
             (Some(queue), Some(before)) => {
                 let now = queue.view().await.ids();
-                queued_outcome(before, &now)
+                play_outcome(self.trace, before, &now)
             },
             _ => PlayOutcome::NothingQueued,
         }
@@ -1778,6 +1796,31 @@ mod tests {
         assert_eq!(
             play_settlement(&Err(failed(PlayOutcome::NothingQueued))),
             Settlement::Refund
+        );
+    }
+
+    #[test]
+    fn a_removed_place_is_nothing_queued_even_if_another_track_landed() {
+        let trace = PlayTrace {
+            queued: None,
+            removed: true,
+        };
+        // Someone else's track (a new id) landed in the same window.
+        assert_eq!(
+            play_outcome(trace, &ids(&[1]), &ids(&[1, 2])),
+            PlayOutcome::NothingQueued
+        );
+        let filled = PlayTrace {
+            queued: Some((Uuid::from_u128(5), Place::Back)),
+            removed: false,
+        };
+        assert_eq!(
+            play_outcome(filled, &ids(&[1]), &ids(&[1])),
+            PlayOutcome::Queued
+        );
+        assert_eq!(
+            play_outcome(PlayTrace::default(), &ids(&[1]), &ids(&[1, 2])),
+            PlayOutcome::Queued
         );
     }
 

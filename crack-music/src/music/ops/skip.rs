@@ -81,7 +81,8 @@ pub(crate) async fn skip_on(
         force_skip_top_track(g)
             .await
             .map_err(|_| OpRefused::Failed(Failure::Skip))?;
-        (was, queue.current(), count)
+        // A loading entry behind it is not "now playing".
+        (was, queue.current().filter(|e| !e.pending), count)
     };
     let skipped = Some(TrackSummary::from(&was));
     let now = now.as_ref().map(TrackSummary::from);
@@ -182,6 +183,18 @@ mod test {
         ));
         assert_eq!(ids_of(&data).await, vec![r.id(), behind.id()]);
         assert!(recorded(&mut rx).is_empty());
+    }
+
+    #[tokio::test]
+    async fn skipping_to_a_loading_entry_names_nothing_as_now_playing() {
+        use crate::music::{guild_queue::Place, view::Requester};
+        let (data, _, _) = queue_of(1).await;
+        let g = guard(&data).await;
+        let _loading = g
+            .queue()
+            .reserve(Requester::Auto, "later".into(), Place::Back);
+        let done = skip_on(&g, 1, None).await.unwrap();
+        assert!(done.outcome().now.is_none());
     }
 
     #[tokio::test]

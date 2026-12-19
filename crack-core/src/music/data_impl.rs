@@ -52,8 +52,9 @@ impl Data {
     /// [`CrackedError::GameInProgress`] when a game owns playback and `as_` is
     /// not that owner.
     ///
-    /// 🔑 Every lease taken through here sets the queue's play mode first:
-    /// `linear` for a game's lease, else [`effective_play_mode`]. That is how a
+    /// 🔑 Every lease taken through here sets the queue's play mode first, to
+    /// [`effective_play_mode`] (the queue itself plays linear while a game
+    /// owns playback). That is how a
     /// changed setting, or the process default, reaches a queue. A lease taken
     /// on [`MusicData`](crate::music::MusicData) directly (`ops::fill`, which
     /// follows a `/play` reserve made here) does not, and keeps the mode the
@@ -65,12 +66,10 @@ impl Data {
         actor: crate::music::audit::Actor,
     ) -> Result<QueueGuard, CrackedError> {
         let guard = self.music_data().lock_queue(guild_id, as_, actor).await?;
-        let mode = if as_ == PlaybackOwner::Game {
-            PlayMode::Linear
-        } else {
-            effective_play_mode(self, guild_id).await
-        };
-        guard.queue().set_mode(mode);
+        // The queue plays linear on its own while a game owns playback; the
+        // guild's mode is stored for when it ends.
+        let mode = effective_play_mode(self, guild_id).await;
+        crate::music::ops::set_mode(&guard, mode);
         Ok(guard)
     }
 
@@ -198,6 +197,7 @@ mod tests {
 
         // The game's end hands the queue back to the guild's own mode.
         data.release_playback(GUILD);
+        assert_eq!(data.queue(GUILD).mode(), PlayMode::RoundRobin, "at once");
         let guard = data
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await

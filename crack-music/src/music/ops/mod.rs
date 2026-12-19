@@ -16,8 +16,8 @@ mod playback;
 mod reserve;
 pub(crate) use playback::resume_on;
 pub use playback::{
-    pause, pause_on, repeat, repeat_on, resume, seek, volume, volume_now, Paused, Repeat, Resumed,
-    Sought, VolumeNow, VolumeSet, SEEK_TIMEOUT, TRACK_INFO_TIMEOUT,
+    pause, pause_on, repeat, repeat_on, resume, seek, set_mode, volume, volume_now, Paused, Repeat,
+    Resumed, Sought, VolumeNow, VolumeSet, SEEK_TIMEOUT, TRACK_INFO_TIMEOUT,
 };
 pub use reserve::{fail, fill, reserve, Filled};
 mod skip;

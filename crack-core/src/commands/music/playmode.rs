@@ -4,10 +4,10 @@ use crate::{
     errors::CrackedError,
     guild::operations::GuildSettingsOperations,
     messaging::{courier, message::CrackedMessage},
-    music::effective_play_mode,
+    music::{audit::Actor, effective_play_mode, from_ctx::ActorFromCtx, ops},
     Context, Data, Error,
 };
-use crack_music::music::{play_order::PlayMode, PlaybackOwner};
+use crack_music::music::play_order::PlayMode;
 use serenity::all::GuildId;
 
 /// What `/playmode` can be told to do.
@@ -69,7 +69,7 @@ pub async fn playmode_internal(
     let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
     let msg = match choice {
         None => report(&ctx.data(), guild_id).await,
-        Some(choice) => change(&ctx.data(), guild_id, choice).await?,
+        Some(choice) => change(&ctx.data(), guild_id, Actor::from_ctx(&ctx), choice).await?,
     };
     courier::reply(ctx, msg).await?;
     Ok(())
@@ -85,18 +85,26 @@ async fn report(data: &Data, guild_id: GuildId) -> CrackedMessage {
 
 /// Save `choice`, put it in force on the live queue, and say so.
 ///
-/// A game's queue stays linear while the game lasts: the setting is saved, and
-/// the queue takes it at its next lease after the game.
+/// A game's queue stays linear while the game lasts: the lease is taken as
+/// whoever holds playback, the queue remembers the choice, and plays it the
+/// moment the game ends.
 async fn change(
     data: &Data,
     guild_id: GuildId,
+    actor: Actor,
     choice: PlayModeChoice,
 ) -> Result<CrackedMessage, CrackedError> {
     data.set_play_mode(guild_id, choice.stored().map(|mode| mode.to_string()))
         .await?;
     let mode = effective_play_mode(data, guild_id).await;
-    if data.playback_owner(guild_id) != PlaybackOwner::Game {
-        data.queue(guild_id).set_mode(mode);
+    match data
+        .lock_queue(guild_id, data.playback_owner(guild_id), actor)
+        .await
+    {
+        Ok(guard) => ops::set_mode(&guard, mode),
+        // A game started in between: the lease it took sets the mode later.
+        Err(CrackedError::GameInProgress) => {},
+        Err(e) => return Err(e),
     }
     Ok(CrackedMessage::PlayModeSet {
         mode: mode.to_string(),
@@ -108,10 +116,15 @@ async fn change(
 mod tests {
     use super::*;
     use crate::DataInner;
+    use crack_music::music::PlaybackOwner;
     use poise::serenity_prelude::all::Permissions;
     use std::sync::Arc;
 
     const GUILD: GuildId = GuildId::new(51);
+
+    fn actor() -> Actor {
+        Actor::web(serenity::all::UserId::new(9), "test")
+    }
 
     fn data_defaulting_to(mode: PlayMode) -> Data {
         Data(Arc::new(DataInner {
@@ -160,7 +173,9 @@ mod tests {
             }
         );
 
-        change(&data, GUILD, PlayModeChoice::Linear).await.unwrap();
+        change(&data, GUILD, actor(), PlayModeChoice::Linear)
+            .await
+            .unwrap();
         assert_eq!(
             report(&data, GUILD).await,
             CrackedMessage::PlayModeIs {
@@ -175,7 +190,7 @@ mod tests {
         let data = data_defaulting_to(PlayMode::Linear);
         assert_eq!(data.queue(GUILD).mode(), PlayMode::Linear);
 
-        let said = change(&data, GUILD, PlayModeChoice::RoundRobin)
+        let said = change(&data, GUILD, actor(), PlayModeChoice::RoundRobin)
             .await
             .unwrap();
         assert_eq!(
@@ -195,11 +210,13 @@ mod tests {
     #[tokio::test]
     async fn default_forgets_the_choice_and_follows_the_bot() {
         let data = data_defaulting_to(PlayMode::Linear);
-        change(&data, GUILD, PlayModeChoice::RoundRobin)
+        change(&data, GUILD, actor(), PlayModeChoice::RoundRobin)
             .await
             .unwrap();
 
-        let said = change(&data, GUILD, PlayModeChoice::Default).await.unwrap();
+        let said = change(&data, GUILD, actor(), PlayModeChoice::Default)
+            .await
+            .unwrap();
         assert_eq!(
             said,
             CrackedMessage::PlayModeSet {
@@ -216,7 +233,7 @@ mod tests {
         let data = data_defaulting_to(PlayMode::Linear);
         data.claim_playback(GUILD, PlaybackOwner::Game).unwrap();
 
-        change(&data, GUILD, PlayModeChoice::RoundRobin)
+        change(&data, GUILD, actor(), PlayModeChoice::RoundRobin)
             .await
             .unwrap();
         assert_eq!(
@@ -224,5 +241,9 @@ mod tests {
             Some("round_robin")
         );
         assert_eq!(data.queue(GUILD).mode(), PlayMode::Linear);
+
+        // The game ends: the choice is in force at once, no lease needed.
+        data.release_playback(GUILD);
+        assert_eq!(data.queue(GUILD).mode(), PlayMode::RoundRobin);
     }
 }
