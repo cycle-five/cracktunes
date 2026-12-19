@@ -34,6 +34,10 @@ use crate::music::query::DEFAULT_PLAYLIST_LIMIT;
 
 /// The most tracks a playlist link may queue, however it is configured.
 pub const MAX_PLAYLIST_LIMIT: u64 = 1000;
+/// Lookups one list load keeps in flight when nothing is configured.
+pub const DEFAULT_RESOLVE_CONCURRENCY: usize = 4;
+/// The most lookups one list load may keep in flight.
+pub const MAX_RESOLVE_CONCURRENCY: usize = 16;
 #[cfg(feature = "crack-activity")]
 use ::serenity::all::Activity;
 use chrono::{DateTime, Utc};
@@ -228,6 +232,10 @@ pub struct BotConfig {
     /// Most entries pulled in when playing a playlist link. Unset or 0 means
     /// `DEFAULT_PLAYLIST_LIMIT`.
     pub playlist_limit: Option<u64>,
+    /// How many lookups one list load keeps in flight. Unset means
+    /// `DEFAULT_RESOLVE_CONCURRENCY`; the value is clamped to
+    /// `1..=MAX_RESOLVE_CONCURRENCY`. `RESOLVE_CONCURRENCY` overrides it.
+    pub resolve_concurrency: Option<usize>,
 }
 
 impl Default for BotConfig {
@@ -247,6 +255,7 @@ impl Default for BotConfig {
             log_prefix: Some(DEFAULT_LOG_PREFIX.to_string()),
             command_registration: Default::default(),
             playlist_limit: None,
+            resolve_concurrency: None,
         }
     }
 }
@@ -287,6 +296,10 @@ impl Display for BotConfig {
             self.command_registration
         ));
         result.push_str(&format!("playlist_limit: {}\n", self.get_playlist_limit()));
+        result.push_str(&format!(
+            "resolve_concurrency: {}\n",
+            self.get_resolve_concurrency()
+        ));
         write!(f, "{}", result)
     }
 }
@@ -316,6 +329,14 @@ impl BotConfig {
             Some(n) if n > 0 => n.min(MAX_PLAYLIST_LIMIT),
             _ => DEFAULT_PLAYLIST_LIMIT,
         }
+    }
+
+    /// How many lookups one list load keeps in flight: the configured value
+    /// clamped to `1..=MAX_RESOLVE_CONCURRENCY`, or the default when unset.
+    pub fn get_resolve_concurrency(&self) -> usize {
+        self.resolve_concurrency
+            .unwrap_or(DEFAULT_RESOLVE_CONCURRENCY)
+            .clamp(1, MAX_RESOLVE_CONCURRENCY)
     }
 
     pub fn get_database_url(&self) -> String {
@@ -1059,6 +1080,31 @@ mod playlist_limit_tests {
             ..Default::default()
         };
         assert_eq!(config.get_playlist_limit(), 1000);
+    }
+}
+
+#[cfg(test)]
+mod resolve_concurrency_tests {
+    use super::*;
+
+    fn with(n: Option<usize>) -> usize {
+        BotConfig {
+            resolve_concurrency: n,
+            ..Default::default()
+        }
+        .get_resolve_concurrency()
+    }
+
+    #[test]
+    fn the_default_is_four() {
+        assert_eq!(BotConfig::default().get_resolve_concurrency(), 4);
+    }
+
+    #[test]
+    fn zero_becomes_one_and_a_huge_value_sixteen() {
+        assert_eq!(with(Some(0)), 1);
+        assert_eq!(with(Some(99)), 16);
+        assert_eq!(with(Some(6)), 6);
     }
 }
 

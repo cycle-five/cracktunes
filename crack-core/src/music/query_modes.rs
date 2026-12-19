@@ -264,7 +264,7 @@ impl QueryModes for NewQueryType {
                     .ct_client
                     .resolve_playlist_limit(url, ctx.data().bot_settings.get_playlist_limit())
                     .await?;
-                queue_resolved_list_back(ctx, tracks, url, &search_reply).await?;
+                queue_resolved_list_back(ctx, tracks, url, &search_reply, trace).await?;
                 Ok(true)
             },
             QueryType::KeywordList(keywords_list) => {
@@ -275,7 +275,7 @@ impl QueryModes for NewQueryType {
                     .collect::<Vec<QueryType>>();
                 // Was a serial `queue_track_back` per keyword; the batched
                 // path resolves them concurrently.
-                queue_keyword_list_back(ctx, queries, &search_reply).await?;
+                queue_keyword_list_back(ctx, queries, &search_reply, trace).await?;
                 Ok(true)
             },
             QueryType::File(file) => {
@@ -318,7 +318,7 @@ impl QueryModes for NewQueryType {
                 Ok(true)
             },
             PlayAll::Searches(queries) => {
-                queue_keyword_list_back(ctx, queries, &search_reply).await?;
+                queue_keyword_list_back(ctx, queries, &search_reply, trace).await?;
                 Ok(true)
             },
         }

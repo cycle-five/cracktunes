@@ -144,6 +144,44 @@ fn playlist_limit_from_env_value(raw: Option<&str>) -> Result<Option<u64>, BadPl
     }
 }
 
+const RESOLVE_CONCURRENCY_ENV: &str = "RESOLVE_CONCURRENCY";
+
+/// A `RESOLVE_CONCURRENCY` that is not a whole number.
+#[derive(Clone, PartialEq, Eq)]
+struct BadResolveConcurrency(String);
+
+/// `main` prints startup errors with `Debug`, so it must carry the full message.
+impl std::fmt::Debug for BadResolveConcurrency {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::fmt::Display for BadResolveConcurrency {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{RESOLVE_CONCURRENCY_ENV} must be a whole number, not `{}`",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for BadResolveConcurrency {}
+
+/// Parse a `RESOLVE_CONCURRENCY` value. Unset or blank means "no override".
+fn resolve_concurrency_from_env_value(
+    raw: Option<&str>,
+) -> Result<Option<usize>, BadResolveConcurrency> {
+    match raw.map(str::trim) {
+        Some(value) if !value.is_empty() => value
+            .parse()
+            .map(Some)
+            .map_err(|_| BadResolveConcurrency(value.to_string())),
+        _ => Ok(None),
+    }
+}
+
 /// Load the bot's config
 fn load_bot_config() -> Result<BotConfig, Error> {
     // The token is the one thing the bot genuinely cannot start without.
@@ -182,6 +220,11 @@ fn load_bot_config() -> Result<BotConfig, Error> {
         playlist_limit_from_env_value(env::var(PLAYLIST_LIMIT_ENV).ok().as_deref())?
     {
         config.playlist_limit = Some(limit);
+    }
+    if let Some(n) =
+        resolve_concurrency_from_env_value(env::var(RESOLVE_CONCURRENCY_ENV).ok().as_deref())?
+    {
+        config.resolve_concurrency = Some(n);
     }
 
     let config_with_creds = config.set_credentials(BotCredentials {
@@ -374,6 +417,32 @@ mod test {
         let text = err.to_string();
         assert!(
             text.contains("PLAYLIST_LIMIT") && text.contains("abc"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn bot_config_reads_resolve_concurrency_from_toml() {
+        let path = env::temp_dir().join(format!(
+            "cracktunes-resolve-concurrency-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&path, "resolve_concurrency = 6\n").unwrap();
+        let loaded = BotConfig::from_config_file(&path);
+        std::fs::remove_file(&path).unwrap();
+        let config = loaded.expect("config should load");
+        assert_eq!(config.get_resolve_concurrency(), 6);
+    }
+
+    #[test]
+    fn resolve_concurrency_env_value_parses() {
+        assert_eq!(resolve_concurrency_from_env_value(None), Ok(None));
+        assert_eq!(resolve_concurrency_from_env_value(Some(" ")), Ok(None));
+        assert_eq!(resolve_concurrency_from_env_value(Some("3")), Ok(Some(3)));
+        let err = resolve_concurrency_from_env_value(Some("x")).unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("RESOLVE_CONCURRENCY") && text.contains('x'),
             "{text}"
         );
     }

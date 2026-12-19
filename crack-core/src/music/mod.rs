@@ -13,9 +13,9 @@ pub mod resume;
 pub use context::QueryContext;
 pub mod queue {
     pub use super::queue_logged::{
-        label_of, queue_into, queue_keyword_list_back, queue_query_list_offset,
+        label_of, list_reply_line, queue_into, queue_keyword_list_back, queue_query_list_offset,
         queue_resolved_list_back, queue_track_back, queue_track_front, reserve_and_resolve,
-        reserve_track, settle, truncate_label, PlayTrace, PlayedInto, LABEL_MAX,
+        reserve_track, settle, truncate_label, ListOutcome, PlayTrace, PlayedInto, LABEL_MAX,
     };
     pub use crack_music::music::queue::{
         _queue_track_ready_back, build_track, enqueue_input_back, enqueue_playing_back,

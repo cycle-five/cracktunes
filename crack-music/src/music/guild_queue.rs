@@ -3010,6 +3010,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_list_reserved_behind_a_track_goes_after_it() {
+        let (q, _fake) = queue();
+        let ready = push(&q, &["first"]);
+        let rs = q.reserve_many(
+            user(1),
+            "list".into(),
+            vec!["a".into(), "b".into(), "c".into()],
+        );
+        q.settled().await;
+        let mut want = ready;
+        want.extend(rs.iter().map(Reservation::id));
+        assert_eq!(ids(&q), want);
+        let pending: Vec<_> = q.entries().iter().map(|e| e.pending).collect();
+        assert_eq!(pending, [false, true, true, true]);
+    }
+
+    #[tokio::test]
+    async fn a_list_keeps_its_block_when_one_place_is_dropped_and_another_filled() {
+        let (q, _fake) = queue();
+        let mut rs = q.reserve_many(
+            user(1),
+            "list".into(),
+            vec!["a".into(), "b".into(), "c".into()],
+        );
+        let c = rs.pop().unwrap();
+        let b = rs.pop().unwrap();
+        drop(b);
+        assert!(q.fill(c.id(), entry("c")));
+        q.settled().await;
+        assert_eq!(q.blocks().len(), 1);
+        let state: Vec<_> = q.entries().iter().map(|e| (e.id, e.pending)).collect();
+        // A ready entry sorts ahead of a pending one, so the filled place is first.
+        assert_eq!(state, [(c.id(), false), (rs[0].id(), true)]);
+    }
+
+    #[tokio::test]
     async fn is_pending_follows_fill_and_removal() {
         let (q, _fake) = queue();
         let rs = q.reserve_many(user(1), "list".into(), vec!["a".into(), "b".into()]);
