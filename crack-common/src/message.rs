@@ -302,6 +302,18 @@ pub enum CrackedMessage {
     Room(Box<dyn crate::render::Payload>),
     /// A mod log entry, rendered by `modlog::event::render`.
     ModLog(Box<dyn crate::render::Payload>),
+    /// What `/playmode` reports: the mode in force, and whether it is the
+    /// bot's default rather than the server's own choice.
+    PlayModeIs {
+        mode: String,
+        is_default: bool,
+    },
+    /// `/playmode` changed it. `is_default`: the server now follows the bot's
+    /// default.
+    PlayModeSet {
+        mode: String,
+        is_default: bool,
+    },
 }
 
 impl CrackedMessage {
@@ -648,6 +660,12 @@ impl Display for CrackedMessage {
             Self::GpVoteFullAlready => f.write_str(GP_VOTEFULL_ALREADY),
             Self::EphemeralRepliesOn => f.write_str(crate::messages::EPHEMERAL_REPLIES_ON),
             Self::EphemeralRepliesOff => f.write_str(crate::messages::EPHEMERAL_REPLIES_OFF),
+            Self::PlayModeIs { mode, is_default } => {
+                f.write_str(&crate::messages::play_mode_is(mode, *is_default))
+            },
+            Self::PlayModeSet { mode, is_default } => {
+                f.write_str(&crate::messages::play_mode_set(mode, *is_default))
+            },
             Self::ControlEchoesOn => f.write_str(crate::messages::CONTROL_ECHOES_ON),
             Self::ControlEchoesOff => f.write_str(crate::messages::CONTROL_ECHOES_OFF),
             Self::ButtonOutOfDate => f.write_str(crate::messages::BUTTON_OUT_OF_DATE),
@@ -717,6 +735,38 @@ mod test {
             CrackedMessage::EphemeralRepliesOff.to_string(),
             EPHEMERAL_REPLIES_OFF
         );
+    }
+
+    #[test]
+    fn play_mode_messages_name_the_mode_and_who_chose_it() {
+        let own = CrackedMessage::PlayModeIs {
+            mode: "round_robin".into(),
+            is_default: false,
+        }
+        .to_string();
+        assert!(own.contains("round_robin"), "{own}");
+        assert!(own.contains("this server's choice"), "{own}");
+
+        let default = CrackedMessage::PlayModeIs {
+            mode: "linear".into(),
+            is_default: true,
+        }
+        .to_string();
+        assert!(default.contains("linear"), "{default}");
+        assert!(default.contains("the bot's default"), "{default}");
+
+        let set = CrackedMessage::PlayModeSet {
+            mode: "round_robin".into(),
+            is_default: false,
+        }
+        .to_string();
+        assert!(set.contains("round_robin"), "{set}");
+        let reset = CrackedMessage::PlayModeSet {
+            mode: "linear".into(),
+            is_default: true,
+        }
+        .to_string();
+        assert!(reset.contains("the bot's default"), "{reset}");
     }
 
     #[test]

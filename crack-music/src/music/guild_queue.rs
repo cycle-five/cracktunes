@@ -1018,13 +1018,9 @@ impl GuildQueue {
         len
     }
 
-    /// `false`: nothing is current.
-    /// Storage is never reordered; the entry that plays next is chosen again.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the first caller is the setting, a later task")
-    )]
-    pub(crate) fn set_mode(&self, mode: PlayMode) {
+    /// Play in `mode` from now on. Storage is never reordered; the entry that
+    /// plays next is chosen again.
+    pub fn set_mode(&self, mode: PlayMode) {
         let mut st = self.st();
         st.mode = mode;
         self.reconcile(&mut st, None);

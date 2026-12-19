@@ -47,6 +47,26 @@ impl FromStr for PlayMode {
     }
 }
 
+/// The environment variable that sets the default play mode.
+pub const PLAY_MODE_ENV: &str = "QUEUE_PLAY_MODE";
+
+/// The mode a guild without a setting plays in, from `QUEUE_PLAY_MODE` as
+/// `env` reads it. Unset is `linear`; a value that is not a mode is `linear`
+/// too, with a warning. Call it once at startup.
+#[must_use]
+pub fn default_mode_from(env: impl Fn(&str) -> Option<String>) -> PlayMode {
+    let Some(raw) = env(PLAY_MODE_ENV) else {
+        return PlayMode::default();
+    };
+    raw.trim()
+        .to_ascii_lowercase()
+        .parse()
+        .unwrap_or_else(|error| {
+            tracing::warn!("{PLAY_MODE_ENV}: {error}; using linear");
+            PlayMode::default()
+        })
+}
+
 /// Storage indices in play order. `owners[i]` is the lane owner of storage item i
 /// (its block's owner); index 0 is current and always first.
 #[must_use]
@@ -93,6 +113,36 @@ mod tests {
     const A: Requester = Requester::User(UserId::new(10));
     const B: Requester = Requester::User(UserId::new(20));
     const C: Requester = Requester::User(UserId::new(30));
+
+    fn env_of(value: Option<&'static str>) -> impl Fn(&str) -> Option<String> {
+        move |key| {
+            assert_eq!(key, PLAY_MODE_ENV);
+            value.map(str::to_owned)
+        }
+    }
+
+    #[test]
+    fn the_default_mode_is_linear_when_the_variable_is_unset() {
+        assert_eq!(default_mode_from(env_of(None)), PlayMode::Linear);
+    }
+
+    #[test]
+    fn the_default_mode_reads_round_robin_from_the_variable() {
+        assert_eq!(
+            default_mode_from(env_of(Some("round_robin"))),
+            PlayMode::RoundRobin
+        );
+        assert_eq!(
+            default_mode_from(env_of(Some(" Round_Robin "))),
+            PlayMode::RoundRobin
+        );
+    }
+
+    #[test]
+    fn a_default_mode_that_is_not_a_mode_falls_back_to_linear() {
+        assert_eq!(default_mode_from(env_of(Some("nope"))), PlayMode::Linear);
+        assert_eq!(default_mode_from(env_of(Some(""))), PlayMode::Linear);
+    }
 
     #[test]
     fn linear_is_storage_order() {

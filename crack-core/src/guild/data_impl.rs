@@ -131,6 +131,18 @@ impl GuildSettingsOperations for Data {
             .await
     }
 
+    async fn get_play_mode(&self, guild_id: GuildId) -> Option<String> {
+        self.guild_data().get_play_mode(guild_id).await
+    }
+
+    async fn set_play_mode(
+        &self,
+        guild_id: GuildId,
+        mode: Option<String>,
+    ) -> Result<(), CrackedError> {
+        self.guild_data().set_play_mode(guild_id, mode).await
+    }
+
     async fn get_ephemeral_replies(&self, guild_id: GuildId) -> bool {
         self.guild_data().get_ephemeral_replies(guild_id).await
     }
@@ -184,6 +196,7 @@ mod test {
         stored.ephemeral_replies = true;
         stored.control_echoes = false;
         stored.now_playing_buttons = false;
+        stored.play_mode = Some("round_robin".to_string());
         stored.set_auto_role(Some(serenity::all::RoleId::new(321).to_ref()));
         handle.set_guild_settings(guild_id, stored.clone()).await;
 
@@ -205,6 +218,15 @@ mod test {
         assert_eq!(data.get_volume(guild_id).await, (0.31, 0.62));
         assert!(!data.get_reply_with_embed(guild_id).await);
         assert!(data.get_ephemeral_replies(guild_id).await);
+        assert_eq!(
+            data.get_play_mode(guild_id).await.as_deref(),
+            Some("round_robin")
+        );
+        data.set_play_mode(guild_id, None).await.unwrap();
+        assert_eq!(data.get_play_mode(guild_id).await, None);
+        data.set_play_mode(guild_id, Some("round_robin".to_string()))
+            .await
+            .unwrap();
         assert!(!data.get_control_echoes(guild_id).await);
         assert!(!data.get_now_playing_buttons(guild_id).await);
         assert_eq!(
