@@ -74,6 +74,7 @@
   function track(t, handle) {
     const li = el("li", "track");
     li.dataset.id = t.id;
+    if (t.pending) li.classList.add("loading");
     if (handle) li.appendChild(el("span", "handle", "⠿"));
     const title = t.url ? el("a", "title", t.title) : el("span", "title", t.title);
     if (t.url) {

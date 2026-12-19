@@ -418,6 +418,7 @@ pub fn playing() -> QueueView {
         url: None,
         duration_secs: None,
         requester: None,
+        pending: false,
     };
     QueueView::Playing {
         now: t(1),

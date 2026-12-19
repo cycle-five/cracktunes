@@ -208,6 +208,9 @@ struct State {
     /// Playback stopped while loading entries remained: the end of the
     /// queue is owed if they are all lost (see [`GuildQueue::owe_end`]).
     dry: bool,
+    /// A pause was asked for while nothing was current but entries were
+    /// loading: the next entry to start is paused as it starts.
+    hold: bool,
     /// The requesters with a turn, in the order each first had an item.
     turns: Vec<Requester>,
 }
@@ -1121,6 +1124,7 @@ impl GuildQueue {
         }
         st.sync_turns();
         st.dry = false;
+        st.hold = false;
         self.reconcile(&mut st, stop);
         len
     }
@@ -1147,11 +1151,16 @@ impl GuildQueue {
         self.reconcile(&mut st, None);
     }
 
-    /// `false`: nothing is current.
+    /// `false`: nothing is current and nothing is queued. With only loading
+    /// entries, the pause is armed (`hold`) and applied as one starts.
     pub(crate) fn set_paused(&self, paused: bool) -> bool {
         let mut st = self.st();
         if st.playing.is_none() {
-            return false;
+            if st.entries.is_empty() {
+                return false;
+            }
+            st.hold = paused;
+            return true;
         }
         if st.paused != paused {
             st.paused = paused;
@@ -1304,7 +1313,12 @@ impl GuildQueue {
                     .and_then(|item| Self::request(id, item, volume))
                 {
                     self.send(Cmd::Play(request));
+                    if st.hold {
+                        st.paused = true;
+                        self.send(Cmd::Pause);
+                    }
                 }
+                st.hold = false;
             }
         }
         let next_at = st.next_up();
@@ -1324,6 +1338,9 @@ impl GuildQueue {
         }
         // The last loading entry was lost after playback stopped into it.
         // With a stopped track still departing, its `Ended` reports the end.
+        if st.entries.is_empty() {
+            st.hold = false;
+        }
         if st.dry && st.entries.is_empty() {
             st.dry = false;
             if st.departing.is_empty() {
@@ -2909,6 +2926,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_pause_during_loading_holds_the_track() {
+        let (q, fake, _heard, a) = playing_one().await;
+        let r = q.reserve(user(1), "x".into(), Place::Back);
+        fake.finish(a, SECS(1));
+        q.settled().await;
+        assert!(q.set_paused(true));
+        assert!(q.fill(r.id(), entry("x")));
+        q.settled().await;
+        let calls = fake.calls();
+        let at = calls
+            .iter()
+            .position(|c| matches!(c, FakeCall::Play { id, .. } if *id == r.id()))
+            .expect("the filled entry played");
+        assert!(matches!(calls[at + 1], FakeCall::Pause), "{calls:?}");
+        assert!(q.paused());
+        // The arming is spent: a later track is not held.
+        assert!(!q.st().hold);
+    }
+
+    #[tokio::test]
+    async fn a_resume_during_loading_lets_it_play() {
+        let (q, fake, _heard, a) = playing_one().await;
+        let r = q.reserve(user(1), "x".into(), Place::Back);
+        fake.finish(a, SECS(1));
+        q.settled().await;
+        assert!(q.set_paused(true));
+        assert!(q.set_paused(false));
+        assert!(q.fill(r.id(), entry("x")));
+        q.settled().await;
+        assert!(!fake.calls().iter().any(|c| matches!(c, FakeCall::Pause)));
+        assert!(!q.paused());
+    }
+
+    #[tokio::test]
+    async fn a_pause_on_an_empty_queue_is_refused() {
+        let (q, _fake) = queue();
+        assert!(!q.set_paused(true));
+        assert!(!q.st().hold);
+    }
+
+    #[tokio::test]
     async fn removing_the_last_loading_entry_runs_dry() {
         let (q, fake, heard, a) = playing_one().await;
         let _r = q.reserve(user(1), "x".into(), Place::Back);
@@ -2989,7 +3047,8 @@ mod tests {
         q.settled().await;
         assert!(fake.calls().is_empty());
         assert!(q.playback().await.is_none());
-        assert!(!q.set_paused(true));
+        assert!(q.set_paused(true), "armed");
+        assert!(q.set_paused(false));
         assert!(q.fill(r.id(), entry("x")));
         q.settled().await;
         assert_eq!(play_of(&fake.calls()), vec![r.id()]);

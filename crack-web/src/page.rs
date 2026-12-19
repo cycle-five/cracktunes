@@ -603,6 +603,40 @@ mod test {
     }
 
     #[test]
+    fn a_loading_track_is_inlined_as_loading_and_the_script_marks_the_row() {
+        let loading = TrackView {
+            id: Uuid::from_u128(2),
+            title: "loading…".to_owned(),
+            url: None,
+            duration_secs: None,
+            requester: None,
+            pending: true,
+        };
+        let view = QueueView::Playing {
+            now: loading.clone(),
+            upcoming: vec![loading],
+            rev: 1,
+            paused: false,
+            looping: false,
+        };
+        let html = queue_page(
+            "G",
+            &guild(5),
+            &PageState {
+                view: &view,
+                can_control: false,
+                plan: crate::view::PlanView::Free,
+            },
+            false,
+        );
+        assert!(html.contains("\"title\":\"loading…\"") && html.contains("\"pending\":true"));
+        assert!(!html.contains("\"url\":\"h"));
+        let js = include_str!("../assets/app.js");
+        assert!(js.contains("classList.add(\"loading\")"));
+        assert!(include_str!("../assets/app.css").contains(".track.loading"));
+    }
+
+    #[test]
     fn a_hostile_title_cannot_end_the_inlined_json() {
         let hostile = "</script><img src=x onerror=alert(1)>";
         let view = QueueView::Playing {
@@ -612,6 +646,7 @@ mod test {
                 url: None,
                 duration_secs: None,
                 requester: None,
+                pending: false,
             },
             upcoming: vec![],
             rev: 1,
