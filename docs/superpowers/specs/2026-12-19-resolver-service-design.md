@@ -1,6 +1,7 @@
 # Track resolver service — design
 
-Status: draft for the owner's review (2026-12-19). Nothing here is built.
+Status: approach and the three questions below decided by the owner on
+2026-12-19. Nothing here is built.
 
 ## Why
 
@@ -204,10 +205,10 @@ backend sets. No Discord context crosses it.
 - Whether losing `Warm` would measurably delay a track's start was not
   measured. It only matters for a remote backend.
 
-## Questions for the owner
+## Decided by the owner (2026-12-19)
 
-1. Approach A, with the node (C) left as a later backend: agreed?
-2. Bot-wide limit of 4 with fair turns per guild and user: agreed, or should
-   the limit be per guild?
-3. Moving "a list plays in order" into the queue's rules, so places can fill
-   in any order: agreed?
+1. Approach A: the scheduler in the bot, the backend behind a trait, the
+   Lavalink node left as a later backend.
+2. The limit is bot-wide (default 4), with fair turns per guild and per user.
+3. "A list plays in order" moves into the queue's rules, so places may fill in
+   any order.
