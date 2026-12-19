@@ -28,6 +28,7 @@ use crack_music::music::view::{QueueEntry, QueueView, Requester};
 use crack_music::music::MusicData;
 use crack_testing::{CrackTrackClient, ResolvedTrack};
 use crack_types::{NewAuxMetadata, QueryType};
+use futures::StreamExt;
 use serenity::all::GuildId;
 use serenity::all::Message;
 
@@ -252,12 +253,62 @@ pub fn label_of(query: &QueryType) -> String {
 
 /// What a `/play` learned while its track resolved, for the reply and the
 /// shop's refund.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PlayTrace {
     /// The entry this command reserved and where it asked it to go.
     pub queued: Option<(uuid::Uuid, Place)>,
     /// The reserved place was removed before the track loaded.
     pub removed: bool,
+    /// What a list load ended with, when this `/play` was a list.
+    pub list: Option<ListOutcome>,
+}
+
+/// What a list load ended with.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ListOutcome {
+    /// Places that were filled with a track.
+    pub queued: usize,
+    /// Places the list took: one per track.
+    pub total: usize,
+    /// The labels of the tracks that could not be found, in list order.
+    pub missing: Vec<String>,
+}
+
+/// How many missing labels the reply names before it says "and M more".
+const MISSING_NAMED: usize = 5;
+
+/// The reply for a finished list: how many tracks are queued, and which were
+/// not found.
+#[must_use]
+pub fn list_reply_line(outcome: &ListOutcome) -> String {
+    let ListOutcome {
+        queued,
+        total,
+        missing,
+    } = outcome;
+    if queued == total {
+        return match total {
+            1 => "Queued 1 track.".to_owned(),
+            _ => format!("Queued {total} tracks."),
+        };
+    }
+    if missing.is_empty() {
+        // Places removed by hand: nothing to name.
+        return format!("Queued {queued} of {total} tracks.");
+    }
+    let named = missing
+        .iter()
+        .take(MISSING_NAMED)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = missing.len().saturating_sub(MISSING_NAMED);
+    let tail = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
+    format!("Queued {queued} of {total} tracks. Couldn't find: {named}{tail}")
 }
 
 /// How a resolved track ended up in the place that was held for it.
@@ -525,118 +576,314 @@ fn finish_unshown(played: PlayedInto) -> Result<(), CrackedError> {
     }
 }
 
-/// How many queries to resolve and enqueue per progress step.
+/// Minimum gap between redraws of the queue message while a list fills.
 ///
-/// Each batch is resolved with [`crack_testing::RESOLVE_CONCURRENCY`] lookups
-/// in flight, so a batch costs roughly `BATCH / RESOLVE_CONCURRENCY` round
-/// trips. Big enough to amortise, small enough that the queue visibly grows.
-const QUEUE_BATCH_SIZE: usize = 24;
+/// Discord rate-limits message edits per channel; redrawing per place on a
+/// long playlist would stall the load waiting on 429 backoff.
+const REDRAW_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// Minimum gap between progress message edits.
+/// A track's play-log write, held back until its place is filled.
+type LogWrite<'a> = Box<dyn FnOnce() + Send + 'a>;
+
+/// The longest one place's lookup may take. Past it the track counts as not
+/// found: a lookup that hangs would otherwise hold up every place behind it.
+const LIST_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How often a load checks that it still has places to fill while it waits
+/// for the next result.
+const LIST_TICK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What one list load works on: the queries, whose places they fill, and how
+/// many lookups may be out at once.
+struct ListJob<'a> {
+    data: &'a MusicData,
+    guild: GuildId,
+    actor: Actor,
+    owner: Requester,
+    queries: Vec<QueryType>,
+    /// Lookups in flight; at least 1.
+    concurrency: usize,
+}
+
+/// Put every query of `job` in the queue at once as loading places of one
+/// block, say so on `reply`, then look the queries up `job.concurrency` at a
+/// time and settle each place as its result arrives.
 ///
-/// Discord rate-limits message edits per channel; editing once per batch on a
-/// long playlist used to stall the load waiting on 429 backoff.
-const PROGRESS_EDIT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
-
-/// A playlist's progress line: how far the load has got, then the count once
-/// every batch is in.
-fn progress_line(queued: usize, total: usize) -> CrackedMessage {
-    if queued >= total {
-        CrackedMessage::Other(format!("Queued {} tracks.", total + 1))
-    } else {
-        CrackedMessage::Other(format!(
-            "Queued {} tracks. Loading the rest… {queued}/{total}",
-            total + 1
-        ))
+/// Results are applied in list order (`buffered`, not `buffer_unordered`): the
+/// queue plays its first READY entry, so a later track filling first would
+/// play the list out of order. A lookup is not started for a place that is no
+/// longer pending, and the load ends when none of its places is.
+///
+/// The lease is held for the reservation only. `resolve` is the lookup of one
+/// query (it does its own metrics) and returns the track with the play-log
+/// write to run once its place is known to still be wanted; and `redraw` repaints the
+/// queue message; neither runs with the lease held.
+///
+/// Returns what was queued, and why the load stopped early if it did. An empty
+/// `queued` with names in `missing` is the error "None of the tracks could be
+/// found".
+async fn load_list<S, R, Fut, W, D, DFut>(
+    sink: &S,
+    reply: &S::Handle,
+    job: ListJob<'_>,
+    resolve: R,
+    redraw: D,
+) -> (ListOutcome, Result<(), CrackedError>)
+where
+    S: ReplySink,
+    R: Fn(QueryType) -> Fut,
+    Fut: std::future::Future<Output = Result<(QueuedTrack, W), CrackedError>>,
+    W: FnOnce(),
+    D: Fn() -> DFut,
+    DFut: std::future::Future<Output = ()>,
+{
+    let ListJob {
+        data,
+        guild,
+        actor,
+        owner,
+        queries,
+        concurrency,
+    } = job;
+    let total = queries.len();
+    let mut outcome = ListOutcome {
+        queued: 0,
+        total,
+        missing: Vec::new(),
+    };
+    if queries.is_empty() {
+        return (outcome, Err(CrackedError::Other("No tracks to queue")));
     }
-}
+    let labels: Vec<String> = queries.iter().map(label_of).collect();
+    let guard = match data
+        .lock_queue(guild, PlaybackOwner::Free, actor.clone())
+        .await
+    {
+        Ok(guard) => guard,
+        Err(e) => return (outcome, Err(e)),
+    };
+    // One block for the whole list; each place stops loading as it is given up
+    // or filled, and the block when the last of them is.
+    let reservations = ops::reserve_many(
+        &guard,
+        owner,
+        truncate_label(&format!("{total} tracks")),
+        labels.clone(),
+    )
+    .await;
+    drop(guard);
 
-/// A list's reply once its first track is in: said at once, while the rest
-/// still loads behind it.
-fn queued_at_once_line(total: usize) -> CrackedMessage {
-    CrackedMessage::Other(format!("Queued {total} tracks. Loading the rest…"))
-}
-
-/// Say a list is queued as soon as its first track is. A failed edit is logged
-/// and must not abort the load.
-async fn show_queued_at_once<S: ReplySink>(sink: &S, reply: &S::Handle, total: usize) {
-    let line = queued_at_once_line(total);
+    // The whole list is in the queue and its order settled: say so now.
+    let said = ListOutcome {
+        queued: total,
+        total,
+        missing: Vec::new(),
+    };
+    let line = CrackedMessage::Other(list_reply_line(&said));
     if let Err(e) = courier::edit_reply_on(sink, reply, &line, &RenderCx::now()).await {
+        // A lost edit must not cost the user the list.
         tracing::warn!("Failed to say the list is queued: {e:?}");
     }
+    redraw().await;
+
+    let queue = data.queues.get(guild);
+    let ids: Vec<uuid::Uuid> = reservations.iter().map(Reservation::id).collect();
+    let mut failure: Option<CrackedError> = None;
+    let mut last_redraw = std::time::Instant::now();
+    let mut handled = 0usize;
+    {
+        // A place is worth a lookup only while it is pending in the queue this
+        // load reserved in: `/leave` discards the queue, and the orphan keeps
+        // its places pending.
+        let live = |id: uuid::Uuid| {
+            data.queues
+                .existing(guild)
+                .is_some_and(|now| std::sync::Arc::ptr_eq(&now, &queue))
+                && queue.is_pending(id)
+        };
+        let (live, resolve) = (&live, &resolve);
+        let mut results = futures::stream::iter(queries.into_iter().zip(labels).zip(reservations))
+            .map(|((query, label), r)| async move {
+                let source = source_of(&query);
+                // Gone while it waited its turn: no lookup for it.
+                let result = if live(r.id()) {
+                    Some(
+                        tokio::time::timeout(LIST_LOOKUP_TIMEOUT, resolve(query))
+                            .await
+                            .unwrap_or(Err(CrackedError::Other("The lookup timed out"))),
+                    )
+                } else {
+                    None
+                };
+                (label, source, r, result)
+            })
+            .buffered(concurrency.max(1));
+        loop {
+            // A tick, so a head lookup that never returns cannot keep a load
+            // alive whose places are all gone.
+            let next = match tokio::time::timeout(LIST_TICK, results.next()).await {
+                Ok(next) => next,
+                Err(_) => {
+                    if ids[handled..].iter().any(|id| live(*id)) {
+                        continue;
+                    }
+                    break;
+                },
+            };
+            let Some((label, source, r, result)) = next else {
+                break;
+            };
+            handled += 1;
+            // A place removed while its lookup ran is neither queued nor
+            // missing, and its play is not logged.
+            if let Some(result) = result.filter(|_| live(r.id())) {
+                match result {
+                    Ok((track, log)) => {
+                        log();
+                        match settle(data, actor.clone(), r, Ok(track)).await {
+                            Ok(PlayedInto::Queued(_)) => {
+                                outcome.queued += 1;
+                                note_started([source], guild);
+                            },
+                            Ok(PlayedInto::Removed) => {},
+                            Ok(PlayedInto::GameInProgress) => {
+                                failure = Some(CrackedError::GameInProgress);
+                                break;
+                            },
+                            Err(e) => {
+                                failure = Some(e);
+                                break;
+                            },
+                        }
+                    },
+                    // The lookup failed or ran out of time: the place is given up.
+                    Err(e) => {
+                        let _ = settle(data, actor.clone(), r, Err(e)).await;
+                        outcome.missing.push(label);
+                    },
+                }
+                if last_redraw.elapsed() >= REDRAW_INTERVAL {
+                    last_redraw = std::time::Instant::now();
+                    redraw().await;
+                }
+            }
+            // Dropping `results` gives up every place still held and cancels
+            // the lookups in flight.
+            if !ids[handled..].iter().any(|id| live(*id)) {
+                break;
+            }
+        }
+    }
+    redraw().await;
+    if failure.is_none() && outcome.queued == 0 && !outcome.missing.is_empty() {
+        failure = Some(CrackedError::Other("None of the tracks could be found"));
+    }
+    (outcome, failure.map_or(Ok(()), Err))
 }
 
-/// Write a playlist's progress onto the placeholder reply, through the reply
-/// itself.
-///
-/// 🪤 Never by channel and message id: a private reply is not a channel
-/// message, Discord answers `Unknown Message`, and the line then sits unchanged
-/// until the load ends. A failed edit is logged and must not abort the load.
-async fn show_progress<S: ReplySink>(sink: &S, reply: &S::Handle, queued: usize, total: usize) {
-    let line = progress_line(queued, total);
-    if let Err(e) = courier::edit_reply_on(sink, reply, &line, &RenderCx::now()).await {
-        tracing::warn!("Failed to update queue progress message: {e:?}");
+/// Record a list load's end in `trace`, as the reply and the shop's refund
+/// read it. A list whose every place was removed by hand counts as removed.
+fn end_list(
+    trace: &mut PlayTrace,
+    outcome: ListOutcome,
+    result: Result<(), CrackedError>,
+) -> Result<(), Error> {
+    if result.is_ok() && outcome.queued == 0 {
+        trace.removed = true;
     }
+    trace.list = Some(outcome);
+    result.map_err(Into::into)
+}
+
+/// Repaint the queue message from the queue as it is now.
+async fn redraw_queue(ctx: CrackContext<'_>, guild_id: GuildId) {
+    let snapshot = ctx.data().queue(guild_id).entries();
+    update_queue_messages(
+        &crate::messaging::transport::DiscordTransport::of(ctx.serenity_context()),
+        ctx.data(),
+        &snapshot,
+        guild_id,
+    )
+    .await;
 }
 
 /// Queue a list of keywords to be played from the end of the queue.
 ///
-/// The first track is resolved and queued on its own so playback starts
-/// immediately; the remainder is resolved concurrently in batches behind it.
+/// Every track takes its place in the queue at once, labelled with its query;
+/// the lookups then run a few at a time and fill the places in list order. See
+/// [`load_list`]. What happened is left in `trace`.
 pub async fn queue_keyword_list_back(
     ctx: CrackContext<'_>,
     queries: Vec<QueryType>,
     reply: &poise::ReplyHandle<'_>,
+    trace: &mut PlayTrace,
 ) -> Result<(), Error> {
     let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
-    let (first, rest) = queries
-        .split_first()
-        .ok_or(CrackedError::Other("queries.first()"))?;
-    // One block for the whole list; it stops loading when this ends, on any
-    // path out.
-    let mut load = ListLoad::new(
-        ctx.data().queue(guild_id),
-        truncate_label(&format!("{} tracks", queries.len())),
-    );
-
-    // Get audio going before doing anything else -- the user should hear the
-    // first track while the rest of the playlist is still being resolved.
-    queue_vec_query_type(ctx, vec![first.clone()], &mut load).await?;
-
-    if rest.is_empty() {
-        return Ok(());
-    }
-
-    let total = rest.len();
-    // The first track is in and the order is settled: say so now rather than
-    // when the last batch lands.
-    show_queued_at_once(&PoiseReplies(ctx), reply, total + 1).await;
-    let mut queued = 0usize;
-    let mut last_edit = std::time::Instant::now();
-
-    for chunk in rest.chunks(QUEUE_BATCH_SIZE) {
-        queue_vec_query_type(ctx, chunk.to_vec(), &mut load).await?;
-        queued += chunk.len();
-
-        let is_last = queued >= total;
-        if is_last || last_edit.elapsed() >= PROGRESS_EDIT_INTERVAL {
-            last_edit = std::time::Instant::now();
-            show_progress(&PoiseReplies(ctx), reply, queued, total).await;
-        }
-    }
-    Ok(())
+    // A user queued something, so autoplay's buffered picks -- chosen from
+    // what played before -- no longer apply (Ruling 49).
+    ctx.data().autoplay_buffer.clear(guild_id);
+    let job = ListJob {
+        data: &ctx.data().music_data(),
+        guild: guild_id,
+        actor: Actor::from_ctx(&ctx),
+        owner: Requester::User(ctx.author().id),
+        queries,
+        concurrency: ctx.data().bot_settings.get_resolve_concurrency(),
+    };
+    let (outcome, result) = load_list(
+        &PoiseReplies(ctx),
+        reply,
+        job,
+        |query| async move {
+            // As when a single track resolves: autoplay may have refilled its
+            // buffer meanwhile.
+            ctx.data().autoplay_buffer.clear(guild_id);
+            // The single track's resolve: `ct_client`, then `ready_query`,
+            // then the node; one metric per track. Its play-log write waits
+            // until the place is known to still be wanted.
+            let queued: (QueuedTrack, LogWrite<'_>) = match resolve_back(ctx, &query).await? {
+                Resolution::Ready(ready) => {
+                    let TrackReadyData {
+                        source,
+                        metadata,
+                        user_id,
+                        username,
+                    } = *ready;
+                    let NewAuxMetadata(aux) = metadata.clone();
+                    let track = new_track(source, Some(metadata.into()), user_id);
+                    // What `send_track_metadata_write_msg` sends.
+                    (
+                        track,
+                        Box::new(move || ctx.queue_metadata_write(aux, user_id, username)),
+                    )
+                },
+                Resolution::Resolved(resolved) => {
+                    let track = build_track(&resolved, http_utils::get_client_old())?;
+                    (
+                        track,
+                        Box::new(move || ctx.send_resolved_metadata_write_msg(&resolved)),
+                    )
+                },
+            };
+            Ok(queued)
+        },
+        || redraw_queue(ctx, guild_id),
+    )
+    .await;
+    end_list(trace, outcome, result)
 }
 
 /// Queue an already-resolved list of tracks to the back of the queue.
 ///
 /// Used for playlists, where every entry's metadata came back with the
-/// playlist fetch itself and no per-track lookup is needed. The first track is
-/// enqueued on its own so playback starts immediately.
+/// playlist fetch itself and no per-track lookup is needed. All of them go in
+/// at once, as one block. What happened is left in `trace`.
 pub async fn queue_resolved_list_back(
     ctx: CrackContext<'_>,
     tracks: Vec<ResolvedTrack<'static>>,
     label: &str,
     reply: &poise::ReplyHandle<'_>,
+    trace: &mut PlayTrace,
 ) -> Result<(), Error> {
     let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
     // A user queued something, so autoplay's buffered picks -- chosen from
@@ -645,37 +892,32 @@ pub async fn queue_resolved_list_back(
     let user_id = ctx.author().id;
     let client = http_utils::get_client_old().clone();
 
-    let mut tracks = tracks
+    let tracks = tracks
         .into_iter()
         .map(|t| t.with_user_id(user_id))
         .collect::<Vec<_>>();
     if tracks.is_empty() {
         return Err(CrackedError::Other("Playlist resolved to no playable tracks").into());
     }
+    let total = tracks.len();
 
-    // Before `split_off`, so the whole list is logged rather than just the
-    // head that gets enqueued first.
     ctx.send_resolved_metadata_write_msgs(&tracks);
 
     // One block for the whole playlist; it stops loading when this ends, on
     // any path out.
     let mut load = ListLoad::new(ctx.data().queue(guild_id), truncate_label(label));
-    let rest = tracks.split_off(1);
     // Hold the guard across the enqueue AND the snapshot read right after it,
     // closing the window a concurrent command's insert could otherwise land
-    // in -- the enqueue and the snapshot used to be two separate acquisitions
-    // of just the call lock. Neither `build_track` nor the enqueue itself does
-    // I/O (tracks here are already resolved), so this is never held across a
-    // slow operation. See #333.
+    // in. Neither `build_track` nor the enqueue itself does I/O (tracks here
+    // are already resolved), so this is never held across a slow operation.
+    // See #333.
     let guard = ctx
         .data()
         .lock_queue(guild_id, PlaybackOwner::Free, Actor::from_ctx(&ctx))
         .await?;
-    let first = load.add(&guard, tracks, client.clone()).await?;
-    note_started(
-        std::iter::repeat_n(Source::Youtube, first.count()),
-        guild_id,
-    );
+    let inserted = load.add(&guard, tracks, client).await?;
+    let queued = inserted.count();
+    note_started(std::iter::repeat_n(Source::Youtube, queued), guild_id);
     let snapshot = ctx.data().queue(guild_id).entries();
     drop(guard);
     update_queue_messages(
@@ -686,48 +928,17 @@ pub async fn queue_resolved_list_back(
     )
     .await;
 
-    if rest.is_empty() {
-        return Ok(());
+    let outcome = ListOutcome {
+        queued,
+        total,
+        missing: Vec::new(),
+    };
+    let line = CrackedMessage::Other(list_reply_line(&outcome));
+    if let Err(e) = courier::edit_reply_on(&PoiseReplies(ctx), reply, &line, &RenderCx::now()).await
+    {
+        tracing::warn!("Failed to say the list is queued: {e:?}");
     }
-
-    let total = rest.len();
-    // The first track is in and the order is settled: say so now rather than
-    // when the last batch lands.
-    show_queued_at_once(&PoiseReplies(ctx), reply, total + 1).await;
-    let mut queued = 0usize;
-    let mut last_edit = std::time::Instant::now();
-
-    for chunk in rest.chunks(QUEUE_BATCH_SIZE) {
-        // Same reasoning as the first batch above: guard held across the
-        // enqueue and its snapshot, dropped before the (network) progress
-        // message edit below. See #333.
-        let guard = ctx
-            .data()
-            .lock_queue(guild_id, PlaybackOwner::Free, Actor::from_ctx(&ctx))
-            .await?;
-        let inserted = load.add(&guard, chunk.to_vec(), client.clone()).await?;
-        note_started(
-            std::iter::repeat_n(Source::Youtube, inserted.count()),
-            guild_id,
-        );
-        queued += inserted.count();
-        let snapshot = ctx.data().queue(guild_id).entries();
-        drop(guard);
-        update_queue_messages(
-            &crate::messaging::transport::DiscordTransport::of(ctx.serenity_context()),
-            ctx.data(),
-            &snapshot,
-            guild_id,
-        )
-        .await;
-
-        let is_last = queued >= total;
-        if is_last || last_edit.elapsed() >= PROGRESS_EDIT_INTERVAL {
-            last_edit = std::time::Instant::now();
-            show_progress(&PoiseReplies(ctx), reply, queued, total).await;
-        }
-    }
-    Ok(())
+    end_list(trace, outcome, Ok(()))
 }
 
 /// Enqueue already-resolved tracks and return a snapshot of the queue taken
@@ -760,56 +971,6 @@ async fn enqueue_resolved_and_snapshot(
     // The whole queue, not what this call added -- `update_queue_messages`
     // redraws the whole queue message. See #333.
     Ok(ctx.data().queue(guild_id).entries())
-}
-
-/// Queue one chunk of a list of keywords into `load`'s block.
-///
-/// Resolves first, then acquires a [`QueueGuard`] and holds it only across
-/// the enqueue and its snapshot -- never across the resolve above (the slow
-/// leg) or the Discord round trip below. See [`enqueue_resolved_and_snapshot`].
-pub async fn queue_vec_query_type(
-    ctx: CrackContext<'_>,
-    queries: Vec<QueryType>,
-    load: &mut ListLoad,
-) -> Result<(), Error> {
-    let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
-    // A user queued something, so autoplay's buffered picks -- chosen from
-    // what played before -- no longer apply (Ruling 49).
-    ctx.data().autoplay_buffer.clear(guild_id);
-    let user_id = ctx.author().id;
-
-    // This used to be a serial `for` loop calling `ready_query`, which spawned
-    // a `yt-dlp` subprocess per track and waited for it. `resolve_track_many`
-    // overlaps the lookups and skips individual failures.
-    let (sources, resolved) = resolve_many_noted(&ctx.data().ct_client, queries).await?;
-    let resolved = resolved
-        .into_iter()
-        .map(|t| t.with_user_id(user_id))
-        .collect::<Vec<_>>();
-
-    // Logged before the guard is taken: the send is a non-blocking channel
-    // push, and keeping it off the guarded section costs playback nothing.
-    ctx.send_resolved_metadata_write_msgs(&resolved);
-
-    let guard = ctx
-        .data()
-        .lock_queue(guild_id, PlaybackOwner::Free, Actor::from_ctx(&ctx))
-        .await?;
-    load.add(&guard, resolved, http_utils::get_client_old().clone())
-        .await?;
-    // The whole queue, not what this call added -- `update_queue_messages`
-    // redraws the whole queue message. See #333.
-    let snapshot = ctx.data().queue(guild_id).entries();
-    note_started(sources, guild_id);
-    drop(guard);
-    update_queue_messages(
-        &crate::messaging::transport::DiscordTransport::of(ctx.serenity_context()),
-        ctx.data(),
-        &snapshot,
-        guild_id,
-    )
-    .await;
-    Ok(())
 }
 
 /// Queue a list of queries to be played with a given offset.
@@ -897,7 +1058,7 @@ mod play_history_wiring_tests {
     //! v0.9.3 wired the three single-track call sites and this test asserted
     //! exactly those three. It was green, and a Spotify playlist still wrote
     //! nothing -- because the LIST paths (`queue_query_list_offset`,
-    //! `queue_vec_query_type`, `queue_resolved_list_back`) had no metadata
+    //! `queue_keyword_list_back`, `queue_resolved_list_back`) had no metadata
     //! write at all and the test never knew to look for one.
     //!
     //! 🔑 **A source scan is only ever as good as the set it enumerates.** The
@@ -960,9 +1121,8 @@ mod play_history_wiring_tests {
         ("queue_track_front", Delegates("queue_into")),
         ("queue_track_back", Delegates("queue_into")),
         ("queue_resolved_list_back", Logs),
-        ("queue_vec_query_type", Logs),
         ("queue_query_list_offset", Logs),
-        ("queue_keyword_list_back", Delegates("queue_vec_query_type")),
+        ("queue_keyword_list_back", Logs),
         (
             "queue_track_ready_front",
             Primitive("no production caller: /play reserves and fills instead"),
@@ -977,7 +1137,7 @@ mod play_history_wiring_tests {
         ),
         (
             "enqueue_resolved_tracks_into",
-            Primitive("callers: queue_vec_query_type, queue_resolved_list_back, via ListLoad"),
+            Primitive("callers: queue_resolved_list_back, via ListLoad"),
         ),
         (
             "enqueue_resolved_tracks_at",
@@ -1345,52 +1505,6 @@ mod metrics_tests {
 }
 
 #[cfg(test)]
-mod progress_tests {
-    use super::{show_progress, show_queued_at_once};
-    use crate::messaging::test_support::{FakeReplies, ReplyOp};
-
-    /// Said once the first track is in, with the whole list's count.
-    #[tokio::test]
-    async fn a_list_says_it_is_queued_before_the_rest_loads() {
-        let replies = FakeReplies::default();
-
-        show_queued_at_once(&replies, &7, 27).await;
-
-        assert_eq!(
-            replies.ops(),
-            vec![ReplyOp::EditHandle {
-                handle: 7,
-                text: "Queued 27 tracks. Loading the rest…".to_string(),
-            }]
-        );
-    }
-
-    /// The line is edited through the reply, which is the only way a private
-    /// reply can be edited at all.
-    #[tokio::test]
-    async fn playlist_progress_is_written_to_the_reply_itself() {
-        let replies = FakeReplies::default();
-
-        show_progress(&replies, &7, 24, 49).await;
-        show_progress(&replies, &7, 49, 49).await;
-
-        assert_eq!(
-            replies.ops(),
-            vec![
-                ReplyOp::EditHandle {
-                    handle: 7,
-                    text: "Queued 50 tracks. Loading the rest… 24/49".to_string(),
-                },
-                ReplyOp::EditHandle {
-                    handle: 7,
-                    text: "Queued 50 tracks.".to_string(),
-                },
-            ]
-        );
-    }
-}
-
-#[cfg(test)]
 mod lavalink_rescue_tests {
     use super::*;
 
@@ -1553,5 +1667,500 @@ mod reserve_tests {
         let after = data.queues.get(GUILD).view().await.ids();
         assert!(after.is_empty(), "what was resolved is dropped");
         assert_eq!(queued_outcome(&before, &after), PlayOutcome::NothingQueued);
+    }
+}
+
+#[cfg(test)]
+mod list_tests {
+    //! The list loader over a queue with no Discord and a scripted resolver:
+    //! what the queue and the reply show while lookups are out, and what is
+    //! left when they land in the wrong order, fail, or are cut off.
+    use super::*;
+    use crate::messaging::test_support::{FakeReplies, ReplyOp};
+    use crack_music::music::ops::test_support::{fake_player, test_music_data, titled, GUILD};
+    use crack_music::music::player::FakeCall;
+    use serenity::all::UserId;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use uuid::Uuid;
+
+    const USER: UserId = UserId::new(9);
+
+    fn actor() -> Actor {
+        Actor::web(USER, "test")
+    }
+
+    fn queries(n: usize) -> Vec<QueryType> {
+        (0..n)
+            .map(|i| QueryType::Keywords(format!("q{i}")))
+            .collect()
+    }
+
+    fn track(title: &str) -> QueuedTrack {
+        new_track(
+            PlaySource::url(format!("https://example.invalid/{title}")),
+            Some(titled(title)),
+            Some(USER),
+        )
+    }
+
+    /// What the resolver was asked, how long each took and whether it works.
+    #[derive(Default)]
+    struct Script {
+        /// Delay in ms by query text; absent is none.
+        delay: Mutex<Vec<(String, u64)>>,
+        /// Query texts that fail.
+        fail: Mutex<Vec<String>>,
+        /// Query texts whose lookup never returns.
+        hang: Mutex<Vec<String>>,
+        asked: Mutex<Vec<String>>,
+        /// Play-log writes that ran.
+        logs: AtomicUsize,
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
+    }
+
+    impl Script {
+        fn delay(self, q: &str, ms: u64) -> Self {
+            self.delay.lock().unwrap().push((q.to_owned(), ms));
+            self
+        }
+
+        fn failing(self, q: &str) -> Self {
+            self.fail.lock().unwrap().push(q.to_owned());
+            self
+        }
+
+        fn hanging(self, q: &str) -> Self {
+            self.hang.lock().unwrap().push(q.to_owned());
+            self
+        }
+
+        fn asked(&self) -> Vec<String> {
+            self.asked.lock().unwrap().clone()
+        }
+
+        async fn resolve(
+            &self,
+            query: QueryType,
+        ) -> Result<(QueuedTrack, impl FnOnce() + '_), CrackedError> {
+            let QueryType::Keywords(text) = query else {
+                panic!("a keyword list holds keywords");
+            };
+            self.asked.lock().unwrap().push(text.clone());
+            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+            if self.hang.lock().unwrap().contains(&text) {
+                std::future::pending::<()>().await;
+            }
+            let ms = self
+                .delay
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(q, _)| *q == text)
+                .map_or(0, |(_, ms)| *ms);
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            if self.fail.lock().unwrap().contains(&text) {
+                return Err(CrackedError::Other("no luck"));
+            }
+            Ok((track(&text), || {
+                self.logs.fetch_add(1, Ordering::SeqCst);
+            }))
+        }
+    }
+
+    fn job(data: &MusicData, queries: Vec<QueryType>, concurrency: usize) -> ListJob<'_> {
+        ListJob {
+            data,
+            guild: GUILD,
+            actor: actor(),
+            owner: Requester::User(USER),
+            queries,
+            concurrency,
+        }
+    }
+
+    async fn load(
+        data: &MusicData,
+        replies: &FakeReplies,
+        n: usize,
+        concurrency: usize,
+        script: &Script,
+    ) -> (ListOutcome, Result<(), CrackedError>) {
+        load_list(
+            replies,
+            &7,
+            job(data, queries(n), concurrency),
+            |q| script.resolve(q),
+            || async {},
+        )
+        .await
+    }
+
+    fn entries(data: &MusicData) -> Vec<(Uuid, bool)> {
+        data.queues
+            .get(GUILD)
+            .entries()
+            .iter()
+            .map(|e| (e.id, e.pending))
+            .collect()
+    }
+
+    fn plays(data: &MusicData) -> Vec<Uuid> {
+        fake_player(data)
+            .calls()
+            .iter()
+            .filter_map(|c| match c {
+                FakeCall::Play { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_reply_line_names_what_was_missing() {
+        let line = |queued, total, missing: &[&str]| {
+            list_reply_line(&ListOutcome {
+                queued,
+                total,
+                missing: missing.iter().map(|s| (*s).to_owned()).collect(),
+            })
+        };
+        assert_eq!(line(27, 27, &[]), "Queued 27 tracks.");
+        assert_eq!(
+            line(25, 27, &["A", "B"]),
+            "Queued 25 of 27 tracks. Couldn't find: A, B"
+        );
+        assert_eq!(
+            line(3, 10, &["a", "b", "c", "d", "e", "f", "g"]),
+            "Queued 3 of 10 tracks. Couldn't find: a, b, c, d, e and 2 more"
+        );
+        // Some places were removed by hand: nothing to name.
+        assert_eq!(line(25, 27, &[]), "Queued 25 of 27 tracks.");
+    }
+
+    #[tokio::test]
+    async fn a_list_is_in_the_queue_before_any_lookup_returns() {
+        let data = test_music_data();
+        let replies = FakeReplies::default();
+        let seen = Mutex::new(None);
+        let script = Script::default();
+        let queue = data.queues.get(GUILD);
+        let (outcome, result) = load_list(
+            &replies,
+            &7,
+            job(&data, queries(3), 4),
+            |q| {
+                seen.lock()
+                    .unwrap()
+                    .get_or_insert_with(|| (queue.entries(), replies.ops()));
+                script.resolve(q)
+            },
+            || async {},
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(outcome.queued, 3);
+        let (during, ops) = seen.into_inner().unwrap().expect("the resolver ran");
+        assert_eq!(during.len(), 3);
+        assert!(during.iter().all(|e| e.pending));
+        assert_eq!(
+            ops,
+            vec![ReplyOp::EditHandle {
+                handle: 7,
+                text: "Queued 3 tracks.".to_string(),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn places_fill_in_list_order_even_when_a_later_lookup_returns_first() {
+        let data = test_music_data();
+        let replies = FakeReplies::default();
+        let script = Script::default().delay("q0", 60);
+        let (outcome, result) = load(&data, &replies, 3, 4, &script).await;
+        assert!(result.is_ok());
+        assert_eq!(outcome.queued, 3);
+        data.queues.get(GUILD).settled().await;
+        let ids: Vec<_> = entries(&data).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(plays(&data), vec![ids[0]], "track 1 plays, only it");
+    }
+
+    #[tokio::test]
+    async fn a_missing_track_gives_up_its_place_and_is_named() {
+        let data = test_music_data();
+        let replies = FakeReplies::default();
+        let script = Script::default().failing("q0");
+        let (outcome, result) = load(&data, &replies, 3, 4, &script).await;
+        assert!(result.is_ok());
+        assert_eq!(
+            outcome,
+            ListOutcome {
+                queued: 2,
+                total: 3,
+                missing: vec!["q0".to_owned()],
+            }
+        );
+        let state = entries(&data);
+        assert_eq!(state.len(), 2);
+        assert!(state.iter().all(|(_, pending)| !pending));
+        data.queues.get(GUILD).settled().await;
+        assert_eq!(
+            plays(&data),
+            vec![state[0].0],
+            "the list plays from the next"
+        );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the queue's own stop, without the ops' Discord surface"
+    )]
+    async fn no_more_lookups_start_after_stop() {
+        let data = test_music_data();
+        let replies = FakeReplies::default();
+        let script = Script::default().delay("q1", 40).delay("q3", 40);
+        let stopped_at = AtomicUsize::new(usize::MAX);
+        let (outcome, result) = load_list(
+            &replies,
+            &7,
+            job(&data, queries(12), 2),
+            |q| {
+                let script = &script;
+                let data = &data;
+                let stopped_at = &stopped_at;
+                async move {
+                    // The third lookup starts once the first place is filled.
+                    if script.asked().len() == 2 {
+                        let guard = data
+                            .lock_queue(GUILD, PlaybackOwner::Free, actor())
+                            .await
+                            .unwrap();
+                        crack_music::music::queue::stop_queue(&guard).await;
+                        stopped_at.store(script.asked().len(), Ordering::SeqCst);
+                    }
+                    script.resolve(q).await
+                }
+            },
+            || async {},
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert!(outcome.queued <= 2, "{outcome:?}");
+        assert!(
+            script.asked().len() <= stopped_at.load(Ordering::SeqCst) + 2,
+            "asked {:?}",
+            script.asked()
+        );
+        assert!(entries(&data).is_empty(), "nothing is left, pending or not");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lookup_that_never_returns_gives_up_its_place_after_the_limit() {
+        let data = test_music_data();
+        let replies = FakeReplies::default();
+        let script = Script::default().hanging("q1");
+        let (outcome, result) = load(&data, &replies, 3, 4, &script).await;
+        assert!(result.is_ok());
+        assert_eq!(
+            outcome,
+            ListOutcome {
+                queued: 2,
+                total: 3,
+                missing: vec!["q1".to_owned()],
+            }
+        );
+        assert!(entries(&data).iter().all(|(_, pending)| !pending));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_discarded_queue_ends_the_load() {
+        let data = test_music_data();
+        let replies = FakeReplies::default();
+        let script = Script::default().delay("q0", 10).delay("q1", 10);
+        let (outcome, result) = load_list(
+            &replies,
+            &7,
+            job(&data, queries(12), 2),
+            |q| {
+                // `/leave`: the queue leaves the map; the loader still holds it.
+                data.queues.discard(GUILD);
+                script.resolve(q)
+            },
+            || async {},
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(outcome.queued, 0);
+        assert!(script.asked().len() <= 2, "asked {:?}", script.asked());
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the queue's own stop, without the ops' Discord surface"
+    )]
+    async fn the_load_ends_after_stop_though_the_head_lookup_never_returns() {
+        let data = test_music_data();
+        let replies = FakeReplies::default();
+        let script = Script::default().hanging("q0");
+        let load = load_list(
+            &replies,
+            &7,
+            job(&data, queries(4), 4),
+            |q| {
+                let (script, data) = (&script, &data);
+                async move {
+                    if matches!(&q, QueryType::Keywords(t) if t == "q1") {
+                        let guard = data
+                            .lock_queue(GUILD, PlaybackOwner::Free, actor())
+                            .await
+                            .unwrap();
+                        crack_music::music::queue::stop_queue(&guard).await;
+                    }
+                    script.resolve(q).await
+                }
+            },
+            || async {},
+        );
+        let (_, result) = tokio::time::timeout(Duration::from_secs(30), load)
+            .await
+            .expect("the load ends once nothing is pending");
+        assert!(result.is_ok(), "{result:?}");
+        assert!(entries(&data).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_place_removed_while_its_lookup_ran_is_not_missing_and_not_logged() {
+        let data = test_music_data();
+        let replies = FakeReplies::default();
+        let script = Script::default().failing("q2");
+        let queue = data.queues.get(GUILD);
+        let (outcome, result) = load_list(
+            &replies,
+            &7,
+            job(&data, queries(3), 4),
+            |q| {
+                let (script, data, queue) = (&script, &data, &queue);
+                async move {
+                    // q1 and q2 are removed by hand while they are looked up.
+                    let gone = match &q {
+                        QueryType::Keywords(t) if t == "q1" || t == "q2" => Some(t.clone()),
+                        _ => None,
+                    };
+                    if let Some(title) = gone {
+                        let id = queue
+                            .entries()
+                            .iter()
+                            .find(|e| {
+                                e.meta.as_ref().and_then(|m| m.title.as_deref()) == Some(&title)
+                            })
+                            .expect("the place is in the queue")
+                            .id;
+                        let guard = data
+                            .lock_queue(GUILD, PlaybackOwner::Free, actor())
+                            .await
+                            .unwrap();
+                        assert!(crack_music::music::queue::remove_by_id(&guard, id).await);
+                    }
+                    script.resolve(q).await
+                }
+            },
+            || async {},
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            outcome,
+            ListOutcome {
+                queued: 1,
+                total: 3,
+                missing: vec![],
+            }
+        );
+        assert_eq!(script.logs.load(Ordering::SeqCst), 1, "only q0 was logged");
+    }
+
+    #[test]
+    fn one_track_is_said_in_the_singular() {
+        let one = ListOutcome {
+            queued: 1,
+            total: 1,
+            missing: vec![],
+        };
+        assert_eq!(list_reply_line(&one), "Queued 1 track.");
+    }
+
+    /// The gate itself: a place removed before its turn is not looked up, while
+    /// the places around it still are.
+    #[tokio::test]
+    async fn a_place_removed_before_its_turn_gets_no_lookup() {
+        let data = test_music_data();
+        let replies = FakeReplies::default();
+        let script = Script::default();
+        let queue = data.queues.get(GUILD);
+        let (outcome, result) = load_list(
+            &replies,
+            &7,
+            job(&data, queries(3), 1),
+            |q| {
+                let (script, data, queue) = (&script, &data, &queue);
+                async move {
+                    if matches!(&q, QueryType::Keywords(t) if t == "q0") {
+                        let id = queue
+                            .entries()
+                            .iter()
+                            .find(|e| {
+                                e.meta.as_ref().and_then(|m| m.title.as_deref()) == Some("q1")
+                            })
+                            .expect("the place is in the queue")
+                            .id;
+                        let guard = data
+                            .lock_queue(GUILD, PlaybackOwner::Free, actor())
+                            .await
+                            .unwrap();
+                        assert!(crack_music::music::queue::remove_by_id(&guard, id).await);
+                    }
+                    script.resolve(q).await
+                }
+            },
+            || async {},
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(outcome.queued, 2);
+        assert_eq!(script.asked(), ["q0", "q2"]);
+    }
+
+    #[tokio::test]
+    async fn never_more_than_the_setting_in_flight() {
+        let data = test_music_data();
+        let replies = FakeReplies::default();
+        let mut script = Script::default();
+        for i in 0..6 {
+            script = script.delay(&format!("q{i}"), 15);
+        }
+        let (outcome, _) = load(&data, &replies, 6, 2, &script).await;
+        assert_eq!(outcome.queued, 6);
+        assert_eq!(script.max_in_flight.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn nothing_found_is_an_error() {
+        let data = test_music_data();
+        let replies = FakeReplies::default();
+        let script = Script::default().failing("q0").failing("q1").failing("q2");
+        let (outcome, result) = load(&data, &replies, 3, 4, &script).await;
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "None of the tracks could be found"
+        );
+        assert_eq!(outcome.queued, 0);
+        assert_eq!(outcome.missing.len(), 3);
+        assert!(entries(&data).is_empty());
     }
 }

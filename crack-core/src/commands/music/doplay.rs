@@ -12,7 +12,9 @@ use crate::commands::voice_or_join_author;
 use crate::commands::{cmd_check_music, help};
 use crate::music::query::{query_type_from_url, ResolvedQuery};
 use crate::music::query_modes::QueryModes;
-use crate::music::queue::{get_mode, get_msg, query_is_blank, queue_track_back, PlayTrace};
+use crate::music::queue::{
+    get_mode, get_msg, list_reply_line, query_is_blank, queue_track_back, ListOutcome, PlayTrace,
+};
 use crate::music::NewQueryType;
 use crate::CrackedResult;
 use crate::{
@@ -469,6 +471,13 @@ pub async fn build_play_reply(
     with_notice(render(&msg, &RenderCx::now()), degraded_delivery(text))
 }
 
+/// The reply for a `/play` of a list: how many tracks are queued and which
+/// were not found, with the same permission note as any play reply.
+fn list_reply(list: &ListOutcome, text: Option<&TextPerms>) -> Rendered {
+    let msg = CrackedMessage::Other(list_reply_line(list));
+    with_notice(render(&msg, &RenderCx::now()), degraded_delivery(text))
+}
+
 /// `out` with the permission note added where [`NoticeDelivery`] says.
 fn with_notice(mut out: Rendered, notice: Option<NoticeDelivery>) -> Rendered {
     match notice {
@@ -610,6 +619,8 @@ async fn fill_search_reply(
             &CrackedMessage::Other(PLAY_REMOVED_WHILE_LOADING.to_string()),
             &RenderCx::now(),
         )
+    } else if let Some(list) = &watch.trace.list {
+        list_reply(list, text_perms.as_ref())
     } else {
         build_play_reply(
             &queue_now,
@@ -639,7 +650,7 @@ async fn fill_search_reply(
         shortfall,
         post_status,
         outcome: play_outcome(
-            watch.trace,
+            &watch.trace,
             watch.before.as_ref().unwrap_or(&HashSet::new()),
             &queue_now.ids(),
         ),
@@ -669,10 +680,11 @@ pub fn queued_outcome(before: &HashSet<Uuid>, after: &HashSet<Uuid>) -> PlayOutc
 }
 
 /// What a `/play` queued. The single-track path knows exactly: its place was
-/// removed (nothing queued, whatever else landed meanwhile) or filled. Only a
-/// path that reserved nothing (a playlist) falls back to the id diff.
+/// removed (nothing queued, whatever else landed meanwhile) or filled. A list
+/// knows how many of its places were filled. Only a path that reserved nothing
+/// falls back to the id diff.
 pub fn play_outcome(
-    trace: PlayTrace,
+    trace: &PlayTrace,
     before: &HashSet<Uuid>,
     after: &HashSet<Uuid>,
 ) -> PlayOutcome {
@@ -680,6 +692,14 @@ pub fn play_outcome(
         PlayOutcome::NothingQueued
     } else if trace.queued.is_some() {
         PlayOutcome::Queued
+    } else if let Some(list) = &trace.list {
+        // A list's own places are in the queue while they load, so the id
+        // diff would say "queued" for a list where nothing was found.
+        if list.queued > 0 {
+            PlayOutcome::Queued
+        } else {
+            PlayOutcome::NothingQueued
+        }
     } else {
         queued_outcome(before, after)
     }
@@ -702,7 +722,7 @@ impl QueueWatch {
         match (&self.queue, &self.before) {
             (Some(queue), Some(before)) => {
                 let now = queue.view().await.ids();
-                play_outcome(self.trace, before, &now)
+                play_outcome(&self.trace, before, &now)
             },
             _ => PlayOutcome::NothingQueued,
         }
@@ -1804,23 +1824,66 @@ mod tests {
         let trace = PlayTrace {
             queued: None,
             removed: true,
+            list: None,
         };
         // Someone else's track (a new id) landed in the same window.
         assert_eq!(
-            play_outcome(trace, &ids(&[1]), &ids(&[1, 2])),
+            play_outcome(&trace, &ids(&[1]), &ids(&[1, 2])),
             PlayOutcome::NothingQueued
         );
         let filled = PlayTrace {
             queued: Some((Uuid::from_u128(5), Place::Back)),
             removed: false,
+            list: None,
         };
         assert_eq!(
-            play_outcome(filled, &ids(&[1]), &ids(&[1])),
+            play_outcome(&filled, &ids(&[1]), &ids(&[1])),
             PlayOutcome::Queued
         );
         assert_eq!(
-            play_outcome(PlayTrace::default(), &ids(&[1]), &ids(&[1, 2])),
+            play_outcome(&PlayTrace::default(), &ids(&[1]), &ids(&[1, 2])),
             PlayOutcome::Queued
+        );
+    }
+
+    /// A list's own loading places are new ids, so the diff would keep the
+    /// charge for a list where nothing was found.
+    #[test]
+    fn a_list_is_queued_when_at_least_one_place_was_filled() {
+        let list = |queued| PlayTrace {
+            list: Some(ListOutcome {
+                queued,
+                total: 3,
+                missing: vec![],
+            }),
+            ..PlayTrace::default()
+        };
+        assert_eq!(
+            play_outcome(&list(0), &ids(&[1]), &ids(&[1, 2, 3, 4])),
+            PlayOutcome::NothingQueued
+        );
+        assert_eq!(
+            play_outcome(&list(1), &ids(&[1]), &ids(&[1, 2])),
+            PlayOutcome::Queued
+        );
+    }
+
+    /// The reply of a list is `list_reply_line`'s text, not a card.
+    #[test]
+    fn a_lists_reply_says_what_was_queued_and_what_was_missing() {
+        let list = ListOutcome {
+            queued: 25,
+            total: 27,
+            missing: vec!["A".into(), "B".into()],
+        };
+        let out = list_reply(&list, None);
+        let v = serde_json::to_value(
+            crate::messaging::discord::first_embed(&out).expect("the reply is an embed"),
+        )
+        .unwrap();
+        assert_eq!(
+            v["description"],
+            "Queued 25 of 27 tracks. Couldn't find: A, B"
         );
     }
 
