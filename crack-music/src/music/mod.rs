@@ -8,6 +8,7 @@ pub mod disconnect;
 pub mod guild_queue;
 pub mod lavalink;
 pub mod lease;
+pub mod lookup;
 pub mod ops;
 pub mod perms;
 pub mod play_order;
@@ -34,6 +35,8 @@ pub struct MusicData {
     /// The voice connections: the one owner of songbird's manager and calls.
     pub voices: voice::Voices,
     pub ct_client: crack_testing::CrackTrackClient<'static>,
+    /// Where lookups are answered.
+    pub backend: std::sync::Arc<dyn lookup::Backend>,
     pub http_client: reqwest::Client,
     pub audit_tx: Option<tokio::sync::mpsc::Sender<audit::AuditEvent>>,
     pub play_log_writer: Option<tokio::sync::mpsc::Sender<crate::db::MetadataMsg>>,

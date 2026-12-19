@@ -3,98 +3,38 @@
 //! primitives they call stay in `queue.rs`, which re-exports this file.
 
 use super::queue::{
-    build_track, enqueue_resolved_tracks_at, enqueue_resolved_tracks_back, new_track, ListLoad,
-    QueuedTrack, TrackReadyData,
+    enqueue_resolved_tracks_at, enqueue_resolved_tracks_back, new_track, ListLoad, QueuedTrack,
 };
 use crate::music::from_ctx::ActorFromCtx;
 use crate::{
     errors::{verify, CrackedError},
     handlers::track_end::update_queue_messages,
-    http_utils::{self, CacheHttpExt},
+    http_utils,
     messaging::{
         courier::{self, PoiseReplies, ReplySink},
         message::CrackedMessage,
         render::RenderCx,
     },
-    music::{audit::Actor, NewQueryType, PlaybackOwner, QueueGuard},
+    music::{audit::Actor, PlaybackOwner, QueueGuard},
     poise_ext::ContextExt,
     Context as CrackContext, Error,
 };
-use crack_metrics::{FailureReason, ResolveOutcome, Source};
+use crack_metrics::Source;
 use crack_music::music::guild_queue::{Place, Reservation};
+use crack_music::music::lookup::{
+    note_resolve, source_of, Backend, For, Found, Lookup, LookupError, Via,
+};
 use crack_music::music::ops::{self, Filled};
-use crack_music::music::player::PlaySource;
 use crack_music::music::view::{QueueEntry, QueueView, Requester};
 use crack_music::music::MusicData;
 use crack_testing::{CrackTrackClient, ResolvedTrack};
-use crack_types::{NewAuxMetadata, QueryType};
+use crack_types::QueryType;
 use futures::StreamExt;
-use serenity::all::GuildId;
 use serenity::all::Message;
-
-/// Which source a query belongs to, for the playback metrics.
-///
-/// Every variant is named, so a new one forces a decision here. A pasted Spotify
-/// link is turned into keyword searches before it gets this far, so it counts as
-/// `Youtube`, which is where it is searched and played. `Spotify` is returned only
-/// for a `VideoLink` / `NewYoutubeDl` URL whose host is Spotify's.
-fn source_of(query: &QueryType) -> Source {
-    match query {
-        QueryType::Keywords(_)
-        | QueryType::KeywordList(_)
-        | QueryType::YoutubeSearch(_)
-        | QueryType::PlaylistLink(_) => Source::Youtube,
-        QueryType::VideoLink(url) => source_of_url(url),
-        QueryType::NewYoutubeDl((_, metadata)) => metadata
-            .source_url
-            .as_deref()
-            .map_or(Source::Other, source_of_url),
-        QueryType::File(_) => Source::File,
-        QueryType::None => Source::Other,
-    }
-}
-
-/// The source of a URL, by its host.
-fn source_of_url(url: &str) -> Source {
-    match url::Url::parse(url) {
-        Ok(parsed) => Source::from_host(parsed.host_str()),
-        Err(_) => Source::Other,
-    }
-}
-
-/// Record one resolve attempt: its outcome and wall time, and on `Err` the
-/// bucketed reason.
-fn note_resolve<T, E: std::fmt::Display>(
-    source: Source,
-    result: &Result<T, E>,
-    elapsed: std::time::Duration,
-) {
-    match result {
-        Ok(_) => crack_metrics::track_resolved(source, ResolveOutcome::Ok, elapsed),
-        Err(e) => {
-            crack_metrics::track_resolved(source, ResolveOutcome::Error, elapsed);
-            crack_metrics::track_failed(source, FailureReason::classify(&e.to_string()));
-        },
-    }
-}
-
-/// Record ONE resolve for a track that may have taken two attempts: `first` is the
-/// `ct_client` attempt and `fallback` the `ready_query` attempt, run only when the
-/// first failed. The recorded outcome, failure reason and time are the final
-/// attempt's, over `total` wall time, so a failure the fallback recovered from is
-/// never shown to a user and is not counted.
-fn note_resolve_attempts<A, E1: std::fmt::Display, B, E2: std::fmt::Display>(
-    source: Source,
-    first: &Result<A, E1>,
-    fallback: Option<&Result<B, E2>>,
-    total: std::time::Duration,
-) {
-    match (first, fallback) {
-        (Ok(_), _) => crack_metrics::track_resolved(source, ResolveOutcome::Ok, total),
-        (Err(_), Some(last)) => note_resolve(source, last, total),
-        (Err(e), None) => note_resolve(source, &Err::<(), _>(e), total),
-    }
-}
+use serenity::all::{GuildId, UserId};
+use serenity::async_trait;
+use songbird::input::AuxMetadata;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Count tracks accepted for playback in `guild_id`.
 fn note_started(sources: impl IntoIterator<Item = Source>, guild_id: GuildId) {
@@ -127,16 +67,6 @@ async fn resolve_many_noted(
     Ok((sources, tracks))
 }
 
-/// The link a YouTube video query names, if the Lavalink node may be asked
-/// for it when both resolvers fail: a single video link on YouTube's hosts.
-/// Searches, playlists, files and other sites are not.
-fn lavalink_link(query: &QueryType) -> Option<&str> {
-    match query {
-        QueryType::VideoLink(url) if source_of_url(url) == Source::Youtube => Some(url),
-        _ => None,
-    }
-}
-
 /// Where a listener can donate a throwaway Google account to the Lavalink
 /// pool. Unset or blank leaves the link out of [`rescue_notice`].
 const DONATE_URL_VAR: &str = "LAVALINK_DONATE_URL";
@@ -152,67 +82,41 @@ fn rescue_notice(donate_url: Option<&str>) -> String {
     }
 }
 
-/// A queue entry for a link both resolvers failed on, from the Lavalink node,
-/// when one is configured, connected and the route is not `off`. `None`
-/// leaves the caller to return the original resolve error; the node's own
-/// reason is logged (it carries no secret).
-async fn rescue_on_lavalink(ctx: CrackContext<'_>, query: &QueryType) -> Option<TrackReadyData> {
-    let url = lavalink_link(query)?;
-    let (node, route) = crack_music::music::lavalink::active()?;
-    let user_id = ctx.author().id;
-    let username = ctx.user_id_to_username_or_default(user_id).await;
-    match crack_music::music::lavalink::rescue::rescue(
-        node.as_ref(),
-        route,
-        url,
-        Some(user_id),
-        Some(username),
-    )
-    .await
-    {
-        Ok(ready) => {
-            // A lost notice must not cost the user the track.
-            let donate = std::env::var(DONATE_URL_VAR).ok();
-            let notice = CrackedMessage::Other(rescue_notice(donate.as_deref()));
-            if let Err(e) = courier::reply(ctx, notice).await {
-                tracing::warn!("could not send the Lavalink rescue notice: {e}");
-            }
-            Some(ready)
-        },
-        Err(reason) => {
-            tracing::warn!("Lavalink could not take {url} either: {reason}");
-            None
-        },
+/// Says once, however many tracks the node rescues, that it did: wraps a
+/// [`Backend`] and sends the notice the first time a result is [`Via::Node`].
+///
+/// The notice goes out as the result comes back, before the track is filled
+/// into its place, and a lost notice is logged and costs the user nothing.
+struct Noticing<'a, S: ReplySink> {
+    inner: &'a dyn Backend,
+    sink: &'a S,
+    said: AtomicBool,
+}
+
+impl<'a, S: ReplySink> Noticing<'a, S> {
+    fn new(inner: &'a dyn Backend, sink: &'a S) -> Self {
+        Self {
+            inner,
+            sink,
+            said: AtomicBool::new(false),
+        }
     }
 }
 
-/// Takes a query and returns a track that is ready to be played, along with relevant metadata.
-pub async fn ready_query(
-    ctx: CrackContext<'_>,
-    query_type: QueryType,
-) -> Result<TrackReadyData, CrackedError> {
-    let user_id = Some(ctx.author().id);
-    let qt = NewQueryType(query_type);
-    let (source, metadata_vec): (PlaySource, Vec<NewAuxMetadata>) =
-        qt.get_track_source_and_metadata(None).await?;
-    let metadata = match metadata_vec.first() {
-        Some(x) => x.clone(),
-        None => {
-            return Err(CrackedError::Other("metadata.first() failed"));
-        },
-    };
-
-    let username = match user_id {
-        Some(x) => ctx.user_id_to_username_or_default(x).await,
-        None => "(none)".to_string(),
-    };
-
-    Ok(TrackReadyData {
-        source,
-        metadata,
-        user_id,
-        username: Some(username),
-    })
+#[async_trait]
+impl<S: ReplySink> Backend for Noticing<'_, S> {
+    async fn resolve(&self, lookup: Lookup) -> Result<Found, LookupError> {
+        let found = self.inner.resolve(lookup).await?;
+        if found.via == Via::Node && !self.said.swap(true, Ordering::SeqCst) {
+            // A lost notice must not cost the user the track.
+            let donate = std::env::var(DONATE_URL_VAR).ok();
+            let notice = CrackedMessage::Other(rescue_notice(donate.as_deref()));
+            if let Err(e) = courier::reply_on(self.sink, &notice, &RenderCx::now(), false).await {
+                tracing::warn!("could not send the Lavalink rescue notice: {e}");
+            }
+        }
+        Ok(found)
+    }
 }
 
 /// The longest label a pending entry shows.
@@ -326,12 +230,6 @@ pub enum PlayedInto {
     GameInProgress,
 }
 
-/// What a query resolved to, before it becomes a queue entry.
-enum Resolution {
-    Ready(Box<TrackReadyData>),
-    Resolved(Box<ResolvedTrack<'static>>),
-}
-
 /// Hold a place in the queue for `query_type`, labelled with it, until the
 /// track is known. The lease is held for this and no longer.
 ///
@@ -395,76 +293,59 @@ pub async fn settle(
     })
 }
 
-/// A track from the link-first resolver, ready to queue.
-fn track_of_ready(ready: TrackReadyData) -> QueuedTrack {
-    let TrackReadyData {
-        source,
-        metadata,
-        user_id,
-        ..
-    } = ready;
-    new_track(source, Some(metadata.into()), user_id)
+/// Who asked for a `/play`, and what for: worked out once per command.
+struct Ask<'a> {
+    guild: GuildId,
+    user: UserId,
+    /// The requester's name, for the play log and the Lavalink entry.
+    username: &'a str,
 }
 
-/// Resolve for the back of the queue: `ct_client`, then the `ready_query`
-/// fallback, then the Lavalink node.
-async fn resolve_back(
-    ctx: CrackContext<'_>,
+/// Look `query_type` up through `backend` and put the track in the place `r`
+/// holds. The lookup runs with no lease held: the lease is taken again only for
+/// the fill. The queue entry carries `ask`'s requester, and `log` writes the
+/// play-log row (the metadata, the requester's id and name) when the lookup
+/// produced metadata, before the fill and whether or not it succeeds: a play that fell back, or
+/// was rescued, is still a play.
+async fn lookup_and_settle<S: ReplySink>(
+    data: &MusicData,
+    sink: &S,
+    actor: Actor,
+    r: Reservation,
+    ask: Ask<'_>,
     query_type: &QueryType,
-) -> Result<Resolution, CrackedError> {
-    let user_id = ctx.author().id;
+    log: impl FnOnce(AuxMetadata, Option<UserId>, Option<String>),
+) -> Result<PlayedInto, CrackedError> {
     let source = source_of(query_type);
-    let begin = std::time::Instant::now();
-    let attempt = ctx.data().ct_client.resolve_track(query_type.clone()).await;
-    let fallback = match &attempt {
-        Ok(_) => None,
-        // 🪤 Say why before falling back. This once matched `e1.into()` as
-        // an `Option` -- always `Some`, since `e1` is a boxed error -- and
-        // dropped it, so a resolver failing on every play left no trace.
-        Err(e1) => {
-            tracing::warn!(
-                "ct_client could not resolve {query_type:?}, falling back to ready_query: {e1}"
-            );
-            Some(ready_query(ctx, query_type.clone()).await)
+    let at = match r.at() {
+        Place::Back => For::Back,
+        Place::Next => For::Front,
+    };
+    let lookup = Lookup {
+        query: query_type.clone(),
+        at,
+    };
+    let backend = Noticing::new(data.backend.as_ref(), sink);
+    let queued = match backend.resolve(lookup).await {
+        Err(e) => Err(CrackedError::from(e)),
+        Ok(found) => {
+            if let Some(metadata) = found.metadata.clone() {
+                log(metadata, Some(ask.user), Some(ask.username.to_owned()));
+            }
+            Ok(new_track(found.source, found.metadata, Some(ask.user)))
         },
     };
-    // Both resolvers failed: the Lavalink node may still play it (a signed-in
-    // account, a residential IP). The user keeps the original error otherwise.
-    let rescued = match &fallback {
-        Some(Err(_)) => rescue_on_lavalink(ctx, query_type).await,
-        _ => None,
-    };
-    if let Some(ready) = rescued {
-        crack_metrics::track_resolved(source, ResolveOutcome::Ok, begin.elapsed());
-        return Ok(Resolution::Ready(Box::new(ready)));
+    let played = settle(data, actor, r, queued).await;
+    if let Ok(PlayedInto::Queued(_)) = &played {
+        note_started([source], ask.guild);
     }
-    // One resolve per user track: the final outcome over both attempts' wall time.
-    note_resolve_attempts(source, &attempt, fallback.as_ref(), begin.elapsed());
-    match (attempt, fallback) {
-        (Ok(resolved), _) => Ok(Resolution::Resolved(Box::new(
-            resolved.with_user_id(user_id),
-        ))),
-        (Err(_), Some(readied)) => Ok(Resolution::Ready(Box::new(readied?))),
-        // The fallback runs exactly when the first attempt failed.
-        (Err(_), None) => Err(CrackedError::Other("no fallback after a failed resolve")),
-    }
-}
-
-/// Resolve for the front of the queue: `ready_query` only.
-async fn resolve_front(
-    ctx: CrackContext<'_>,
-    query_type: &QueryType,
-) -> Result<Resolution, CrackedError> {
-    let begin = std::time::Instant::now();
-    let readied = ready_query(ctx, query_type.clone()).await;
-    note_resolve(source_of(query_type), &readied, begin.elapsed());
-    Ok(Resolution::Ready(Box::new(readied?)))
+    played
 }
 
 /// Resolve `query_type` and put the track in the place `r` holds.
 ///
 /// The resolve is the slow leg (8-15s cold via `ct_client`, or the
-/// `ready_query` fallback) and runs with no lease held: the lease is taken
+/// fallback resolver) and runs with no lease held: the lease is taken
 /// again only for the fill. On an error the place is given up and the error
 /// returned.
 ///
@@ -479,30 +360,22 @@ pub async fn queue_into(
     // As when the place was reserved: autoplay may have refilled its buffer
     // while the track resolved.
     ctx.data().autoplay_buffer.clear(guild_id);
-    let source = source_of(query_type);
-    let resolution = match r.at() {
-        Place::Back => resolve_back(ctx, query_type).await,
-        Place::Next => resolve_front(ctx, query_type).await,
-    };
-    // Logged before the fill, and whether or not it succeeds: a play that
-    // fell back, or was rescued, is still a play. The send is a non-blocking
-    // channel push.
-    let queued = match resolution {
-        Err(e) => Err(e),
-        Ok(Resolution::Ready(ready)) => {
-            ctx.send_track_metadata_write_msg(&ready);
-            Ok(track_of_ready(*ready))
+    let user = ctx.author().id;
+    let username = ctx.author().name.to_string();
+    lookup_and_settle(
+        &ctx.data().music_data(),
+        &PoiseReplies(ctx),
+        Actor::from_ctx(&ctx),
+        r,
+        Ask {
+            guild: guild_id,
+            user,
+            username: &username,
         },
-        Ok(Resolution::Resolved(resolved)) => {
-            ctx.send_resolved_metadata_write_msg(&resolved);
-            build_track(&resolved, http_utils::get_client_old())
-        },
-    };
-    let played = settle(&ctx.data().music_data(), Actor::from_ctx(&ctx), r, queued).await;
-    if let Ok(PlayedInto::Queued(_)) = &played {
-        note_started([source], guild_id);
-    }
-    played
+        query_type,
+        |metadata, user_id, username| ctx.queue_metadata_write(metadata, user_id, username),
+    )
+    .await
 }
 
 /// `/play`'s single track: reserve a place, say so on `reply`, resolve, fill.
@@ -582,9 +455,6 @@ fn finish_unshown(played: PlayedInto) -> Result<(), CrackedError> {
 /// long playlist would stall the load waiting on 429 backoff.
 const REDRAW_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// A track's play-log write, held back until its place is filled.
-type LogWrite<'a> = Box<dyn FnOnce() + Send + 'a>;
-
 /// The longest one place's lookup may take. Past it the track counts as not
 /// found: a lookup that hangs would otherwise hold up every place behind it.
 const LIST_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -600,6 +470,9 @@ struct ListJob<'a> {
     guild: GuildId,
     actor: Actor,
     owner: Requester,
+    /// Who asked, and their name, for every lookup of the load.
+    user: UserId,
+    username: String,
     queries: Vec<QueryType>,
     /// Lookups in flight; at least 1.
     concurrency: usize,
@@ -614,26 +487,27 @@ struct ListJob<'a> {
 /// play the list out of order. A lookup is not started for a place that is no
 /// longer pending, and the load ends when none of its places is.
 ///
-/// The lease is held for the reservation only. `resolve` is the lookup of one
-/// query (it does its own metrics) and returns the track with the play-log
-/// write to run once its place is known to still be wanted; and `redraw` repaints the
-/// queue message; neither runs with the lease held.
+/// The lease is held for the reservation only. `backend` looks one query up
+/// (it does its own metrics); `log` writes the play-log line of a found track,
+/// run only once its place is known to still be wanted; and `redraw` repaints
+/// the queue message. None of them runs with the lease held.
+///
+/// However many tracks the node rescues, the user is told once, on `sink`.
 ///
 /// Returns what was queued, and why the load stopped early if it did. An empty
 /// `queued` with names in `missing` is the error "None of the tracks could be
 /// found".
-async fn load_list<S, R, Fut, W, D, DFut>(
+async fn load_list<S, L, D, DFut>(
     sink: &S,
     reply: &S::Handle,
     job: ListJob<'_>,
-    resolve: R,
+    backend: &dyn Backend,
+    log: L,
     redraw: D,
 ) -> (ListOutcome, Result<(), CrackedError>)
 where
     S: ReplySink,
-    R: Fn(QueryType) -> Fut,
-    Fut: std::future::Future<Output = Result<(QueuedTrack, W), CrackedError>>,
-    W: FnOnce(),
+    L: Fn(AuxMetadata, Option<UserId>, Option<String>),
     D: Fn() -> DFut,
     DFut: std::future::Future<Output = ()>,
 {
@@ -642,6 +516,8 @@ where
         guild,
         actor,
         owner,
+        user,
+        username,
         queries,
         concurrency,
     } = job;
@@ -701,16 +577,25 @@ where
                 .is_some_and(|now| std::sync::Arc::ptr_eq(&now, &queue))
                 && queue.is_pending(id)
         };
-        let (live, resolve) = (&live, &resolve);
+        let backend = Noticing::new(backend, sink);
+        let (live, backend) = (&live, &backend);
         let mut results = futures::stream::iter(queries.into_iter().zip(labels).zip(reservations))
             .map(|((query, label), r)| async move {
                 let source = source_of(&query);
                 // Gone while it waited its turn: no lookup for it.
                 let result = if live(r.id()) {
+                    // As when a single track resolves: autoplay may have
+                    // refilled its buffer meanwhile.
+                    data.autoplay_buffer.clear(guild);
+                    let lookup = Lookup {
+                        query,
+                        at: For::Back,
+                    };
                     Some(
-                        tokio::time::timeout(LIST_LOOKUP_TIMEOUT, resolve(query))
+                        tokio::time::timeout(LIST_LOOKUP_TIMEOUT, backend.resolve(lookup))
                             .await
-                            .unwrap_or(Err(CrackedError::Other("The lookup timed out"))),
+                            .unwrap_or(Err(LookupError::TimedOut))
+                            .map_err(CrackedError::from),
                     )
                 } else {
                     None
@@ -738,8 +623,11 @@ where
             // missing, and its play is not logged.
             if let Some(result) = result.filter(|_| live(r.id())) {
                 match result {
-                    Ok((track, log)) => {
-                        log();
+                    Ok(found) => {
+                        if let Some(metadata) = found.metadata.clone() {
+                            log(metadata, Some(user), Some(username.clone()));
+                        }
+                        let track = new_track(found.source, found.metadata, Some(user));
                         match settle(data, actor.clone(), r, Ok(track)).await {
                             Ok(PlayedInto::Queued(_)) => {
                                 outcome.queued += 1;
@@ -822,11 +710,17 @@ pub async fn queue_keyword_list_back(
     // A user queued something, so autoplay's buffered picks -- chosen from
     // what played before -- no longer apply (Ruling 49).
     ctx.data().autoplay_buffer.clear(guild_id);
+    let user = ctx.author().id;
+    // Once per command, not per track.
+    let username = ctx.author().name.to_string();
+    let data = ctx.data().music_data();
     let job = ListJob {
-        data: &ctx.data().music_data(),
+        data: &data,
         guild: guild_id,
         actor: Actor::from_ctx(&ctx),
-        owner: Requester::User(ctx.author().id),
+        owner: Requester::User(user),
+        user,
+        username,
         queries,
         concurrency: ctx.data().bot_settings.get_resolve_concurrency(),
     };
@@ -834,39 +728,8 @@ pub async fn queue_keyword_list_back(
         &PoiseReplies(ctx),
         reply,
         job,
-        |query| async move {
-            // As when a single track resolves: autoplay may have refilled its
-            // buffer meanwhile.
-            ctx.data().autoplay_buffer.clear(guild_id);
-            // The single track's resolve: `ct_client`, then `ready_query`,
-            // then the node; one metric per track. Its play-log write waits
-            // until the place is known to still be wanted.
-            let queued: (QueuedTrack, LogWrite<'_>) = match resolve_back(ctx, &query).await? {
-                Resolution::Ready(ready) => {
-                    let TrackReadyData {
-                        source,
-                        metadata,
-                        user_id,
-                        username,
-                    } = *ready;
-                    let NewAuxMetadata(aux) = metadata.clone();
-                    let track = new_track(source, Some(metadata.into()), user_id);
-                    // What `send_track_metadata_write_msg` sends.
-                    (
-                        track,
-                        Box::new(move || ctx.queue_metadata_write(aux, user_id, username)),
-                    )
-                },
-                Resolution::Resolved(resolved) => {
-                    let track = build_track(&resolved, http_utils::get_client_old())?;
-                    (
-                        track,
-                        Box::new(move || ctx.send_resolved_metadata_write_msg(&resolved)),
-                    )
-                },
-            };
-            Ok(queued)
-        },
+        data.backend.as_ref(),
+        |metadata, user_id, username| ctx.queue_metadata_write(metadata, user_id, username),
         || redraw_queue(ctx, guild_id),
     )
     .await;
@@ -1168,9 +1031,8 @@ mod play_history_wiring_tests {
 
     /// Any call that puts metadata on the db worker channel.
     const SENDERS: &[&str] = &[
-        "send_track_metadata_write_msg(",
-        "send_resolved_metadata_write_msg(",
         "send_resolved_metadata_write_msgs(",
+        "queue_metadata_write(",
     ];
 
     /// Every `pub async fn` in the production source whose name enqueues.
@@ -1330,6 +1192,7 @@ mod play_history_wiring_tests {
 mod metrics_tests {
     use super::*;
     use crack_metrics::{names, testing::capture};
+    use crack_music::music::lookup::{note_resolve_attempts, source_of_url};
     use crack_types::Attachment;
 
     fn attachment() -> Attachment {
@@ -1507,6 +1370,7 @@ mod metrics_tests {
 #[cfg(test)]
 mod lavalink_rescue_tests {
     use super::*;
+    use crack_music::music::lookup::lavalink_link;
 
     #[test]
     fn only_a_youtube_video_link_goes_to_the_node() {
@@ -1556,6 +1420,8 @@ mod reserve_tests {
     use super::*;
     use crate::commands::music::doplay::{queued_outcome, PlayOutcome};
     use crack_music::music::ops::test_support::{test_music_data, titled, GUILD};
+    use crack_music::music::player::PlaySource;
+    use crack_music::music::queue::new_track;
     use serenity::all::UserId;
 
     const USER: UserId = UserId::new(9);
@@ -1671,16 +1537,163 @@ mod reserve_tests {
 }
 
 #[cfg(test)]
+mod backend_tests {
+    //! `/play` over the backend: what a single track asks, tells and logs.
+    use super::*;
+    use crate::messaging::test_support::{FakeReplies, ReplyOp};
+    use crack_music::music::lookup::ScriptedBackend;
+    use crack_music::music::ops::test_support::{test_music_data, GUILD};
+    use std::sync::{Arc, Mutex};
+
+    const USER: UserId = UserId::new(9);
+
+    fn actor() -> Actor {
+        Actor::web(USER, "test")
+    }
+
+    /// One play-log write, as the command is asked to make it.
+    struct Row {
+        metadata: AuxMetadata,
+        user_id: Option<UserId>,
+        username: Option<String>,
+    }
+
+    /// The test data with `scripted` as its backend.
+    fn data_over(scripted: &Arc<ScriptedBackend>) -> MusicData {
+        MusicData {
+            backend: scripted.clone(),
+            ..test_music_data()
+        }
+    }
+
+    /// One single-track `/play` of `query` at the back, over `scripted`:
+    /// the play-log lines, the replies and what the play came to.
+    async fn play(
+        scripted: &Arc<ScriptedBackend>,
+        query: &QueryType,
+    ) -> (Vec<Row>, FakeReplies, Result<PlayedInto, CrackedError>) {
+        let data = data_over(scripted);
+        let replies = FakeReplies::default();
+        let guard = data
+            .lock_queue(GUILD, PlaybackOwner::Free, actor())
+            .await
+            .unwrap();
+        let r = hold(&guard, USER, query, Place::Back).await;
+        drop(guard);
+        let logs = Mutex::new(Vec::new());
+        let played = lookup_and_settle(
+            &data,
+            &replies,
+            actor(),
+            r,
+            Ask {
+                guild: GUILD,
+                user: USER,
+                username: "Ada",
+            },
+            query,
+            |metadata, user_id, username| {
+                logs.lock().unwrap().push(Row {
+                    metadata,
+                    user_id,
+                    username,
+                });
+            },
+        )
+        .await;
+        (logs.into_inner().unwrap(), replies, played)
+    }
+
+    fn notices(replies: &FakeReplies) -> Vec<ReplyOp> {
+        replies
+            .ops()
+            .into_iter()
+            .filter(|op| matches!(op, ReplyOp::Send { text, .. } if text.contains("YouTube blocked your link")))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_single_play_queues_the_author_as_requester_and_logs_their_id_and_name() {
+        let scripted = Arc::new(ScriptedBackend::new());
+        let query = QueryType::Keywords("song".into());
+        let (logs, replies, played) = play(&scripted, &query).await;
+        let Ok(PlayedInto::Queued(entry)) = played else {
+            panic!("expected a fill: {played:?}");
+        };
+        assert_eq!(entry.requester, Some(Requester::from_stored(USER)));
+        assert_eq!(entry.meta.and_then(|m| m.title).as_deref(), Some("song"));
+        let asked = scripted.lookups();
+        assert_eq!(asked.len(), 1, "asked once");
+        assert_eq!(asked[0].at, For::Back);
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].metadata.title.as_deref(), Some("song"));
+        assert_eq!(logs[0].user_id, Some(USER));
+        assert_eq!(logs[0].username.as_deref(), Some("Ada"));
+        assert!(replies.ops().is_empty(), "no notice for an ordinary play");
+    }
+
+    #[tokio::test]
+    async fn a_place_for_the_next_track_asks_for_the_front_chain() {
+        let scripted = Arc::new(ScriptedBackend::new());
+        let data = data_over(&scripted);
+        let guard = data
+            .lock_queue(GUILD, PlaybackOwner::Free, actor())
+            .await
+            .unwrap();
+        let query = QueryType::Keywords("song".into());
+        let r = hold(&guard, USER, &query, Place::Next).await;
+        drop(guard);
+        let played = lookup_and_settle(
+            &data,
+            &FakeReplies::default(),
+            actor(),
+            r,
+            Ask {
+                guild: GUILD,
+                user: USER,
+                username: "Ada",
+            },
+            &query,
+            |_, _, _| {},
+        )
+        .await;
+        assert!(matches!(played, Ok(PlayedInto::Queued(_))), "{played:?}");
+        assert_eq!(scripted.lookups()[0].at, For::Front);
+    }
+
+    #[tokio::test]
+    async fn a_node_rescue_sends_the_notice_once() {
+        let scripted = Arc::new(ScriptedBackend::new().rescued("song"));
+        let (logs, replies, played) = play(&scripted, &QueryType::Keywords("song".into())).await;
+        assert!(matches!(played, Ok(PlayedInto::Queued(_))), "{played:?}");
+        assert_eq!(notices(&replies).len(), 1, "{:?}", replies.ops());
+        assert_eq!(logs.len(), 1, "the rescued track is still a play");
+    }
+
+    #[tokio::test]
+    async fn a_failed_lookup_says_nothing_and_logs_nothing() {
+        let scripted = Arc::new(ScriptedBackend::new().failing("song"));
+        let (logs, replies, played) = play(&scripted, &QueryType::Keywords("song".into())).await;
+        assert!(played.is_err());
+        assert!(logs.is_empty());
+        assert!(replies.ops().is_empty());
+    }
+}
+
+#[cfg(test)]
 mod list_tests {
     //! The list loader over a queue with no Discord and a scripted resolver:
     //! what the queue and the reply show while lookups are out, and what is
     //! left when they land in the wrong order, fail, or are cut off.
     use super::*;
     use crate::messaging::test_support::{FakeReplies, ReplyOp};
-    use crack_music::music::ops::test_support::{fake_player, test_music_data, titled, GUILD};
+    use crack_music::music::lookup::ScriptedBackend;
+    use crack_music::music::ops::test_support::{fake_player, test_music_data, GUILD};
     use crack_music::music::player::FakeCall;
-    use serenity::all::UserId;
+    use std::future::Future;
+    use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::sync::Mutex;
     use std::time::Duration;
     use uuid::Uuid;
@@ -1697,78 +1710,80 @@ mod list_tests {
             .collect()
     }
 
-    fn track(title: &str) -> QueuedTrack {
-        new_track(
-            PlaySource::url(format!("https://example.invalid/{title}")),
-            Some(titled(title)),
-            Some(USER),
-        )
-    }
+    type Hook<'a> =
+        Box<dyn Fn(&Lookup) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> + Send + Sync + 'a>;
 
-    /// What the resolver was asked, how long each took and whether it works.
-    #[derive(Default)]
-    struct Script {
-        /// Delay in ms by query text; absent is none.
-        delay: Mutex<Vec<(String, u64)>>,
-        /// Query texts that fail.
-        fail: Mutex<Vec<String>>,
-        /// Query texts whose lookup never returns.
-        hang: Mutex<Vec<String>>,
-        asked: Mutex<Vec<String>>,
-        /// Play-log writes that ran.
-        logs: AtomicUsize,
+    /// A [`ScriptedBackend`] that also counts lookups in flight and can run
+    /// something (a removal, a stop) as each lookup starts.
+    struct Probe<'a> {
+        inner: Arc<ScriptedBackend>,
+        hook: Option<Hook<'a>>,
         in_flight: AtomicUsize,
         max_in_flight: AtomicUsize,
     }
 
-    impl Script {
-        fn delay(self, q: &str, ms: u64) -> Self {
-            self.delay.lock().unwrap().push((q.to_owned(), ms));
+    impl<'a> Probe<'a> {
+        fn new(inner: ScriptedBackend) -> Self {
+            Self {
+                inner: Arc::new(inner),
+                hook: None,
+                in_flight: AtomicUsize::new(0),
+                max_in_flight: AtomicUsize::new(0),
+            }
+        }
+
+        fn on_lookup(mut self, hook: Hook<'a>) -> Self {
+            self.hook = Some(hook);
             self
         }
 
-        fn failing(self, q: &str) -> Self {
-            self.fail.lock().unwrap().push(q.to_owned());
-            self
-        }
-
-        fn hanging(self, q: &str) -> Self {
-            self.hang.lock().unwrap().push(q.to_owned());
-            self
+        /// The scripted backend underneath, for a hook that asks what it was asked.
+        fn scripted(&self) -> Arc<ScriptedBackend> {
+            self.inner.clone()
         }
 
         fn asked(&self) -> Vec<String> {
-            self.asked.lock().unwrap().clone()
+            self.inner.asked()
         }
+    }
 
-        async fn resolve(
-            &self,
-            query: QueryType,
-        ) -> Result<(QueuedTrack, impl FnOnce() + '_), CrackedError> {
-            let QueryType::Keywords(text) = query else {
-                panic!("a keyword list holds keywords");
-            };
-            self.asked.lock().unwrap().push(text.clone());
+    #[async_trait]
+    impl Backend for Probe<'_> {
+        async fn resolve(&self, lookup: Lookup) -> Result<Found, LookupError> {
+            if let Some(hook) = &self.hook {
+                hook(&lookup).await;
+            }
             let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_in_flight.fetch_max(now, Ordering::SeqCst);
-            if self.hang.lock().unwrap().contains(&text) {
-                std::future::pending::<()>().await;
-            }
-            let ms = self
-                .delay
+            let found = self.inner.resolve(lookup).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            found
+        }
+    }
+
+    /// One play-log write, as the load is asked to make it.
+    struct Row {
+        metadata: AuxMetadata,
+        user_id: Option<UserId>,
+        username: Option<String>,
+    }
+
+    /// The play-log lines a load wrote.
+    #[derive(Default)]
+    struct Logs(Mutex<Vec<Row>>);
+
+    impl Logs {
+        fn put(&self, line: Row) {
+            self.0.lock().unwrap().push(line);
+        }
+
+        fn titles(&self) -> Vec<String> {
+            self.0
                 .lock()
                 .unwrap()
                 .iter()
-                .find(|(q, _)| *q == text)
-                .map_or(0, |(_, ms)| *ms);
-            tokio::time::sleep(Duration::from_millis(ms)).await;
-            self.in_flight.fetch_sub(1, Ordering::SeqCst);
-            if self.fail.lock().unwrap().contains(&text) {
-                return Err(CrackedError::Other("no luck"));
-            }
-            Ok((track(&text), || {
-                self.logs.fetch_add(1, Ordering::SeqCst);
-            }))
+                .map(|l| l.metadata.title.clone().unwrap_or_default())
+                .collect()
         }
     }
 
@@ -1778,6 +1793,8 @@ mod list_tests {
             guild: GUILD,
             actor: actor(),
             owner: Requester::User(USER),
+            user: USER,
+            username: "tester".to_owned(),
             queries,
             concurrency,
         }
@@ -1788,13 +1805,14 @@ mod list_tests {
         replies: &FakeReplies,
         n: usize,
         concurrency: usize,
-        script: &Script,
+        script: &Probe<'_>,
     ) -> (ListOutcome, Result<(), CrackedError>) {
         load_list(
             replies,
             &7,
             job(data, queries(n), concurrency),
-            |q| script.resolve(q),
+            script,
+            |_, _, _| {},
             || async {},
         )
         .await
@@ -1847,23 +1865,25 @@ mod list_tests {
         let data = test_music_data();
         let replies = FakeReplies::default();
         let seen = Mutex::new(None);
-        let script = Script::default();
         let queue = data.queues.get(GUILD);
+        let script = Probe::new(ScriptedBackend::new()).on_lookup(Box::new(|_| {
+            seen.lock()
+                .unwrap()
+                .get_or_insert_with(|| (queue.entries(), replies.ops()));
+            Box::pin(async {})
+        }));
         let (outcome, result) = load_list(
             &replies,
             &7,
             job(&data, queries(3), 4),
-            |q| {
-                seen.lock()
-                    .unwrap()
-                    .get_or_insert_with(|| (queue.entries(), replies.ops()));
-                script.resolve(q)
-            },
+            &script,
+            |_, _, _| {},
             || async {},
         )
         .await;
         assert!(result.is_ok());
         assert_eq!(outcome.queued, 3);
+        drop(script);
         let (during, ops) = seen.into_inner().unwrap().expect("the resolver ran");
         assert_eq!(during.len(), 3);
         assert!(during.iter().all(|e| e.pending));
@@ -1880,7 +1900,7 @@ mod list_tests {
     async fn places_fill_in_list_order_even_when_a_later_lookup_returns_first() {
         let data = test_music_data();
         let replies = FakeReplies::default();
-        let script = Script::default().delay("q0", 60);
+        let script = Probe::new(ScriptedBackend::new().delay("q0", Duration::from_millis(60)));
         let (outcome, result) = load(&data, &replies, 3, 4, &script).await;
         assert!(result.is_ok());
         assert_eq!(outcome.queued, 3);
@@ -1893,7 +1913,7 @@ mod list_tests {
     async fn a_missing_track_gives_up_its_place_and_is_named() {
         let data = test_music_data();
         let replies = FakeReplies::default();
-        let script = Script::default().failing("q0");
+        let script = Probe::new(ScriptedBackend::new().failing("q0"));
         let (outcome, result) = load(&data, &replies, 3, 4, &script).await;
         assert!(result.is_ok());
         assert_eq!(
@@ -1923,29 +1943,33 @@ mod list_tests {
     async fn no_more_lookups_start_after_stop() {
         let data = test_music_data();
         let replies = FakeReplies::default();
-        let script = Script::default().delay("q1", 40).delay("q3", 40);
         let stopped_at = AtomicUsize::new(usize::MAX);
+        let script = Probe::new(
+            ScriptedBackend::new()
+                .delay("q1", Duration::from_millis(40))
+                .delay("q3", Duration::from_millis(40)),
+        );
+        let asked = script.scripted();
+        let script = script.on_lookup(Box::new(|_| {
+            let (asked, data, stopped_at) = (asked.clone(), &data, &stopped_at);
+            Box::pin(async move {
+                // The third lookup starts once the first place is filled.
+                if asked.asked().len() == 2 {
+                    let guard = data
+                        .lock_queue(GUILD, PlaybackOwner::Free, actor())
+                        .await
+                        .unwrap();
+                    crack_music::music::queue::stop_queue(&guard).await;
+                    stopped_at.store(asked.asked().len(), Ordering::SeqCst);
+                }
+            })
+        }));
         let (outcome, result) = load_list(
             &replies,
             &7,
             job(&data, queries(12), 2),
-            |q| {
-                let script = &script;
-                let data = &data;
-                let stopped_at = &stopped_at;
-                async move {
-                    // The third lookup starts once the first place is filled.
-                    if script.asked().len() == 2 {
-                        let guard = data
-                            .lock_queue(GUILD, PlaybackOwner::Free, actor())
-                            .await
-                            .unwrap();
-                        crack_music::music::queue::stop_queue(&guard).await;
-                        stopped_at.store(script.asked().len(), Ordering::SeqCst);
-                    }
-                    script.resolve(q).await
-                }
-            },
+            &script,
+            |_, _, _| {},
             || async {},
         )
         .await;
@@ -1963,7 +1987,7 @@ mod list_tests {
     async fn a_lookup_that_never_returns_gives_up_its_place_after_the_limit() {
         let data = test_music_data();
         let replies = FakeReplies::default();
-        let script = Script::default().hanging("q1");
+        let script = Probe::new(ScriptedBackend::new().hanging("q1"));
         let (outcome, result) = load(&data, &replies, 3, 4, &script).await;
         assert!(result.is_ok());
         assert_eq!(
@@ -1981,16 +2005,22 @@ mod list_tests {
     async fn a_discarded_queue_ends_the_load() {
         let data = test_music_data();
         let replies = FakeReplies::default();
-        let script = Script::default().delay("q0", 10).delay("q1", 10);
+        let script = Probe::new(
+            ScriptedBackend::new()
+                .delay("q0", Duration::from_millis(10))
+                .delay("q1", Duration::from_millis(10)),
+        )
+        .on_lookup(Box::new(|_| {
+            // `/leave`: the queue leaves the map; the loader still holds it.
+            data.queues.discard(GUILD);
+            Box::pin(async {})
+        }));
         let (outcome, result) = load_list(
             &replies,
             &7,
             job(&data, queries(12), 2),
-            |q| {
-                // `/leave`: the queue leaves the map; the loader still holds it.
-                data.queues.discard(GUILD);
-                script.resolve(q)
-            },
+            &script,
+            |_, _, _| {},
             || async {},
         )
         .await;
@@ -2007,24 +2037,25 @@ mod list_tests {
     async fn the_load_ends_after_stop_though_the_head_lookup_never_returns() {
         let data = test_music_data();
         let replies = FakeReplies::default();
-        let script = Script::default().hanging("q0");
+        let script = Probe::new(ScriptedBackend::new().hanging("q0")).on_lookup(Box::new(|l| {
+            let data = &data;
+            let stop = matches!(&l.query, QueryType::Keywords(t) if t == "q1");
+            Box::pin(async move {
+                if stop {
+                    let guard = data
+                        .lock_queue(GUILD, PlaybackOwner::Free, actor())
+                        .await
+                        .unwrap();
+                    crack_music::music::queue::stop_queue(&guard).await;
+                }
+            })
+        }));
         let load = load_list(
             &replies,
             &7,
             job(&data, queries(4), 4),
-            |q| {
-                let (script, data) = (&script, &data);
-                async move {
-                    if matches!(&q, QueryType::Keywords(t) if t == "q1") {
-                        let guard = data
-                            .lock_queue(GUILD, PlaybackOwner::Free, actor())
-                            .await
-                            .unwrap();
-                        crack_music::music::queue::stop_queue(&guard).await;
-                    }
-                    script.resolve(q).await
-                }
-            },
+            &script,
+            |_, _, _| {},
             || async {},
         );
         let (_, result) = tokio::time::timeout(Duration::from_secs(30), load)
@@ -2038,37 +2069,42 @@ mod list_tests {
     async fn a_place_removed_while_its_lookup_ran_is_not_missing_and_not_logged() {
         let data = test_music_data();
         let replies = FakeReplies::default();
-        let script = Script::default().failing("q2");
         let queue = data.queues.get(GUILD);
+        let logs = Logs::default();
+        let script = Probe::new(ScriptedBackend::new().failing("q2")).on_lookup(Box::new(|l| {
+            let (data, queue) = (&data, &queue);
+            // q1 and q2 are removed by hand while they are looked up.
+            let gone = match &l.query {
+                QueryType::Keywords(t) if t == "q1" || t == "q2" => Some(t.clone()),
+                _ => None,
+            };
+            Box::pin(async move {
+                if let Some(title) = gone {
+                    let id = queue
+                        .entries()
+                        .iter()
+                        .find(|e| e.meta.as_ref().and_then(|m| m.title.as_deref()) == Some(&title))
+                        .expect("the place is in the queue")
+                        .id;
+                    let guard = data
+                        .lock_queue(GUILD, PlaybackOwner::Free, actor())
+                        .await
+                        .unwrap();
+                    assert!(crack_music::music::queue::remove_by_id(&guard, id).await);
+                }
+            })
+        }));
         let (outcome, result) = load_list(
             &replies,
             &7,
             job(&data, queries(3), 4),
-            |q| {
-                let (script, data, queue) = (&script, &data, &queue);
-                async move {
-                    // q1 and q2 are removed by hand while they are looked up.
-                    let gone = match &q {
-                        QueryType::Keywords(t) if t == "q1" || t == "q2" => Some(t.clone()),
-                        _ => None,
-                    };
-                    if let Some(title) = gone {
-                        let id = queue
-                            .entries()
-                            .iter()
-                            .find(|e| {
-                                e.meta.as_ref().and_then(|m| m.title.as_deref()) == Some(&title)
-                            })
-                            .expect("the place is in the queue")
-                            .id;
-                        let guard = data
-                            .lock_queue(GUILD, PlaybackOwner::Free, actor())
-                            .await
-                            .unwrap();
-                        assert!(crack_music::music::queue::remove_by_id(&guard, id).await);
-                    }
-                    script.resolve(q).await
-                }
+            &script,
+            |metadata, user_id, username| {
+                logs.put(Row {
+                    metadata,
+                    user_id,
+                    username,
+                });
             },
             || async {},
         )
@@ -2082,7 +2118,111 @@ mod list_tests {
                 missing: vec![],
             }
         );
-        assert_eq!(script.logs.load(Ordering::SeqCst), 1, "only q0 was logged");
+        assert_eq!(logs.titles(), ["q0"], "only q0 was logged");
+    }
+
+    #[tokio::test]
+    async fn a_list_with_several_rescued_tracks_sends_the_notice_once() {
+        let data = test_music_data();
+        let replies = FakeReplies::default();
+        let script = Probe::new(
+            ScriptedBackend::new()
+                .rescued("q0")
+                .rescued("q2")
+                .rescued("q3"),
+        );
+        let (outcome, result) = load(&data, &replies, 4, 4, &script).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(outcome.queued, 4);
+        let notices = replies
+            .ops()
+            .into_iter()
+            .filter(|op| matches!(op, ReplyOp::Send { text, .. } if text.contains("YouTube blocked your link")))
+            .count();
+        assert_eq!(notices, 1, "{:?}", replies.ops());
+    }
+
+    #[tokio::test]
+    async fn a_list_track_is_queued_for_the_requester_and_logged_under_their_name() {
+        let data = test_music_data();
+        let replies = FakeReplies::default();
+        let script = Probe::new(ScriptedBackend::new());
+        let scripted = script.scripted();
+        let logs = Logs::default();
+        let (outcome, _) = load_list(
+            &replies,
+            &7,
+            job(&data, queries(3), 2),
+            &script,
+            |metadata, user_id, username| {
+                logs.put(Row {
+                    metadata,
+                    user_id,
+                    username,
+                });
+            },
+            || async {},
+        )
+        .await;
+        assert_eq!(outcome.queued, 3);
+        let lookups = scripted.lookups();
+        assert_eq!(lookups.len(), 3);
+        assert!(lookups.iter().all(|l| l.at == For::Back));
+        for entry in data.queues.get(GUILD).entries() {
+            assert_eq!(entry.requester, Some(Requester::from_stored(USER)));
+        }
+        let rows = logs.0.lock().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows
+            .iter()
+            .all(|r| r.user_id == Some(USER) && r.username.as_deref() == Some("tester")));
+    }
+
+    #[tokio::test]
+    async fn the_play_log_gets_one_line_per_queued_track_and_none_for_a_removed_place() {
+        let data = test_music_data();
+        let replies = FakeReplies::default();
+        let queue = data.queues.get(GUILD);
+        let logs = Logs::default();
+        let script = Probe::new(ScriptedBackend::new()).on_lookup(Box::new(|l| {
+            let (data, queue) = (&data, &queue);
+            let gone = matches!(&l.query, QueryType::Keywords(t) if t == "q2");
+            Box::pin(async move {
+                if gone {
+                    let id = queue
+                        .entries()
+                        .iter()
+                        .find(|e| e.meta.as_ref().and_then(|m| m.title.as_deref()) == Some("q2"))
+                        .expect("the place is in the queue")
+                        .id;
+                    let guard = data
+                        .lock_queue(GUILD, PlaybackOwner::Free, actor())
+                        .await
+                        .unwrap();
+                    assert!(crack_music::music::queue::remove_by_id(&guard, id).await);
+                }
+            })
+        }));
+        let (outcome, result) = load_list(
+            &replies,
+            &7,
+            job(&data, queries(4), 4),
+            &script,
+            |metadata, user_id, username| {
+                logs.put(Row {
+                    metadata,
+                    user_id,
+                    username,
+                });
+            },
+            || async {},
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(outcome.queued, 3);
+        assert_eq!(logs.titles(), ["q0", "q1", "q3"]);
+        let users: Vec<_> = logs.0.lock().unwrap().iter().map(|l| l.user_id).collect();
+        assert_eq!(users, [Some(USER); 3]);
     }
 
     #[test]
@@ -2101,33 +2241,32 @@ mod list_tests {
     async fn a_place_removed_before_its_turn_gets_no_lookup() {
         let data = test_music_data();
         let replies = FakeReplies::default();
-        let script = Script::default();
         let queue = data.queues.get(GUILD);
+        let script = Probe::new(ScriptedBackend::new()).on_lookup(Box::new(|l| {
+            let (data, queue) = (&data, &queue);
+            let first = matches!(&l.query, QueryType::Keywords(t) if t == "q0");
+            Box::pin(async move {
+                if first {
+                    let id = queue
+                        .entries()
+                        .iter()
+                        .find(|e| e.meta.as_ref().and_then(|m| m.title.as_deref()) == Some("q1"))
+                        .expect("the place is in the queue")
+                        .id;
+                    let guard = data
+                        .lock_queue(GUILD, PlaybackOwner::Free, actor())
+                        .await
+                        .unwrap();
+                    assert!(crack_music::music::queue::remove_by_id(&guard, id).await);
+                }
+            })
+        }));
         let (outcome, result) = load_list(
             &replies,
             &7,
             job(&data, queries(3), 1),
-            |q| {
-                let (script, data, queue) = (&script, &data, &queue);
-                async move {
-                    if matches!(&q, QueryType::Keywords(t) if t == "q0") {
-                        let id = queue
-                            .entries()
-                            .iter()
-                            .find(|e| {
-                                e.meta.as_ref().and_then(|m| m.title.as_deref()) == Some("q1")
-                            })
-                            .expect("the place is in the queue")
-                            .id;
-                        let guard = data
-                            .lock_queue(GUILD, PlaybackOwner::Free, actor())
-                            .await
-                            .unwrap();
-                        assert!(crack_music::music::queue::remove_by_id(&guard, id).await);
-                    }
-                    script.resolve(q).await
-                }
-            },
+            &script,
+            |_, _, _| {},
             || async {},
         )
         .await;
@@ -2140,10 +2279,11 @@ mod list_tests {
     async fn never_more_than_the_setting_in_flight() {
         let data = test_music_data();
         let replies = FakeReplies::default();
-        let mut script = Script::default();
+        let mut scripted = ScriptedBackend::new();
         for i in 0..6 {
-            script = script.delay(&format!("q{i}"), 15);
+            scripted = scripted.delay(&format!("q{i}"), Duration::from_millis(15));
         }
+        let script = Probe::new(scripted);
         let (outcome, _) = load(&data, &replies, 6, 2, &script).await;
         assert_eq!(outcome.queued, 6);
         assert_eq!(script.max_in_flight.load(Ordering::SeqCst), 2);
@@ -2153,7 +2293,12 @@ mod list_tests {
     async fn nothing_found_is_an_error() {
         let data = test_music_data();
         let replies = FakeReplies::default();
-        let script = Script::default().failing("q0").failing("q1").failing("q2");
+        let script = Probe::new(
+            ScriptedBackend::new()
+                .failing("q0")
+                .failing("q1")
+                .failing("q2"),
+        );
         let (outcome, result) = load(&data, &replies, 3, 4, &script).await;
         assert_eq!(
             result.unwrap_err().to_string(),

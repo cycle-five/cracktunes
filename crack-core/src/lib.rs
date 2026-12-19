@@ -404,6 +404,9 @@ pub struct DataInner {
     // No arc, but we need a lifetime?
     // What fundemental limitation comes up that must be solved by this?
     pub ct_client: CrackTrackClient<'static>,
+    /// Where `/play` lookups are answered. ONE per process, built with
+    /// `ct_client` and shared (same `Arc`) with every `MusicData`.
+    pub backend: Arc<dyn crack_music::music::lookup::Backend>,
     /// The voice connections: the one owner of songbird's manager and calls.
     pub voices: crack_music::music::voice::Voices,
     /// Every guild's own queue. ONE per process, shared with `MusicData`.
@@ -465,6 +468,9 @@ impl DataInner {
     /// Set the CrackTrack client for the data.
     pub fn with_ct_client(&self, ct_client: CrackTrackClient<'static>) -> Self {
         Self {
+            backend: Arc::new(crack_music::music::lookup::LocalBackend::new(
+                ct_client.clone(),
+            )),
             ct_client,
             ..self.clone()
         }
@@ -590,6 +596,9 @@ impl Default for DataInner {
             #[cfg(feature = "crack-activity")]
             activity_user_map: Arc::new(dashmap::DashMap::new()),
             ct_client: CrackTrackClient::default(),
+            backend: Arc::new(crack_music::music::lookup::LocalBackend::new(
+                CrackTrackClient::default(),
+            )),
             voices,
             queues,
             bot_settings: Default::default(),
@@ -692,6 +701,7 @@ impl Data {
             database_pool: self.database_pool.clone(),
             voices: self.voices.clone(),
             ct_client: self.ct_client.clone(),
+            backend: self.backend.clone(),
             http_client: self.http_client.clone(),
             audit_tx: self.audit_tx.clone(),
             play_log_writer: self.play_log_writer.clone(),
@@ -990,6 +1000,11 @@ msg_on_dc:     false
         assert!(Arc::ptr_eq(&music.queue_locks, &data.queue_locks));
         assert!(data.voices.same_manager(&data.music_data().voices));
         assert!(Arc::ptr_eq(&music.autoplay_buffer, &data.autoplay_buffer));
+        assert!(
+            Arc::ptr_eq(&music.backend, &data.music_data().backend),
+            "one backend for the process, not one per call"
+        );
+        assert!(Arc::ptr_eq(&music.backend, &data.backend));
         assert!(Arc::ptr_eq(&music.guild_cache_map, &data.guild_cache_map));
         assert!(Arc::ptr_eq(
             &music.guild.guild_settings_map,

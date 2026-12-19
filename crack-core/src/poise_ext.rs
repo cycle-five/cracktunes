@@ -2,7 +2,6 @@ use crate::db::{MetadataMsg, PlayLog};
 use crate::guild::{operations::GuildSettingsOperations, settings::GuildSettings};
 use crate::messaging::courier;
 use crate::messaging::render::{render, RenderCx, Rendered};
-use crate::music::TrackReadyData;
 use crate::{
     commands::CrackedError, db, http_utils, http_utils::SendMessageParams,
     messaging::message::CrackedMessage, utils::OptionTryUnwrap, CrackedResult, Error,
@@ -13,7 +12,6 @@ use crack_model::Card;
 use crack_music::music::view::QueueView;
 use crack_music::music::voice::Voice;
 use crack_testing::ResolvedTrack;
-use crack_types::NewAuxMetadata;
 use poise::serenity_prelude as serenity;
 use poise::ReplyHandle;
 use serenity::all::{GenericChannelId, GuildId, Message, UserId};
@@ -22,17 +20,10 @@ use std::future::Future;
 
 /// Trait to extend the Context struct with additional convenience functionality.
 pub trait ContextExt<'ctx> {
-    /// Queue this track's play log write (see `db::play_log_writer`).
-    fn send_track_metadata_write_msg(self, ready_track: &TrackReadyData);
-    /// Same, for the resolved path. `queue_track_back`'s fast leg never builds a
-    /// [`TrackReadyData`] -- it goes straight from `ct_client` to a
-    /// [`ResolvedTrack`] -- so without this overload that path has no way to log
-    /// a play at all.
-    fn send_resolved_metadata_write_msg(self, resolved: &ResolvedTrack<'_>);
     /// Log a whole resolved list: playlists, albums, and multi-track searches.
     ///
     /// 🔑 The list paths are not reachable from
-    /// [`ContextExt::send_resolved_metadata_write_msg`] one track at a time by
+    /// [`ContextExt::queue_metadata_write`] one track at a time by
     /// the caller, because they branch internally (low-queue vs bulk) and
     /// would need the call duplicated per branch. Sending the whole slice once,
     /// right after resolution, covers every branch by construction.
@@ -162,33 +153,6 @@ impl<'ctx> ContextExt<'ctx> for crate::Context<'ctx> {
         if let Err(e) = channel.try_send(write_data) {
             tracing::error!("Error queueing a play log write: {}", e);
         }
-    }
-
-    /// Queue this track's play log write (see `db::play_log_writer`).
-    fn send_track_metadata_write_msg(self, ready_track: &TrackReadyData) {
-        let NewAuxMetadata(aux_metadata) = ready_track.metadata.clone();
-        self.queue_metadata_write(
-            aux_metadata,
-            ready_track.user_id,
-            ready_track.username.clone(),
-        );
-    }
-
-    /// Queue this resolved track's play log write.
-    ///
-    /// 🪤 [`ResolvedTrack`] carries no username -- it is built by `ct_client`,
-    /// which never saw the invoking message -- so the author's name is taken
-    /// from the context here. Passing `None` instead would write every play
-    /// under an empty username.
-    fn send_resolved_metadata_write_msg(self, resolved: &ResolvedTrack<'_>) {
-        let Some(aux_metadata) = resolved.metadata.clone() else {
-            // A resolve that produced no metadata has nothing to log. Not an
-            // error: the track still plays.
-            tracing::debug!("no metadata on resolved track; skipping play log");
-            return;
-        };
-        let username = Some(self.author().name.to_string());
-        self.queue_metadata_write(aux_metadata, Some(resolved.user_id), username);
     }
 
     fn send_resolved_metadata_write_msgs(self, resolved: &[ResolvedTrack<'_>]) {
