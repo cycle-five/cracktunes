@@ -10,6 +10,15 @@ checks both.
 
 ## Unreleased
 
+## v0.55.1 (2026-12-19)
+
+### Fixed
+
+- Release tooling only: v0.55.0 has images but no GitHub release, because the
+  host cargo-dist's installer downloads from began refusing requests. The
+  installer now takes the same file from cargo-dist's GitHub release. The bot
+  is the same as v0.55.0.
+
 ## v0.55.0 (2026-12-19)
 
 ### Changed
