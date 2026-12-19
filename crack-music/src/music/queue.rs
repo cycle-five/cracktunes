@@ -5,7 +5,7 @@
 //! 🔑 The primitives edit the list and record; they never wait on the player.
 use crate::music::{
     audit::{track_ref_of, Action, AddAt},
-    guild_queue::NewEntry,
+    guild_queue::{GuildQueue, NewBlock, NewEntry},
     player::PlaySource,
     playing::PlayingTrack,
     view::{QueueEntry, QueueView, Requester, SeekOutcome, TrackGone},
@@ -60,9 +60,21 @@ pub async fn queue_resolved_track_back(
     // fixes every path.
     let track = build_track(&track_resolved, &http_client)?;
     let queue = guard.queue();
-    let added = queue.push_back(vec![track.0]);
+    let added = push_one(queue, track.0);
     record_add(guard, &added, AddAt::Back).await;
     Ok(view_in(guard.voice().channel().await, queue.entries()))
+}
+
+/// Queue one entry at the back, as a block of its own.
+fn push_one(queue: &GuildQueue, new: NewEntry) -> Vec<QueueEntry> {
+    let new = vec![new];
+    queue.push_back(NewBlock::of(&new), new).1
+}
+
+/// Queue one entry at index 1, as a block of its own.
+fn insert_one_next(queue: &GuildQueue, new: NewEntry) -> Vec<QueueEntry> {
+    let new = vec![new];
+    queue.insert_at(1, NewBlock::of(&new), new).1
 }
 
 /// Check that `resolved` has a link yt-dlp may be given, and say what to play.
@@ -168,7 +180,7 @@ pub async fn enqueue_resolved_tracks_back(
             Err(e) => tracing::warn!("Failed to enqueue {}: {e}", resolved.get_url()),
         }
     }
-    let entries = guard.queue().push_back(built);
+    let entries = guard.queue().push_back(NewBlock::of(&built), built).1;
     record_add(guard, &entries, AddAt::Back).await;
     Ok(Inserted { entries })
 }
@@ -186,17 +198,15 @@ pub async fn enqueue_resolved_tracks_at(
     offset: usize,
 ) -> Inserted {
     let queue = guard.queue();
-    let mut entries = Vec::with_capacity(tracks.len());
-    for (idx, resolved) in tracks.iter().enumerate() {
-        let track = match build_track(resolved, &http_client) {
-            Ok(track) => track,
-            Err(e) => {
-                tracing::warn!("Failed to build track {}: {e}", resolved.get_url());
-                continue;
-            },
-        };
-        entries.extend(queue.insert_at((idx + offset).min(queue.len()), vec![track.0]));
+    let mut built = Vec::with_capacity(tracks.len());
+    for resolved in &tracks {
+        match build_track(resolved, &http_client) {
+            Ok(track) => built.push(track.0),
+            Err(e) => tracing::warn!("Failed to build track {}: {e}", resolved.get_url()),
+        }
     }
+    // One block for the whole call, its tracks consecutive from `offset`.
+    let entries = queue.insert_at(offset, NewBlock::of(&built), built).1;
     record_add(guard, &entries, AddAt::Index(offset)).await;
     Inserted { entries }
 }
@@ -219,9 +229,9 @@ pub async fn enqueue_resolved_track_next(
     let queue = guard.queue();
     // Three or more entries once added: the new one goes to index 1.
     let mut added = if queue.len() >= 2 {
-        queue.insert_at(1, vec![built.0])
+        insert_one_next(queue, built.0)
     } else {
-        queue.push_back(vec![built.0])
+        push_one(queue, built.0)
     };
     record_add(guard, &added, AddAt::Front).await;
     added
@@ -296,9 +306,9 @@ pub async fn queue_track_ready_front(
     // three or more entries once added, the new one goes to index 1; otherwise
     // it is already there or last.
     let added = if queue.len() >= 2 {
-        queue.insert_at(1, vec![track.0])
+        insert_one_next(queue, track.0)
     } else {
-        queue.push_back(vec![track.0])
+        push_one(queue, track.0)
     };
     record_add(guard, &added, AddAt::Front).await;
     // The snapshot from before the move, as this has always returned: the new
@@ -330,7 +340,7 @@ pub async fn _queue_track_ready_back(
     } = ready_track;
     let track = new_track(source, Some(metadata.into()), user_id);
     let queue = guard.queue();
-    let added = queue.push_back(vec![track.0]);
+    let added = push_one(queue, track.0);
     record_add(guard, &added, AddAt::Back).await;
     Ok(view_in(guard.voice().channel().await, queue.entries()))
 }
@@ -540,7 +550,7 @@ pub async fn enqueue_playing_back(
 ) -> PlayingTrack {
     let id = track.id();
     let queue = guard.queue();
-    let added = queue.push_back(vec![track.0]);
+    let added = push_one(queue, track.0);
     record_add(guard, &added, AddAt::Back).await;
     PlayingTrack::of_queue_entry(queue.clone(), id)
 }
@@ -565,7 +575,7 @@ pub async fn enqueue_input_back(
 ) -> QueueEntry {
     let track = new_track(source, metadata, None);
     let entry = track.0.entry.clone();
-    let added = guard.queue().push_back(vec![track.0]);
+    let added = push_one(guard.queue(), track.0);
     record_add(guard, &added, AddAt::Back).await;
     entry
 }
@@ -866,18 +876,17 @@ mod test {
             .await
             .unwrap();
         let queue = guard.queue().clone();
-        queue.push_back(
-            (0..3)
-                .map(|i| {
-                    new_track(
-                        PlaySource::url(format!("https://example.invalid/{i}")),
-                        Some(titled(&format!("t{i}"))),
-                        None,
-                    )
-                    .into_new_entry()
-                })
-                .collect(),
-        );
+        let new: Vec<NewEntry> = (0..3)
+            .map(|i| {
+                new_track(
+                    PlaySource::url(format!("https://example.invalid/{i}")),
+                    Some(titled(&format!("t{i}"))),
+                    None,
+                )
+                .into_new_entry()
+            })
+            .collect();
+        queue.push_back(NewBlock::of(&new), new);
         tokio::time::timeout(Duration::from_secs(1), async {
             move_track(&guard, 2, 1).await;
             pause_queue(&guard).await.unwrap();

@@ -16,8 +16,8 @@ use crate::music::{
     playing::{QueueListener, TrackListener},
     queue::preload_from_metadata,
     view::{
-        Playback, QueueEntry, QueueView, SeekOutcome, SignalKind, TrackEnded, TrackGone,
-        TrackSignal, Watch,
+        BlockView, Playback, QueueEntry, QueueView, Requester, SeekOutcome, SignalKind, TrackEnded,
+        TrackGone, TrackSignal, Watch,
     },
     voice::{Voice, Voices},
 };
@@ -42,8 +42,45 @@ pub struct NewEntry {
     pub source: PlaySource,
 }
 
+/// What one request is, when it queues its tracks.
+pub struct NewBlock {
+    pub owner: Requester,
+    pub label: String,
+    /// More tracks may follow through [`GuildQueue::append_to`].
+    pub loading: bool,
+}
+
+impl NewBlock {
+    /// The default description of `entries`: owned by the first one's
+    /// requester (autoplay's if it has none), labelled with its title, else
+    /// its link, else "track"; not loading.
+    #[must_use]
+    pub fn of(entries: &[NewEntry]) -> Self {
+        let first = entries.first().map(|n| &n.entry);
+        Self {
+            owner: first.and_then(|e| e.requester).unwrap_or(Requester::Auto),
+            label: first
+                .and_then(|e| e.title().or_else(|| e.url()))
+                .unwrap_or("track")
+                .to_string(),
+            loading: false,
+        }
+    }
+}
+
+/// The record of what one request queued; its tracks are the items that carry
+/// its id.
+struct Block {
+    id: Uuid,
+    owner: Requester,
+    label: String,
+    loading: bool,
+}
+
 struct Item {
     entry: QueueEntry,
+    /// The block this track belongs to.
+    block: Uuid,
     link: PlayLink,
     warm: Option<Warm>,
 }
@@ -57,6 +94,8 @@ struct Watcher {
 struct State {
     /// `[0]` is the current entry.
     entries: VecDeque<Item>,
+    /// In the order they were made.
+    blocks: Vec<Block>,
     /// Left the list, but the player has not yet said its `Ended`.
     departing: HashMap<Uuid, QueueEntry>,
     watchers: HashMap<Uuid, Vec<Watcher>>,
@@ -156,6 +195,51 @@ impl GuildQueue {
     #[must_use]
     pub fn entries(&self) -> Vec<QueueEntry> {
         self.st().entries.iter().map(|i| i.entry.clone()).collect()
+    }
+
+    /// Every block, in the order of its first remaining item; blocks with
+    /// none come last, oldest first.
+    #[must_use]
+    pub fn blocks(&self) -> Vec<BlockView> {
+        let st = self.st();
+        let mut views: Vec<(usize, BlockView)> = st
+            .blocks
+            .iter()
+            .map(|b| {
+                let remaining: Vec<Uuid> = st
+                    .entries
+                    .iter()
+                    .filter(|i| i.block == b.id)
+                    .map(|i| i.entry.id)
+                    .collect();
+                let first = st
+                    .entries
+                    .iter()
+                    .position(|i| i.block == b.id)
+                    .unwrap_or(usize::MAX);
+                let view = BlockView {
+                    id: b.id,
+                    owner: b.owner,
+                    label: b.label.clone(),
+                    loading: b.loading,
+                    played: Vec::new(),
+                    remaining,
+                };
+                (first, view)
+            })
+            .collect();
+        views.sort_by_key(|(first, _)| *first);
+        views.into_iter().map(|(_, view)| view).collect()
+    }
+
+    /// The block `entry` belongs to; `None` if it is not in the list.
+    #[must_use]
+    pub fn block_of(&self, entry: Uuid) -> Option<Uuid> {
+        self.st()
+            .entries
+            .iter()
+            .find(|i| i.entry.id == entry)
+            .map(|i| i.block)
     }
 
     #[must_use]
@@ -269,34 +353,119 @@ impl GuildQueue {
 
     // ---- changes ----
 
-    pub(crate) fn push_back(&self, new: Vec<NewEntry>) -> Vec<QueueEntry> {
+    /// Queue `new` at the back as one new block; the block's id and the
+    /// entries added.
+    pub(crate) fn push_back(&self, block: NewBlock, new: Vec<NewEntry>) -> (Uuid, Vec<QueueEntry>) {
         let mut st = self.st();
         let len = st.entries.len();
-        self.insert_locked(&mut st, len, new)
+        self.insert_new_block(&mut st, len, block, new)
     }
 
-    pub(crate) fn insert_at(&self, index: usize, new: Vec<NewEntry>) -> Vec<QueueEntry> {
+    /// Queue `new` at `index` (never ahead of the current entry) as one new
+    /// block; the block's id and the entries added.
+    pub(crate) fn insert_at(
+        &self,
+        index: usize,
+        block: NewBlock,
+        new: Vec<NewEntry>,
+    ) -> (Uuid, Vec<QueueEntry>) {
         let mut st = self.st();
         let len = st.entries.len();
         // The current entry stays first while there is one.
         let index = if len == 0 { 0 } else { index.clamp(1, len) };
-        self.insert_locked(&mut st, index, new)
+        self.insert_new_block(&mut st, index, block, new)
     }
 
-    fn insert_locked(&self, st: &mut State, index: usize, new: Vec<NewEntry>) -> Vec<QueueEntry> {
+    /// Add `new` to `block`, directly after its last remaining item, so a
+    /// later insert never lands in the middle of it. With none left it goes
+    /// to the end. An unknown block gets a new block at the end: tracks are
+    /// never dropped.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the first caller is the playlist path, a later task"
+        )
+    )]
+    pub(crate) fn append_to(&self, block: Uuid, new: Vec<NewEntry>) -> Vec<QueueEntry> {
+        let mut st = self.st();
+        if !st.blocks.iter().any(|b| b.id == block) {
+            let len = st.entries.len();
+            let description = NewBlock::of(&new);
+            return self.insert_new_block(&mut st, len, description, new).1;
+        }
+        let index = st
+            .entries
+            .iter()
+            .rposition(|i| i.block == block)
+            .map_or(st.entries.len(), |last| last + 1);
+        self.insert_locked(&mut st, index, block, new)
+    }
+
+    /// The block takes no more tracks.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the first caller is the playlist path, a later task"
+        )
+    )]
+    pub(crate) fn finish_block(&self, block: Uuid) {
+        let mut st = self.st();
+        if let Some(b) = st.blocks.iter_mut().find(|b| b.id == block) {
+            b.loading = false;
+        }
+        self.forget_if_done(&mut st, block);
+    }
+
+    fn insert_new_block(
+        &self,
+        st: &mut State,
+        index: usize,
+        block: NewBlock,
+        new: Vec<NewEntry>,
+    ) -> (Uuid, Vec<QueueEntry>) {
+        let id = Uuid::new_v4();
+        st.blocks.push(Block {
+            id,
+            owner: block.owner,
+            label: block.label,
+            loading: block.loading,
+        });
+        let added = self.insert_locked(st, index, id, new);
+        (id, added)
+    }
+
+    fn insert_locked(
+        &self,
+        st: &mut State,
+        index: usize,
+        block: Uuid,
+        new: Vec<NewEntry>,
+    ) -> Vec<QueueEntry> {
         let added: Vec<QueueEntry> = new.iter().map(|n| n.entry.clone()).collect();
         for (offset, n) in new.into_iter().enumerate() {
             st.entries.insert(
                 index + offset,
                 Item {
                     entry: n.entry,
+                    block,
                     link: n.source.link,
                     warm: n.source.warm,
                 },
             );
         }
+        // An empty insert into a block that is not loading leaves nothing.
+        self.forget_if_done(st, block);
         self.reconcile(st, None);
         added
+    }
+
+    /// Drop `block` when nothing can come of it: not loading and no item
+    /// left.
+    fn forget_if_done(&self, st: &mut State, block: Uuid) {
+        let held = st.entries.iter().any(|i| i.block == block);
+        st.blocks.retain(|b| b.id != block || b.loading || held);
     }
 
     pub(crate) fn remove_at(&self, index: usize) -> Option<QueueEntry> {
@@ -319,6 +488,7 @@ impl GuildQueue {
     fn take_out(&self, st: &mut State, index: usize) -> Option<(QueueEntry, Option<Uuid>)> {
         let item = st.entries.remove(index)?;
         let entry = item.entry.clone();
+        self.forget_if_done(st, item.block);
         if index == 0 {
             st.departing.insert(entry.id, entry.clone());
             Some((entry.clone(), Some(entry.id)))
@@ -551,6 +721,7 @@ impl GuildQueue {
                     let Some(item) = st.entries.pop_front() else {
                         return;
                     };
+                    self.forget_if_done(&mut st, item.block);
                     self.reconcile(&mut st, None);
                     item.entry
                 } else if let Some(entry) = st.departing.remove(&id) {
@@ -822,7 +993,9 @@ mod tests {
 
     /// Push entries titled by `titles`; their ids.
     fn push(q: &GuildQueue, titles: &[&str]) -> Vec<Uuid> {
-        q.push_back(titles.iter().map(|t| entry(t)).collect())
+        let new: Vec<NewEntry> = titles.iter().map(|t| entry(t)).collect();
+        q.push_back(NewBlock::of(&new), new)
+            .1
             .iter()
             .map(|e| e.id)
             .collect()
@@ -915,6 +1088,132 @@ mod tests {
                 FakeCall::Prepare { id: v[1] },
             ]
         );
+    }
+
+    fn loading(label: &str) -> NewBlock {
+        NewBlock {
+            owner: Requester::Auto,
+            label: label.into(),
+            loading: true,
+        }
+    }
+
+    fn block_of_new(new: &[NewEntry]) -> NewBlock {
+        NewBlock::of(new)
+    }
+
+    #[tokio::test]
+    async fn one_insert_makes_one_block() {
+        let (q, _fake) = queue();
+        let v = push(&q, &["a", "b", "c"]);
+        let blocks = q.blocks();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].remaining, v);
+        assert!(!blocks[0].loading);
+        assert_eq!(blocks[0].label, "a");
+        assert_eq!(blocks[0].owner, Requester::Auto);
+        assert_eq!(q.block_of(v[1]), Some(blocks[0].id));
+    }
+
+    #[tokio::test]
+    async fn two_inserts_make_two_blocks() {
+        let (q, _fake) = queue();
+        let a = push(&q, &["a1", "a2"]);
+        let b = push(&q, &["b1"]);
+        let blocks = q.blocks();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].remaining, a);
+        assert_eq!(blocks[1].remaining, b);
+        assert_ne!(blocks[0].id, blocks[1].id);
+    }
+
+    #[tokio::test]
+    async fn append_to_follows_the_blocks_last_item() {
+        let (q, _fake) = queue();
+        let p_new = vec![entry("p1"), entry("p2")];
+        let (p, p_added) = q.push_back(loading("p"), p_new);
+        let s = push(&q, &["s1"]);
+        let p3 = q.append_to(p, vec![entry("p3")]);
+        let want: Vec<Uuid> = p_added
+            .iter()
+            .chain(&p3)
+            .map(|e| e.id)
+            .chain(s.iter().copied())
+            .collect();
+        assert_eq!(ids(&q), want);
+        let blocks = q.blocks();
+        assert_eq!(blocks[0].id, p);
+        assert_eq!(blocks[0].remaining.len(), 3);
+        assert!(blocks[0].loading);
+    }
+
+    #[tokio::test]
+    async fn append_to_a_block_with_nothing_left_goes_to_the_end() {
+        let (q, _fake) = queue();
+        let (p, p_added) = q.push_back(loading("p"), vec![entry("p1"), entry("p2")]);
+        let s = push(&q, &["s1", "s2"]);
+        for e in &p_added {
+            q.remove_by_id(e.id).expect("queued");
+        }
+        assert_eq!(ids(&q), s);
+        let p3 = q.append_to(p, vec![entry("p3")]);
+        assert_eq!(ids(&q), vec![s[0], s[1], p3[0].id]);
+        let block = q.blocks().into_iter().find(|b| b.id == p).expect("kept");
+        assert_eq!(block.remaining, vec![p3[0].id]);
+    }
+
+    #[tokio::test]
+    async fn append_to_an_unknown_block_makes_a_new_block_at_the_end() {
+        let (q, _fake) = queue();
+        let a = push(&q, &["a"]);
+        let added = q.append_to(Uuid::new_v4(), vec![entry("x"), entry("y")]);
+        assert_eq!(added.len(), 2);
+        assert_eq!(ids(&q), vec![a[0], added[0].id, added[1].id]);
+        let blocks = q.blocks();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[1].remaining, vec![added[0].id, added[1].id]);
+    }
+
+    #[tokio::test]
+    async fn a_finished_empty_block_is_dropped() {
+        let (q, _fake) = queue();
+        let a = push(&q, &["a"]);
+        let (p, added) = q.push_back(loading("p"), vec![entry("p1")]);
+        q.remove_by_id(added[0].id).expect("queued");
+        // Still loading: kept, empty, last.
+        let blocks = q.blocks();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[1].id, p);
+        assert!(blocks[1].remaining.is_empty());
+        q.finish_block(p);
+        let blocks = q.blocks();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].remaining, a);
+    }
+
+    #[tokio::test]
+    async fn a_block_ends_with_its_last_track() {
+        let (q, fake) = queue();
+        let v = push(&q, &["a"]);
+        q.settled().await;
+        fake.finish(v[0], SECS(200));
+        q.settled().await;
+        assert!(q.blocks().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_player_sees_the_same_commands_as_before() {
+        let (q, fake) = queue();
+        let new = vec![entry("a"), entry("b")];
+        let (_, added) = q.insert_at(5, block_of_new(&new), new);
+        let c = q.push_back(loading("c"), vec![entry("c")]).1;
+        q.settled().await;
+        assert_eq!(play_of(&fake.calls()), vec![added[0].id]);
+        assert_eq!(
+            fake.calls().last(),
+            Some(&FakeCall::Prepare { id: added[1].id })
+        );
+        assert_eq!(ids(&q), vec![added[0].id, added[1].id, c[0].id]);
     }
 
     #[tokio::test]
@@ -1061,7 +1360,8 @@ mod tests {
             (
                 "insert",
                 Box::new(|q| {
-                    q.insert_at(1, vec![entry("e")]);
+                    let new = vec![entry("e")];
+                    q.insert_at(1, NewBlock::of(&new), new);
                 }),
             ),
             (
