@@ -3,13 +3,13 @@
 //! primitives they call stay in `queue.rs`, which re-exports this file.
 
 use super::queue::{
-    enqueue_resolved_tracks_at, enqueue_resolved_tracks_back, ListLoad, QueuedTrack,
+    enqueue_resolved_tracks_at, enqueue_resolved_tracks_back, new_track, ListLoad, QueuedTrack,
 };
 use crate::music::from_ctx::ActorFromCtx;
 use crate::{
     errors::{verify, CrackedError},
     handlers::track_end::update_queue_messages,
-    http_utils::{self, CacheHttpExt},
+    http_utils,
     messaging::{
         courier::{self, PoiseReplies, ReplySink},
         message::CrackedMessage,
@@ -22,7 +22,7 @@ use crate::{
 use crack_metrics::Source;
 use crack_music::music::guild_queue::{Place, Reservation};
 use crack_music::music::lookup::{
-    note_resolve, source_of, Backend, For, Found, Lookup, PlayLogLine, Via,
+    note_resolve, source_of, Backend, For, Found, Lookup, LookupError, Via,
 };
 use crack_music::music::ops::{self, Filled};
 use crack_music::music::view::{QueueEntry, QueueView, Requester};
@@ -33,6 +33,7 @@ use futures::StreamExt;
 use serenity::all::Message;
 use serenity::all::{GuildId, UserId};
 use serenity::async_trait;
+use songbird::input::AuxMetadata;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Count tracks accepted for playback in `guild_id`.
@@ -104,7 +105,7 @@ impl<'a, S: ReplySink> Noticing<'a, S> {
 
 #[async_trait]
 impl<S: ReplySink> Backend for Noticing<'_, S> {
-    async fn resolve(&self, lookup: Lookup) -> Result<Found, CrackedError> {
+    async fn resolve(&self, lookup: Lookup) -> Result<Found, LookupError> {
         let found = self.inner.resolve(lookup).await?;
         if found.via == Via::Node && !self.said.swap(true, Ordering::SeqCst) {
             // A lost notice must not cost the user the track.
@@ -302,8 +303,9 @@ struct Ask<'a> {
 
 /// Look `query_type` up through `backend` and put the track in the place `r`
 /// holds. The lookup runs with no lease held: the lease is taken again only for
-/// the fill. `log` is given the play-log line, when the lookup produced one,
-/// before the fill and whether or not it succeeds: a play that fell back, or
+/// the fill. The queue entry carries `ask`'s requester, and `log` writes the
+/// play-log row (the metadata, the requester's id and name) when the lookup
+/// produced metadata, before the fill and whether or not it succeeds: a play that fell back, or
 /// was rescued, is still a play.
 async fn lookup_and_settle<S: ReplySink>(
     data: &MusicData,
@@ -312,7 +314,7 @@ async fn lookup_and_settle<S: ReplySink>(
     r: Reservation,
     ask: Ask<'_>,
     query_type: &QueryType,
-    log: impl FnOnce(PlayLogLine),
+    log: impl FnOnce(AuxMetadata, Option<UserId>, Option<String>),
 ) -> Result<PlayedInto, CrackedError> {
     let source = source_of(query_type);
     let at = match r.at() {
@@ -321,18 +323,16 @@ async fn lookup_and_settle<S: ReplySink>(
     };
     let lookup = Lookup {
         query: query_type.clone(),
-        user: ask.user,
-        username: ask.username.to_owned(),
         at,
     };
     let backend = Noticing::new(data.backend.as_ref(), sink);
     let queued = match backend.resolve(lookup).await {
-        Err(e) => Err(e),
+        Err(e) => Err(CrackedError::from(e)),
         Ok(found) => {
-            if let Some(line) = found.log {
-                log(line);
+            if let Some(metadata) = found.metadata.clone() {
+                log(metadata, Some(ask.user), Some(ask.username.to_owned()));
             }
-            Ok(found.track)
+            Ok(new_track(found.source, found.metadata, Some(ask.user)))
         },
     };
     let played = settle(data, actor, r, queued).await;
@@ -361,7 +361,7 @@ pub async fn queue_into(
     // while the track resolved.
     ctx.data().autoplay_buffer.clear(guild_id);
     let user = ctx.author().id;
-    let username = ctx.user_id_to_username_or_default(user).await;
+    let username = ctx.author().name.to_string();
     lookup_and_settle(
         &ctx.data().music_data(),
         &PoiseReplies(ctx),
@@ -373,7 +373,7 @@ pub async fn queue_into(
             username: &username,
         },
         query_type,
-        |line| ctx.queue_metadata_write(line.metadata, line.user_id, line.username),
+        |metadata, user_id, username| ctx.queue_metadata_write(metadata, user_id, username),
     )
     .await
 }
@@ -507,7 +507,7 @@ async fn load_list<S, L, D, DFut>(
 ) -> (ListOutcome, Result<(), CrackedError>)
 where
     S: ReplySink,
-    L: Fn(PlayLogLine),
+    L: Fn(AuxMetadata, Option<UserId>, Option<String>),
     D: Fn() -> DFut,
     DFut: std::future::Future<Output = ()>,
 {
@@ -578,7 +578,7 @@ where
                 && queue.is_pending(id)
         };
         let backend = Noticing::new(backend, sink);
-        let (live, backend, username) = (&live, &backend, &username);
+        let (live, backend) = (&live, &backend);
         let mut results = futures::stream::iter(queries.into_iter().zip(labels).zip(reservations))
             .map(|((query, label), r)| async move {
                 let source = source_of(&query);
@@ -589,14 +589,13 @@ where
                     data.autoplay_buffer.clear(guild);
                     let lookup = Lookup {
                         query,
-                        user,
-                        username: username.clone(),
                         at: For::Back,
                     };
                     Some(
                         tokio::time::timeout(LIST_LOOKUP_TIMEOUT, backend.resolve(lookup))
                             .await
-                            .unwrap_or(Err(CrackedError::Other("The lookup timed out"))),
+                            .unwrap_or(Err(LookupError::TimedOut))
+                            .map_err(CrackedError::from),
                     )
                 } else {
                     None
@@ -625,10 +624,11 @@ where
             if let Some(result) = result.filter(|_| live(r.id())) {
                 match result {
                     Ok(found) => {
-                        if let Some(line) = found.log {
-                            log(line);
+                        if let Some(metadata) = found.metadata.clone() {
+                            log(metadata, Some(user), Some(username.clone()));
                         }
-                        match settle(data, actor.clone(), r, Ok(found.track)).await {
+                        let track = new_track(found.source, found.metadata, Some(user));
+                        match settle(data, actor.clone(), r, Ok(track)).await {
                             Ok(PlayedInto::Queued(_)) => {
                                 outcome.queued += 1;
                                 note_started([source], guild);
@@ -712,7 +712,7 @@ pub async fn queue_keyword_list_back(
     ctx.data().autoplay_buffer.clear(guild_id);
     let user = ctx.author().id;
     // Once per command, not per track.
-    let username = ctx.user_id_to_username_or_default(user).await;
+    let username = ctx.author().name.to_string();
     let data = ctx.data().music_data();
     let job = ListJob {
         data: &data,
@@ -729,7 +729,7 @@ pub async fn queue_keyword_list_back(
         reply,
         job,
         data.backend.as_ref(),
-        |line| ctx.queue_metadata_write(line.metadata, line.user_id, line.username),
+        |metadata, user_id, username| ctx.queue_metadata_write(metadata, user_id, username),
         || redraw_queue(ctx, guild_id),
     )
     .await;
@@ -1031,8 +1031,6 @@ mod play_history_wiring_tests {
 
     /// Any call that puts metadata on the db worker channel.
     const SENDERS: &[&str] = &[
-        "send_track_metadata_write_msg(",
-        "send_resolved_metadata_write_msg(",
         "send_resolved_metadata_write_msgs(",
         "queue_metadata_write(",
     ];
@@ -1553,6 +1551,13 @@ mod backend_tests {
         Actor::web(USER, "test")
     }
 
+    /// One play-log write, as the command is asked to make it.
+    struct Row {
+        metadata: AuxMetadata,
+        user_id: Option<UserId>,
+        username: Option<String>,
+    }
+
     /// The test data with `scripted` as its backend.
     fn data_over(scripted: &Arc<ScriptedBackend>) -> MusicData {
         MusicData {
@@ -1566,11 +1571,7 @@ mod backend_tests {
     async fn play(
         scripted: &Arc<ScriptedBackend>,
         query: &QueryType,
-    ) -> (
-        Vec<PlayLogLine>,
-        FakeReplies,
-        Result<PlayedInto, CrackedError>,
-    ) {
+    ) -> (Vec<Row>, FakeReplies, Result<PlayedInto, CrackedError>) {
         let data = data_over(scripted);
         let replies = FakeReplies::default();
         let guard = data
@@ -1591,7 +1592,13 @@ mod backend_tests {
                 username: "Ada",
             },
             query,
-            |line| logs.lock().unwrap().push(line),
+            |metadata, user_id, username| {
+                logs.lock().unwrap().push(Row {
+                    metadata,
+                    user_id,
+                    username,
+                });
+            },
         )
         .await;
         (logs.into_inner().unwrap(), replies, played)
@@ -1606,17 +1613,20 @@ mod backend_tests {
     }
 
     #[tokio::test]
-    async fn a_single_play_asks_the_backend_once_with_the_authors_id_and_name() {
+    async fn a_single_play_queues_the_author_as_requester_and_logs_their_id_and_name() {
         let scripted = Arc::new(ScriptedBackend::new());
         let query = QueryType::Keywords("song".into());
         let (logs, replies, played) = play(&scripted, &query).await;
-        assert!(matches!(played, Ok(PlayedInto::Queued(_))), "{played:?}");
+        let Ok(PlayedInto::Queued(entry)) = played else {
+            panic!("expected a fill: {played:?}");
+        };
+        assert_eq!(entry.requester, Some(Requester::from_stored(USER)));
+        assert_eq!(entry.meta.and_then(|m| m.title).as_deref(), Some("song"));
         let asked = scripted.lookups();
         assert_eq!(asked.len(), 1, "asked once");
-        assert_eq!(asked[0].user, USER);
-        assert_eq!(asked[0].username, "Ada");
         assert_eq!(asked[0].at, For::Back);
         assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].metadata.title.as_deref(), Some("song"));
         assert_eq!(logs[0].user_id, Some(USER));
         assert_eq!(logs[0].username.as_deref(), Some("Ada"));
         assert!(replies.ops().is_empty(), "no notice for an ordinary play");
@@ -1644,7 +1654,7 @@ mod backend_tests {
                 username: "Ada",
             },
             &query,
-            |_| {},
+            |_, _, _| {},
         )
         .await;
         assert!(matches!(played, Ok(PlayedInto::Queued(_))), "{played:?}");
@@ -1739,7 +1749,7 @@ mod list_tests {
 
     #[async_trait]
     impl Backend for Probe<'_> {
-        async fn resolve(&self, lookup: Lookup) -> Result<Found, CrackedError> {
+        async fn resolve(&self, lookup: Lookup) -> Result<Found, LookupError> {
             if let Some(hook) = &self.hook {
                 hook(&lookup).await;
             }
@@ -1751,12 +1761,19 @@ mod list_tests {
         }
     }
 
+    /// One play-log write, as the load is asked to make it.
+    struct Row {
+        metadata: AuxMetadata,
+        user_id: Option<UserId>,
+        username: Option<String>,
+    }
+
     /// The play-log lines a load wrote.
     #[derive(Default)]
-    struct Logs(Mutex<Vec<PlayLogLine>>);
+    struct Logs(Mutex<Vec<Row>>);
 
     impl Logs {
-        fn put(&self, line: PlayLogLine) {
+        fn put(&self, line: Row) {
             self.0.lock().unwrap().push(line);
         }
 
@@ -1795,7 +1812,7 @@ mod list_tests {
             &7,
             job(data, queries(n), concurrency),
             script,
-            |_| {},
+            |_, _, _| {},
             || async {},
         )
         .await
@@ -1860,7 +1877,7 @@ mod list_tests {
             &7,
             job(&data, queries(3), 4),
             &script,
-            |_| {},
+            |_, _, _| {},
             || async {},
         )
         .await;
@@ -1952,7 +1969,7 @@ mod list_tests {
             &7,
             job(&data, queries(12), 2),
             &script,
-            |_| {},
+            |_, _, _| {},
             || async {},
         )
         .await;
@@ -2003,7 +2020,7 @@ mod list_tests {
             &7,
             job(&data, queries(12), 2),
             &script,
-            |_| {},
+            |_, _, _| {},
             || async {},
         )
         .await;
@@ -2038,7 +2055,7 @@ mod list_tests {
             &7,
             job(&data, queries(4), 4),
             &script,
-            |_| {},
+            |_, _, _| {},
             || async {},
         );
         let (_, result) = tokio::time::timeout(Duration::from_secs(30), load)
@@ -2082,7 +2099,13 @@ mod list_tests {
             &7,
             job(&data, queries(3), 4),
             &script,
-            |line| logs.put(line),
+            |metadata, user_id, username| {
+                logs.put(Row {
+                    metadata,
+                    user_id,
+                    username,
+                });
+            },
             || async {},
         )
         .await;
@@ -2120,18 +2143,39 @@ mod list_tests {
     }
 
     #[tokio::test]
-    async fn every_lookup_of_a_list_carries_the_requesting_user_and_name() {
+    async fn a_list_track_is_queued_for_the_requester_and_logged_under_their_name() {
         let data = test_music_data();
         let replies = FakeReplies::default();
         let script = Probe::new(ScriptedBackend::new());
         let scripted = script.scripted();
-        let (outcome, _) = load(&data, &replies, 3, 2, &script).await;
+        let logs = Logs::default();
+        let (outcome, _) = load_list(
+            &replies,
+            &7,
+            job(&data, queries(3), 2),
+            &script,
+            |metadata, user_id, username| {
+                logs.put(Row {
+                    metadata,
+                    user_id,
+                    username,
+                });
+            },
+            || async {},
+        )
+        .await;
         assert_eq!(outcome.queued, 3);
         let lookups = scripted.lookups();
         assert_eq!(lookups.len(), 3);
-        assert!(lookups
+        assert!(lookups.iter().all(|l| l.at == For::Back));
+        for entry in data.queues.get(GUILD).entries() {
+            assert_eq!(entry.requester, Some(Requester::from_stored(USER)));
+        }
+        let rows = logs.0.lock().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows
             .iter()
-            .all(|l| l.user == USER && l.username == "tester" && l.at == For::Back));
+            .all(|r| r.user_id == Some(USER) && r.username.as_deref() == Some("tester")));
     }
 
     #[tokio::test]
@@ -2164,7 +2208,13 @@ mod list_tests {
             &7,
             job(&data, queries(4), 4),
             &script,
-            |line| logs.put(line),
+            |metadata, user_id, username| {
+                logs.put(Row {
+                    metadata,
+                    user_id,
+                    username,
+                });
+            },
             || async {},
         )
         .await;
@@ -2216,7 +2266,7 @@ mod list_tests {
             &7,
             job(&data, queries(3), 1),
             &script,
-            |_| {},
+            |_, _, _| {},
             || async {},
         )
         .await;

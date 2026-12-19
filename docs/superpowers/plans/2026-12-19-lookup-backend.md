@@ -13,7 +13,7 @@
 ## Rulings made while planning (to tell the owner)
 
 1. The result carries an optional in-process `Warm` input, so the trait's output is not fully "plain data". A remote backend returns none. Cost: none now; a remote backend's tracks start from the link.
-2. No serde derives are added to the request or result. They hold only owned data and ids, so derives can be added when something crosses a process. Cost: that work is done later.
+2. No wire format. `QueryType` holds a songbird `YoutubeDl` and a serenity `Attachment`, so it cannot simply derive serde; a remote backend will need its own wire form of the query.
 3. The rescue notice is sent by the command, at most once per `/play`. Today a list would send it once per rescued track. Cost: a list with several rescued tracks says so once.
 4. Only the `/play` paths in `queue_logged.rs` move to the backend. Autoplay, the guessing-game clip and the dashboard add keep their direct calls.
 
@@ -49,11 +49,11 @@
 **Interfaces:**
 - Produces, in `crack_music::music::lookup`:
   - `pub enum For { Back, Front }` — which chain: `Back` is the three-step chain, `Front` is `get_track_source_and_metadata` only.
-  - `pub struct Lookup { pub query: QueryType, pub user: UserId, pub username: String, pub at: For }`.
+  - `pub struct Lookup { pub query: QueryType, pub at: For }` — who asked is the caller's business; the backend neither receives nor echoes it.
   - `pub enum Via { Client, Fallback, Node }` — which step answered (`ct_client`; `get_track_source_and_metadata`; the Lavalink node).
-  - `pub struct PlayLogLine { pub metadata: AuxMetadata, pub user_id: Option<UserId>, pub username: Option<String> }` — exactly the three arguments `queue_metadata_write` takes today, for either result shape.
-  - `pub struct Found { pub track: QueuedTrack, pub log: PlayLogLine, pub via: Via }`.
-  - `#[async_trait] pub trait Backend: Send + Sync { async fn resolve(&self, lookup: Lookup) -> Result<Found, CrackedError>; }`
+  - `pub struct Found { pub source: PlaySource, pub metadata: Option<AuxMetadata>, pub via: Via }` — what a lookup produces. The caller makes the queue entry (`new_track(source, metadata, Some(user))`) and the play-log write (`queue_metadata_write`, only when `metadata` is `Some`, under the author's id and `author().name`). There is no `PlayLogLine`.
+  - `pub enum LookupError { Failed(CrackedError), TimedOut, Unavailable(String) }` with `Display` giving today's user-facing text and `From<LookupError> for CrackedError`.
+  - `#[async_trait] pub trait Backend: Send + Sync { async fn resolve(&self, lookup: Lookup) -> Result<Found, LookupError>; }`
   - `pub struct LocalBackend { .. }` with `LocalBackend::new(ct_client: CrackTrackClient<'static>) -> Self`; it reads the Lavalink node through `lavalink::active()` as today.
   - `#[cfg(any(test, feature = "<the crate's existing test-support feature, if any>"))] pub struct ScriptedBackend` — answers per query label from a table, with an optional delay per label, and records the lookups it was asked for in order. If the crate has no test-support feature, make it `pub` under `#[cfg(test)]` here and say in the report how `crack-core` tests should get one (Task 2 needs it).
 - The error returned when every step fails is the same value the chain returns today (the fallback's error).
@@ -81,7 +81,7 @@
 - Modify: `CHANGELOG.md`, `Cargo.toml` (`0.55.2`), `Cargo.lock`
 
 **Interfaces:**
-- Consumes: Task 1's `Backend`, `Lookup`, `For`, `Found`, `Via`, `PlayLogLine`, `ScriptedBackend`; `MusicData.backend`.
+- Consumes: Task 1's `Backend`, `Lookup`, `For`, `Found`, `Via`, `LookupError`, `ScriptedBackend`; `MusicData.backend`.
 - Produces: no new public API. `load_list` takes `&dyn Backend` in place of its `resolve` closure (one seam, not two). `resolve_back`, `resolve_front`, `rescue_on_lavalink` and `Resolution` are deleted from `crack-core` if nothing else uses them; `ready_query` stays if another caller needs it.
 
 - [ ] **Step 1: Failing tests**

@@ -10,14 +10,13 @@ use crate::http_utils;
 use crate::music::{
     lavalink::{self, node::NodeApi, rescue::rescue, Route},
     player::PlaySource,
-    queue::{build_track, new_track, QueuedTrack, TrackReadyData},
+    queue::{build_track, TrackReadyData},
     NewQueryType,
 };
 use crack_common::errors::{CrackedError, Error};
 use crack_metrics::{FailureReason, ResolveOutcome, Source};
 use crack_testing::{CrackTrackClient, ResolvedTrack};
 use crack_types::{NewAuxMetadata, QueryType};
-use serenity::all::UserId;
 use serenity::async_trait;
 use songbird::input::AuxMetadata;
 use std::sync::Arc;
@@ -32,13 +31,11 @@ pub enum For {
     Front,
 }
 
-/// One query to look up, and who asked.
+/// One query to look up. Who asked is the caller's business: the backend
+/// neither receives nor echoes it.
 #[derive(Debug, Clone)]
 pub struct Lookup {
     pub query: QueryType,
-    pub user: UserId,
-    /// The requester's name, for the play log and the Lavalink entry.
-    pub username: String,
     pub at: For,
 }
 
@@ -54,29 +51,72 @@ pub enum Via {
     Node,
 }
 
-/// What the play log is given: the three arguments of `queue_metadata_write`.
-#[derive(Debug, Clone)]
-pub struct PlayLogLine {
-    pub metadata: AuxMetadata,
-    pub user_id: Option<UserId>,
-    pub username: Option<String>,
-}
-
-/// A found track.
+/// What a lookup produced: how to play it and what is known about it. The
+/// caller makes the queue entry and the play-log row from this and the
+/// requester it holds.
+#[derive(Debug)]
 pub struct Found {
-    pub track: QueuedTrack,
+    pub source: PlaySource,
     /// `None` when the lookup produced no metadata, as `ct_client` may not:
     /// there is nothing to log, and the track still plays.
-    pub log: Option<PlayLogLine>,
+    pub metadata: Option<AuxMetadata>,
     pub via: Via,
+}
+
+/// Why a lookup gave no track.
+#[derive(Debug)]
+pub enum LookupError {
+    /// Every step failed: the last one's error.
+    Failed(CrackedError),
+    /// The lookup ran out of time.
+    TimedOut,
+    /// The backend could not be asked at all; the text says why.
+    Unavailable(String),
+}
+
+impl std::fmt::Display for LookupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Failed(e) => e.fmt(f),
+            Self::TimedOut => f.write_str(TIMED_OUT),
+            Self::Unavailable(why) => write!(f, "{UNAVAILABLE}: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for LookupError {}
+
+/// What a user is told of a lookup that ran out of time.
+const TIMED_OUT: &str = "The lookup timed out";
+/// What a user is told of a backend that could not be asked.
+const UNAVAILABLE: &str = "The lookup service is unavailable";
+
+impl From<CrackedError> for LookupError {
+    fn from(e: CrackedError) -> Self {
+        Self::Failed(e)
+    }
+}
+
+impl From<LookupError> for CrackedError {
+    fn from(e: LookupError) -> Self {
+        match e {
+            LookupError::Failed(e) => e,
+            LookupError::TimedOut => CrackedError::Other(TIMED_OUT),
+            LookupError::Unavailable(why) => {
+                // The user is told the fixed text; the reason is for the log.
+                tracing::warn!("lookup backend unavailable: {why}");
+                CrackedError::Other(UNAVAILABLE)
+            },
+        }
+    }
 }
 
 /// Where a lookup is answered.
 #[async_trait]
 pub trait Backend: Send + Sync {
     /// # Errors
-    /// Every step failed: the last one's error.
-    async fn resolve(&self, lookup: Lookup) -> Result<Found, CrackedError>;
+    /// [`LookupError::Failed`] when every step failed (the last one's error).
+    async fn resolve(&self, lookup: Lookup) -> Result<Found, LookupError>;
 }
 
 /// Which source a query belongs to, for the playback metrics.
@@ -163,7 +203,7 @@ trait Steps: Send + Sync {
     /// `ct_client`.
     async fn client(&self, query: &QueryType) -> Result<ResolvedTrack<'static>, Error>;
     /// `get_track_source_and_metadata`, as the user's own track.
-    async fn fallback(&self, lookup: &Lookup) -> Result<TrackReadyData, CrackedError>;
+    async fn fallback(&self, query: &QueryType) -> Result<TrackReadyData, CrackedError>;
     /// The Lavalink node, when one is configured and connected.
     fn node(&self) -> Option<(Arc<dyn NodeApi>, Route)>;
 }
@@ -179,8 +219,8 @@ impl Steps for Live {
         self.ct_client.resolve_track(query.clone()).await
     }
 
-    async fn fallback(&self, lookup: &Lookup) -> Result<TrackReadyData, CrackedError> {
-        let qt = NewQueryType(lookup.query.clone());
+    async fn fallback(&self, query: &QueryType) -> Result<TrackReadyData, CrackedError> {
+        let qt = NewQueryType(query.clone());
         let (source, metadata_vec): (PlaySource, Vec<NewAuxMetadata>) =
             qt.get_track_source_and_metadata(None).await?;
         let metadata = match metadata_vec.first() {
@@ -192,8 +232,8 @@ impl Steps for Live {
         Ok(TrackReadyData {
             source,
             metadata,
-            user_id: Some(lookup.user),
-            username: Some(lookup.username.clone()),
+            user_id: None,
+            username: None,
         })
     }
 
@@ -223,15 +263,7 @@ impl LocalBackend {
     async fn rescue_on_lavalink(&self, lookup: &Lookup) -> Option<TrackReadyData> {
         let url = lavalink_link(&lookup.query)?;
         let (node, route) = self.steps.node()?;
-        match rescue(
-            node.as_ref(),
-            route,
-            url,
-            Some(lookup.user),
-            Some(lookup.username.clone()),
-        )
-        .await
-        {
+        match rescue(node.as_ref(), route, url, None, None).await {
             Ok(ready) => Some(ready),
             Err(reason) => {
                 tracing::warn!("Lavalink could not take {url} either: {reason}");
@@ -242,7 +274,7 @@ impl LocalBackend {
 
     /// Resolve for the back of the queue: `ct_client`, then the `ready_query`
     /// fallback, then the Lavalink node.
-    async fn resolve_back(&self, lookup: &Lookup) -> Result<Found, CrackedError> {
+    async fn resolve_back(&self, lookup: &Lookup) -> Result<Found, LookupError> {
         let query_type = &lookup.query;
         let source = source_of(query_type);
         let begin = std::time::Instant::now();
@@ -256,7 +288,7 @@ impl LocalBackend {
                 tracing::warn!(
                     "ct_client could not resolve {query_type:?}, falling back to ready_query: {e1}"
                 );
-                Some(self.steps.fallback(lookup).await)
+                Some(self.steps.fallback(query_type).await)
             },
         };
         // Both resolvers failed: the Lavalink node may still play it (a signed-in
@@ -272,17 +304,17 @@ impl LocalBackend {
         // One resolve per user track: the final outcome over both attempts' wall time.
         note_resolve_attempts(source, &attempt, fallback.as_ref(), begin.elapsed());
         match (attempt, fallback) {
-            (Ok(resolved), _) => found_of_resolved(resolved.with_user_id(lookup.user), lookup),
+            (Ok(resolved), _) => Ok(found_of_resolved(&resolved)?),
             (Err(_), Some(readied)) => Ok(found_of_ready(readied?, Via::Fallback)),
             // The fallback runs exactly when the first attempt failed.
-            (Err(_), None) => Err(CrackedError::Other("no fallback after a failed resolve")),
+            (Err(_), None) => Err(CrackedError::Other("no fallback after a failed resolve").into()),
         }
     }
 
     /// Resolve for the front of the queue: `ready_query` only.
-    async fn resolve_front(&self, lookup: &Lookup) -> Result<Found, CrackedError> {
+    async fn resolve_front(&self, lookup: &Lookup) -> Result<Found, LookupError> {
         let begin = std::time::Instant::now();
-        let readied = self.steps.fallback(lookup).await;
+        let readied = self.steps.fallback(&lookup.query).await;
         note_resolve(source_of(&lookup.query), &readied, begin.elapsed());
         Ok(found_of_ready(readied?, Via::Fallback))
     }
@@ -290,7 +322,7 @@ impl LocalBackend {
 
 #[async_trait]
 impl Backend for LocalBackend {
-    async fn resolve(&self, lookup: Lookup) -> Result<Found, CrackedError> {
+    async fn resolve(&self, lookup: Lookup) -> Result<Found, LookupError> {
         match lookup.at {
             For::Back => self.resolve_back(&lookup).await,
             For::Front => self.resolve_front(&lookup).await,
@@ -298,45 +330,30 @@ impl Backend for LocalBackend {
     }
 }
 
-/// A found track from a link-first resolver, as the caller will queue and log it.
+/// A found track from a link-first resolver.
 fn found_of_ready(ready: TrackReadyData, via: Via) -> Found {
     let TrackReadyData {
-        source,
-        metadata,
-        user_id,
-        username,
+        source, metadata, ..
     } = ready;
-    let NewAuxMetadata(aux) = metadata.clone();
+    let NewAuxMetadata(aux) = metadata;
     Found {
-        track: new_track(source, Some(metadata.into()), user_id),
-        log: Some(PlayLogLine {
-            metadata: aux,
-            user_id,
-            username,
-        }),
+        source,
+        metadata: Some(aux),
         via,
     }
 }
 
 /// A found track from `ct_client`.
 ///
-/// 🪤 [`ResolvedTrack`] carries no username -- it is built by `ct_client`,
-/// which never saw the invoking message -- so the requester's name comes from
-/// the lookup. Passing `None` instead would write every play under an empty
-/// username.
-fn found_of_resolved(
-    resolved: ResolvedTrack<'static>,
-    lookup: &Lookup,
-) -> Result<Found, CrackedError> {
-    let track = build_track(&resolved, http_utils::get_client_old())?;
-    let log = resolved.metadata.map(|metadata| PlayLogLine {
-        metadata,
-        user_id: Some(resolved.user_id),
-        username: Some(lookup.username.clone()),
-    });
+/// # Errors
+/// The link is not one yt-dlp may be given: the track would never play.
+fn found_of_resolved(resolved: &ResolvedTrack<'static>) -> Result<Found, CrackedError> {
+    // The queue entry is the caller's to make; building one here is the check
+    // that the track can be played.
+    drop(build_track(resolved, http_utils::get_client_old())?);
     Ok(Found {
-        track,
-        log,
+        source: PlaySource::url(resolved.get_url()),
+        metadata: resolved.metadata.clone(),
         via: Via::Client,
     })
 }
@@ -350,8 +367,8 @@ pub use scripted::ScriptedBackend;
 
 #[cfg(any(test, feature = "test-support"))]
 mod scripted {
-    use super::{Backend, For, Found, Lookup, PlayLogLine, Via};
-    use crate::music::{player::PlaySource, queue::new_track};
+    use super::{Backend, For, Found, Lookup, LookupError, Via};
+    use crate::music::player::PlaySource;
     use crack_common::errors::CrackedError;
     use crack_types::QueryType;
     use serenity::async_trait;
@@ -451,7 +468,7 @@ mod scripted {
 
     #[async_trait]
     impl Backend for ScriptedBackend {
-        async fn resolve(&self, lookup: Lookup) -> Result<Found, CrackedError> {
+        async fn resolve(&self, lookup: Lookup) -> Result<Found, LookupError> {
             let name = label(&lookup.query);
             let script = self
                 .scripts
@@ -468,7 +485,7 @@ mod scripted {
                 tokio::time::sleep(delay).await;
             }
             if script.fails {
-                return Err(CrackedError::Other("no luck"));
+                return Err(CrackedError::Other("no luck").into());
             }
             let metadata = AuxMetadata {
                 title: Some(name.clone()),
@@ -480,16 +497,8 @@ mod scripted {
                 (false, For::Front) => Via::Fallback,
             };
             Ok(Found {
-                track: new_track(
-                    PlaySource::url(format!("https://example.invalid/{name}")),
-                    Some(metadata.clone()),
-                    Some(lookup.user),
-                ),
-                log: Some(PlayLogLine {
-                    metadata,
-                    user_id: Some(lookup.user),
-                    username: Some(lookup.username),
-                }),
+                source: PlaySource::url(format!("https://example.invalid/{name}")),
+                metadata: Some(metadata),
                 via,
             })
         }
@@ -510,7 +519,6 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
 
     const VIDEO: &str = "https://www.youtube.com/watch?v=gated000001";
-    const USER: UserId = UserId::new(42);
 
     /// A node that answers every load with one track, and counts the loads.
     struct Loader {
@@ -603,7 +611,7 @@ mod tests {
                 .take()
                 .expect("client asked once")
         }
-        async fn fallback(&self, _: &Lookup) -> Result<TrackReadyData, CrackedError> {
+        async fn fallback(&self, _: &QueryType) -> Result<TrackReadyData, CrackedError> {
             self.calls.lock().unwrap().push("fallback");
             self.fallback
                 .lock()
@@ -636,8 +644,8 @@ mod tests {
                 title: Some(title.to_owned()),
                 ..AuxMetadata::default()
             }),
-            user_id: Some(USER),
-            username: Some("Ada".to_owned()),
+            user_id: None,
+            username: None,
         }
     }
 
@@ -646,12 +654,7 @@ mod tests {
     }
 
     fn lookup(query: QueryType, at: For) -> Lookup {
-        Lookup {
-            query,
-            user: USER,
-            username: "Ada".to_owned(),
-            at,
-        }
+        Lookup { query, at }
     }
 
     fn back(query: QueryType) -> Lookup {
@@ -664,7 +667,7 @@ mod tests {
     }
 
     fn link_of(found: Found) -> PlayLink {
-        found.track.into_new_entry().source.link
+        found.source.link
     }
 
     #[tokio::test]
@@ -687,8 +690,8 @@ mod tests {
             .expect("found");
         assert_eq!(found.via, Via::Fallback);
         assert_eq!(fake.calls(), ["client", "fallback"]);
-        let log = found.log.clone().expect("a log line");
-        assert_eq!(log.metadata.title.as_deref(), Some("two"));
+        let metadata = found.metadata.clone().expect("metadata");
+        assert_eq!(metadata.title.as_deref(), Some("two"));
         assert_eq!(
             link_of(found),
             PlayLink::Url("https://www.youtube.com/watch?v=two".to_owned())
@@ -704,9 +707,8 @@ mod tests {
             .await
             .expect("the node took it");
         assert_eq!(found.via, Via::Node);
-        let log = found.log.clone().expect("a log line");
-        assert_eq!(log.user_id, Some(USER));
-        assert_eq!(log.username.as_deref(), Some("Ada"));
+        let metadata = found.metadata.clone().expect("metadata");
+        assert_eq!(metadata.title.as_deref(), Some("A Gated Song"));
         assert_eq!(link_of(found), PlayLink::Lavalink(VIDEO.to_owned()));
         let node = fake.node.as_ref().unwrap();
         assert_eq!(node.asked.lock().unwrap().as_slice(), [VIDEO]);
@@ -724,8 +726,7 @@ mod tests {
             let error = over(&fake)
                 .resolve(back(query))
                 .await
-                .err()
-                .expect("an error");
+                .expect_err("an error");
             assert_eq!(
                 error.to_string(),
                 CrackedError::Other("no results").to_string()
@@ -744,8 +745,7 @@ mod tests {
         let error = over(&fake)
             .resolve(back(QueryType::VideoLink(VIDEO.into())))
             .await
-            .err()
-            .expect("an error");
+            .expect_err("an error");
         assert_eq!(
             error.to_string(),
             CrackedError::Other("sign in").to_string()
@@ -772,8 +772,7 @@ mod tests {
         let error = over(&fake)
             .resolve(lookup(QueryType::VideoLink(VIDEO.into()), For::Front))
             .await
-            .err()
-            .expect("an error");
+            .expect_err("an error");
         assert_eq!(
             error.to_string(),
             CrackedError::Other("sign in").to_string()
@@ -784,10 +783,7 @@ mod tests {
     fn counted(
         fake: Fake,
         query: QueryType,
-    ) -> (
-        Result<Found, CrackedError>,
-        crack_metrics::testing::Captured,
-    ) {
+    ) -> (Result<Found, LookupError>, crack_metrics::testing::Captured) {
         let fake = Arc::new(fake);
         let backend = over(&fake);
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -876,17 +872,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_log_line_carries_the_requesting_user_and_name() {
+    async fn each_step_returns_its_link_and_metadata_and_no_requester() {
         let fake = Arc::new(Fake::new(Ok(resolved("one")), Ok(ready("two"))));
         let found = over(&fake)
             .resolve(back(QueryType::Keywords("one".into())))
             .await
             .expect("found");
         assert_eq!(found.via, Via::Client);
-        let log = found.log.expect("a log line");
-        assert_eq!(log.user_id, Some(USER));
-        assert_eq!(log.username.as_deref(), Some("Ada"));
-        assert_eq!(log.metadata.title.as_deref(), Some("one"));
+        assert_eq!(
+            found.metadata.expect("metadata").title.as_deref(),
+            Some("one")
+        );
 
         let fake = Arc::new(Fake::new(Err(broken()), Ok(ready("two"))));
         let found = over(&fake)
@@ -894,13 +890,46 @@ mod tests {
             .await
             .expect("found");
         assert_eq!(found.via, Via::Fallback);
-        let log = found.log.expect("a log line");
-        assert_eq!(log.user_id, Some(USER));
-        assert_eq!(log.username.as_deref(), Some("Ada"));
+        assert_eq!(
+            found.metadata.expect("metadata").title.as_deref(),
+            Some("two")
+        );
+    }
+
+    #[test]
+    fn a_lookup_error_reads_as_the_text_the_user_always_saw() {
+        let failed = LookupError::Failed(CrackedError::Other("no results"));
+        assert_eq!(
+            failed.to_string(),
+            CrackedError::Other("no results").to_string()
+        );
+        assert_eq!(LookupError::TimedOut.to_string(), "The lookup timed out");
+        assert_eq!(
+            LookupError::Unavailable("down".into()).to_string(),
+            "The lookup service is unavailable: down"
+        );
+    }
+
+    #[test]
+    fn a_lookup_error_becomes_the_same_cracked_error_text() {
+        let to_text = |e: LookupError| CrackedError::from(e).to_string();
+        assert_eq!(
+            to_text(LookupError::Failed(CrackedError::Other("sign in"))),
+            "sign in"
+        );
+        assert_eq!(to_text(LookupError::TimedOut), "The lookup timed out");
+        assert_eq!(
+            to_text(LookupError::Unavailable("down".into())),
+            "The lookup service is unavailable"
+        );
+        assert!(matches!(
+            CrackedError::from(LookupError::Failed(CrackedError::Other("x"))),
+            CrackedError::Other("x")
+        ));
     }
 
     #[tokio::test]
-    async fn a_client_track_with_no_metadata_has_no_log_line() {
+    async fn a_client_track_with_no_metadata_has_none() {
         let bare = ResolvedTrack {
             metadata: None,
             search_video: None,
@@ -918,7 +947,7 @@ mod tests {
             .await
             .expect("found");
         assert_eq!(found.via, Via::Client);
-        assert!(found.log.is_none());
+        assert!(found.metadata.is_none());
     }
 
     #[tokio::test(start_paused = true)]
@@ -929,10 +958,10 @@ mod tests {
         let ask = |q: &str| lookup(QueryType::Keywords(q.into()), For::Back);
 
         let found = backend.resolve(ask("fast")).await.expect("found");
-        let log = found.log.clone().expect("a log line");
-        assert_eq!(log.metadata.title.as_deref(), Some("fast"));
-        assert_eq!(log.user_id, Some(USER));
-        assert_eq!(log.username.as_deref(), Some("Ada"));
+        assert_eq!(
+            found.metadata.as_ref().and_then(|m| m.title.as_deref()),
+            Some("fast")
+        );
 
         assert!(backend.resolve(ask("bad")).await.is_err());
 
@@ -941,7 +970,7 @@ mod tests {
         assert_eq!(begin.elapsed(), std::time::Duration::from_secs(5));
 
         assert_eq!(backend.asked(), ["fast", "bad", "slow"]);
-        assert_eq!(backend.lookups()[2].user, USER);
+        assert_eq!(backend.lookups()[2].at, For::Back);
     }
 
     #[tokio::test(start_paused = true)]

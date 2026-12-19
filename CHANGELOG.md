@@ -16,8 +16,10 @@ checks both.
 
 - No behaviour change, except that a `/play` of a list in which the Lavalink
   node rescued several tracks says so once, where it would say it once per
-  track. Internally, every `/play` lookup now goes through one backend
-  interface that knows nothing of Discord.
+  track. Internally, the lookups for a single track and for a list added to the
+  end of the queue now go through one backend interface that knows nothing of
+  Discord. A list added with `mode:next` and the playlist listing fetch itself
+  still use the old path.
 
 ## v0.55.1 (2026-12-19)
 
