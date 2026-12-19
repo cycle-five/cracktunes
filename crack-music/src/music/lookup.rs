@@ -364,6 +364,8 @@ mod scripted {
         delay: Option<Duration>,
         fails: bool,
         hangs: bool,
+        /// Answered by the Lavalink node.
+        rescued: bool,
     }
 
     /// See the module's docs: answers per query label, optionally after a
@@ -428,6 +430,12 @@ mod scripted {
             self.script(label, |s| s.hangs = true)
         }
 
+        /// `label` is answered by the Lavalink node ([`Via::Node`]).
+        #[must_use]
+        pub fn rescued(self, label: &str) -> Self {
+            self.script(label, |s| s.rescued = true)
+        }
+
         /// The lookups asked so far, in order.
         #[must_use]
         pub fn lookups(&self) -> Vec<Lookup> {
@@ -466,9 +474,10 @@ mod scripted {
                 title: Some(name.clone()),
                 ..AuxMetadata::default()
             };
-            let via = match lookup.at {
-                For::Back => Via::Client,
-                For::Front => Via::Fallback,
+            let via = match (script.rescued, lookup.at) {
+                (true, _) => Via::Node,
+                (false, For::Back) => Via::Client,
+                (false, For::Front) => Via::Fallback,
             };
             Ok(Found {
                 track: new_track(

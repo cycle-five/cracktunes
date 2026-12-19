@@ -10,6 +10,15 @@ checks both.
 
 ## Unreleased
 
+## v0.55.2 (2026-12-19)
+
+### Changed
+
+- No behaviour change, except that a `/play` of a list in which the Lavalink
+  node rescued several tracks says so once, where it would say it once per
+  track. Internally, every `/play` lookup now goes through one backend
+  interface that knows nothing of Discord.
+
 ## v0.55.1 (2026-12-19)
 
 ### Fixed
