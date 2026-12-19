@@ -205,6 +205,10 @@ struct State {
     chosen: PlayMode,
     /// A `/gp` game owns playback: the queue plays linear until it ends.
     game: bool,
+    /// A track ended and left only loading entries, and nothing has played
+    /// since: if they are all lost, the queue ran dry and needs its
+    /// end-of-queue handling (see [`GuildQueue::take_ran_dry`]).
+    dry: bool,
     /// The requesters with a turn, in the order each first had an item.
     turns: Vec<Requester>,
 }
@@ -820,6 +824,19 @@ impl GuildQueue {
         }
     }
 
+    /// Whether the queue ran dry: a track ended while only loading entries
+    /// followed, nothing has played since, and none is left. True once; the
+    /// caller then gives the guild its end-of-queue handling. A guild that
+    /// was idle before a reservation never reports it.
+    pub fn take_ran_dry(&self) -> bool {
+        let mut st = self.st();
+        let dry = st.dry && st.entries.is_empty();
+        if dry {
+            st.dry = false;
+        }
+        dry
+    }
+
     /// The track the queue played most recently, if any is still remembered.
     #[must_use]
     pub fn last_played(&self) -> Option<QueueEntry> {
@@ -1074,6 +1091,7 @@ impl GuildQueue {
             }
         }
         st.sync_turns();
+        st.dry = false;
         self.reconcile(&mut st, stop);
         len
     }
@@ -1240,6 +1258,7 @@ impl GuildQueue {
             st.paused = false;
             st.looping = false;
             if let Some(id) = current {
+                st.dry = false;
                 if st.prepared == Some(id) {
                     // The player uses its prepared track as it is.
                     st.prepared = None;
@@ -1284,6 +1303,9 @@ impl GuildQueue {
                     }
                     self.forget_if_done(&mut st, item.block);
                     self.reconcile(&mut st, None);
+                    // Only loading entries are left: the end-of-queue
+                    // handling waits for them.
+                    st.dry = st.playing.is_none() && !st.entries.is_empty();
                     item.entry
                 } else if let Some(entry) = st.departing.remove(&id) {
                     if let Some(skipped) = st.skipped.remove(&id) {
@@ -2744,6 +2766,55 @@ mod tests {
         let filled = &q.entries()[3];
         assert_eq!((filled.title(), filled.pending), (Some("c"), false));
         assert_eq!(q.block_of(back.id()), Some(back.block()));
+    }
+
+    /// A track ends with `n` loading entries behind it.
+    async fn ended_with_pending(n: usize) -> (Arc<GuildQueue>, Vec<Reservation>) {
+        let (q, fake) = queue();
+        let v = push(&q, &["a"]);
+        q.settled().await;
+        let rs: Vec<Reservation> = (0..n)
+            .map(|_| q.reserve(user(1), "x".into(), Place::Back))
+            .collect();
+        fake.finish(v[0], SECS(1));
+        q.settled().await;
+        (q, rs)
+    }
+
+    #[tokio::test]
+    async fn an_idle_guild_never_runs_dry_from_a_lost_reservation() {
+        let (q, _fake) = queue();
+        let r = q.reserve(user(1), "x".into(), Place::Back);
+        assert!(q.fail(r.id()));
+        assert!(!q.take_ran_dry());
+    }
+
+    #[tokio::test]
+    async fn a_track_ending_into_a_lost_reservation_runs_dry_once() {
+        let (q, rs) = ended_with_pending(1).await;
+        assert!(q.fail(rs[0].id()));
+        assert!(q.take_ran_dry());
+        assert!(!q.take_ran_dry());
+    }
+
+    #[tokio::test]
+    async fn the_queue_runs_dry_when_the_last_of_two_reservations_is_lost() {
+        let (q, rs) = ended_with_pending(2).await;
+        assert!(q.fail(rs[0].id()));
+        assert!(!q.take_ran_dry());
+        assert!(q.fail(rs[1].id()));
+        assert!(q.take_ran_dry());
+        assert!(!q.take_ran_dry());
+    }
+
+    #[tokio::test]
+    async fn a_filled_reservation_after_the_end_does_not_run_dry() {
+        let (q, rs) = ended_with_pending(1).await;
+        assert!(q.fill(rs[0].id(), entry("x")));
+        q.settled().await;
+        assert!(!q.take_ran_dry());
+        assert!(q.remove_at(0).is_some());
+        assert!(!q.take_ran_dry());
     }
 
     #[tokio::test]

@@ -324,12 +324,17 @@ impl TrackEndHandler {
         }
     }
 
-    /// A loading entry failed or was removed. If that left nothing queued or
-    /// playing, the guild gets the end-of-queue handling a track end gives:
+    /// A loading entry failed or was removed. If a track had ended into it and
+    /// that left nothing queued or playing, the guild gets the end-of-queue handling a track end gives:
     /// "Finished", or autoplay. Anything else queued or playing: nothing.
     pub async fn after_lost_place(&self) {
-        let autoplay = self.data.get_autoplay(self.guild_id).await;
         let queue = self.data.queue(self.guild_id);
+        // Only when a track ended while this place held the queue open: a
+        // guild that was idle before the `/play` hears nothing.
+        if !queue.take_ran_dry() {
+            return;
+        }
+        let autoplay = self.data.get_autoplay(self.guild_id).await;
         let next = queue.current();
         let status = track_end_status(
             self.data.gp_is_active(self.guild_id),
