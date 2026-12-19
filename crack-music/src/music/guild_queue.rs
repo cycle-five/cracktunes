@@ -185,6 +185,8 @@ struct State {
     blocks: Vec<Block>,
     /// Left the list, but the player has not yet said its `Ended`.
     departing: HashMap<Uuid, QueueEntry>,
+    /// When each `departing` entry was stopped; see [`DEPARTING_GRACE`].
+    stopped_at: HashMap<Uuid, tokio::time::Instant>,
     /// The departing entries that were skipped, which are kept as played
     /// when their `Ended` comes. 🪤 Their block must outlive the removal.
     skipped: HashMap<Uuid, Skipped>,
@@ -215,7 +217,23 @@ struct State {
     turns: Vec<Requester>,
 }
 
+/// How long a stopped track's `Ended` is still expected. A player that never
+/// delivers it (a dropped Lavalink connection mid-stop) must not hold the
+/// end of the queue back for good: past this, the entry stays in `departing`
+/// for its `Ended` lookup, but no longer counts as an end still due.
+const DEPARTING_GRACE: Duration = Duration::from_secs(10);
+
 impl State {
+    /// Whether a stopped track's `Ended` is still due, within the grace.
+    fn end_due(&self) -> bool {
+        let now = tokio::time::Instant::now();
+        self.departing.keys().any(|id| {
+            self.stopped_at
+                .get(id)
+                .is_none_or(|at| now.saturating_duration_since(*at) < DEPARTING_GRACE)
+        })
+    }
+
     /// The owner of the lane `block` belongs to.
     fn owner_of(&self, block: Uuid) -> Requester {
         self.blocks
@@ -857,10 +875,10 @@ impl GuildQueue {
     /// What the queue holds now.
     fn left(st: &State) -> Left {
         if st.entries.is_empty() {
-            if st.departing.is_empty() {
-                Left::Nothing
-            } else {
+            if st.end_due() {
                 Left::Departing
+            } else {
+                Left::Nothing
             }
         } else if st.playing.is_some() {
             Left::Ready
@@ -989,6 +1007,7 @@ impl GuildQueue {
         self.forget_if_done(st, item.block);
         if playing {
             st.departing.insert(entry.id, entry.clone());
+            st.stopped_at.insert(entry.id, tokio::time::Instant::now());
             Some((entry.clone(), Some(entry.id)))
         } else {
             st.watchers.remove(&entry.id);
@@ -1343,7 +1362,7 @@ impl GuildQueue {
         }
         if st.dry && st.entries.is_empty() {
             st.dry = false;
-            if st.departing.is_empty() {
+            if !st.end_due() {
                 let _ = self.announce.send(Announce::RanDry);
             }
         }
@@ -1365,6 +1384,7 @@ impl GuildQueue {
                     self.reconcile(&mut st, None);
                     item.entry
                 } else if let Some(entry) = st.departing.remove(&id) {
+                    st.stopped_at.remove(&id);
                     if let Some(skipped) = st.skipped.remove(&id) {
                         if !matches!(ending.kind, EndKind::Failed { .. }) {
                             self.record_played(&mut st, skipped.block, entry.clone(), skipped.link);
@@ -2923,6 +2943,36 @@ mod tests {
         q.settled().await;
         assert_eq!(heard.ran_dry(), 0);
         assert_eq!(heard.ended()[1].left, Left::Nothing);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_track_that_never_ends_stops_holding_the_end_back() {
+        let (q, fake, heard, a) = playing_one().await;
+        fake.auto_end_on_stop(false);
+        let b = push(&q, &["b"])[0];
+        q.settled().await;
+        assert!(q.skip_current().is_some());
+        q.settled().await;
+        tokio::time::advance(DEPARTING_GRACE + SECS(1)).await;
+        fake.finish(b, SECS(1));
+        q.settled().await;
+        let ended = heard.ended();
+        assert_eq!(ended.last().unwrap().entry.id, b);
+        assert_eq!(ended.last().unwrap().left, Left::Nothing);
+        let _ = a;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_load_after_a_stale_stop_runs_dry() {
+        let (q, fake, heard, _a) = playing_one().await;
+        fake.auto_end_on_stop(false);
+        let r = q.reserve(user(1), "x".into(), Place::Back);
+        assert!(q.skip_current().is_some());
+        q.settled().await;
+        tokio::time::advance(DEPARTING_GRACE + SECS(1)).await;
+        assert!(q.fail(r.id()));
+        q.settled().await;
+        assert_eq!(heard.ran_dry(), 1);
     }
 
     #[tokio::test]

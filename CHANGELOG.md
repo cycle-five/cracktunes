@@ -20,6 +20,8 @@ checks both.
   "Finished" on an idle server.
 - Autopause now holds a track that was still loading when the previous one
   ended: it starts paused once it has loaded, instead of playing on.
+- If the music node never confirms that a skipped track stopped, the server
+  now still gets "Finished" (or autoplay) after ten seconds instead of never.
 - `/skip` no longer says it skipped everything while a track is still loading.
 - The dashboard queue marks a loading track as "loading…", with no link or
   length, until it has loaded.
