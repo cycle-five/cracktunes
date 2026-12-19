@@ -287,7 +287,10 @@ pub fn list_reply_line(outcome: &ListOutcome) -> String {
         missing,
     } = outcome;
     if queued == total {
-        return format!("Queued {total} tracks.");
+        return match total {
+            1 => "Queued 1 track.".to_owned(),
+            _ => format!("Queued {total} tracks."),
+        };
     }
     if missing.is_empty() {
         // Places removed by hand: nothing to name.
@@ -579,6 +582,17 @@ fn finish_unshown(played: PlayedInto) -> Result<(), CrackedError> {
 /// long playlist would stall the load waiting on 429 backoff.
 const REDRAW_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// A track's play-log write, held back until its place is filled.
+type LogWrite<'a> = Box<dyn FnOnce() + Send + 'a>;
+
+/// The longest one place's lookup may take. Past it the track counts as not
+/// found: a lookup that hangs would otherwise hold up every place behind it.
+const LIST_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How often a load checks that it still has places to fill while it waits
+/// for the next result.
+const LIST_TICK: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// What one list load works on: the queries, whose places they fill, and how
 /// many lookups may be out at once.
 struct ListJob<'a> {
@@ -601,13 +615,14 @@ struct ListJob<'a> {
 /// longer pending, and the load ends when none of its places is.
 ///
 /// The lease is held for the reservation only. `resolve` is the lookup of one
-/// query (it does its own metrics and metadata write) and `redraw` repaints the
+/// query (it does its own metrics) and returns the track with the play-log
+/// write to run once its place is known to still be wanted; and `redraw` repaints the
 /// queue message; neither runs with the lease held.
 ///
 /// Returns what was queued, and why the load stopped early if it did. An empty
 /// `queued` with names in `missing` is the error "None of the tracks could be
 /// found".
-async fn load_list<S, R, Fut, D, DFut>(
+async fn load_list<S, R, Fut, W, D, DFut>(
     sink: &S,
     reply: &S::Handle,
     job: ListJob<'_>,
@@ -617,7 +632,8 @@ async fn load_list<S, R, Fut, D, DFut>(
 where
     S: ReplySink,
     R: Fn(QueryType) -> Fut,
-    Fut: std::future::Future<Output = Result<QueuedTrack, CrackedError>>,
+    Fut: std::future::Future<Output = Result<(QueuedTrack, W), CrackedError>>,
+    W: FnOnce(),
     D: Fn() -> DFut,
     DFut: std::future::Future<Output = ()>,
 {
@@ -636,7 +652,7 @@ where
         missing: Vec::new(),
     };
     if queries.is_empty() {
-        return (outcome, Err(CrackedError::Other("queries.first()")));
+        return (outcome, Err(CrackedError::Other("No tracks to queue")));
     }
     let labels: Vec<String> = queries.iter().map(label_of).collect();
     let guard = match data
@@ -676,38 +692,74 @@ where
     let mut last_redraw = std::time::Instant::now();
     let mut handled = 0usize;
     {
-        let (queue, resolve) = (&queue, &resolve);
+        // A place is worth a lookup only while it is pending in the queue this
+        // load reserved in: `/leave` discards the queue, and the orphan keeps
+        // its places pending.
+        let live = |id: uuid::Uuid| {
+            data.queues
+                .existing(guild)
+                .is_some_and(|now| std::sync::Arc::ptr_eq(&now, &queue))
+                && queue.is_pending(id)
+        };
+        let (live, resolve) = (&live, &resolve);
         let mut results = futures::stream::iter(queries.into_iter().zip(labels).zip(reservations))
             .map(|((query, label), r)| async move {
                 let source = source_of(&query);
                 // Gone while it waited its turn: no lookup for it.
-                let result = if queue.is_pending(r.id()) {
-                    Some(resolve(query).await)
+                let result = if live(r.id()) {
+                    Some(
+                        tokio::time::timeout(LIST_LOOKUP_TIMEOUT, resolve(query))
+                            .await
+                            .unwrap_or(Err(CrackedError::Other("The lookup timed out"))),
+                    )
                 } else {
                     None
                 };
                 (label, source, r, result)
             })
             .buffered(concurrency.max(1));
-        while let Some((label, source, r, result)) = results.next().await {
+        loop {
+            // A tick, so a head lookup that never returns cannot keep a load
+            // alive whose places are all gone.
+            let next = match tokio::time::timeout(LIST_TICK, results.next()).await {
+                Ok(next) => next,
+                Err(_) => {
+                    if ids[handled..].iter().any(|id| live(*id)) {
+                        continue;
+                    }
+                    break;
+                },
+            };
+            let Some((label, source, r, result)) = next else {
+                break;
+            };
             handled += 1;
-            if let Some(result) = result {
-                let looked_up = result.is_ok();
-                match settle(data, actor.clone(), r, result).await {
-                    Ok(PlayedInto::Queued(_)) => {
-                        outcome.queued += 1;
-                        note_started([source], guild);
+            // A place removed while its lookup ran is neither queued nor
+            // missing, and its play is not logged.
+            if let Some(result) = result.filter(|_| live(r.id())) {
+                match result {
+                    Ok((track, log)) => {
+                        log();
+                        match settle(data, actor.clone(), r, Ok(track)).await {
+                            Ok(PlayedInto::Queued(_)) => {
+                                outcome.queued += 1;
+                                note_started([source], guild);
+                            },
+                            Ok(PlayedInto::Removed) => {},
+                            Ok(PlayedInto::GameInProgress) => {
+                                failure = Some(CrackedError::GameInProgress);
+                                break;
+                            },
+                            Err(e) => {
+                                failure = Some(e);
+                                break;
+                            },
+                        }
                     },
-                    Ok(PlayedInto::Removed) => {},
-                    Ok(PlayedInto::GameInProgress) => {
-                        failure = Some(CrackedError::GameInProgress);
-                        break;
-                    },
-                    // The lookup failed: the place was given up.
-                    Err(_) if !looked_up => outcome.missing.push(label),
+                    // The lookup failed or ran out of time: the place is given up.
                     Err(e) => {
-                        failure = Some(e);
-                        break;
+                        let _ = settle(data, actor.clone(), r, Err(e)).await;
+                        outcome.missing.push(label);
                     },
                 }
                 if last_redraw.elapsed() >= REDRAW_INTERVAL {
@@ -715,8 +767,9 @@ where
                     redraw().await;
                 }
             }
-            // Dropping `results` gives up every place still held.
-            if !ids[handled..].iter().any(|id| queue.is_pending(*id)) {
+            // Dropping `results` gives up every place still held and cancels
+            // the lookups in flight.
+            if !ids[handled..].iter().any(|id| live(*id)) {
                 break;
             }
         }
@@ -786,15 +839,30 @@ pub async fn queue_keyword_list_back(
             // buffer meanwhile.
             ctx.data().autoplay_buffer.clear(guild_id);
             // The single track's resolve: `ct_client`, then `ready_query`,
-            // then the node; one metric and one metadata write per track.
-            let queued = match resolve_back(ctx, &query).await? {
+            // then the node; one metric per track. Its play-log write waits
+            // until the place is known to still be wanted.
+            let queued: (QueuedTrack, LogWrite<'_>) = match resolve_back(ctx, &query).await? {
                 Resolution::Ready(ready) => {
-                    ctx.send_track_metadata_write_msg(&ready);
-                    track_of_ready(*ready)
+                    let TrackReadyData {
+                        source,
+                        metadata,
+                        user_id,
+                        username,
+                    } = *ready;
+                    let NewAuxMetadata(aux) = metadata.clone();
+                    let track = new_track(source, Some(metadata.into()), user_id);
+                    // What `send_track_metadata_write_msg` sends.
+                    (
+                        track,
+                        Box::new(move || ctx.queue_metadata_write(aux, user_id, username)),
+                    )
                 },
                 Resolution::Resolved(resolved) => {
-                    ctx.send_resolved_metadata_write_msg(&resolved);
-                    build_track(&resolved, http_utils::get_client_old())?
+                    let track = build_track(&resolved, http_utils::get_client_old())?;
+                    (
+                        track,
+                        Box::new(move || ctx.send_resolved_metadata_write_msg(&resolved)),
+                    )
                 },
             };
             Ok(queued)
@@ -1644,7 +1712,11 @@ mod list_tests {
         delay: Mutex<Vec<(String, u64)>>,
         /// Query texts that fail.
         fail: Mutex<Vec<String>>,
+        /// Query texts whose lookup never returns.
+        hang: Mutex<Vec<String>>,
         asked: Mutex<Vec<String>>,
+        /// Play-log writes that ran.
+        logs: AtomicUsize,
         in_flight: AtomicUsize,
         max_in_flight: AtomicUsize,
     }
@@ -1660,17 +1732,28 @@ mod list_tests {
             self
         }
 
+        fn hanging(self, q: &str) -> Self {
+            self.hang.lock().unwrap().push(q.to_owned());
+            self
+        }
+
         fn asked(&self) -> Vec<String> {
             self.asked.lock().unwrap().clone()
         }
 
-        async fn resolve(&self, query: QueryType) -> Result<QueuedTrack, CrackedError> {
+        async fn resolve(
+            &self,
+            query: QueryType,
+        ) -> Result<(QueuedTrack, impl FnOnce() + '_), CrackedError> {
             let QueryType::Keywords(text) = query else {
                 panic!("a keyword list holds keywords");
             };
             self.asked.lock().unwrap().push(text.clone());
             let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+            if self.hang.lock().unwrap().contains(&text) {
+                std::future::pending::<()>().await;
+            }
             let ms = self
                 .delay
                 .lock()
@@ -1683,7 +1766,9 @@ mod list_tests {
             if self.fail.lock().unwrap().contains(&text) {
                 return Err(CrackedError::Other("no luck"));
             }
-            Ok(track(&text))
+            Ok((track(&text), || {
+                self.logs.fetch_add(1, Ordering::SeqCst);
+            }))
         }
     }
 
@@ -1867,12 +1952,188 @@ mod list_tests {
         assert!(result.is_ok(), "{result:?}");
         assert!(outcome.queued <= 2, "{outcome:?}");
         assert!(
-            script.asked().len() - stopped_at.load(Ordering::SeqCst) <= 2,
+            script.asked().len() <= stopped_at.load(Ordering::SeqCst) + 2,
             "asked {:?}",
             script.asked()
         );
-        assert!(script.asked().len() < 12);
         assert!(entries(&data).is_empty(), "nothing is left, pending or not");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lookup_that_never_returns_gives_up_its_place_after_the_limit() {
+        let data = test_music_data();
+        let replies = FakeReplies::default();
+        let script = Script::default().hanging("q1");
+        let (outcome, result) = load(&data, &replies, 3, 4, &script).await;
+        assert!(result.is_ok());
+        assert_eq!(
+            outcome,
+            ListOutcome {
+                queued: 2,
+                total: 3,
+                missing: vec!["q1".to_owned()],
+            }
+        );
+        assert!(entries(&data).iter().all(|(_, pending)| !pending));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_discarded_queue_ends_the_load() {
+        let data = test_music_data();
+        let replies = FakeReplies::default();
+        let script = Script::default().delay("q0", 10).delay("q1", 10);
+        let (outcome, result) = load_list(
+            &replies,
+            &7,
+            job(&data, queries(12), 2),
+            |q| {
+                // `/leave`: the queue leaves the map; the loader still holds it.
+                data.queues.discard(GUILD);
+                script.resolve(q)
+            },
+            || async {},
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(outcome.queued, 0);
+        assert!(script.asked().len() <= 2, "asked {:?}", script.asked());
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the queue's own stop, without the ops' Discord surface"
+    )]
+    async fn the_load_ends_after_stop_though_the_head_lookup_never_returns() {
+        let data = test_music_data();
+        let replies = FakeReplies::default();
+        let script = Script::default().hanging("q0");
+        let load = load_list(
+            &replies,
+            &7,
+            job(&data, queries(4), 4),
+            |q| {
+                let (script, data) = (&script, &data);
+                async move {
+                    if matches!(&q, QueryType::Keywords(t) if t == "q1") {
+                        let guard = data
+                            .lock_queue(GUILD, PlaybackOwner::Free, actor())
+                            .await
+                            .unwrap();
+                        crack_music::music::queue::stop_queue(&guard).await;
+                    }
+                    script.resolve(q).await
+                }
+            },
+            || async {},
+        );
+        let (_, result) = tokio::time::timeout(Duration::from_secs(30), load)
+            .await
+            .expect("the load ends once nothing is pending");
+        assert!(result.is_ok(), "{result:?}");
+        assert!(entries(&data).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_place_removed_while_its_lookup_ran_is_not_missing_and_not_logged() {
+        let data = test_music_data();
+        let replies = FakeReplies::default();
+        let script = Script::default().failing("q2");
+        let queue = data.queues.get(GUILD);
+        let (outcome, result) = load_list(
+            &replies,
+            &7,
+            job(&data, queries(3), 4),
+            |q| {
+                let (script, data, queue) = (&script, &data, &queue);
+                async move {
+                    // q1 and q2 are removed by hand while they are looked up.
+                    let gone = match &q {
+                        QueryType::Keywords(t) if t == "q1" || t == "q2" => Some(t.clone()),
+                        _ => None,
+                    };
+                    if let Some(title) = gone {
+                        let id = queue
+                            .entries()
+                            .iter()
+                            .find(|e| {
+                                e.meta.as_ref().and_then(|m| m.title.as_deref()) == Some(&title)
+                            })
+                            .expect("the place is in the queue")
+                            .id;
+                        let guard = data
+                            .lock_queue(GUILD, PlaybackOwner::Free, actor())
+                            .await
+                            .unwrap();
+                        assert!(crack_music::music::queue::remove_by_id(&guard, id).await);
+                    }
+                    script.resolve(q).await
+                }
+            },
+            || async {},
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            outcome,
+            ListOutcome {
+                queued: 1,
+                total: 3,
+                missing: vec![],
+            }
+        );
+        assert_eq!(script.logs.load(Ordering::SeqCst), 1, "only q0 was logged");
+    }
+
+    #[test]
+    fn one_track_is_said_in_the_singular() {
+        let one = ListOutcome {
+            queued: 1,
+            total: 1,
+            missing: vec![],
+        };
+        assert_eq!(list_reply_line(&one), "Queued 1 track.");
+    }
+
+    /// The gate itself: a place removed before its turn is not looked up, while
+    /// the places around it still are.
+    #[tokio::test]
+    async fn a_place_removed_before_its_turn_gets_no_lookup() {
+        let data = test_music_data();
+        let replies = FakeReplies::default();
+        let script = Script::default();
+        let queue = data.queues.get(GUILD);
+        let (outcome, result) = load_list(
+            &replies,
+            &7,
+            job(&data, queries(3), 1),
+            |q| {
+                let (script, data, queue) = (&script, &data, &queue);
+                async move {
+                    if matches!(&q, QueryType::Keywords(t) if t == "q0") {
+                        let id = queue
+                            .entries()
+                            .iter()
+                            .find(|e| {
+                                e.meta.as_ref().and_then(|m| m.title.as_deref()) == Some("q1")
+                            })
+                            .expect("the place is in the queue")
+                            .id;
+                        let guard = data
+                            .lock_queue(GUILD, PlaybackOwner::Free, actor())
+                            .await
+                            .unwrap();
+                        assert!(crack_music::music::queue::remove_by_id(&guard, id).await);
+                    }
+                    script.resolve(q).await
+                }
+            },
+            || async {},
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(outcome.queued, 2);
+        assert_eq!(script.asked(), ["q0", "q2"]);
     }
 
     #[tokio::test]

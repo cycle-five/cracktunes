@@ -1710,7 +1710,7 @@ impl Queues {
     }
 
     /// The guild's queue if one exists, without making one.
-    pub(crate) fn existing(&self, guild: GuildId) -> Option<Arc<GuildQueue>> {
+    pub fn existing(&self, guild: GuildId) -> Option<Arc<GuildQueue>> {
         self.map.get(&guild).map(|q| q.clone())
     }
 

@@ -15,13 +15,14 @@ checks both.
 ### Changed
 
 - `/play` of a Spotify or Deezer listing or a playlist now puts every track in
-  the queue at once, as loading places, and says "Queued N tracks." once. The
-  places fill in list order as their lookups land, so the list always plays
-  from its first track. Before, the first track went in alone, then batches of
-  24, with a counter on the reply.
+  the queue at once, marked as loading, and says "Queued N tracks." once. The
+  places fill in list order as their lookups land, and playback starts from
+  the first track that is found. Before, the first track went in alone, then batches
+  of 24, with a counter on the reply.
 - Tracks that cannot be found are named in the reply ("Queued 25 of 27 tracks.
   Couldn't find: A, B") instead of vanishing. A list where none is found is an
-  error, and a paid play of it is refunded.
+  error, and a paid play of it is refunded. A lookup that takes longer than a
+  minute is treated as not found.
 - `resolve_concurrency` in `cracktunes.toml`, or `RESOLVE_CONCURRENCY` in the
   environment, sets how many lookups one list keeps in flight. The default is 4
   (it was a fixed 8); values below 1 become 1 and above 16 become 16.
