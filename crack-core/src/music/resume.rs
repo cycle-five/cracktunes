@@ -699,11 +699,7 @@ mod tests {
     }
 
     fn entry(meta: Option<songbird::input::AuxMetadata>, who: Option<Requester>) -> QueueEntry {
-        QueueEntry {
-            id: uuid::Uuid::nil(),
-            meta,
-            requester: who,
-        }
+        QueueEntry::new(uuid::Uuid::nil(), meta, who)
     }
 
     fn by(id: u64) -> Option<Requester> {

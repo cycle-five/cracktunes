@@ -35,9 +35,23 @@ pub struct QueueEntry {
     pub meta: Option<AuxMetadata>,
     /// `None`: could not be read.
     pub requester: Option<Requester>,
+    /// A place held for a track still being resolved: it has no duration, and
+    /// its title is the request's label.
+    pub pending: bool,
 }
 
 impl QueueEntry {
+    /// A ready entry: its track is known and can play.
+    #[must_use]
+    pub fn new(id: Uuid, meta: Option<AuxMetadata>, requester: Option<Requester>) -> Self {
+        Self {
+            id,
+            meta,
+            requester,
+            pending: false,
+        }
+    }
+
     #[must_use]
     pub fn title(&self) -> Option<&str> {
         self.meta.as_ref()?.title.as_deref()

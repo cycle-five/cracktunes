@@ -213,6 +213,12 @@ pub enum Action {
     Leave {
         discarded: usize,
     },
+    /// A place was held for a track still being resolved; the `Add` comes
+    /// when it is filled.
+    Reserve {
+        label: String,
+        at: AddAt,
+    },
 }
 
 impl Action {
@@ -231,6 +237,7 @@ impl Action {
             Action::Resume => "resume",
             Action::Repeat { .. } => "repeat",
             Action::Leave { .. } => "leave",
+            Action::Reserve { .. } => "reserve",
         }
     }
 }
@@ -398,6 +405,10 @@ mod test {
             Action::Resume,
             Action::Repeat { on: true },
             Action::Leave { discarded: 4 },
+            Action::Reserve {
+                label: "x".into(),
+                at: AddAt::Front,
+            },
         ];
         for a in all {
             let tag: Tag = serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();

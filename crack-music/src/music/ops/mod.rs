@@ -13,11 +13,13 @@ pub use edit::{
 mod end;
 pub use end::{leave, stop, Left, Stopped};
 mod playback;
+mod reserve;
 pub(crate) use playback::resume_on;
 pub use playback::{
     pause, pause_on, repeat, repeat_on, resume, seek, volume, volume_now, Paused, Repeat, Resumed,
     Sought, VolumeNow, VolumeSet, SEEK_TIMEOUT, TRACK_INFO_TIMEOUT,
 };
+pub use reserve::{fail, fill, reserve, Filled};
 mod skip;
 pub(crate) use skip::skip_on;
 pub use skip::{skip, voteskip, Skipped, Vote};

@@ -276,11 +276,11 @@ pub fn new_track(
     requester: Option<UserId>,
 ) -> QueuedTrack {
     QueuedTrack(NewEntry {
-        entry: QueueEntry {
-            id: uuid::Uuid::new_v4(),
-            meta: metadata,
-            requester: Some(requester.map_or(Requester::Auto, Requester::from_stored)),
-        },
+        entry: QueueEntry::new(
+            uuid::Uuid::new_v4(),
+            metadata,
+            Some(requester.map_or(Requester::Auto, Requester::from_stored)),
+        ),
         source,
     })
 }
