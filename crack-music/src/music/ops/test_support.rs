@@ -48,6 +48,9 @@ fn music_data_over(voices: crate::music::voice::Voices) -> MusicData {
         database_pool: None,
         voices: voices.clone(),
         ct_client: crack_testing::CrackTrackClient::default(),
+        backend: Arc::new(crate::music::lookup::LocalBackend::new(
+            crack_testing::CrackTrackClient::default(),
+        )),
         http_client: crate::http_utils::get_client().clone(),
         audit_tx: None,
         play_log_writer: None,

@@ -692,6 +692,9 @@ impl Data {
             database_pool: self.database_pool.clone(),
             voices: self.voices.clone(),
             ct_client: self.ct_client.clone(),
+            backend: std::sync::Arc::new(crack_music::music::lookup::LocalBackend::new(
+                self.ct_client.clone(),
+            )),
             http_client: self.http_client.clone(),
             audit_tx: self.audit_tx.clone(),
             play_log_writer: self.play_log_writer.clone(),

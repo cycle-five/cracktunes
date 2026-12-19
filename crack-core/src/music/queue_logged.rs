@@ -20,8 +20,9 @@ use crate::{
     poise_ext::ContextExt,
     Context as CrackContext, Error,
 };
-use crack_metrics::{FailureReason, ResolveOutcome, Source};
+use crack_metrics::{ResolveOutcome, Source};
 use crack_music::music::guild_queue::{Place, Reservation};
+use crack_music::music::lookup::{lavalink_link, note_resolve, note_resolve_attempts, source_of};
 use crack_music::music::ops::{self, Filled};
 use crack_music::music::player::PlaySource;
 use crack_music::music::view::{QueueEntry, QueueView, Requester};
@@ -31,70 +32,6 @@ use crack_types::{NewAuxMetadata, QueryType};
 use futures::StreamExt;
 use serenity::all::GuildId;
 use serenity::all::Message;
-
-/// Which source a query belongs to, for the playback metrics.
-///
-/// Every variant is named, so a new one forces a decision here. A pasted Spotify
-/// link is turned into keyword searches before it gets this far, so it counts as
-/// `Youtube`, which is where it is searched and played. `Spotify` is returned only
-/// for a `VideoLink` / `NewYoutubeDl` URL whose host is Spotify's.
-fn source_of(query: &QueryType) -> Source {
-    match query {
-        QueryType::Keywords(_)
-        | QueryType::KeywordList(_)
-        | QueryType::YoutubeSearch(_)
-        | QueryType::PlaylistLink(_) => Source::Youtube,
-        QueryType::VideoLink(url) => source_of_url(url),
-        QueryType::NewYoutubeDl((_, metadata)) => metadata
-            .source_url
-            .as_deref()
-            .map_or(Source::Other, source_of_url),
-        QueryType::File(_) => Source::File,
-        QueryType::None => Source::Other,
-    }
-}
-
-/// The source of a URL, by its host.
-fn source_of_url(url: &str) -> Source {
-    match url::Url::parse(url) {
-        Ok(parsed) => Source::from_host(parsed.host_str()),
-        Err(_) => Source::Other,
-    }
-}
-
-/// Record one resolve attempt: its outcome and wall time, and on `Err` the
-/// bucketed reason.
-fn note_resolve<T, E: std::fmt::Display>(
-    source: Source,
-    result: &Result<T, E>,
-    elapsed: std::time::Duration,
-) {
-    match result {
-        Ok(_) => crack_metrics::track_resolved(source, ResolveOutcome::Ok, elapsed),
-        Err(e) => {
-            crack_metrics::track_resolved(source, ResolveOutcome::Error, elapsed);
-            crack_metrics::track_failed(source, FailureReason::classify(&e.to_string()));
-        },
-    }
-}
-
-/// Record ONE resolve for a track that may have taken two attempts: `first` is the
-/// `ct_client` attempt and `fallback` the `ready_query` attempt, run only when the
-/// first failed. The recorded outcome, failure reason and time are the final
-/// attempt's, over `total` wall time, so a failure the fallback recovered from is
-/// never shown to a user and is not counted.
-fn note_resolve_attempts<A, E1: std::fmt::Display, B, E2: std::fmt::Display>(
-    source: Source,
-    first: &Result<A, E1>,
-    fallback: Option<&Result<B, E2>>,
-    total: std::time::Duration,
-) {
-    match (first, fallback) {
-        (Ok(_), _) => crack_metrics::track_resolved(source, ResolveOutcome::Ok, total),
-        (Err(_), Some(last)) => note_resolve(source, last, total),
-        (Err(e), None) => note_resolve(source, &Err::<(), _>(e), total),
-    }
-}
 
 /// Count tracks accepted for playback in `guild_id`.
 fn note_started(sources: impl IntoIterator<Item = Source>, guild_id: GuildId) {
@@ -125,16 +62,6 @@ async fn resolve_many_noted(
         .await?;
     let sources = kept_sources.into_inner().unwrap_or_default();
     Ok((sources, tracks))
-}
-
-/// The link a YouTube video query names, if the Lavalink node may be asked
-/// for it when both resolvers fail: a single video link on YouTube's hosts.
-/// Searches, playlists, files and other sites are not.
-fn lavalink_link(query: &QueryType) -> Option<&str> {
-    match query {
-        QueryType::VideoLink(url) if source_of_url(url) == Source::Youtube => Some(url),
-        _ => None,
-    }
 }
 
 /// Where a listener can donate a throwaway Google account to the Lavalink
@@ -1330,6 +1257,7 @@ mod play_history_wiring_tests {
 mod metrics_tests {
     use super::*;
     use crack_metrics::{names, testing::capture};
+    use crack_music::music::lookup::source_of_url;
     use crack_types::Attachment;
 
     fn attachment() -> Attachment {
