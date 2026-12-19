@@ -102,10 +102,35 @@ pub fn track_end_status(gp_active: bool, left: Left, live: Live, autoplay: bool)
         return TrackEndStatus::Nothing;
     }
     match (left, live) {
-        (Left::Ready, _) | (Left::Loading, Live::Ready) => TrackEndStatus::NowPlaying,
-        (Left::Loading | Left::Departing, _) => TrackEndStatus::Waiting,
+        (Left::Ready | Left::Loading, Live::Ready) => TrackEndStatus::NowPlaying,
+        // 🪤 A ready track that has left the front by now (skipped, removed
+        // or failed into a loading entry) is no card to show: its own end
+        // is still to come and decides.
+        (Left::Ready | Left::Loading | Left::Departing, _) => TrackEndStatus::Waiting,
         (Left::Nothing, Live::Empty) => queue_ended(autoplay),
         (Left::Nothing, _) => TrackEndStatus::Owe,
+    }
+}
+
+/// The status after [`GuildQueue::owe_end`](crack_music::music::guild_queue::GuildQueue::owe_end)
+/// answered for an end that recorded an empty queue.
+fn owed_status(owed: Owed, autoplay: bool) -> TrackEndStatus {
+    match owed {
+        Owed::Marked => TrackEndStatus::Waiting,
+        Owed::Playing => TrackEndStatus::NowPlaying,
+        Owed::Empty => queue_ended(autoplay),
+    }
+}
+
+/// What a lost loading entry (`RanDry`) comes to: the end of the queue only
+/// if nothing is queued by now. `owed` is what `owe_end` answered.
+fn ran_dry_status(gp_active: bool, owed: Owed, autoplay: bool) -> TrackEndStatus {
+    if gp_active {
+        return TrackEndStatus::Nothing;
+    }
+    match owed {
+        Owed::Marked | Owed::Playing => TrackEndStatus::Waiting,
+        Owed::Empty => queue_ended(autoplay),
     }
 }
 
@@ -275,11 +300,7 @@ impl QueueListener for TrackEndHandler {
         // The track that just ended seeds the next recommendation.
         let ended: Option<QueueEntry> = tracks.first().map(|t| t.entry.clone());
         let status = match status {
-            TrackEndStatus::Owe => match queue.owe_end() {
-                Owed::Marked => TrackEndStatus::Waiting,
-                Owed::Playing => TrackEndStatus::NowPlaying,
-                Owed::Empty => queue_ended(autoplay),
-            },
+            TrackEndStatus::Owe => owed_status(queue.owe_end(), autoplay),
             other => other,
         };
         match status {
@@ -299,13 +320,14 @@ impl QueueListener for TrackEndHandler {
             return;
         }
         let queue = self.data.queue(self.guild_id);
-        if live_of(&queue) != Live::Empty {
-            return;
-        }
         let autoplay = self.data.get_autoplay(self.guild_id).await;
-        let music_channel = self.data.get_music_channel(self.guild_id).await;
-        self.end_of_queue(queue_ended(autoplay), music_channel, queue.last_played())
-            .await;
+        // Check and mark in one step: entries queued since are owed the end.
+        let status = ran_dry_status(false, queue.owe_end(), autoplay);
+        if matches!(status, TrackEndStatus::Finished | TrackEndStatus::Autoplay) {
+            let music_channel = self.data.get_music_channel(self.guild_id).await;
+            self.end_of_queue(status, music_channel, queue.last_played())
+                .await;
+        }
     }
 }
 
@@ -692,6 +714,27 @@ mod tests {
         );
     }
 
+    /// What `owe_end` and `ran_dry` decide, without Discord.
+    #[test]
+    fn the_owed_end_decides_without_a_live_check() {
+        use super::{owed_status, ran_dry_status, TrackEndStatus::*};
+        use crack_music::music::guild_queue::Owed;
+
+        assert_eq!(owed_status(Owed::Marked, true), Waiting);
+        assert_eq!(owed_status(Owed::Playing, false), NowPlaying);
+        assert_eq!(owed_status(Owed::Empty, true), Autoplay);
+        assert_eq!(owed_status(Owed::Empty, false), Finished);
+        // A lost load ends the queue only when nothing is queued by now.
+        assert_eq!(ran_dry_status(false, Owed::Empty, false), Finished);
+        assert_eq!(ran_dry_status(false, Owed::Empty, true), Autoplay);
+        assert_eq!(ran_dry_status(false, Owed::Marked, false), Waiting);
+        assert_eq!(ran_dry_status(false, Owed::Playing, true), Waiting);
+        // A game owns playback whatever the queue holds.
+        for owed in [Owed::Marked, Owed::Playing, Owed::Empty] {
+            assert_eq!(ran_dry_status(true, owed, true), Nothing);
+        }
+    }
+
     /// Every row of what a track's end decides.
     #[test]
     fn a_track_ending_decides_what_the_status_shows() {
@@ -709,6 +752,11 @@ mod tests {
             track_end_status(false, Left::Ready, Live::Ready, false),
             NowPlaying
         );
+        // The ready track left the front before the handler ran: wait for
+        // its own end rather than show a loading entry as a card.
+        for live in [Live::Empty, Live::Loading] {
+            assert_eq!(track_end_status(false, Left::Ready, live, false), Waiting);
+        }
         // Only loading entries at the end: wait, or play what became ready;
         // never end the queue here.
         assert_eq!(
