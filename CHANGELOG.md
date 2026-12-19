@@ -10,6 +10,14 @@ checks both.
 
 ## Unreleased
 
+## v0.55.3 (2026-12-19)
+
+### Changed
+
+- Dependency updates only: 120 minor and patch updates to Rust crates (#714),
+  `cookie` 0.18.4 (#684), and a CI action (#664). No change in behaviour is
+  intended.
+
 ## v0.55.2 (2026-12-19)
 
 ### Changed
