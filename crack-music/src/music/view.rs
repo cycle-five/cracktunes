@@ -167,6 +167,9 @@ pub struct Ending {
 pub enum Left {
     /// No entries.
     Nothing,
+    /// No entries, but another stopped track's end is still due and will
+    /// report: this end decides nothing about the end of the queue.
+    Departing,
     /// Only loading entries: nothing is playing.
     Loading,
     /// A ready entry is current.

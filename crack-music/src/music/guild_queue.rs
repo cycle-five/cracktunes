@@ -854,7 +854,11 @@ impl GuildQueue {
     /// What the queue holds now.
     fn left(st: &State) -> Left {
         if st.entries.is_empty() {
-            Left::Nothing
+            if st.departing.is_empty() {
+                Left::Nothing
+            } else {
+                Left::Departing
+            }
         } else if st.playing.is_some() {
             Left::Ready
         } else {
@@ -2911,6 +2915,53 @@ mod tests {
         fake.finish(a, SECS(1));
         q.settled().await;
         assert!(q.remove_at(0).is_some());
+        q.settled().await;
+        assert_eq!(heard.ran_dry(), 1);
+    }
+
+    #[tokio::test]
+    async fn two_skipped_tracks_end_the_queue_once() {
+        let (q, fake, heard, a) = playing_one().await;
+        let b = push(&q, &["b"])[0];
+        assert!(q.skip_current().is_some());
+        assert!(q.skip_current().is_some());
+        fake.finish(a, SECS(1));
+        fake.finish(b, SECS(1));
+        q.settled().await;
+        let lefts: Vec<Left> = heard.ended().iter().map(|e| e.left).collect();
+        assert_eq!(lefts, vec![Left::Departing, Left::Nothing]);
+        assert_eq!(heard.ran_dry(), 0);
+    }
+
+    #[tokio::test]
+    async fn two_skipped_tracks_and_a_lost_load_end_the_queue_once() {
+        let (q, fake, heard, a) = playing_one().await;
+        let b = push(&q, &["b"])[0];
+        let r = q.reserve(user(1), "x".into(), Place::Back);
+        assert!(q.skip_current().is_some());
+        assert!(q.skip_current().is_some());
+        assert!(q.fail(r.id()));
+        fake.finish(a, SECS(1));
+        fake.finish(b, SECS(1));
+        q.settled().await;
+        let lefts: Vec<Left> = heard.ended().iter().map(|e| e.left).collect();
+        assert_eq!(lefts, vec![Left::Departing, Left::Nothing]);
+        assert_eq!(heard.ran_dry(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_place_reserved_after_the_end_then_lost_runs_dry_once() {
+        let (q, fake, heard, a) = playing_one().await;
+        fake.finish(a, SECS(1));
+        q.settled().await;
+        assert_eq!(heard.ended()[0].left, Left::Nothing);
+        let r = q.reserve(user(1), "x".into(), Place::Back);
+        assert_eq!(q.owe_end(), Owed::Marked);
+        assert!(q.fail(r.id()));
+        q.settled().await;
+        assert_eq!(heard.ran_dry(), 1);
+        let r2 = q.reserve(user(1), "y".into(), Place::Back);
+        assert!(q.fail(r2.id()));
         q.settled().await;
         assert_eq!(heard.ran_dry(), 1);
     }

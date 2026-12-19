@@ -103,7 +103,7 @@ pub fn track_end_status(gp_active: bool, left: Left, live: Live, autoplay: bool)
     }
     match (left, live) {
         (Left::Ready, _) | (Left::Loading, Live::Ready) => TrackEndStatus::NowPlaying,
-        (Left::Loading, _) => TrackEndStatus::Waiting,
+        (Left::Loading | Left::Departing, _) => TrackEndStatus::Waiting,
         (Left::Nothing, Live::Empty) => queue_ended(autoplay),
         (Left::Nothing, _) => TrackEndStatus::Owe,
     }
@@ -699,7 +699,7 @@ mod tests {
         use crack_music::music::view::Left;
 
         // A game owns playback before anything else.
-        for left in [Left::Nothing, Left::Loading, Left::Ready] {
+        for left in [Left::Nothing, Left::Departing, Left::Loading, Left::Ready] {
             for live in [Live::Empty, Live::Loading, Live::Ready] {
                 assert_eq!(track_end_status(true, left, live, true), Nothing);
             }
@@ -723,6 +723,13 @@ mod tests {
             track_end_status(false, Left::Loading, Live::Ready, false),
             NowPlaying
         );
+        // Another stopped track's end is due: it decides, never this one.
+        for live in [Live::Empty, Live::Loading, Live::Ready] {
+            assert_eq!(
+                track_end_status(false, Left::Departing, live, true),
+                Waiting
+            );
+        }
         // Nothing at the end: an empty queue ends; otherwise ask the queue.
         assert_eq!(
             track_end_status(false, Left::Nothing, Live::Empty, true),
