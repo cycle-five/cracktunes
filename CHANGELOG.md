@@ -14,9 +14,10 @@ checks both.
 
 ### Changed
 
-- No behaviour change, except that a `/play` of a list in which the Lavalink
-  node rescued several tracks says so once, where it would say it once per
-  track. Internally, the lookups for a single track and for a list added to the
+- Two small behaviour changes. A `/play` of a list in which the Lavalink node
+  rescued several tracks says so once, where it would say it once per track.
+  And a link that is found but cannot be played is no longer written to the
+  play history; it still fails with the same message. Internally, the lookups for a single track and for a list added to the
   end of the queue now go through one backend interface that knows nothing of
   Discord. A list added with `mode:next` and the playlist listing fetch itself
   still use the old path.
