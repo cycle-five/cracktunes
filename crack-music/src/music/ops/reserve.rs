@@ -97,7 +97,7 @@ pub async fn fill(
 
 /// Give up the place: the resolve failed. Nothing is announced or recorded.
 pub async fn fail(r: Reservation) {
-    drop(r);
+    r.queue().fail(r.id());
 }
 
 #[cfg(test)]

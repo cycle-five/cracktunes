@@ -119,7 +119,13 @@ impl Drop for Reservation {
     /// 🔑 Only a still-pending entry is removed: after a fill, or after the
     /// entry was removed by someone else, this does nothing.
     fn drop(&mut self) {
-        self.queue.fail(self.id);
+        // A poisoned lock must not turn a drop into a second panic.
+        let mut st = self
+            .queue
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.queue.fail_in(&mut st, self.id);
     }
 }
 
@@ -586,7 +592,10 @@ impl GuildQueue {
 
     /// Hold a place for a track still being resolved: a new block of its own
     /// owned by `owner`, labelled `label`, with one pending entry at the
-    /// back or in the `Next` slot. The place is given up when the
+    /// back or in the `Next` slot. The block is not `loading` (the spec's
+    /// draft said it was): a one-track block has nothing more to load, and a
+    /// loading flag would keep the block alive after the entry is removed or
+    /// failed. The place is given up when the
     /// reservation is dropped without a fill.
     pub(crate) fn reserve(
         self: &Arc<Self>,
@@ -658,6 +667,10 @@ impl GuildQueue {
     /// is no such pending entry.
     pub(crate) fn fail(&self, id: Uuid) -> bool {
         let mut st = self.st();
+        self.fail_in(&mut st, id)
+    }
+
+    fn fail_in(&self, st: &mut State, id: Uuid) -> bool {
         let Some(at) = st
             .entries
             .iter()
@@ -665,8 +678,8 @@ impl GuildQueue {
         else {
             return false;
         };
-        let taken = self.take_out(&mut st, at, false);
-        self.reconcile(&mut st, None);
+        let taken = self.take_out(st, at, false);
+        self.reconcile(st, None);
         taken.is_some()
     }
 
@@ -989,8 +1002,13 @@ impl GuildQueue {
     }
 
     /// The current entry departs and, when it ends, is kept as played.
+    /// `None`: nothing is playing. 🔑 A pending front is not playing, so it
+    /// is left in place: a skip never takes away a place that was only held.
     pub(crate) fn skip_current(&self) -> Option<QueueEntry> {
         let mut st = self.st();
+        if !st.entries.front().is_some_and(Item::ready) {
+            return None;
+        }
         let (entry, stop) = self.take_out(&mut st, 0, true)?;
         self.reconcile(&mut st, stop);
         Some(entry)
@@ -2717,14 +2735,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn skipping_a_pending_current_stops_and_announces_nothing() {
+    async fn stopping_a_pending_current_announces_nothing() {
         let (q, fake) = queue();
         let heard = Arc::new(Heard::default());
         q.add_listener(heard.clone());
-        let r = q.reserve(user(1), "x".into(), Place::Back);
-        assert_eq!(q.skip_current().map(|e| e.id), Some(r.id()));
-        q.settled().await;
-        assert!(q.is_empty() && heard.ended().is_empty() && fake.calls().is_empty());
         let r = q.reserve(user(1), "y".into(), Place::Back);
         assert_eq!(q.stop_all(), 1);
         drop(r);
@@ -2746,7 +2760,7 @@ mod tests {
         assert!(!q.fill(r.id(), entry("b")));
         // skipped as the current entry
         let r = q.reserve(user(1), "c".into(), Place::Back);
-        q.skip_current();
+        q.remove_at(0);
         assert!(!q.fill(r.id(), entry("c")));
         // removed behind a playing track
         let v = push(&q, &["d"]);
@@ -2794,6 +2808,54 @@ mod tests {
         assert!(!q.fail(r.id()));
         assert!(!q.fail(v[0]), "a ready entry is not failed");
         assert_eq!(ids(&q), v);
+    }
+
+    #[tokio::test]
+    async fn skipping_a_pending_front_refuses_and_keeps_the_place() {
+        let (q, fake) = queue();
+        let heard = Arc::new(Heard::default());
+        q.add_listener(heard.clone());
+        let r = q.reserve(user(1), "x".into(), Place::Back);
+        assert!(q.skip_current().is_none());
+        q.settled().await;
+        assert_eq!(ids(&q), vec![r.id()]);
+        assert!(heard.ended().is_empty() && fake.calls().is_empty());
+        assert!(q.st().departing.is_empty() && q.st().skipped.is_empty());
+        // The place is still there to fill.
+        assert!(q.fill(r.id(), entry("x")));
+        q.settled().await;
+        assert_eq!(play_of(&fake.calls()), vec![r.id()]);
+    }
+
+    #[tokio::test]
+    async fn a_reserved_block_is_not_loading_and_is_forgotten_after_fail() {
+        let (q, _fake) = queue();
+        let r = q.reserve(user(1), "x".into(), Place::Back);
+        let blocks = q.blocks();
+        assert_eq!(blocks.len(), 1);
+        assert!(!blocks[0].loading);
+        assert_eq!(blocks[0].id, r.block());
+        assert!(q.fail(r.id()));
+        assert!(q.blocks().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dropping_a_reservation_survives_a_poisoned_lock() {
+        let (q, _fake) = queue();
+        let r = q.reserve(user(1), "x".into(), Place::Back);
+        let q2 = q.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = q2.state.lock().unwrap();
+            panic!("poison the queue state");
+        })
+        .join();
+        drop(r);
+        assert!(q
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .is_empty());
     }
 
     #[tokio::test]

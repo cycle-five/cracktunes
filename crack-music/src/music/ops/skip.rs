@@ -68,7 +68,10 @@ pub(crate) async fn skip_on(
 ) -> Result<Done<Skipped>, OpRefused> {
     let queue = g.queue();
     let (was, now, count) = {
-        let was = queue.current().ok_or(OpRefused::NothingPlaying)?;
+        let was = queue
+            .current()
+            .filter(|e| !e.pending)
+            .ok_or(OpRefused::NothingPlaying)?;
         if expect.is_some_and(|id| id != was.id) {
             return Err(OpRefused::Stale);
         }
@@ -129,7 +132,7 @@ pub async fn voteskip(cx: &OpCx, voter: UserId) -> Result<Done<Vote>, OpRefused>
             .count()
     };
     let g = begin(cx).await?;
-    if g.queue().is_empty() {
+    if g.queue().current().is_none_or(|e| e.pending) {
         return Err(OpRefused::NothingPlaying);
     }
     match cast_vote(&cx.data, cx.guild_id, voter, skip_threshold(in_channel)).await {
@@ -159,6 +162,26 @@ mod test {
             recorded(&mut rx).as_slice(),
             [Action::Skip { track: Some(_) }]
         ));
+    }
+
+    #[tokio::test]
+    async fn skipping_a_pending_front_is_nothing_playing_and_changes_nothing() {
+        use crate::music::{guild_queue::Place, view::Requester};
+        let (data, _, mut rx) = queue_of(0).await;
+        let g = guard(&data).await;
+        let r = g
+            .queue()
+            .reserve(Requester::Auto, "later".into(), Place::Back);
+        let behind = g
+            .queue()
+            .reserve(Requester::Auto, "behind".into(), Place::Back);
+        recorded(&mut rx);
+        assert!(matches!(
+            skip_on(&g, 2, None).await,
+            Err(OpRefused::NothingPlaying)
+        ));
+        assert_eq!(ids_of(&data).await, vec![r.id(), behind.id()]);
+        assert!(recorded(&mut rx).is_empty());
     }
 
     #[tokio::test]
