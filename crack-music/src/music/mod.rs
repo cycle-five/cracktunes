@@ -10,6 +10,7 @@ pub mod lavalink;
 pub mod lease;
 pub mod ops;
 pub mod perms;
+pub mod play_order;
 pub mod player;
 pub mod playing;
 pub mod query;
