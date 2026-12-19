@@ -16,8 +16,8 @@ use crate::music::{
     playing::{QueueListener, TrackListener},
     queue::preload_from_metadata,
     view::{
-        BlockView, Playback, QueueEntry, QueueView, Requester, SeekOutcome, SignalKind, TrackEnded,
-        TrackGone, TrackSignal, Watch,
+        BlockView, EndKind, Playback, QueueEntry, QueueView, Requester, SeekOutcome, SignalKind,
+        TrackEnded, TrackGone, TrackSignal, Watch,
     },
     voice::{Voice, Voices},
 };
@@ -68,6 +68,15 @@ impl NewBlock {
     }
 }
 
+/// How many played tracks the queue keeps, across all its blocks.
+pub const PLAYED_CAP: usize = 200;
+
+/// A track a block has played: what readers saw, and how to play it again.
+struct Played {
+    entry: QueueEntry,
+    link: PlayLink,
+}
+
 /// The record of what one request queued; its tracks are the items that carry
 /// its id.
 struct Block {
@@ -75,6 +84,15 @@ struct Block {
     owner: Requester,
     label: String,
     loading: bool,
+    /// Oldest first.
+    played: Vec<Played>,
+}
+
+/// A skipped current entry that has left the list but whose `Ended` has not
+/// come yet: where it will be recorded once it does.
+struct Skipped {
+    block: Uuid,
+    link: PlayLink,
 }
 
 struct Item {
@@ -98,6 +116,11 @@ struct State {
     blocks: Vec<Block>,
     /// Left the list, but the player has not yet said its `Ended`.
     departing: HashMap<Uuid, QueueEntry>,
+    /// The departing entries that were skipped, which are kept as played
+    /// when their `Ended` comes. 🪤 Their block must outlive the removal.
+    skipped: HashMap<Uuid, Skipped>,
+    /// The ids of all played tracks, oldest first; bounded by [`PLAYED_CAP`].
+    history: VecDeque<Uuid>,
     watchers: HashMap<Uuid, Vec<Watcher>>,
     listeners: Vec<Arc<dyn QueueListener>>,
     paused: bool,
@@ -222,7 +245,7 @@ impl GuildQueue {
                     owner: b.owner,
                     label: b.label.clone(),
                     loading: b.loading,
-                    played: Vec::new(),
+                    played: b.played.iter().map(|p| p.entry.clone()).collect(),
                     remaining,
                 };
                 (first, view)
@@ -431,6 +454,7 @@ impl GuildQueue {
             owner: block.owner,
             label: block.label,
             loading: block.loading,
+            played: Vec::new(),
         });
         let added = self.insert_locked(st, index, id, new);
         (id, added)
@@ -461,16 +485,82 @@ impl GuildQueue {
         added
     }
 
-    /// Drop `block` when nothing can come of it: not loading and no item
-    /// left.
+    /// Drop `block` when nothing can come of it: not loading, no item left,
+    /// no skipped entry still to be recorded, and nothing played.
     fn forget_if_done(&self, st: &mut State, block: Uuid) {
-        let held = st.entries.iter().any(|i| i.block == block);
-        st.blocks.retain(|b| b.id != block || b.loading || held);
+        let held = st.entries.iter().any(|i| i.block == block)
+            || st.skipped.values().any(|s| s.block == block);
+        st.blocks
+            .retain(|b| b.id != block || b.loading || held || !b.played.is_empty());
+    }
+
+    /// Keep `entry` as played by its block, forgetting the oldest played
+    /// track of the queue if there are too many. A block that is gone keeps
+    /// nothing.
+    fn record_played(&self, st: &mut State, block: Uuid, entry: QueueEntry, link: PlayLink) {
+        let Some(b) = st.blocks.iter_mut().find(|b| b.id == block) else {
+            return;
+        };
+        st.history.push_back(entry.id);
+        b.played.push(Played { entry, link });
+        while st.history.len() > PLAYED_CAP {
+            let Some(oldest) = st.history.pop_front() else {
+                break;
+            };
+            let owner = st
+                .blocks
+                .iter_mut()
+                .find(|b| b.played.iter().any(|p| p.entry.id == oldest));
+            if let Some(owner) = owner {
+                owner.played.retain(|p| p.entry.id != oldest);
+                let id = owner.id;
+                self.forget_if_done(st, id);
+            }
+        }
+    }
+
+    /// Bring back the track its block last played, as the current entry.
+    /// With no history in the current entry's block, the queue's most
+    /// recently played track comes back instead. The old current entry stays
+    /// in the list, next in line; it is stopped and will play again.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the first caller is a later task")
+    )]
+    pub(crate) fn previous(&self) -> Option<QueueEntry> {
+        let mut st = self.st();
+        let own = st
+            .entries
+            .front()
+            .and_then(|i| st.blocks.iter().find(|b| b.id == i.block))
+            .and_then(|b| b.played.last().map(|p| (b.id, p.entry.id)));
+        let (block, id) = own.or_else(|| {
+            let id = *st.history.back()?;
+            let b = st
+                .blocks
+                .iter()
+                .find(|b| b.played.iter().any(|p| p.entry.id == id))?;
+            Some((b.id, id))
+        })?;
+        let b = st.blocks.iter_mut().find(|b| b.id == block)?;
+        let at = b.played.iter().position(|p| p.entry.id == id)?;
+        let played = b.played.remove(at);
+        st.history.retain(|h| *h != id);
+        let stop = st.entries.front().map(|i| i.entry.id);
+        let entry = played.entry.clone();
+        st.entries.push_front(Item {
+            entry: played.entry,
+            block,
+            link: played.link,
+            warm: None,
+        });
+        self.reconcile(&mut st, stop);
+        Some(entry)
     }
 
     pub(crate) fn remove_at(&self, index: usize) -> Option<QueueEntry> {
         let mut st = self.st();
-        let (entry, stop) = self.take_out(&mut st, index)?;
+        let (entry, stop) = self.take_out(&mut st, index, false)?;
         self.reconcile(&mut st, stop);
         Some(entry)
     }
@@ -478,16 +568,34 @@ impl GuildQueue {
     pub(crate) fn remove_by_id(&self, id: Uuid) -> Option<(QueueEntry, usize)> {
         let mut st = self.st();
         let index = st.entries.iter().position(|i| i.entry.id == id)?;
-        let (entry, stop) = self.take_out(&mut st, index)?;
+        let (entry, stop) = self.take_out(&mut st, index, false)?;
         self.reconcile(&mut st, stop);
         Some((entry, index))
     }
 
     /// Take `index` out of the list. The current entry departs (and must be
     /// stopped); an upcoming one is forgotten. No reconcile.
-    fn take_out(&self, st: &mut State, index: usize) -> Option<(QueueEntry, Option<Uuid>)> {
+    ///
+    /// 🪤 `skipped` marks a departing entry to be kept as played when it
+    /// ends; the block is kept for it, since the removal may be the block's
+    /// last item.
+    fn take_out(
+        &self,
+        st: &mut State,
+        index: usize,
+        skipped: bool,
+    ) -> Option<(QueueEntry, Option<Uuid>)> {
         let item = st.entries.remove(index)?;
         let entry = item.entry.clone();
+        if index == 0 && skipped {
+            st.skipped.insert(
+                entry.id,
+                Skipped {
+                    block: item.block,
+                    link: item.link,
+                },
+            );
+        }
         self.forget_if_done(st, item.block);
         if index == 0 {
             st.departing.insert(entry.id, entry.clone());
@@ -520,7 +628,7 @@ impl GuildQueue {
         }
         let mut stop = None;
         for index in (start..end).rev() {
-            if let Some((_, s)) = self.take_out(&mut st, index) {
+            if let Some((_, s)) = self.take_out(&mut st, index, false) {
                 stop = stop.or(s);
             }
         }
@@ -540,8 +648,12 @@ impl GuildQueue {
         upcoming
     }
 
+    /// The current entry departs and, when it ends, is kept as played.
     pub(crate) fn skip_current(&self) -> Option<QueueEntry> {
-        self.remove_at(0)
+        let mut st = self.st();
+        let (entry, stop) = self.take_out(&mut st, 0, true)?;
+        self.reconcile(&mut st, stop);
+        Some(entry)
     }
 
     /// Empty the queue; returns how many were queued.
@@ -550,7 +662,7 @@ impl GuildQueue {
         let len = st.entries.len();
         let mut stop = None;
         for index in (0..len).rev() {
-            if let Some((_, s)) = self.take_out(&mut st, index) {
+            if let Some((_, s)) = self.take_out(&mut st, index, false) {
                 stop = stop.or(s);
             }
         }
@@ -721,10 +833,19 @@ impl GuildQueue {
                     let Some(item) = st.entries.pop_front() else {
                         return;
                     };
+                    if ending.kind == EndKind::Finished {
+                        self.record_played(&mut st, item.block, item.entry.clone(), item.link);
+                    }
                     self.forget_if_done(&mut st, item.block);
                     self.reconcile(&mut st, None);
                     item.entry
                 } else if let Some(entry) = st.departing.remove(&id) {
+                    if let Some(skipped) = st.skipped.remove(&id) {
+                        if !matches!(ending.kind, EndKind::Failed { .. }) {
+                            self.record_played(&mut st, skipped.block, entry.clone(), skipped.link);
+                        }
+                        self.forget_if_done(&mut st, skipped.block);
+                    }
                     entry
                 } else {
                     return;
@@ -961,7 +1082,7 @@ impl Queues {
 mod tests {
     use super::*;
     use crate::music::player::{FakeCall, FakePlayer};
-    use crate::music::view::{EndKind, Ending};
+    use crate::music::view::Ending;
     use serenity::async_trait;
     use songbird::input::AuxMetadata;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1192,13 +1313,165 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_block_ends_with_its_last_track() {
+    async fn a_block_ends_with_its_last_track_unless_it_played_something() {
         let (q, fake) = queue();
         let v = push(&q, &["a"]);
         q.settled().await;
-        fake.finish(v[0], SECS(200));
+        fake.fail(v[0], "broken");
         q.settled().await;
         assert!(q.blocks().is_empty());
+    }
+
+    fn played_ids(q: &GuildQueue) -> Vec<Vec<Uuid>> {
+        q.blocks()
+            .iter()
+            .map(|b| b.played.iter().map(|e| e.id).collect())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_finished_track_is_kept_on_its_block() {
+        let (q, fake) = queue();
+        let v = push(&q, &["a", "b"]);
+        q.settled().await;
+        fake.finish(v[0], SECS(200));
+        q.settled().await;
+        let blocks = q.blocks();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(
+            blocks[0].played.iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![v[0]]
+        );
+        assert_eq!(blocks[0].remaining, vec![v[1]]);
+    }
+
+    #[tokio::test]
+    async fn a_skipped_track_is_kept() {
+        let (q, _fake) = queue();
+        let v = push(&q, &["a"]);
+        q.settled().await;
+        // The block's only item: the block must outlive the removal.
+        q.skip_current();
+        q.settled().await;
+        assert_eq!(played_ids(&q), vec![vec![v[0]]]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_track_is_not_kept() {
+        let (q, fake) = queue();
+        let v = push(&q, &["a", "b"]);
+        q.settled().await;
+        fake.fail(v[0], "broken");
+        q.settled().await;
+        assert_eq!(played_ids(&q), vec![Vec::<Uuid>::new()]);
+    }
+
+    #[tokio::test]
+    async fn a_stopped_queue_keeps_nothing_new() {
+        let (q, fake) = queue();
+        let v = push(&q, &["a", "b"]);
+        q.settled().await;
+        fake.finish(v[0], SECS(200));
+        q.settled().await;
+        q.stop_all();
+        q.settled().await;
+        // Only what was played before the stop remains.
+        assert_eq!(played_ids(&q), vec![vec![v[0]]]);
+    }
+
+    #[tokio::test]
+    async fn a_removed_current_track_is_not_kept_and_its_end_is_harmless() {
+        let (q, _fake) = queue();
+        let v = push(&q, &["a"]);
+        q.settled().await;
+        // Removing the only item drops the block while `a` is departing.
+        q.remove_at(0);
+        assert!(q.blocks().is_empty());
+        q.settled().await;
+        assert!(q.blocks().is_empty());
+        assert!(q.previous().is_none());
+        assert!(!ids(&q).contains(&v[0]));
+    }
+
+    #[tokio::test]
+    async fn a_skipped_track_that_fails_while_leaving_is_not_kept() {
+        let (q, fake) = queue();
+        fake.auto_end_on_stop(false);
+        let v = push(&q, &["a"]);
+        q.settled().await;
+        q.skip_current();
+        fake.fail(v[0], "broken");
+        q.settled().await;
+        assert!(q.blocks().is_empty());
+    }
+
+    #[tokio::test]
+    async fn history_is_capped_across_the_queue() {
+        let (q, fake) = queue();
+        let mut all = Vec::new();
+        for n in 0..PLAYED_CAP + 5 {
+            let v = push(&q, &[&format!("t{n}")]);
+            q.settled().await;
+            fake.finish(v[0], SECS(1));
+            q.settled().await;
+            all.push(v[0]);
+        }
+        let kept: Vec<Uuid> = q
+            .blocks()
+            .iter()
+            .flat_map(|b| b.played.iter().map(|e| e.id))
+            .collect();
+        assert_eq!(kept.len(), PLAYED_CAP);
+        assert_eq!(kept, all[5..].to_vec());
+        // The blocks of the five oldest are gone with them.
+        assert_eq!(q.blocks().len(), PLAYED_CAP);
+    }
+
+    #[tokio::test]
+    async fn previous_brings_back_the_blocks_last_played() {
+        let (q, fake) = queue();
+        let v = push(&q, &["a", "b", "c"]);
+        q.settled().await;
+        fake.finish(v[0], SECS(200));
+        q.settled().await;
+        let back = q.previous().expect("a was played");
+        assert_eq!(back.id, v[0]);
+        q.settled().await;
+        assert_eq!(ids(&q), v);
+        assert!(q.blocks()[0].played.is_empty());
+        let calls = fake.calls();
+        let tail: Vec<&FakeCall> = calls
+            .iter()
+            .filter(|c| matches!(c, FakeCall::Stop(_) | FakeCall::Play { .. }))
+            .collect();
+        assert_eq!(tail[tail.len() - 2], &FakeCall::Stop(v[1]));
+        assert!(
+            matches!(tail[tail.len() - 1], FakeCall::Play { id, link, .. }
+            if *id == v[0] && *link == PlayLink::Url("https://example.invalid/a".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn previous_with_no_history_is_none() {
+        let (q, _fake) = queue();
+        assert!(q.previous().is_none());
+        push(&q, &["a"]);
+        assert!(q.previous().is_none());
+    }
+
+    #[tokio::test]
+    async fn previous_falls_back_to_the_queues_most_recent() {
+        let (q, fake) = queue();
+        let a = push(&q, &["a"]);
+        let b = push(&q, &["b"]);
+        q.settled().await;
+        fake.finish(a[0], SECS(1));
+        q.settled().await;
+        // `b` is current; its block has played nothing, `a`'s block has.
+        let back = q.previous().expect("the queue played a");
+        assert_eq!(back.id, a[0]);
+        q.settled().await;
+        assert_eq!(ids(&q), vec![a[0], b[0]]);
     }
 
     #[tokio::test]
