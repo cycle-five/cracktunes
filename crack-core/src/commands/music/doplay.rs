@@ -27,7 +27,10 @@ use crate::{
     messaging::placeholder::{discard_on_err, Placeholder},
     messaging::render::{render, RenderCx, Rendered},
     messaging::transport::DiscordTransport,
-    messaging::{message::CrackedMessage, messages::PLAY_QUEUE},
+    messaging::{
+        message::CrackedMessage,
+        messages::{PLAY_QUEUE, PLAY_TOP},
+    },
     music::query::ListingShortfall,
     poise_ext::ContextExt,
     sources::youtube::build_query_aux_metadata,
@@ -36,7 +39,7 @@ use crate::{
 use ::serenity::all::CreateAutocompleteResponse;
 use ::serenity::all::{CommandInteraction, Message};
 use crack_model::{Card, Footer};
-use crack_music::music::guild_queue::GuildQueue;
+use crack_music::music::guild_queue::{GuildQueue, Place};
 use crack_music::music::view::{Playback, QueueEntry, QueueView};
 use crack_types::QueryType;
 use crack_types::{search_result_to_aux_metadata, Mode, NewAuxMetadata};
@@ -403,7 +406,9 @@ fn empty_queue_card() -> Card {
 /// What the play reply says: the track queued and when it plays, the
 /// playlist queued (in words, never its variant name), or what is playing.
 ///
-/// `queued` is the id this command added, `None` for a playlist or a search.
+/// `queued` is the id this command added and where it asked to go (`Next`
+/// keeps the "top" label, `Back` the "queue" one), `None` for a playlist or
+/// a search.
 /// The card is "Now playing" when that id is the front of the queue, and
 /// "Queued" with the wait ahead of it otherwise. An id no longer in the queue
 /// (a skip got there first) says what is playing.
@@ -413,7 +418,7 @@ fn empty_queue_card() -> Card {
 pub async fn build_play_message(
     queue: &QueueView,
     playback: impl AsyncFnOnce() -> Option<Playback>,
-    queued: Option<Uuid>,
+    queued: Option<(Uuid, Place)>,
     query_type: NewQueryType,
 ) -> CrackedMessage {
     let Some(front) = queue.current() else {
@@ -422,10 +427,14 @@ pub async fn build_play_message(
     };
     let NewQueryType(query_type) = query_type;
     match queued {
-        Some(id) if id != front.id => match queue.entries.iter().find(|e| e.id == id) {
+        Some((id, _)) if id != front.id => match queue.entries.iter().find(|e| e.id == id) {
             Some(track) => {
                 let wait = time_until(queue, playback().await, id);
-                self::queued(PLAY_QUEUE, track, wait)
+                let author = match queued {
+                    Some((_, Place::Next)) => PLAY_TOP,
+                    _ => PLAY_QUEUE,
+                };
+                self::queued(author, track, wait)
             },
             None => now_playing(front, playback().await),
         },
@@ -452,7 +461,7 @@ pub async fn build_play_message(
 pub async fn build_play_reply(
     queue: &QueueView,
     playback: impl AsyncFnOnce() -> Option<Playback>,
-    queued: Option<Uuid>,
+    queued: Option<(Uuid, Place)>,
     query_type: NewQueryType,
     text: Option<&TextPerms>,
 ) -> Rendered {
@@ -576,6 +585,10 @@ async fn fill_search_reply(
                 .iter()
                 .find(|e| before.is_some_and(|b| !b.contains(&e.id)))
                 .map(|e| e.id)
+                .map(|id| match mode {
+                    Mode::Next => (id, Place::Next),
+                    _ => (id, Place::Back),
+                })
         },
         NewQueryType(_) => None,
     };
@@ -1474,7 +1487,7 @@ mod time_until_play_tests {
     #[tokio::test]
     async fn the_card_is_now_playing_only_for_the_front() {
         let queue = view(vec![entry(1, Some(100)), entry(2, Some(273))]);
-        let card = |queued: Uuid| {
+        let card = |queued: (Uuid, Place)| {
             let queue = queue.clone();
             async move {
                 build_play_message(
@@ -1487,10 +1500,10 @@ mod time_until_play_tests {
             }
         };
         assert!(matches!(
-            card(id(1)).await,
+            card((id(1), Place::Back)).await,
             CrackedMessage::NowPlayingCard(_)
         ));
-        match card(id(2)).await {
+        match card((id(2), Place::Back)).await {
             CrackedMessage::Queued(card) => {
                 assert_eq!(card.label.title.as_deref(), Some("t2"));
                 assert_eq!(card.wait, s(90));
@@ -1498,6 +1511,31 @@ mod time_until_play_tests {
             },
             other => panic!("not a queued card: {other:?}"),
         }
+    }
+
+    /// 🪤 `/play next` says "top", every other queued reply "queue": a linear
+    /// guild saw the "top" label before this took ids, and still must.
+    #[tokio::test]
+    async fn the_queued_card_keeps_the_label_of_where_it_went() {
+        let queue = view(vec![entry(1, Some(100)), entry(2, Some(30))]);
+        let author = |at: Place| {
+            let queue = queue.clone();
+            async move {
+                match build_play_message(
+                    &queue,
+                    async || None,
+                    Some((id(2), at)),
+                    NewQueryType(QueryType::Keywords("x".into())),
+                )
+                .await
+                {
+                    CrackedMessage::Queued(card) => card.author,
+                    other => panic!("not a queued card: {other:?}"),
+                }
+            }
+        };
+        assert_eq!(author(Place::Next).await, PLAY_TOP);
+        assert_eq!(author(Place::Back).await, PLAY_QUEUE);
     }
 
     /// A reply for a track a skip has since taken off the queue says what
@@ -1508,7 +1546,7 @@ mod time_until_play_tests {
         let msg = build_play_message(
             &queue,
             async || at(10),
-            Some(id(7)),
+            Some((id(7), Place::Back)),
             NewQueryType(QueryType::Keywords("x".into())),
         )
         .await;
@@ -1524,7 +1562,7 @@ mod time_until_play_tests {
             let out = build_play_reply(
                 &view(entries),
                 async || None,
-                Some(id(2)),
+                Some((id(2), Place::Back)),
                 NewQueryType(QueryType::Keywords("anything".into())),
                 None,
             )
