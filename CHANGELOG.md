@@ -1,6 +1,14 @@
 # Change Log
 
-Each PR adds its entries under `## Unreleased
+Each PR adds its entries under `## Unreleased`. The version bump renames that
+heading to `## vX.Y.Z (YYYY-MM-DD)` and starts a new, empty `## Unreleased`
+above it. When the tag is pushed, cargo-dist copies that version's section into
+the GitHub release, so write every line as release notes, and put a Discord
+user like `@Jo` in backticks: GitHub turns a bare `@name` into a mention and
+notifies whoever owns that login. `scripts/check_changelog.py` (CI, Lint)
+checks both.
+
+## Unreleased
 
 ## v0.57.0 (2026-12-20)
 
@@ -13,7 +21,7 @@ Each PR adds its entries under `## Unreleased
   the queue, the total length and the time remaining. While a track is still
   loading the times are marked "at least".
 - A button on the queue message flips that one message between the two forms:
-  "collapse" on the full view (beside the paging buttons), "expand" on the
+  "Collapse" on the full view (beside the paging buttons), "Expand" on the
   collapsed one, which returns to the page it was on. The button changes only
   that message, never the server's setting, and the redraw as tracks end or a
   playlist loads keeps each message in the form it was left in.

@@ -53,6 +53,12 @@ pub(crate) fn pressed(
     num_pages: usize,
 ) -> Option<QueueMessageState> {
     let last = num_pages.saturating_sub(1);
+    // The queue may have shrunk under the stored page: start from what the
+    // reader was shown.
+    let state = QueueMessageState {
+        page: min(state.page, last),
+        ..state
+    };
     let page = match id {
         "<<" => 0,
         "<" => min(state.page.saturating_sub(1), last),
@@ -94,10 +100,13 @@ pub(crate) async fn render_queue_message(
         QueueForm::Full => create_queue_embed(entries, state.page).await,
         QueueForm::Collapsed => {
             let queue = data.queue(guild);
-            let position = queue
-                .playback()
-                .await
-                .map_or(Duration::ZERO, |playback| playback.position);
+            // The position of the snapshot's current track, not of whichever
+            // track is current by now.
+            let position = match entries.first() {
+                Some(current) => queue.playback_of(current.id).await,
+                None => None,
+            }
+            .map_or(Duration::ZERO, |playback| playback.position);
             create_collapsed_queue_embed(entries, &queue.blocks(), position)
         },
     };
@@ -105,6 +114,21 @@ pub(crate) async fn render_queue_message(
         Rendered::card(card).with_rows(create_queue_btns(state.form, state.page, num_pages)),
         state,
     )
+}
+
+/// Store the page a render clamped to, but only if the message is still in the
+/// state the render started from: a press that landed meanwhile owns the state,
+/// and is drawn on the next try. The lock is not held across any await but its
+/// own.
+pub(crate) async fn keep_clamped_page(
+    state: &RwLock<QueueMessageState>,
+    drawn_from: QueueMessageState,
+    drawn: QueueMessageState,
+) {
+    let mut guard = state.write().await;
+    if *guard == drawn_from {
+        guard.page = drawn.page;
+    }
 }
 
 /// Display the current queue.
@@ -197,7 +221,8 @@ pub async fn queue_internal(ctx: Context<'_>) -> Result<(), Error> {
             next
         };
 
-        let (flipped, _) = render_queue_message(&data, guild_id, &tracks, chosen).await;
+        let (flipped, drawn) = render_queue_message(&data, guild_id, &tracks, chosen).await;
+        keep_clamped_page(&state, chosen, drawn).await;
         #[expect(
             clippy::disallowed_methods,
             reason = "component responses move in PR 2"
@@ -261,7 +286,10 @@ mod pins {
         assert_eq!(kept, state(1, QueueForm::Full));
         assert_eq!(button_ids(&rendered), ["<<", "<", ">", ">>", "collapse"]);
         let card = &rendered.cards[0];
-        assert!(card.footer.as_ref().unwrap().text.contains("2"));
+        assert_eq!(
+            card.footer.as_ref().unwrap().text,
+            create_queue_embed(&entries, 1).await.footer.unwrap().text
+        );
     }
 
     #[tokio::test]
@@ -284,6 +312,38 @@ mod pins {
         let (_, kept) =
             render_queue_message(&data, GUILD, &entries, state(99, QueueForm::Full)).await;
         assert_eq!(kept, state(last, QueueForm::Full));
+    }
+
+    #[tokio::test]
+    async fn a_clamped_page_is_kept_only_while_the_state_is_what_was_drawn() {
+        let stored = RwLock::new(state(9, QueueForm::Full));
+        keep_clamped_page(
+            &stored,
+            state(9, QueueForm::Full),
+            state(4, QueueForm::Full),
+        )
+        .await;
+        assert_eq!(*stored.read().await, state(4, QueueForm::Full));
+
+        // A paging press landed while it was drawn: its page stands.
+        let stored = RwLock::new(state(1, QueueForm::Full));
+        keep_clamped_page(
+            &stored,
+            state(0, QueueForm::Full),
+            state(0, QueueForm::Full),
+        )
+        .await;
+        assert_eq!(*stored.read().await, state(1, QueueForm::Full));
+
+        // So does a form press.
+        let stored = RwLock::new(state(7, QueueForm::Collapsed));
+        keep_clamped_page(
+            &stored,
+            state(7, QueueForm::Full),
+            state(4, QueueForm::Full),
+        )
+        .await;
+        assert_eq!(*stored.read().await, state(7, QueueForm::Collapsed));
     }
 
     #[test]
@@ -314,10 +374,15 @@ mod pins {
             pressed(state(0, QueueForm::Full), "<", 5),
             Some(state(0, QueueForm::Full))
         );
-        // The queue shrank under a button press: the page follows it.
+        // The queue shrank under a button press: the page follows it, from
+        // the last page the reader was shown.
         assert_eq!(
             pressed(state(7, QueueForm::Full), "<", 3),
-            Some(state(2, QueueForm::Full))
+            Some(state(1, QueueForm::Full))
+        );
+        assert_eq!(
+            pressed(state(7, QueueForm::Full), "collapse", 3),
+            Some(state(2, QueueForm::Collapsed))
         );
         assert_eq!(pressed(at, "bogus", 5), None);
     }

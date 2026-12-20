@@ -1,5 +1,5 @@
 use crate::{
-    commands::music::queue::render_queue_message,
+    commands::music::queue::{keep_clamped_page, render_queue_message},
     errors::CrackedError,
     guild::operations::GuildSettingsOperations,
     messaging::{
@@ -558,15 +558,17 @@ pub async fn update_queue_messages(
 
     for (message, state_lock) in messages.iter_mut() {
         // Each message in its own form. A press can change the state while
-        // the edit is in flight, so look again afterwards and redraw if it
-        // did; the lock is never held across the edit.
+        // the render or the edit is in flight, so look again afterwards and
+        // redraw from the new state if it did; the lock is never held across
+        // either.
         let mut failed = false;
         for _ in 0..REDRAW_ATTEMPTS {
             let wanted = *state_lock.read().await;
             let (rendered, drawn) = render_queue_message(&data, guild_id, tracks, wanted).await;
-            // The queue may have shrunk under the page: keep the clamp, leave
-            // the form to whoever last pressed.
-            state_lock.write().await.page = drawn.page;
+            // The queue may have shrunk under the page: keep the clamp, but
+            // only on the state it was drawn from. A press that landed since
+            // owns the state, and is drawn on the next try.
+            keep_clamped_page(state_lock, wanted, drawn).await;
 
             let edited =
                 courier::edit_rendered_message(transport, message.channel_id, message.id, rendered)
@@ -575,7 +577,7 @@ pub async fn update_queue_messages(
                 failed = true;
                 break;
             }
-            if state_lock.read().await.form == drawn.form {
+            if *state_lock.read().await == drawn {
                 break;
             }
         }
@@ -773,6 +775,173 @@ mod tests {
         assert_eq!(sent.len(), 2);
         assert_eq!(ids(&sent[0]), ["<<", "<", ">", ">>", "collapse"]);
         assert_eq!(ids(&sent[1]), ["expand"]);
+    }
+
+    /// A transport that runs `press` once, during the first edit: a button
+    /// press landing while a redraw is in flight.
+    struct PressDuringEdit {
+        inner: crate::messaging::test_support::FakeTransport,
+        press: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    #[serenity::async_trait]
+    impl Transport for PressDuringEdit {
+        async fn send(
+            &self,
+            channel: serenity::all::GenericChannelId,
+            out: crate::messaging::render::Rendered,
+        ) -> Result<serenity::all::MessageId, crate::messaging::transport::TransportError> {
+            self.inner.send(channel, out).await
+        }
+        async fn edit(
+            &self,
+            channel: serenity::all::GenericChannelId,
+            id: serenity::all::MessageId,
+            out: crate::messaging::render::Rendered,
+        ) -> Result<(), crate::messaging::transport::TransportError> {
+            let press = self.press.lock().unwrap().take();
+            if let Some(press) = press {
+                press();
+            }
+            self.inner.edit(channel, id, out).await
+        }
+        async fn delete(
+            &self,
+            channel: serenity::all::GenericChannelId,
+            id: serenity::all::MessageId,
+        ) -> Result<(), crate::messaging::transport::TransportError> {
+            self.inner.delete(channel, id).await
+        }
+        async fn clear_components(
+            &self,
+            channel: serenity::all::GenericChannelId,
+            id: serenity::all::MessageId,
+        ) -> Result<(), crate::messaging::transport::TransportError> {
+            self.inner.clear_components(channel, id).await
+        }
+        fn last_message_id(
+            &self,
+            guild: GuildId,
+            channel: serenity::all::GenericChannelId,
+        ) -> Option<serenity::all::MessageId> {
+            self.inner.last_message_id(guild, channel)
+        }
+    }
+
+    /// One tracked message over a 45-track queue (two pages), in `start`;
+    /// a redraw during which `press` changes its state. Returns the final
+    /// state and the footer text of each edit sent.
+    async fn redraw_with_press(
+        start: crack_guild::cache::QueueMessageState,
+        press: impl FnOnce(&mut crack_guild::cache::QueueMessageState) + Send + 'static,
+    ) -> (crack_guild::cache::QueueMessageState, Vec<Vec<String>>) {
+        use crate::music::ops::test_support::{queue_on, GUILD};
+        use crack_model::Row;
+        use serenity::all::Message;
+        use tokio::sync::RwLock;
+
+        let data = Data(Arc::new(crate::DataInner::default()));
+        queue_on(&data.music_data(), 45).await;
+        let mut message = Message::default();
+        message.id = serenity::all::MessageId::new(11);
+        let state = Arc::new(RwLock::new(start));
+        data.guild_cache_map
+            .lock()
+            .await
+            .entry(GUILD)
+            .or_default()
+            .queue_messages = vec![(message, state.clone())];
+
+        let hook_state = state.clone();
+        let transport = PressDuringEdit {
+            inner: crate::messaging::test_support::FakeTransport::default(),
+            press: std::sync::Mutex::new(Some(Box::new(move || {
+                press(&mut hook_state.try_write().unwrap());
+            }))),
+        };
+        let entries = data.queue(GUILD).entries();
+        update_queue_messages(&transport, Arc::new(data.clone()), &entries, GUILD).await;
+
+        let sent = transport.inner.sent.lock().unwrap();
+        let ids = sent
+            .iter()
+            .map(|r| {
+                r.rows
+                    .iter()
+                    .flat_map(|row| match row {
+                        Row::Buttons(b) => b.iter().map(|b| b.id.clone()).collect(),
+                        _ => Vec::new(),
+                    })
+                    .collect()
+            })
+            .collect();
+        let end = *state.try_read().unwrap();
+        (end, ids)
+    }
+
+    /// A paging press landing during the redraw is kept, and drawn.
+    #[tokio::test]
+    async fn a_page_pressed_during_a_redraw_is_not_written_back() {
+        use crack_guild::cache::QueueMessageState;
+        use crack_types::QueueForm;
+        let (end, edits) = redraw_with_press(
+            QueueMessageState {
+                page: 0,
+                form: QueueForm::Full,
+            },
+            |state| state.page = 1,
+        )
+        .await;
+        assert_eq!(end.page, 1, "the press's page survives the redraw");
+        // Drawn from the old state, then again from the pressed one.
+        assert_eq!(edits.len(), 2);
+    }
+
+    /// A form press landing during the redraw is drawn on the next try.
+    #[tokio::test]
+    async fn a_form_pressed_during_a_redraw_is_drawn_next() {
+        use crack_guild::cache::QueueMessageState;
+        use crack_types::QueueForm;
+        let (end, edits) = redraw_with_press(
+            QueueMessageState {
+                page: 0,
+                form: QueueForm::Full,
+            },
+            |state| state.form = QueueForm::Collapsed,
+        )
+        .await;
+        assert_eq!(end.form, QueueForm::Collapsed);
+        assert_eq!(edits.len(), 2);
+        assert_eq!(edits[0], ["<<", "<", ">", ">>", "collapse"]);
+        assert_eq!(edits[1], ["expand"]);
+    }
+
+    fn entries_of_45() -> Vec<crack_music::music::view::QueueEntry> {
+        (0..45)
+            .map(|_| crack_music::music::view::QueueEntry::new(uuid::Uuid::new_v4(), None, None))
+            .collect()
+    }
+
+    /// With no press, one edit.
+    #[tokio::test]
+    async fn a_redraw_with_no_press_edits_once_and_clamps_the_page() {
+        use crack_guild::cache::QueueMessageState;
+        use crack_types::QueueForm;
+        let (end, edits) = redraw_with_press(
+            QueueMessageState {
+                page: 9,
+                form: QueueForm::Full,
+            },
+            |_| {},
+        )
+        .await;
+        // The press hook ran (a no-op) during the first edit, so the state is
+        // unchanged from what was drawn: one edit.
+        assert_eq!(
+            end.page,
+            crate::utils::calculate_num_pages(&entries_of_45()) - 1
+        );
+        assert_eq!(edits.len(), 1);
     }
 
     /// What `owe_end` and `ran_dry` decide, without Discord.
