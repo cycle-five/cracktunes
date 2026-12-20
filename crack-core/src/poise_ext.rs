@@ -157,9 +157,8 @@ impl<'ctx> ContextExt<'ctx> for crate::Context<'ctx> {
 
     fn send_resolved_metadata_write_msgs(self, resolved: &[ResolvedTrack<'_>]) {
         // 🪤 `self.author().id`, NOT `t.user_id`. On the list paths
-        // `with_user_id` is applied per branch AFTER resolution -- in one
-        // branch not until the enqueue loop -- so reading it here would log
-        // every playlist track under a default id. The invoking user is the
+        // `with_user_id` is applied AFTER resolution, so a caller that logs
+        // before it would log every playlist track under a default id. The invoking user is the
         // requester for every track in a list play by definition.
         let user_id = Some(self.author().id);
         let username = Some(self.author().name.to_string());

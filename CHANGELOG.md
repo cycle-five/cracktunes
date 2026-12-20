@@ -10,6 +10,12 @@ checks both.
 
 ## Unreleased
 
+### Fixed
+
+- `/playnext` with a playlist, while other tracks were queued, credited the
+  whole playlist to autoplay instead of the person who asked for it. It now
+  shows as theirs, as `/play` always did.
+
 ## v0.57.0 (2026-12-20)
 
 ### Added

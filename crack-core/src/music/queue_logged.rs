@@ -911,6 +911,14 @@ pub async fn queue_query_list_offset(
     // Resolved concurrently; this was a serial round trip per track. Runs
     // before the guard is taken -- see the doc comment above.
     let (sources, tracks) = resolve_many_noted(&ctx.data().ct_client, queries).await?;
+    // 🪤 The requester goes on HERE, before the two branches below. A resolved
+    // track's default requester is user id 1, which is autoplay's, so a branch
+    // that skips this queues a whole list as "Autoplay". The bulk branch did:
+    // `/playnext <playlist>` with anything queued showed up as autoplay's.
+    let tracks = tracks
+        .into_iter()
+        .map(|t| t.with_user_id(user_id))
+        .collect::<Vec<_>>();
 
     // 🪤 Sent HERE, once, rather than inside the two branches below. This
     // function splits into a low-queue path (`enqueue_resolved_and_snapshot`)
@@ -925,11 +933,7 @@ pub async fn queue_query_list_offset(
     let queue_size = ctx.data().queue(guild_id).len();
 
     if queue_size <= 1 {
-        let resolved = tracks
-            .into_iter()
-            .map(|t| t.with_user_id(user_id))
-            .collect::<Vec<_>>();
-        let snapshot = enqueue_resolved_and_snapshot(&guard, ctx, resolved).await?;
+        let snapshot = enqueue_resolved_and_snapshot(&guard, ctx, tracks).await?;
         note_started(sources, guild_id);
         drop(guard);
         update_queue_messages(
@@ -2683,5 +2687,37 @@ mod list_tests {
         assert_eq!(outcome.queued, 0);
         assert_eq!(outcome.missing.len(), 3);
         assert!(entries(&data).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod list_requester_tests {
+    /// 🪤 A resolved track's default requester is user id 1, autoplay's.
+    /// `queue_query_list_offset` splits into a low-queue branch and a bulk
+    /// branch, and the bulk one never set the requester: `/playnext
+    /// <playlist>` with anything queued showed the whole list as
+    /// "Autoplay". The requester has to go on before the split.
+    #[test]
+    fn a_playnext_list_is_the_users_on_both_branches() {
+        let src = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/music/queue_logged.rs"
+        ))
+        .expect("readable");
+        let start = src
+            .find("pub async fn queue_query_list_offset(")
+            .expect("the function is here");
+        let body = &src[start..];
+        let body = &body[..body.find("\n}\n").expect("the function ends")];
+        let named = body
+            .find(".with_user_id(user_id)")
+            .expect("the requester is set");
+        let split = body
+            .find("if queue_size <= 1")
+            .expect("the low-queue branch is here");
+        assert!(
+            named < split,
+            "the requester must be set before the branches split"
+        );
     }
 }
