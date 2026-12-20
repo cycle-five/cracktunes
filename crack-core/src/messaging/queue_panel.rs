@@ -122,6 +122,8 @@ pub struct QueueSlot {
     dirty: bool,
     /// The last generation handed out.
     generation: u64,
+    /// The redraw task of the latest claim; tests wait on it.
+    task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl crate::Data {
@@ -154,15 +156,17 @@ pub async fn render(
     let card = match view.form {
         QueueForm::Full => create_queue_embed(entries, view.page).await,
         QueueForm::Collapsed => {
-            let queue = data.queue(guild);
+            // 🪤 `data.queue` would make a queue for a guild that has none.
+            let queue = data.queues.existing(guild);
             // The position of the snapshot's current track, not of whichever
             // track is current by now.
-            let position = match entries.first() {
-                Some(current) => queue.playback_of(current.id).await,
-                None => None,
+            let position = match (&queue, entries.first()) {
+                (Some(queue), Some(current)) => queue.playback_of(current.id).await,
+                _ => None,
             }
             .map_or(Duration::ZERO, |playback| playback.position);
-            create_collapsed_queue_embed(entries, &queue.blocks(), position)
+            let blocks = queue.map(|queue| queue.blocks()).unwrap_or_default();
+            create_collapsed_queue_embed(entries, &blocks, position)
         },
     };
     (
@@ -196,15 +200,12 @@ pub async fn adopt(
     }
 }
 
-/// Releases a redraw's claim on `in_flight` if the redraw is dropped mid-edit.
+/// Releases a redraw task's claim on `in_flight` if the task dies before it
+/// could (a panic, or the runtime dropping it).
 ///
-/// 🔑 A redraw that ends normally clears the flag itself, under the lock, and
-/// disarms this. Whatever way it is released, only the claim of its own
-/// generation is cleared, so a stale guard can never free a newer redraw's.
-///
-/// A request folded into a cancelled redraw (`dirty`) is not drawn by a
-/// background pass: the next `redraw` call starts from a clear flag and draws
-/// the queue as it then is.
+/// 🔑 A task that ends normally clears the flag itself, under the lock, and
+/// disarms this. Either way only the claim of its own generation is cleared,
+/// so a stale guard can never free a newer redraw's.
 struct InFlight {
     slot: Arc<tokio::sync::Mutex<QueueSlot>>,
     generation: u64,
@@ -236,35 +237,63 @@ impl Drop for InFlight {
     }
 }
 
-/// Bring the server's queue message up to date in place. No message tracked:
-/// nothing. A redraw asked for while one is in flight returns at once; the one
-/// in flight then runs once more, from the queue as it is by then.
-pub async fn redraw(data: &Data, transport: &dyn Transport, guild: GuildId) {
+/// Ask for the server's queue message to be brought up to date in place. No
+/// message tracked: nothing.
+///
+/// 🔑 This never waits on Discord. It either claims the server's redraw (and
+/// starts a task that does the drawing) or folds the request into the task
+/// already running, and returns. The task draws, and runs once more whenever
+/// a request came in during a pass, so a request is always drawn by a pass
+/// that starts after it, from the queue as it is by then. At most one edit is
+/// in flight per server. A request folded into a task that dies is not lost to
+/// a stuck flag: the claim is released, and the next call starts afresh.
+pub async fn redraw(data: &Data, transport: Arc<dyn Transport>, guild: GuildId) {
     let slot = data.queue_panel(guild);
-    let (mut at, mut view, generation) = {
-        let mut slot = slot.lock().await;
-        let Some(at) = slot.message else { return };
-        if slot.in_flight.is_some() {
-            slot.dirty = true;
-            return;
-        }
-        slot.generation += 1;
-        let generation = slot.generation;
-        slot.in_flight = Some(generation);
-        slot.dirty = false;
-        (at, slot.view, generation)
-    };
-    let mut guard = InFlight {
+    let mut locked = slot.lock().await;
+    let Some(at) = locked.message else { return };
+    if locked.in_flight.is_some() {
+        locked.dirty = true;
+        return;
+    }
+    locked.generation += 1;
+    let generation = locked.generation;
+    locked.in_flight = Some(generation);
+    locked.dirty = false;
+    let view = locked.view;
+    let guard = InFlight {
         slot: slot.clone(),
         generation,
         armed: true,
     };
+    // Spawned under the lock, so the claim and its handle go together; the
+    // task's first act is to wait for the lock.
+    locked.task = Some(tokio::spawn(draw_until_idle(
+        data.clone(),
+        transport,
+        guild,
+        slot.clone(),
+        at,
+        view,
+        guard,
+    )));
+}
+
+/// The task a claim starts: draw, then draw again while requests keep coming.
+async fn draw_until_idle(
+    data: Data,
+    transport: Arc<dyn Transport>,
+    guild: GuildId,
+    slot: Arc<tokio::sync::Mutex<QueueSlot>>,
+    mut at: Tracked,
+    mut view: View,
+    mut guard: InFlight,
+) {
     loop {
         // 🔑 The queue is read before the lock, and the lock is not held
         // across the render or the edit.
-        let entries = data.queue(guild).entries();
-        let (out, drawn) = render(data, guild, &entries, view).await;
-        let edited = panel::edit(transport, at, out, WHAT).await;
+        let entries = existing_entries(&data, guild);
+        let (out, drawn) = render(&data, guild, &entries, view).await;
+        let edited = panel::edit(&*transport, at, out, WHAT).await;
         let mut slot = slot.lock().await;
         if slot.message == Some(at) {
             match edited {
@@ -286,12 +315,35 @@ pub async fn redraw(data: &Data, transport: &dyn Transport, guild: GuildId) {
                 view = slot.view;
             },
             _ => {
-                InFlight::release(&mut slot, generation);
+                InFlight::release(&mut slot, guard.generation);
                 guard.armed = false;
                 return;
             },
         }
     }
+}
+
+/// Wait for the guild's redraw task to end: deterministic, no sleeping. Loops,
+/// because a claim may follow the one just awaited.
+#[cfg(test)]
+pub(crate) async fn wait_idle(data: &Data, guild: GuildId) {
+    loop {
+        let task = data.queue_panel(guild).lock().await.task.take();
+        match task {
+            Some(task) => {
+                let _ = task.await;
+            },
+            None => return,
+        }
+    }
+}
+
+/// The guild's queue entries, without making a queue for a guild that has none.
+fn existing_entries(data: &Data, guild: GuildId) -> Vec<QueueEntry> {
+    data.queues
+        .existing(guild)
+        .map(|queue| queue.entries())
+        .unwrap_or_default()
 }
 
 /// Answer a `q:` press on `pressed`: what to show there, having updated or
@@ -302,7 +354,7 @@ pub async fn redraw(data: &Data, transport: &dyn Transport, guild: GuildId) {
 /// message is updated that once and the slot is left alone.
 pub async fn press(data: &Data, guild: GuildId, pressed: Tracked, id: &str) -> Option<Rendered> {
     let press = QueuePress::parse(id)?;
-    let entries = data.queue(guild).entries();
+    let entries = existing_entries(data, guild);
     let num_pages = calculate_num_pages(&entries);
     let view = {
         let slot = data.queue_panel(guild);
@@ -623,12 +675,26 @@ mod tests {
 
     // ---- redraw ----
 
+    fn fake() -> Arc<FakeTransport> {
+        Arc::new(FakeTransport::default())
+    }
+
+    async fn idle(data: &Data) {
+        settle(wait_idle(data, GUILD)).await;
+    }
+
+    /// Ask for a redraw and wait until it is drawn.
+    async fn draw<T: Transport + 'static>(data: &Data, transport: &Arc<T>) {
+        redraw(data, transport.clone(), GUILD).await;
+        idle(data).await;
+    }
+
     #[tokio::test]
     async fn redraw_edits_in_place_with_the_slots_view() {
         let data = data_with_queue(25).await;
         track(&data, tracked(100), view(1, QueueForm::Full)).await;
-        let fake = FakeTransport::default();
-        redraw(&data, &fake, GUILD).await;
+        let fake = fake();
+        draw(&data, &fake).await;
         assert_eq!(fake.ops(), vec![Op::Edit(5, 100)]);
         let sent = fake.sent.lock().unwrap();
         assert_eq!(
@@ -640,8 +706,8 @@ mod tests {
     #[tokio::test]
     async fn redraw_with_no_message_does_nothing() {
         let data = data_with_queue(3).await;
-        let fake = FakeTransport::default();
-        redraw(&data, &fake, GUILD).await;
+        let fake = fake();
+        draw(&data, &fake).await;
         assert!(fake.ops().is_empty());
     }
 
@@ -649,13 +715,13 @@ mod tests {
     async fn redraw_forgets_a_message_that_is_gone() {
         let data = data_with_queue(3).await;
         track(&data, tracked(100), View::default()).await;
-        let fake = FakeTransport::default();
+        let fake = fake();
         *fake.edit_error.lock().unwrap() = Some(TransportError::UnknownMessage);
-        redraw(&data, &fake, GUILD).await;
+        draw(&data, &fake).await;
         assert_eq!(slot_of(&data).await.0, None);
         // Nothing is reposted, and a later redraw has nothing to edit.
         *fake.edit_error.lock().unwrap() = None;
-        redraw(&data, &fake, GUILD).await;
+        draw(&data, &fake).await;
         assert_eq!(fake.ops(), vec![Op::Edit(5, 100)]);
     }
 
@@ -663,13 +729,13 @@ mod tests {
     async fn redraw_keeps_a_message_whose_edit_failed_and_is_not_stuck() {
         let data = data_with_queue(3).await;
         track(&data, tracked(100), View::default()).await;
-        let fake = FakeTransport::default();
+        let fake = fake();
         *fake.edit_error.lock().unwrap() =
             Some(TransportError::Other("Missing Permissions".into()));
-        redraw(&data, &fake, GUILD).await;
+        draw(&data, &fake).await;
         assert_eq!(slot_of(&data).await.0, Some(tracked(100)));
         *fake.edit_error.lock().unwrap() = None;
-        redraw(&data, &fake, GUILD).await;
+        draw(&data, &fake).await;
         assert_eq!(fake.ops(), vec![Op::Edit(5, 100), Op::Edit(5, 100)]);
     }
 
@@ -677,8 +743,8 @@ mod tests {
     async fn redraw_stores_the_clamped_page() {
         let data = data_with_queue(25).await;
         track(&data, tracked(100), view(99, QueueForm::Full)).await;
-        let fake = FakeTransport::default();
-        redraw(&data, &fake, GUILD).await;
+        let fake = fake();
+        draw(&data, &fake).await;
         let entries = data.queue(GUILD).entries();
         let last = calculate_num_pages(&entries) - 1;
         assert_eq!(slot_of(&data).await.1, view(last, QueueForm::Full));
@@ -747,24 +813,20 @@ mod tests {
         let data = data_with_queue(3).await;
         track(&data, tracked(100), View::default()).await;
         let held = Arc::new(Held::default());
-        let first = tokio::spawn({
-            let (data, held) = (data.clone(), held.clone());
-            async move { redraw(&data, &*held, GUILD).await }
-        });
+        redraw(&data, held.clone(), GUILD).await;
         settle(held.entered.notified()).await;
 
         // The queue grows while the first edit is out.
         queue_on(&data.music_data(), 4).await;
         for _ in 0..3 {
-            settle(redraw(&data, &*held, GUILD)).await;
+            settle(redraw(&data, held.clone(), GUILD)).await;
         }
         assert_eq!(held.edits.load(Ordering::SeqCst), 1);
 
         held.release.notify_one();
-        settle(first).await.unwrap();
+        idle(&data).await;
         assert_eq!(held.edits.load(Ordering::SeqCst), 2);
-        let ops = held.inner.ops();
-        assert_eq!(ops, vec![Op::Edit(5, 100), Op::Edit(5, 100)]);
+        assert_eq!(held.inner.ops(), vec![Op::Edit(5, 100), Op::Edit(5, 100)]);
         // The trailing pass drew the queue as it was then, not as it was when asked.
         let now = data.queue(GUILD).entries();
         let drawn = |i: usize| format!("{:?}", held.inner.sent.lock().unwrap()[i].cards);
@@ -773,59 +835,115 @@ mod tests {
         assert_ne!(drawn(0), drawn(1));
 
         // And it is idle again.
-        redraw(&data, &*held, GUILD).await;
+        draw(&data, &held).await;
         assert_eq!(held.edits.load(Ordering::SeqCst), 3);
     }
 
+    /// The caller of a redraw never waits on Discord, however long the passes
+    /// take and however long requests keep arriving: three passes are held in
+    /// turn, and every call, the one that claims and the ones that fold, comes
+    /// straight back.
     #[tokio::test]
-    async fn a_cancelled_redraw_does_not_leave_later_ones_stuck() {
+    async fn a_caller_is_not_held_while_passes_run_and_requests_keep_folding() {
         let data = data_with_queue(3).await;
         track(&data, tracked(100), View::default()).await;
         let held = Arc::new(Held::default());
-        let first = tokio::spawn({
-            let (data, held) = (data.clone(), held.clone());
-            async move { redraw(&data, &*held, GUILD).await }
-        });
-        settle(held.entered.notified()).await;
-        first.abort();
-        let _ = first.await;
-        // The drop guard clears the flag (possibly on a short task).
-        tokio::task::yield_now().await;
-        settle(redraw(&data, &*held, GUILD)).await;
-        assert_eq!(held.edits.load(Ordering::SeqCst), 2);
+        held.extra_holds.store(2, Ordering::SeqCst);
+        settle(redraw(&data, held.clone(), GUILD)).await;
+        for pass in 1..=3 {
+            settle(held.entered.notified()).await;
+            assert_eq!(held.edits.load(Ordering::SeqCst), pass);
+            if pass < 3 {
+                // Someone asks again during every held pass.
+                settle(redraw(&data, held.clone(), GUILD)).await;
+            }
+            held.release.notify_one();
+        }
+        idle(&data).await;
+        // One pass for the claim, one more for each request that arrived.
+        assert_eq!(held.edits.load(Ordering::SeqCst), 3);
+        assert_eq!(data.queue_panel(GUILD).lock().await.in_flight, None);
     }
 
     #[tokio::test]
-    async fn a_dropped_redraw_does_not_disturb_a_newer_one() {
+    async fn a_task_that_is_dropped_mid_edit_frees_the_slot_for_a_newer_redraw() {
         let data = data_with_queue(3).await;
         track(&data, tracked(100), View::default()).await;
         let held = Arc::new(Held::default());
         held.extra_holds.store(1, Ordering::SeqCst);
-        let spawn = || {
-            tokio::spawn({
-                let (data, held) = (data.clone(), held.clone());
-                async move { redraw(&data, &*held, GUILD).await }
-            })
-        };
-        let first = spawn();
+        redraw(&data, held.clone(), GUILD).await;
         settle(held.entered.notified()).await;
+        let first = data.queue_panel(GUILD).lock().await.task.take().unwrap();
         first.abort();
         let _ = first.await;
-        // The slot can redraw again: a second one gets to its edit.
-        let second = spawn();
+        assert_eq!(data.queue_panel(GUILD).lock().await.in_flight, None);
+
+        // A newer redraw gets its edit out, and later requests fold into it.
+        redraw(&data, held.clone(), GUILD).await;
         settle(held.entered.notified()).await;
         assert_eq!(held.edits.load(Ordering::SeqCst), 2);
-        // The dropped one's release must not have freed the second's claim:
-        // later requests fold into it instead of starting edits of their own.
         for _ in 0..3 {
-            settle(redraw(&data, &*held, GUILD)).await;
+            settle(redraw(&data, held.clone(), GUILD)).await;
         }
         assert_eq!(held.edits.load(Ordering::SeqCst), 2);
         held.release.notify_one();
-        settle(second).await.unwrap();
-        // One trailing pass for the folded requests, and the slot is idle.
+        idle(&data).await;
         assert_eq!(held.edits.load(Ordering::SeqCst), 3);
         assert_eq!(data.queue_panel(GUILD).lock().await.in_flight, None);
+    }
+
+    /// A transport whose edit panics.
+    struct Panicky;
+
+    #[serenity::async_trait]
+    impl Transport for Panicky {
+        async fn send(
+            &self,
+            _: GenericChannelId,
+            _: Rendered,
+        ) -> Result<MessageId, TransportError> {
+            unreachable!()
+        }
+        async fn edit(
+            &self,
+            _: GenericChannelId,
+            _: MessageId,
+            _: Rendered,
+        ) -> Result<(), TransportError> {
+            panic!("the transport blew up")
+        }
+        async fn delete(&self, _: GenericChannelId, _: MessageId) -> Result<(), TransportError> {
+            unreachable!()
+        }
+        async fn clear_components(
+            &self,
+            _: GenericChannelId,
+            _: MessageId,
+        ) -> Result<(), TransportError> {
+            unreachable!()
+        }
+        fn last_message_id(&self, _: GuildId, _: GenericChannelId) -> Option<MessageId> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn a_task_that_panics_releases_its_claim() {
+        let data = data_with_queue(3).await;
+        track(&data, tracked(100), View::default()).await;
+        redraw(&data, Arc::new(Panicky), GUILD).await;
+        let task = data.queue_panel(GUILD).lock().await.task.take().unwrap();
+        assert!(settle(task).await.unwrap_err().is_panic());
+        // The release may be on a short task if the lock was busy; wait for it.
+        settle(async {
+            while data.queue_panel(GUILD).lock().await.in_flight.is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let fake = fake();
+        draw(&data, &fake).await;
+        assert_eq!(fake.ops(), vec![Op::Edit(5, 100)]);
     }
 
     #[tokio::test]
@@ -856,31 +974,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stale_guard_on_the_spawned_path_is_just_as_careful() {
+    async fn on_the_spawned_path_a_guard_releases_its_own_claim_and_only_that() {
         let data = data_with_queue(3).await;
         let slot = data.queue_panel(GUILD);
         slot.lock().await.in_flight = Some(2);
-        // Hold the lock so the drop cannot `try_lock` and must spawn.
-        let held = slot.lock().await;
-        drop(InFlight {
+        // With the lock held the drops cannot `try_lock` and must spawn. The
+        // stale guard's task queues for the lock first (the mutex is fair), so
+        // once the later gen-2 one has released, the stale one has run too.
+        let busy = slot.lock().await;
+        let guard = |generation| InFlight {
             slot: slot.clone(),
-            generation: 1,
+            generation,
             armed: true,
-        });
-        drop(held);
-        tokio::task::yield_now().await;
-        tokio::task::yield_now().await;
-        assert_eq!(slot.lock().await.in_flight, Some(2));
+        };
+        drop(guard(1));
+        drop(guard(2));
+        drop(busy);
+        settle(async {
+            while slot.lock().await.in_flight.is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert_eq!(slot.lock().await.in_flight, None);
     }
 
     #[tokio::test]
     async fn a_normal_exit_leaves_the_slot_idle_and_ready() {
         let data = data_with_queue(3).await;
         track(&data, tracked(100), View::default()).await;
-        let fake = FakeTransport::default();
-        redraw(&data, &fake, GUILD).await;
+        let fake = fake();
+        draw(&data, &fake).await;
         assert_eq!(data.queue_panel(GUILD).lock().await.in_flight, None);
-        redraw(&data, &fake, GUILD).await;
+        draw(&data, &fake).await;
         assert_eq!(fake.ops().len(), 2);
     }
 
@@ -953,20 +1079,27 @@ mod tests {
         let data = data_with_queue(25).await;
         track(&data, tracked(100), view(0, QueueForm::Full)).await;
         let held = Arc::new(Held::default());
-        let first = tokio::spawn({
-            let (data, held) = (data.clone(), held.clone());
-            async move { redraw(&data, &*held, GUILD).await }
-        });
+        redraw(&data, held.clone(), GUILD).await;
         settle(held.entered.notified()).await;
         settle(press(&data, GUILD, tracked(100), "q:next:1"))
             .await
             .unwrap();
         held.release.notify_one();
-        settle(first).await.unwrap();
+        idle(&data).await;
         assert_eq!(held.edits.load(Ordering::SeqCst), 2);
         let sent = held.inner.sent.lock().unwrap();
         assert_eq!(button_ids(&sent[0])[2], "q:next:1");
         assert_eq!(button_ids(&sent[1])[2], "q:next:2");
+    }
+
+    #[tokio::test]
+    async fn a_press_in_a_guild_with_no_queue_makes_none() {
+        let data = Data(Arc::new(crate::DataInner::default()));
+        for id in ["q:next:1", "q:collapse:0"] {
+            let out = press(&data, GUILD, tracked(100), id).await;
+            assert!(out.is_some(), "{id}");
+        }
+        assert!(data.queues.existing(GUILD).is_none());
     }
 
     // ---- answer ----

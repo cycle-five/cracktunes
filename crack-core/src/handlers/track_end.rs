@@ -151,7 +151,7 @@ impl QueueListener for TrackEndHandler {
             http: self.http.clone(),
             cache: self.cache.clone(),
         };
-        self.after_ended(&transport).await;
+        self.after_ended(Arc::new(transport)).await;
     }
 
     /// The queue's last loading entry was lost after playback stopped into
@@ -177,7 +177,7 @@ impl TrackEndHandler {
     /// What every track ending owes whatever else happened, a game included:
     /// the server's saved volume is applied to the queue, and the queue
     /// message is redrawn for the queue as it is now.
-    async fn after_ended(&self, transport: &dyn Transport) {
+    async fn after_ended(&self, transport: Arc<dyn Transport>) {
         if let Some(settings) = self.data.get_guild_settings(self.guild_id).await {
             set_current_volume(&self.data.queue(self.guild_id), settings.volume);
         }
@@ -206,19 +206,14 @@ impl TrackEndHandler {
 
         tracing::trace!("Autoplay: {}", autoplay);
 
-        let (autopause, _volume) = {
+        let autopause = {
             let settings = self.data.guild_settings_map.read().await.clone();
             let autopause = settings
                 .get(&self.guild_id)
                 .map(|guild_settings| guild_settings.autopause)
                 .unwrap_or_default();
             tracing::trace!("Autopause: {}", autopause);
-            let volume = settings
-                .get(&self.guild_id)
-                .map(|guild_settings| guild_settings.volume)
-                .unwrap_or(crate::guild::settings::DEFAULT_VOLUME_LEVEL);
-            tracing::trace!("Volume: {}", volume);
-            (autopause, volume)
+            autopause
         };
 
         tracing::trace!("Forgetting skip votes");
@@ -698,8 +693,9 @@ mod tests {
             cache: Arc::new(Cache::default()),
             http: Arc::new(Http::new(crack_types::get_valid_token())),
         };
-        let fake = FakeTransport::default();
-        handler.after_ended(&fake).await;
+        let fake = Arc::new(FakeTransport::default());
+        handler.after_ended(fake.clone()).await;
+        queue_panel::wait_idle(&data, GUILD).await;
         data.queue(GUILD).settled().await;
 
         assert!(

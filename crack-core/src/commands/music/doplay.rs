@@ -1214,7 +1214,9 @@ pub async fn queue_aux_metadata(
 
     crate::messaging::queue_panel::redraw(
         &ctx.data(),
-        &crate::messaging::transport::DiscordTransport::of(ctx.serenity_context()),
+        std::sync::Arc::new(crate::messaging::transport::DiscordTransport::of(
+            ctx.serenity_context(),
+        )),
         guild_id,
     )
     .await;

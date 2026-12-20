@@ -728,7 +728,9 @@ fn end_list(
 async fn redraw_queue(ctx: CrackContext<'_>, guild_id: GuildId) {
     crate::messaging::queue_panel::redraw(
         &ctx.data(),
-        &crate::messaging::transport::DiscordTransport::of(ctx.serenity_context()),
+        std::sync::Arc::new(crate::messaging::transport::DiscordTransport::of(
+            ctx.serenity_context(),
+        )),
         guild_id,
     )
     .await;
@@ -868,7 +870,9 @@ pub async fn queue_resolved_list_back(
     drop(guard);
     crate::messaging::queue_panel::redraw(
         &ctx.data(),
-        &crate::messaging::transport::DiscordTransport::of(ctx.serenity_context()),
+        std::sync::Arc::new(crate::messaging::transport::DiscordTransport::of(
+            ctx.serenity_context(),
+        )),
         guild_id,
     )
     .await;

@@ -603,8 +603,6 @@ impl SerenityHandler {
         if self.data.gp_remove(guild_id).is_some() {
             tracing::warn!("gp: bot left voice in {guild_id}, game discarded");
         }
-
-        // update_queue_messages(&ctx, &self.data, &[], guild_id).await;
     }
 
     /// Load this guild's settings as the guild arrives.

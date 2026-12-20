@@ -28,7 +28,7 @@ impl Surface for CoreSurface {
     ) {
         match (settle, connected) {
             (Settle::QueueMessages, true) => {
-                queue_panel::redraw(&self.data, &cx.transport(), cx.guild_id).await;
+                queue_panel::redraw(&self.data, Arc::new(cx.transport()), cx.guild_id).await;
             },
             (Settle::NowPlaying, true) => {
                 if self.data.queue(cx.guild_id).has_current() {
