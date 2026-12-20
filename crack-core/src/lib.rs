@@ -232,7 +232,7 @@ pub struct BotConfig {
     /// Most entries pulled in when playing a playlist link. Unset or 0 means
     /// `DEFAULT_PLAYLIST_LIMIT`.
     pub playlist_limit: Option<u64>,
-    /// How many lookups one list load keeps in flight. Unset means
+    /// How many lookups the whole bot runs at once. Unset means
     /// `DEFAULT_RESOLVE_CONCURRENCY`; the value is clamped to
     /// `1..=MAX_RESOLVE_CONCURRENCY`. `RESOLVE_CONCURRENCY` overrides it.
     pub resolve_concurrency: Option<usize>,
@@ -331,7 +331,7 @@ impl BotConfig {
         }
     }
 
-    /// How many lookups one list load keeps in flight: the configured value
+    /// How many lookups the whole bot runs at once: the configured value
     /// clamped to `1..=MAX_RESOLVE_CONCURRENCY`, or the default when unset.
     pub fn get_resolve_concurrency(&self) -> usize {
         self.resolve_concurrency
@@ -451,6 +451,13 @@ impl std::fmt::Debug for DataInner {
 }
 
 impl DataInner {
+    /// The data a running bot starts from: the defaults, with `bot_settings`
+    /// set and the lookup line built to its `resolve_concurrency`. The
+    /// production construction (`config::poise_framework`) builds on this.
+    pub fn with_config(bot_settings: BotConfig) -> Self {
+        Self::default().with_bot_settings(bot_settings)
+    }
+
     /// Set the bot settings for the data.
     ///
     /// The result has its OWN resolver (built for the new limit). Calling this
@@ -1013,6 +1020,21 @@ msg_on_dc:     false
         assert_eq!(custom.guild_data().bot_prefix, "x!");
     }
 
+    /// The production construction (`config::poise_framework` builds on
+    /// `DataInner::with_config`) gives the resolver the configured limit.
+    #[tokio::test]
+    async fn the_production_data_runs_the_configured_resolve_concurrency() {
+        let config = BotConfig {
+            resolve_concurrency: Some(7),
+            ..BotConfig::default()
+        };
+        let data = Data(Arc::new(DataInner::with_config(config)));
+        assert_eq!(data.resolver.limit(), 7);
+        assert_eq!(data.music_data().resolver.limit(), 7);
+        let unset = DataInner::with_config(BotConfig::default());
+        assert_eq!(unset.resolver.limit(), DEFAULT_RESOLVE_CONCURRENCY);
+    }
+
     #[tokio::test]
     async fn music_data_shares_the_lease_maps_and_the_pool() {
         let pool = sqlx::postgres::PgPoolOptions::new()
@@ -1030,7 +1052,7 @@ msg_on_dc:     false
             "one resolver for the process, not one per call"
         );
         assert!(Arc::ptr_eq(&music.resolver, &data.resolver));
-        assert_eq!(music.resolver.snapshot().limit, DEFAULT_RESOLVE_CONCURRENCY);
+        assert_eq!(music.resolver.limit(), DEFAULT_RESOLVE_CONCURRENCY);
         let tuned = data.0.with_bot_settings(BotConfig {
             resolve_concurrency: Some(7),
             ..BotConfig::default()

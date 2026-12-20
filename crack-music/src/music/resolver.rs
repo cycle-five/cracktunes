@@ -560,6 +560,12 @@ impl Resolver {
         self.lock().cancel_guild(guild, Instant::now())
     }
 
+    /// How many lookups may run at once.
+    #[must_use]
+    pub fn limit(&self) -> usize {
+        self.lock().limit
+    }
+
     #[must_use]
     pub fn snapshot(&self) -> ResolverView {
         self.lock().view(Instant::now())

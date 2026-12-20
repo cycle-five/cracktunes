@@ -43,10 +43,10 @@ pub(crate) async fn stop_on(g: &QueueGuard, data: &MusicData) -> Result<Done<Sto
     if removed == 0 {
         return Err(OpRefused::NothingPlaying);
     }
-    // Lookups still out for this server's places end now: they would only
-    // fill places that are about to be gone.
-    data.resolver.cancel_guild(g.guild_id());
     stop_queue(g).await;
+    // Then the lookups still out for this server's places end: the queue is
+    // already empty, so nothing they were for can start playing meanwhile.
+    data.resolver.cancel_guild(g.guild_id());
     Ok(Done {
         outcome: Stopped { removed },
         settle: Settle::Finished,
@@ -101,13 +101,15 @@ mod test {
     fn hanging_lookup(
         data: &crate::music::MusicData,
         guild: serenity::all::GuildId,
-    ) -> tokio::task::JoinHandle<
+    ) -> tokio::task::JoinHandle<(
         Result<crate::music::lookup::Found, crate::music::resolver::RunError>,
-    > {
+        usize,
+    )> {
         use crate::music::{lookup::*, resolver::*, view::Requester};
         let resolver = data.resolver.clone();
+        let queues = data.queues.clone();
         tokio::spawn(async move {
-            resolver
+            let result = resolver
                 .run(
                     Job {
                         guild,
@@ -122,7 +124,9 @@ mod test {
                         at: For::Back,
                     },
                 )
-                .await
+                .await;
+            // What the queue held when the lookup learned it was cancelled.
+            (result, queues.len_of(guild))
         })
     }
 
@@ -140,7 +144,9 @@ mod test {
         tokio::task::yield_now().await;
         let g = guard(&data).await;
         let _ = stop_on(&g, &data).await.unwrap();
-        assert!(matches!(ours.await.unwrap(), Err(RunError::Cancelled)));
+        let (result, left) = ours.await.unwrap();
+        assert!(matches!(result, Err(RunError::Cancelled)));
+        assert_eq!(left, 0, "the queue was cleared before the cancel");
         tokio::task::yield_now().await;
         assert!(!other.is_finished(), "another server's lookup runs on");
         other.abort();

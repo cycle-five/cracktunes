@@ -23,9 +23,9 @@ pub async fn disconnect(
     // Only a leave that happened is recorded: a failed one (gateway down) leaves
     // the Call and its queue in place.
     if let Ok(voice) = &result {
+        data.queues.discard(guild_id);
         // The queue is gone: lookups still out for its places end with it.
         data.resolver.cancel_guild(guild_id);
-        data.queues.discard(guild_id);
         if discarded > 0 {
             emit(
                 data.audit_tx.as_ref(),

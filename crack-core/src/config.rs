@@ -365,7 +365,8 @@ pub async fn poise_framework(
         play_mode_default: crack_music::music::play_order::default_mode_from(|key| {
             std::env::var(key).ok()
         }),
-        ..Default::default()
+        // The resolver comes from here: its limit is `resolve_concurrency`.
+        ..DataInner::with_config(config.clone())
     }));
     // Before the gateway connects, so no purchase of this process is older.
     crate::economy::record_process_start(&data.economy_data()).await;

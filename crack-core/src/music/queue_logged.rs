@@ -602,7 +602,7 @@ where
             }
             (label, source, r, result)
         };
-        let window = data.resolver.snapshot().limit.max(1);
+        let window = data.resolver.limit().max(1);
         let mut waiting = queries.into_iter().zip(labels).zip(reservations);
         let mut results = FuturesUnordered::new();
         loop {
@@ -2133,6 +2133,95 @@ mod list_tests {
         assert_eq!(script.asked().len(), 2, "no more lookups were started");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_list_load_gives_up_its_places_and_frees_its_slots() {
+        let mut scripted = ScriptedBackend::new();
+        for i in 0..6 {
+            scripted = scripted.hanging(&format!("q{i}"));
+        }
+        scripted = scripted
+            .delay("z0", Duration::from_secs(1))
+            .delay("z1", Duration::from_secs(1));
+        let script = Arc::new(Probe::new(scripted));
+        let data = over(test_music_data(), &script, 2);
+        let replies = FakeReplies::default();
+        // The command goes away mid-load.
+        let cut = tokio::time::timeout(Duration::from_secs(5), load(&data, &replies, 6)).await;
+        assert!(cut.is_err(), "the load was still running");
+        assert!(
+            entries(&data).iter().all(|(_, pending)| !pending),
+            "no place of the list is left pending"
+        );
+        let view = data.resolver.snapshot();
+        assert_eq!((view.running.len(), view.waiting.len()), (0, 0));
+        // `limit` further jobs all start at once.
+        let job = |label: &str| Job {
+            guild: GUILD,
+            owner: Requester::User(USER),
+            kind: Kind::Single,
+            block: None,
+            place: None,
+            label: label.to_owned(),
+        };
+        let lookup = |label: &str| Lookup {
+            query: QueryType::Keywords(label.to_owned()),
+            at: For::Back,
+        };
+        let before = tokio::time::Instant::now();
+        let (a, b) = tokio::join!(
+            data.resolver.run(job("z0"), lookup("z0")),
+            data.resolver.run(job("z1"), lookup("z1")),
+        );
+        assert!(a.is_ok() && b.is_ok());
+        assert!(
+            before.elapsed() < Duration::from_millis(1500),
+            "both started at once, so no slot was still held"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_single_play_gets_a_turn_while_two_lists_are_loading() {
+        let mut scripted = ScriptedBackend::new();
+        for i in 0..6 {
+            scripted = scripted.delay(&format!("q{i}"), Duration::from_secs(1));
+        }
+        let script = Arc::new(Probe::new(scripted));
+        let data = over(test_music_data(), &script, 2);
+        let (a, b) = (FakeReplies::default(), FakeReplies::default());
+        let started = tokio::time::Instant::now();
+        let single = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let query = QueryType::Keywords("song".into());
+            let guard = data
+                .lock_queue(GUILD, PlaybackOwner::Free, actor())
+                .await
+                .unwrap();
+            let r = hold(&guard, USER, &query, Place::Back).await;
+            drop(guard);
+            let replies = FakeReplies::default();
+            let played = lookup_and_settle(
+                &data,
+                &replies,
+                actor(),
+                r,
+                Ask {
+                    guild: GUILD,
+                    user: USER,
+                    username: "tester",
+                },
+                &query,
+                |_, _, _| {},
+            )
+            .await;
+            (played, started.elapsed())
+        };
+        let (_, _, (played, took)) = tokio::join!(load(&data, &a, 6), load(&data, &b, 6), single);
+        assert!(matches!(played, Ok(PlayedInto::Queued(_))), "{played:?}");
+        // The two lists need 12 lookups at 2 a second: 6 s. The single did not
+        // wait for them.
+        assert!(took <= Duration::from_secs(2), "took {took:?}");
+    }
+
     #[tokio::test]
     async fn a_missing_track_gives_up_its_place_and_is_named() {
         let script = Arc::new(Probe::new(ScriptedBackend::new().failing("q0")));
@@ -2159,7 +2248,7 @@ mod list_tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     #[expect(
         clippy::disallowed_methods,
         reason = "the queue's own stop, without the ops' Discord surface"
@@ -2463,7 +2552,7 @@ mod list_tests {
         assert_eq!(script.asked(), ["q0", "q2"]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn never_more_than_the_setting_in_flight() {
         let mut scripted = ScriptedBackend::new();
         for i in 0..6 {
