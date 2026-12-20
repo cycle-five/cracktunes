@@ -1,4 +1,5 @@
 use chrono::{DateTime, Utc};
+use crack_types::QueueForm;
 use dashmap::DashMap;
 use serenity::model::{
     channel::Message,
@@ -12,7 +13,15 @@ use std::{
 use tokio::sync::RwLock;
 use typemap_rev::TypeMapKey;
 
-type QueueMessage = (Message, Arc<RwLock<usize>>);
+/// What one tracked queue message is showing: the page it is on and the form
+/// it is in. Kept per message, so a redraw leaves each as its reader set it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct QueueMessageState {
+    pub page: usize,
+    pub form: QueueForm,
+}
+
+pub type QueueMessage = (Message, Arc<RwLock<QueueMessageState>>);
 
 #[derive(Debug, Clone, Default)]
 pub struct GuildCache {
@@ -149,7 +158,7 @@ mod test {
     async fn test_queue_messages() {
         let guild_cache = GuildCache::default();
         let message = Message::default();
-        let queue_message = (message, Arc::new(RwLock::new(0)));
+        let queue_message = (message, Arc::new(RwLock::new(QueueMessageState::default())));
         let mut guild_cache = guild_cache.clone();
         guild_cache.queue_messages.push(queue_message.clone());
         assert_eq!(guild_cache.queue_messages.len(), 1);

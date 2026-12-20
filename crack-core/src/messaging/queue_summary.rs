@@ -122,11 +122,24 @@ pub fn summarize(
     })
 }
 
+/// Who a turn belongs to, as the turn-order lines name them.
+fn who_text(owner: Requester) -> String {
+    match owner {
+        Requester::Auto => QUEUE_AUTOPLAY.to_owned(),
+        Requester::User(id) => Mention::User(id.to_ref()).to_string(),
+    }
+}
+
 /// "Now playing": the full view's text, with where we are in a track of
-/// known length (`2:10 / 3:45`).
+/// known length (`2:10 / 3:45`), and who asked for it.
 fn now_playing_text(current: &QueueEntry, position: Duration) -> String {
     let metadata = current.meta.clone().unwrap_or_default();
     let label = TrackLabel::from_metadata(&metadata);
+    let by = current
+        .requester
+        .map(|owner| format!(" • {}", who_text(owner)))
+        .unwrap_or_default();
+    let room = FIELD_MAX.saturating_sub(by.chars().count());
     let mut text = match (current.pending, duration_text(label.duration)) {
         (false, Some(length)) => {
             let at = clock(position.min(label.duration.unwrap_or_default()));
@@ -134,11 +147,11 @@ fn now_playing_text(current: &QueueEntry, position: Duration) -> String {
         },
         _ => track_text(&label, current.pending),
     };
-    if text.chars().count() > FIELD_MAX {
+    if text.chars().count() > room {
         // As in the full view: the title alone, never a cut link.
         text = track_text(&TrackLabel { url: None, ..label }, current.pending);
     }
-    text
+    text + &by
 }
 
 /// "Turn order", each title cut so the whole field fits `FIELD_MAX`.
@@ -149,10 +162,7 @@ fn turn_order_text(turns: &[Turn]) -> String {
             .iter()
             .enumerate()
             .map(|(i, turn)| {
-                let who = match turn.owner {
-                    Requester::Auto => QUEUE_AUTOPLAY.to_owned(),
-                    Requester::User(id) => Mention::User(id.to_ref()).to_string(),
-                };
+                let who = who_text(turn.owner);
                 let title = match &turn.next_title {
                     None => PROGRESS_LOADING.to_owned(),
                     Some(title) => TrackLabel {
@@ -531,7 +541,7 @@ mod tests {
         let card = create_collapsed_queue_embed(&[a1, b1], &blocks, secs(130));
         assert_eq!(
             field(&card, QUEUE_NOW_PLAYING),
-            Some("**a1** • 2:10 / 3:45")
+            Some("**a1** • 2:10 / 3:45 • <@11>")
         );
         assert_eq!(
             field(&card, QUEUE_UP_NEXT),
@@ -540,6 +550,48 @@ mod tests {
         assert_eq!(
             card.footer.unwrap().text,
             "Track 1 of 2 • 4:45 total • 2:35 remaining"
+        );
+    }
+
+    #[test]
+    fn now_playing_ends_with_its_requester() {
+        let a1 = entry("a1", who(A), Some(225));
+        let card = create_collapsed_queue_embed(&[a1], &[], secs(130));
+        assert_eq!(
+            field(&card, QUEUE_NOW_PLAYING),
+            Some("**a1** • 2:10 / 3:45 • <@11>")
+        );
+        let auto = entry("tune", Requester::Auto, Some(60));
+        let card = create_collapsed_queue_embed(&[auto], &[], Duration::ZERO);
+        assert!(field(&card, QUEUE_NOW_PLAYING)
+            .unwrap()
+            .ends_with(" • Autoplay"));
+    }
+
+    #[test]
+    fn a_long_title_still_leaves_room_for_the_requester() {
+        let a1 = entry(&"x".repeat(400), who(A), Some(225));
+        let card = create_collapsed_queue_embed(&[a1], &[], Duration::ZERO);
+        let text = field(&card, QUEUE_NOW_PLAYING).unwrap();
+        assert!(
+            text.chars().count() <= FIELD_MAX,
+            "{}",
+            text.chars().count()
+        );
+        assert!(text.ends_with(" • <@11>"));
+    }
+
+    #[test]
+    fn one_track_and_nothing_upcoming_has_only_now_playing_and_the_footer() {
+        let a1 = entry("a1", who(A), Some(200));
+        let blocks = [block(who(A), 0, &[&a1])];
+        let card = create_collapsed_queue_embed(&[a1], &blocks, secs(50));
+        assert!(field(&card, QUEUE_NOW_PLAYING).is_some());
+        assert!(field(&card, QUEUE_UP_NEXT).is_none());
+        assert!(field(&card, QUEUE_TURN_ORDER).is_none());
+        assert_eq!(
+            card.footer.unwrap().text,
+            "Track 1 of 1 • 3:20 total • 2:30 remaining"
         );
     }
 

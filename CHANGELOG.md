@@ -1,23 +1,35 @@
 # Change Log
 
-Each PR adds its entries under `## Unreleased`. The version bump renames that
-heading to `## vX.Y.Z (YYYY-MM-DD)` and starts a new, empty `## Unreleased`
-above it. When the tag is pushed, cargo-dist copies that version's section into
-the GitHub release, so write every line as release notes, and put a Discord
-user like `@Jo` in backticks: GitHub turns a bare `@name` into a mention and
-notifies whoever owns that login. `scripts/check_changelog.py` (CI, Lint)
-checks both.
+Each PR adds its entries under `## Unreleased
 
-## Unreleased
+## v0.57.0 (2026-12-20)
 
 ### Added
 
+- A collapsed queue message. Instead of every upcoming track, ten to a page,
+  it shows what is playing (and who asked for it), the next track, the turn
+  order (one line per person with tracks left: their next track, and where it
+  sits among their own), and a bottom line with the current track's place in
+  the queue, the total length and the time remaining. While a track is still
+  loading the times are marked "at least".
+- A button on the queue message flips that one message between the two forms:
+  "collapse" on the full view (beside the paging buttons), "expand" on the
+  collapsed one, which returns to the page it was on. The button changes only
+  that message, never the server's setting, and the redraw as tracks end or a
+  playlist loads keeps each message in the form it was left in.
 - `/queueview` sets, per server, which form a new queue message starts in:
-  `full` (every upcoming track, ten to a page) or `collapsed` (a short
-  summary), or `default`, which clears the server's setting so it follows the
-  bot default. With no argument it reports the current form. `QUEUE_VIEW` sets
-  the bot-wide default for servers that have not chosen: `full` or
-  `collapsed`; unset or anything else means `full`.
+  `full` (every upcoming track, ten to a page) or `collapsed` (the summary), or
+  `default`, which clears the server's setting so it follows the bot default.
+  With no argument it reports the current form. `QUEUE_VIEW` sets the bot-wide
+  default for servers that have not chosen: `full` or `collapsed`; unset or
+  anything else means `full`. Changing the setting does not change queue
+  messages already posted.
+
+### Fixed
+
+- The paging buttons on a queue message worked out the number of pages once,
+  when `/queue` ran, so after the queue grew or shrank they could page to a
+  page that no longer existed. They now use the queue as it is when pressed.
 
 ### Notes
 

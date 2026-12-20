@@ -1,12 +1,12 @@
 use crate::{
+    commands::music::queue::render_queue_message,
     errors::CrackedError,
     guild::operations::GuildSettingsOperations,
     messaging::{
         courier::{self, Destination},
-        interface::{create_nav_btns, create_queue_embed},
         message::CrackedMessage,
         messages::{AUTOPLAY_NEEDS_MUSICRECO, AUTOPLAY_STOPPED},
-        render::{RenderCx, Rendered},
+        render::RenderCx,
         status::DiscordTransport,
         track_failed,
         transport::Transport,
@@ -15,7 +15,7 @@ use crate::{
     music::query::NewQueryType,
     music::queue::{enqueue_input_back, pause_queue, preload_from_metadata, set_current_volume},
     music::PlaybackOwner,
-    utils::{calculate_num_pages, forget_queue_message},
+    utils::forget_queue_message,
     Data, //, Error,
 };
 use ::serenity::{
@@ -556,30 +556,41 @@ pub async fn update_queue_messages(
         None => return,
     };
 
-    for (message, page_lock) in messages.iter_mut() {
-        // has the page size shrunk?
-        let num_pages = calculate_num_pages(tracks);
-        let page = *page_lock.read().await;
-        let page_val = usize::min(page, num_pages - 1);
-        *page_lock.write().await = page_val;
+    for (message, state_lock) in messages.iter_mut() {
+        // Each message in its own form. A press can change the state while
+        // the edit is in flight, so look again afterwards and redraw if it
+        // did; the lock is never held across the edit.
+        let mut failed = false;
+        for _ in 0..REDRAW_ATTEMPTS {
+            let wanted = *state_lock.read().await;
+            let (rendered, drawn) = render_queue_message(&data, guild_id, tracks, wanted).await;
+            // The queue may have shrunk under the page: keep the clamp, leave
+            // the form to whoever last pressed.
+            state_lock.write().await.page = drawn.page;
 
-        let embed = create_queue_embed(tracks, page_val).await;
+            let edited =
+                courier::edit_rendered_message(transport, message.channel_id, message.id, rendered)
+                    .await;
+            if edited.is_err() {
+                failed = true;
+                break;
+            }
+            if state_lock.read().await.form == drawn.form {
+                break;
+            }
+        }
 
-        let edit_message = courier::edit_rendered_message(
-            transport,
-            message.channel_id,
-            message.id,
-            Rendered::card(embed).with_rows(create_nav_btns(page_val, num_pages)),
-        )
-        .await;
-
-        if edit_message.is_err() {
+        if failed {
             forget_queue_message(data.clone(), message, guild_id)
                 .await
                 .ok();
-        };
+        }
     }
 }
+
+/// How often one redraw draws a message again because a button press changed
+/// its form while the edit was in flight.
+const REDRAW_ATTEMPTS: usize = 3;
 
 impl TrackEndHandler {
     /// Send a one-line notice to a channel, best effort.
@@ -712,6 +723,56 @@ mod tests {
             Some(ids[1]),
             "the second track is current"
         );
+    }
+
+    /// A redraw draws each tracked message in the form that message is in.
+    #[tokio::test]
+    async fn a_redraw_keeps_each_message_in_its_own_form() {
+        use crate::messaging::test_support::FakeTransport;
+        use crate::music::ops::test_support::{queue_on, GUILD};
+        use crack_guild::cache::QueueMessageState;
+        use crack_model::Row;
+        use crack_types::QueueForm;
+        use serenity::all::Message;
+        use tokio::sync::RwLock;
+
+        let data = Data(Arc::new(crate::DataInner::default()));
+        queue_on(&data.music_data(), 3).await;
+        let tracked = |id: u64, form: QueueForm| {
+            let mut message = Message::default();
+            message.id = serenity::all::MessageId::new(id);
+            (
+                message,
+                Arc::new(RwLock::new(QueueMessageState { page: 0, form })),
+            )
+        };
+        data.guild_cache_map
+            .lock()
+            .await
+            .entry(GUILD)
+            .or_default()
+            .queue_messages = vec![
+            tracked(11, QueueForm::Full),
+            tracked(12, QueueForm::Collapsed),
+        ];
+
+        let transport = FakeTransport::default();
+        let entries = data.queue(GUILD).entries();
+        update_queue_messages(&transport, Arc::new(data.clone()), &entries, GUILD).await;
+
+        let ids = |r: &crate::messaging::render::Rendered| -> Vec<String> {
+            r.rows
+                .iter()
+                .flat_map(|row| match row {
+                    Row::Buttons(b) => b.iter().map(|b| b.id.clone()).collect(),
+                    _ => Vec::new(),
+                })
+                .collect()
+        };
+        let sent = transport.sent.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(ids(&sent[0]), ["<<", "<", ">", ">>", "collapse"]);
+        assert_eq!(ids(&sent[1]), ["expand"]);
     }
 
     /// What `owe_end` and `ran_dry` decide, without Discord.
