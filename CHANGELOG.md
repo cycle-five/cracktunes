@@ -19,6 +19,9 @@ checks both.
   buttons keep working after a restart, and it is redrawn at most once at a
   time, so it keeps up while several playlists load.
 
+- A server's saved volume is now applied each time a track ends, in every
+  server. Before, it was only applied where `/queue` had been run.
+
 ### Notes
 
 - Queue messages posted before this release have buttons that no longer

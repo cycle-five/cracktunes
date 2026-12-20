@@ -79,6 +79,9 @@ pub async fn queue_internal(ctx: Context<'_>) -> Result<(), Error> {
         id: message.id,
     };
     queue_panel::adopt(&data, &transport, guild_id, posted, view).await;
+    // The queue may have changed between the render and the adopt, when a
+    // redraw had no message to edit: bring the new one up to date.
+    queue_panel::redraw(&data, &transport, guild_id).await;
     Ok(())
 }
 

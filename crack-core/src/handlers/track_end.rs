@@ -9,10 +9,11 @@ use crate::{
         render::RenderCx,
         status::DiscordTransport,
         track_failed,
+        transport::Transport,
     },
     music::autoplay,
     music::query::NewQueryType,
-    music::queue::{enqueue_input_back, pause_queue, preload_from_metadata},
+    music::queue::{enqueue_input_back, pause_queue, preload_from_metadata, set_current_volume},
     music::PlaybackOwner,
     Data, //, Error,
 };
@@ -146,12 +147,11 @@ fn live_of(queue: &crack_music::music::guild_queue::GuildQueue) -> Live {
 impl QueueListener for TrackEndHandler {
     async fn tracks_ended(&self, tracks: &[TrackEnded]) {
         self.settle_ended(tracks).await;
-        // The queue changed under the queue message, whatever else happened.
         let transport = DiscordTransport {
             http: self.http.clone(),
             cache: self.cache.clone(),
         };
-        queue_panel::redraw(&self.data, &transport, self.guild_id).await;
+        self.after_ended(&transport).await;
     }
 
     /// The queue's last loading entry was lost after playback stopped into
@@ -174,6 +174,16 @@ impl QueueListener for TrackEndHandler {
 }
 
 impl TrackEndHandler {
+    /// What every track ending owes whatever else happened, a game included:
+    /// the server's saved volume is applied to the queue, and the queue
+    /// message is redrawn for the queue as it is now.
+    async fn after_ended(&self, transport: &dyn Transport) {
+        if let Some(settings) = self.data.get_guild_settings(self.guild_id).await {
+            set_current_volume(&self.data.queue(self.guild_id), settings.volume);
+        }
+        queue_panel::redraw(&self.data, transport, self.guild_id).await;
+    }
+
     /// Everything a track ending owes besides the queue message: metrics,
     /// autopause, failure notice, and the now-playing status or the end of
     /// the queue.
@@ -654,6 +664,53 @@ mod tests {
             Some(ids[1]),
             "the second track is current"
         );
+    }
+
+    /// A track ending applies the server's saved volume and redraws the
+    /// tracked queue message, in every server.
+    #[tokio::test]
+    async fn a_track_ending_applies_the_saved_volume_and_redraws_the_queue_message() {
+        use crate::messaging::panel::Tracked;
+        use crate::messaging::test_support::{FakeTransport, Op};
+        use crate::music::ops::test_support::{fake_player, queue_on, GUILD};
+        use crack_music::music::player::FakeCall;
+
+        let data = Data(Arc::new(crate::DataInner::default()));
+        let music = data.music_data();
+        queue_on(&music, 2).await;
+        let mut settings = crate::guild::settings::GuildSettings::new(
+            crack_types::discord::ToRef::to_ref(&GUILD),
+            None,
+            None,
+        );
+        settings.volume = 0.25;
+        data.set_guild_settings(GUILD, settings).await;
+        {
+            let slot = data.queue_panel(GUILD);
+            slot.lock().await.message = Some(Tracked {
+                channel: serenity::all::GenericChannelId::new(5),
+                id: serenity::all::MessageId::new(100),
+            });
+        }
+        let handler = TrackEndHandler {
+            guild_id: GUILD,
+            data: Arc::new(data.clone()),
+            cache: Arc::new(Cache::default()),
+            http: Arc::new(Http::new(crack_types::get_valid_token())),
+        };
+        let fake = FakeTransport::default();
+        handler.after_ended(&fake).await;
+        data.queue(GUILD).settled().await;
+
+        assert!(
+            fake.ops().iter().any(|op| matches!(op, Op::Edit(5, 100))),
+            "{:?}",
+            fake.ops()
+        );
+        assert!(fake_player(&music)
+            .calls()
+            .iter()
+            .any(|c| matches!(c, FakeCall::Volume(v) if (*v - 0.25).abs() < f32::EPSILON)));
     }
 
     /// What `owe_end` and `ran_dry` decide, without Discord.
