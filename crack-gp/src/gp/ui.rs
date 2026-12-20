@@ -7,18 +7,19 @@ use crate::gp_prompts::{GpCategory, WrongPromptTheme};
 use ::serenity::all::{GenericChannelId, GuildId, UserId};
 use crack_common::format::duration_to_string;
 use crack_common::messages::{
-    GP_FOOLED_EVERYONE, GP_FULL_SONG, GP_FULL_SONG_NOTE, GP_GUESSED_RIGHT, GP_HOW_TO,
-    GP_HOW_TO_TITLE, GP_LIKES, GP_LIKE_HINT, GP_LIKE_LABEL, GP_NOBODY_GUESSED, GP_NOBODY_YET,
-    GP_PICK_CANCEL, GP_PICK_PLACEHOLDER, GP_PICK_START, GP_PICK_TITLE, GP_PROMPT_CLOSES_EARLY,
-    GP_PROMPT_CLOSES_TITLE, GP_PROMPT_HOW_TO, GP_PROMPT_HOW_TO_TITLE, GP_QUEUE_CLEARED,
-    GP_RESULTS_GUESSED_BY, GP_RESULTS_GUESSED_COUNT, GP_RESULTS_NOBODY_SCORED,
-    GP_RESULTS_THIS_ROUND, GP_RESULTS_TITLE, GP_REVEAL, GP_REVEAL_HELD, GP_ROUND_HINT,
-    GP_ROUND_TITLE, GP_RULES_TEXT, GP_SCOREBOARD, GP_SELECT_PLACEHOLDER, GP_SONG_TITLE, GP_STARTED,
-    GP_STARTED_CLIP, GP_STARTED_CLIP_FROM, GP_STARTED_NO_RESULTS, GP_STARTED_REVEAL_SONG,
-    GP_STARTED_ROUNDS, GP_STARTED_TIMER, GP_STATUS_CLOSES, GP_STATUS_GUESSED, GP_STATUS_LIKES,
-    GP_STATUS_PLAYING, GP_STATUS_PROMPT, GP_STATUS_SCORES, GP_STATUS_SUBMITTED,
-    GP_STATUS_SUBMITTING, GP_TITLE, GP_TRACK_FAILED, GP_TRACK_FAILED_NOTE, GP_WINDOW_CLOSED,
-    GP_WINDOW_CLOSED_SONGS, GP_WINDOW_EMPTY, GP_WINDOW_WARNING, GP_WINDOW_WARNING_IN,
+    GP_FOOLED_EVERYONE, GP_FULL_SONG, GP_FULL_SONG_NOTE, GP_GUESSED_RIGHT, GP_HELP_TEXT,
+    GP_HELP_TITLE, GP_HOW_TO, GP_HOW_TO_TITLE, GP_LIKES, GP_LIKE_HINT, GP_LIKE_LABEL,
+    GP_NOBODY_GUESSED, GP_NOBODY_YET, GP_PICK_CANCEL, GP_PICK_PLACEHOLDER, GP_PICK_START,
+    GP_PICK_TITLE, GP_PROMPT_CLOSES_EARLY, GP_PROMPT_CLOSES_TITLE, GP_PROMPT_HOW_TO,
+    GP_PROMPT_HOW_TO_TITLE, GP_QUEUE_CLEARED, GP_RESULTS_GUESSED_BY, GP_RESULTS_GUESSED_COUNT,
+    GP_RESULTS_NOBODY_SCORED, GP_RESULTS_THIS_ROUND, GP_RESULTS_TITLE, GP_REVEAL, GP_REVEAL_HELD,
+    GP_ROUND_HINT, GP_ROUND_TITLE, GP_RULES_TEXT, GP_SCOREBOARD, GP_SELECT_PLACEHOLDER,
+    GP_SONG_TITLE, GP_STARTED, GP_STARTED_CLIP, GP_STARTED_CLIP_FROM, GP_STARTED_NO_RESULTS,
+    GP_STARTED_REVEAL_SONG, GP_STARTED_ROUNDS, GP_STARTED_TIMER, GP_STATUS_CLOSES,
+    GP_STATUS_GUESSED, GP_STATUS_LIKES, GP_STATUS_PLAYING, GP_STATUS_PROMPT, GP_STATUS_SCORES,
+    GP_STATUS_SUBMITTED, GP_STATUS_SUBMITTING, GP_TITLE, GP_TRACK_FAILED, GP_TRACK_FAILED_NOTE,
+    GP_WINDOW_CLOSED, GP_WINDOW_CLOSED_SONGS, GP_WINDOW_EMPTY, GP_WINDOW_WARNING,
+    GP_WINDOW_WARNING_IN,
 };
 use crack_common::{
     courier,
@@ -44,6 +45,8 @@ pub const GP_TITLE_MAX: usize = 100;
 #[derive(Debug, Clone)]
 pub enum GpCard {
     Rules,
+    /// `/gp help`: both modes, their scoring, and the commands.
+    Help,
     Status(GpStatusView),
     /// The category picker; its menu and Start/Cancel only while `open`.
     Picker {
@@ -765,6 +768,7 @@ impl std::fmt::Display for GpCard {
                 ))
             },
             Self::Rules => "rules",
+            Self::Help => "help",
             Self::Status(_) => "status",
             Self::Picker { .. } => "picker",
             Self::WrongPromptPicker { .. } => "Wrong Prompt theme picker",
@@ -784,6 +788,7 @@ impl std::fmt::Display for GpCard {
 pub fn render_card(card: &GpCard, _cx: &RenderCx) -> Rendered {
     match card {
         GpCard::Rules => Rendered::card(gp_rules_embed()),
+        GpCard::Help => Rendered::card(gp_help_embed()),
         GpCard::Status(status) => Rendered::card(gp_status_embed(status)),
         GpCard::Picker { text, picked, open } => {
             let out = Rendered::card(gp_pick_embed(text));
@@ -1104,6 +1109,15 @@ fn song_title(
         round_title(round_idx, total_rounds),
         track_idx + 1
     )
+}
+
+pub fn gp_help_embed() -> Card {
+    Card {
+        title: Some(GP_HELP_TITLE.to_string()),
+        description: Some(GP_HELP_TEXT.to_string()),
+        colour: Some(colour::FOOYOO),
+        ..Card::default()
+    }
 }
 
 pub fn gp_rules_embed() -> Card {
@@ -1655,5 +1669,21 @@ mod tests {
             s.ends_with("You asked for 10 rounds, but the chosen themes only have 6 prompt pairs."),
             "{s}"
         );
+    }
+
+    #[test]
+    fn help_explains_both_modes_and_fits_a_description() {
+        let card = gp_help_embed();
+        let text = card.description.unwrap();
+        assert!(text.chars().count() <= 4096, "{}", text.chars().count());
+        for needed in [
+            "Classic GP",
+            "Wrong Prompt",
+            "/gp start",
+            "/gp submit",
+            "/gp help",
+        ] {
+            assert!(text.contains(needed), "{needed}");
+        }
     }
 }

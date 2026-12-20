@@ -103,7 +103,8 @@ fn gp_playback(ctx: Context<'_>, guild_id: GuildId) -> GpPlayback {
         "gp_voteskip",
         "gp_votefull",
         "gp_status",
-        "gp_end"
+        "gp_end",
+        "gp_help"
     )
 )]
 pub async fn gp(ctx: Context<'_>) -> Result<(), Error> {
@@ -1173,6 +1174,21 @@ async fn gp_votefull_internal(ctx: Context<'_>) -> CrackedResult<GpVoteAnswer> {
             GpVoteFullOutcome::AlreadyFull => (CrackedMessage::GpVoteFullAlready, None),
         },
     )
+}
+
+/// How to play: both game modes, their scoring, and the commands.
+#[poise::command(
+    rename = "help",
+    category = "Games",
+    slash_command,
+    prefix_command,
+    guild_only,
+    ephemeral,
+    check = "cmd_check_music"
+)]
+pub async fn gp_help(ctx: Context<'_>) -> Result<(), Error> {
+    courier::reply_as(ctx, GpCard::Help.into(), true).await?;
+    Ok(())
 }
 
 /// The prompt, who has submitted or guessed, likes, and the scores so far.

@@ -18,6 +18,8 @@ checks both.
   Choose Random, one theme, or several of 72 pairs in 12 themes. A round with
   too few songs is retried with a fresh pair, and a game in progress survives a
   restart.
+- `/gp help` explains both game modes, how each one scores, and the `/gp`
+  commands. Only you see the reply.
 
 ## v0.56.1 (2026-12-20)
 
