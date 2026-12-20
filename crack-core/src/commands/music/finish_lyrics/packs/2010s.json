@@ -1,0 +1,92 @@
+{
+  "id": "2010s",
+  "name": "2010s Hits",
+  "rounds_per_game": 5,
+  "answer_window_seconds": 20,
+  "cards": [
+    {
+      "id": "firework",
+      "artist": "Katy Perry",
+      "song": "Firework",
+      "year": 2010,
+      "youtube_url": "https://www.youtube.com/watch?v=230GRiLBVQ4",
+      "clip_start_ms": 52950,
+      "clip_cutoff_ms": 64360,
+      "accepted_answers": ["As you shoot across the sky"],
+      "distractors": ["As you light up every street", "Till your colors fill the night", "When your sparks set hearts alight"],
+      "timing_source": "https://www.lyricdown.com/lrc/katy-perry-firework-694578"
+    },
+    {
+      "id": "just-the-way-you-are",
+      "artist": "Bruno Mars",
+      "song": "Just the Way You Are",
+      "year": 2010,
+      "youtube_url": "https://www.youtube.com/watch?v=HBzyuCda2RI",
+      "clip_start_ms": 17500,
+      "clip_cutoff_ms": 24030,
+      "accepted_answers": ["Falls perfectly without her trying"],
+      "distractors": ["Catches sunlight when she's walking", "Falls across her face so softly", "Never stays the way she wants it"],
+      "timing_source": "https://www.lyricdown.com/lrc/bruno-mars-doo-wops-hooligans-just-the-way-you-are-29150188"
+    },
+    {
+      "id": "rolling-in-the-deep",
+      "artist": "Adele",
+      "song": "Rolling in the Deep",
+      "year": 2010,
+      "youtube_url": "https://www.youtube.com/watch?v=3XcxRQ4aKsc",
+      "clip_start_ms": 47950,
+      "clip_cutoff_ms": 54340,
+      "accepted_answers": ["We could've had it all"],
+      "distractors": ["We should have seen the signs", "We left too much unsaid", "We trusted every quiet lie"],
+      "timing_source": "https://www.lyricdown.com/lrc/adele-rolling-in-the-deep-1213"
+    },
+    {
+      "id": "call-me-maybe",
+      "artist": "Carly Rae Jepsen",
+      "song": "Call Me Maybe",
+      "year": 2011,
+      "youtube_url": "https://www.youtube.com/watch?v=dlObDivWgx8",
+      "clip_start_ms": 17900,
+      "clip_cutoff_ms": 23640,
+      "accepted_answers": ["Hot night, wind was blowin'"],
+      "distractors": ["Street lights, shadows growin'", "Fast cars, engines roarin'", "Warm breeze, music driftin'"],
+      "timing_source": "https://www.lyricdown.com/lrc/carly-rae-jepsen-2-4b-plays-call-me-maybe-22954424"
+    },
+    {
+      "id": "royals",
+      "artist": "Lorde",
+      "song": "Royals",
+      "year": 2012,
+      "youtube_url": "https://www.youtube.com/watch?v=cVWOEx4Xdhs",
+      "clip_start_ms": 44950,
+      "clip_cutoff_ms": 53850,
+      "accepted_answers": ["We crave a different kind of buzz"],
+      "distractors": ["We like the quiet where we're from", "We keep our secrets close at night", "We count the coins between the seats"],
+      "timing_source": "https://www.lyricdown.com/lrc/lorde-royals-51203"
+    },
+    {
+      "id": "shake-it-off",
+      "artist": "Taylor Swift",
+      "song": "Shake It Off",
+      "year": 2014,
+      "youtube_url": "https://www.youtube.com/watch?v=sWMk8dwljFU",
+      "clip_start_ms": 23700,
+      "clip_cutoff_ms": 32260,
+      "accepted_answers": ["Can't stop, won't stop movin'"],
+      "distractors": ["Keep cool, keep my chin up", "No tears, no fear showing", "Step back, then keep on dancin'"],
+      "timing_source": "https://www.lyricdown.com/lrc/shake-it-off-taylor-swift-26629222"
+    },
+    {
+      "id": "blinding-lights",
+      "artist": "The Weeknd",
+      "song": "Blinding Lights",
+      "year": 2019,
+      "youtube_url": "https://www.youtube.com/watch?v=fHI8X4OXluQ",
+      "clip_start_ms": 43500,
+      "clip_cutoff_ms": 53230,
+      "accepted_answers": ["No one's around to judge me"],
+      "distractors": ["Bright signs were all I could see", "These streets keep calling for me", "I don't know who to believe"],
+      "timing_source": "https://www.lyricdown.com/lrc/the-weeknd-blinding-lights-390"
+    }
+  ]
+}

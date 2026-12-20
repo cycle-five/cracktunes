@@ -32,6 +32,15 @@ Everything below is optional, and the bot degrades rather than failing without i
 
 `COMMAND_REGISTRATION` decides how the slash commands reach Discord. `global`, the default, registers every command globally at startup. `manual` registers only `/register` globally, for members with Manage Server: a server gets the rest when one of them runs `/register` and presses *Register in guild*, and keeps them (refreshed at each startup) until *Delete in guild*. Before switching a bot back to `global`, press *Delete in guild* in each server that registered, while it is still `manual`: those servers keep their own copy of the commands, and Discord would show every command twice. TuneTitan, the beta bot, runs `manual`, so it only shows up in the servers testing it.
 
+Join a voice channel and run `/finishlyrics start pack:disney` with an idle
+music queue. Pick `disney-classics`, `green-day`, `top-hits`, `80s`, `90s`,
+`2000s`, or `2010s` for a different pack. Disney Classics covers films through
+*Moana* (2016), including *The Little Mermaid II: Return to the Sea*. Top Hits mixes songs from the four decade packs.
+The song cuts off at a lyric cue, then players have 20 seconds to privately
+finish the line they heard. Add `mode:multiple-choice` to the start command to
+pick from four answers. The host can stop with `/finishlyrics end`.
+The game uses `yt-dlp` and `ffmpeg` from PATH.
+
 Autoplay (`/autoplay`) is off by default and lasts until the bot restarts. It
 picks the next track from the one that just ended: YouTube's own Mix for that
 video first (listed through yt-dlp, which playback already needs), then

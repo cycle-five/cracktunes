@@ -1,0 +1,152 @@
+{
+  "id": "green-day",
+  "name": "Green Day",
+  "rounds_per_game": 5,
+  "answer_window_seconds": 20,
+  "cards": [
+    {
+      "id": "basket-case",
+      "artist": "Green Day",
+      "song": "Basket Case",
+      "year": 1994,
+      "youtube_url": "https://www.youtube.com/watch?v=gS86jipcKzw",
+      "clip_start_ms": 0,
+      "clip_cutoff_ms": 5060,
+      "accepted_answers": [
+        "About nothing and everything, all at once"
+      ],
+      "distractors": [
+        "About the plans I never got to make",
+        "About the times I talked myself awake",
+        "About a week that felt a little too long"
+      ],
+      "timing_source": "https://www.lyricdown.com/lrc/green-day-dookie-basket-case-17414732"
+    },
+    {
+      "id": "when-i-come-around",
+      "artist": "Green Day",
+      "song": "When I Come Around",
+      "year": 1994,
+      "youtube_url": "https://www.youtube.com/watch?v=06HcqK2vvlw",
+      "clip_start_ms": 13950,
+      "clip_cutoff_ms": 19750,
+      "accepted_answers": [
+        "All the way across town"
+      ],
+      "distractors": [
+        "Through the noise of the crowd",
+        "Halfway down the avenue",
+        "From the stairs below my room"
+      ],
+      "timing_source": "https://www.lyricdown.com/lrc/green-day-when-i-come-around-17350995"
+    },
+    {
+      "id": "longview",
+      "artist": "Green Day",
+      "song": "Longview",
+      "year": 1994,
+      "youtube_url": "https://www.youtube.com/watch?v=vlOuYdPVlak",
+      "clip_start_ms": 48000,
+      "clip_cutoff_ms": 52130,
+      "accepted_answers": [
+        "Take me away to paradise"
+      ],
+      "distractors": [
+        "Pull me out of this wasted night",
+        "Send me somewhere the hours fly",
+        "Shake me loose from this dead-end life"
+      ],
+      "timing_source": "https://www.lyricdown.com/lrc/green-day-longview-10398770"
+    },
+    {
+      "id": "minority",
+      "artist": "Green Day",
+      "song": "Minority",
+      "year": 2000,
+      "youtube_url": "https://www.youtube.com/watch?v=bVTaJ9sKa_Y",
+      "clip_start_ms": 6300,
+      "clip_cutoff_ms": 10250,
+      "accepted_answers": [
+        "I don't need your authority"
+      ],
+      "distractors": [
+        "I won't line up for your pageantry",
+        "I've got no use for your guarantees",
+        "I won't rehearse what you wrote for me"
+      ],
+      "timing_source": "https://www.lyricdown.com/lrc/green-day-minority-756994"
+    },
+    {
+      "id": "american-idiot",
+      "artist": "Green Day",
+      "song": "American Idiot",
+      "year": 2004,
+      "youtube_url": "https://www.youtube.com/watch?v=VyV54YwPAkk",
+      "clip_start_ms": 30900,
+      "clip_cutoff_ms": 36410,
+      "accepted_answers": [
+        "Where everything isn't meant to be okay"
+      ],
+      "distractors": [
+        "Where every little scandal gets its own parade",
+        "Where nobody has much of a chance to stay",
+        "Where the quiet ones are told to look away"
+      ],
+      "timing_source": "https://www.lyricdown.com/lrc/green-day-american-idiot-13247"
+    },
+    {
+      "id": "holiday",
+      "artist": "Green Day",
+      "song": "Holiday",
+      "year": 2004,
+      "youtube_url": "https://www.youtube.com/watch?v=dlejA2rlF3I",
+      "clip_start_ms": 17300,
+      "clip_cutoff_ms": 23000,
+      "accepted_answers": [
+        "Coming down like an Armageddon flame"
+      ],
+      "distractors": [
+        "Rolling in like a runaway train",
+        "Beating hard on the rusted windowpane",
+        "Rushing through every gutter in the lane"
+      ],
+      "timing_source": "https://www.lyricdown.com/lrc/green-day-holiday-13808"
+    },
+    {
+      "id": "boulevard-of-broken-dreams",
+      "artist": "Green Day",
+      "song": "Boulevard of Broken Dreams",
+      "year": 2004,
+      "youtube_url": "https://www.youtube.com/watch?v=hBvJyi3fbtA",
+      "clip_start_ms": 11100,
+      "clip_cutoff_ms": 19860,
+      "accepted_answers": [
+        "But it's home to me"
+      ],
+      "distractors": [
+        "But I keep my pace",
+        "So I trust my feet",
+        "And the signs are gone"
+      ],
+      "timing_source": "https://www.lyricdown.com/lrc/green-day-american-idiot-boulevard-of-broken-dreams-14047793"
+    },
+    {
+      "id": "wake-me-up-when-september-ends",
+      "artist": "Green Day",
+      "song": "Wake Me Up When September Ends",
+      "year": 2004,
+      "youtube_url": "https://www.youtube.com/watch?v=ulRXvH8VOl8",
+      "clip_start_ms": 8450,
+      "clip_cutoff_ms": 13570,
+      "accepted_answers": [
+        "The innocent can never last"
+      ],
+      "distractors": [
+        "The leaves are turning much too fast",
+        "The years have all slipped through my grasp",
+        "The days slipped by behind my back"
+      ],
+      "timing_source": "https://www.lyricdown.com/lrc/green-day-wake-me-up-when-september-ends-16173"
+    }
+  ]
+}

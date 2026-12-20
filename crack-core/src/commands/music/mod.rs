@@ -8,6 +8,7 @@ pub mod doplay;
 pub mod dosearch;
 pub mod echoes;
 pub mod ephemeral;
+pub(crate) mod finish_lyrics;
 pub mod gambling;
 pub mod get_metadata;
 pub mod gp;

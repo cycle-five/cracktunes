@@ -1,0 +1,225 @@
+{
+  "id": "disney",
+  "name": "Disney Lyrics",
+  "rounds_per_game": 5,
+  "answer_window_seconds": 20,
+  "cards": [
+    {
+      "id": "a-dream-is-a-wish-your-heart-makes",
+      "film": "Cinderella",
+      "year": 1950,
+      "song": "A Dream Is a Wish Your Heart Makes",
+      "youtube_url": "https://www.youtube.com/watch?v=pBdYjwIkJOs",
+      "clip_start_ms": 120900,
+      "clip_cutoff_ms": 134500,
+      "accepted_answers": [
+        "If you keep on believing"
+      ],
+      "distractors": ["If your heart keeps on dreaming", "If you never stop reaching", "If you keep the dream glowing"],
+      "timing_source": "https://www.lyricdown.com/lrc/ilene-woods-with-mice-chorus-a-dream-is-a-wish-your-heart-makes-from-cinderella-soundtrack-version-8086872"
+    },
+    {
+      "id": "a-spoonful-of-sugar",
+      "film": "Mary Poppins",
+      "year": 1964,
+      "song": "A Spoonful of Sugar",
+      "youtube_url": "https://www.youtube.com/watch?v=5C2tomu8Qdc",
+      "clip_start_ms": 8000,
+      "clip_cutoff_ms": 13150,
+      "accepted_answers": [
+        "Becomes a piece of cake"
+      ],
+      "distractors": ["Feels like a holiday break", "Can be a game you make", "Is a song for laughter’s sake"],
+      "timing_source": "https://www.lyricdown.com/lrc/walt-disney-a-spoonful-of-sugar-julie-andrews-31786948"
+    },
+    {
+      "id": "the-bare-necessities",
+      "film": "The Jungle Book",
+      "year": 1967,
+      "song": "The Bare Necessities",
+      "youtube_url": "https://www.youtube.com/watch?v=sQq-Ffh6gfo",
+      "clip_start_ms": 111300,
+      "clip_cutoff_ms": 117650,
+      "accepted_answers": [
+        "Or a prickly pear"
+      ],
+      "distractors": ["Or a peach to share", "Or a tart wild berry", "Or a plump red plum"],
+      "timing_source": "https://www.lyricdown.com/lrc/phil-harris-bare-necessities-25973622"
+    },
+    {
+      "id": "under-the-sea",
+      "film": "The Little Mermaid",
+      "year": 1989,
+      "song": "Under the Sea",
+      "youtube_url": "https://www.youtube.com/watch?v=b32vFD5Acrc",
+      "clip_start_ms": 29000,
+      "clip_cutoff_ms": 35200,
+      "accepted_answers": [
+        "Down where it’s wetter",
+        "Down where it is wetter"
+      ],
+      "distractors": ["Deep where life’s sweeter", "Here where it’s brighter", "Out where it’s calmer"],
+      "timing_source": "https://www.lyricdown.com/lrc/samuel-e-wright-under-the-sea-soundtrack-version-12327538"
+    },
+    {
+      "id": "be-our-guest",
+      "film": "Beauty and the Beast",
+      "year": 1991,
+      "song": "Be Our Guest",
+      "youtube_url": "https://www.youtube.com/watch?v=I7bJuMivqP8",
+      "clip_start_ms": 25600,
+      "clip_cutoff_ms": 30950,
+      "accepted_answers": [
+        "And we’ll provide the rest",
+        "And we will provide the rest"
+      ],
+      "distractors": ["And we’ll present the best", "And we’ll prepare a feast", "And we’ll see to your request"],
+      "timing_source": "https://www.lyricdown.com/lrc/angela-lansbury-jerry-orbach-the-chorus-of-beauty-and-the-beast-disney-be-our-guest-25900623"
+    },
+    {
+      "id": "a-whole-new-world",
+      "film": "Aladdin",
+      "year": 1992,
+      "song": "A Whole New World",
+      "youtube_url": "https://www.youtube.com/watch?v=xYjFxFFdyyk",
+      "clip_start_ms": 23000,
+      "clip_cutoff_ms": 33850,
+      "accepted_answers": [
+        "On a magic carpet ride"
+      ],
+      "distractors": ["Through a silver moonlit sky", "On a journey through the night", "Past the rooftops far below"],
+      "timing_source": "https://www.lyricdown.com/lrc/lea-salonga-brad-kane-a-whole-new-world-soundtrack-version-10437161"
+    },
+    {
+      "id": "i-just-cant-wait-to-be-king",
+      "film": "The Lion King",
+      "year": 1994,
+      "song": "I Just Can’t Wait to Be King",
+      "youtube_url": "https://www.youtube.com/watch?v=INugjPMaOWs",
+      "clip_start_ms": 33500,
+      "clip_cutoff_ms": 41000,
+      "accepted_answers": [
+        "I’m working on my roar",
+        "I am working on my roar"
+      ],
+      "distractors": ["I’m learning how to lead", "I’m perfecting my royal stare", "I’m practicing a stately walk"],
+      "timing_source": "https://www.lyricdown.com/lrc/jason-weaver-with-rowan-atkinson-laura-williams-i-just-cant-wait-to-be-king-from-the-lion-king-from-the-lion-king-soundtrack-version-8808012"
+    },
+    {
+      "id": "colors-of-the-wind",
+      "film": "Pocahontas",
+      "year": 1995,
+      "song": "Colors of the Wind",
+      "youtube_url": "https://www.youtube.com/watch?v=Hm29cqXfc4M",
+      "clip_start_ms": 139700,
+      "clip_cutoff_ms": 147800,
+      "accepted_answers": [
+        "If you cut it down"
+      ],
+      "distractors": ["If you let it stand", "If you spare its roots", "If you watch it grow"],
+      "timing_source": "https://www.lyricdown.com/lrc/disney-colors-of-the-wind-judy-kuhn-26084450"
+    },
+    {
+      "id": "go-the-distance",
+      "film": "Hercules",
+      "year": 1997,
+      "song": "Go the Distance",
+      "youtube_url": "https://www.youtube.com/watch?v=4tfnSv-tskg",
+      "clip_start_ms": 41820,
+      "clip_cutoff_ms": 49790,
+      "accepted_answers": [
+        "I’ll be there someday, I can go the distance",
+        "I will be there someday, I can go the distance"
+      ],
+      "distractors": ["I’ll find my own way, I can face the danger", "I’ll rise up one day, I can find my footing", "I’ll reach that far shore, I can brave the current"],
+      "timing_source": "https://www.lyricdown.com/lrc/various-michael-bolton-go-the-distan-30679407"
+    },
+    {
+      "id": "ill-make-a-man-out-of-you",
+      "film": "Mulan",
+      "year": 1998,
+      "song": "I’ll Make a Man Out of You",
+      "youtube_url": "https://www.youtube.com/watch?v=chA4CHwzA6g",
+      "clip_start_ms": 16700,
+      "clip_cutoff_ms": 20250,
+      "accepted_answers": [
+        "To defeat the Huns"
+      ],
+      "distractors": ["To defend these lands", "To prepare for war", "To protect our home"],
+      "timing_source": "https://www.lyricdown.com/lrc/chorus-mulan-donny-osmond-ill-make-a-man-out-of-you-1599997"
+    },
+    {
+      "id": "i-see-the-light",
+      "film": "Tangled",
+      "year": 2010,
+      "song": "I See the Light",
+      "youtube_url": "https://www.youtube.com/watch?v=h9SAUq5-V7o",
+      "clip_start_ms": 34950,
+      "clip_cutoff_ms": 44160,
+      "accepted_answers": [
+        "I’m where I’m meant to be",
+        "I am where I am meant to be"
+      ],
+      "distractors": ["I’m ready for the day to start", "I’m seeing more than just a dream", "I’m hearing what my heart has said"],
+      "timing_source": "https://www.gequbao.com/music/150018"
+    },
+    {
+      "id": "do-you-want-to-build-a-snowman",
+      "film": "Frozen",
+      "year": 2013,
+      "song": "Do You Want to Build a Snowman?",
+      "youtube_url": "https://www.youtube.com/watch?v=dzGxTj3WoAA",
+      "clip_start_ms": 6480,
+      "clip_cutoff_ms": 10100,
+      "accepted_answers": [
+        "Come on, let’s go and play",
+        "Come on, let us go and play"
+      ],
+      "distractors": ["Come out and see the snow", "Come on, I’ve got a plan", "Come out and say hello"],
+      "timing_source": "https://www.lyricdown.com/lrc/kristen-bell-agatha-lee-monn-katie-lopez-do-you-want-to-build-a-snowman-from-frozen-soundtrack-version-1005010"
+    },
+    {
+      "id": "how-far-ill-go",
+      "film": "Moana",
+      "year": 2016,
+      "song": "How Far I’ll Go",
+      "youtube_url": "https://www.youtube.com/watch?v=RxIkh6cNxg0",
+      "clip_start_ms": 37700,
+      "clip_cutoff_ms": 46580,
+      "accepted_answers": [
+        "Where I long to be"
+      ],
+      "distractors": ["Where the shoreline fades", "Where the daylight breaks", "Where the tide runs free"],
+      "timing_source": "https://www.lyricdown.com/lrc/various-aulii-cravalho-how-far-ill-go-15648722"
+    },
+    {
+      "id": "into-the-unknown",
+      "film": "Frozen II",
+      "year": 2019,
+      "song": "Into the Unknown",
+      "youtube_url": "https://www.youtube.com/watch?v=2qPlX1FMJXI",
+      "clip_start_ms": 43650,
+      "clip_cutoff_ms": 50600,
+      "accepted_answers": [
+        "I’m spoken for, I fear",
+        "I am spoken for, I fear"
+      ],
+      "distractors": ["I’m needed here, you see", "I’m staying put this time", "I’m better off right here"],
+      "timing_source": "https://timelyrics.org/id/lyrics/a712b24825-into-the-unknown-from-frozen-2soundtrack-version"
+    },
+    {
+      "id": "we-dont-talk-about-bruno",
+      "film": "Encanto",
+      "year": 2021,
+      "song": "We Don’t Talk About Bruno",
+      "youtube_url": "https://www.youtube.com/watch?v=GB6hPH1Xl-k",
+      "clip_start_ms": 900,
+      "clip_cutoff_ms": 10300,
+      "accepted_answers": [
+        "It was my wedding day"
+      ],
+      "distractors": ["It was my birthday feast", "It was the harvest dance", "It was the night we met"],
+      "timing_source": "https://www.lyricdown.com/lrc/carolina-gait-n-la-gaita-mauro-castillo-adassa-rhenzy-feliz-we-dont-talk-about-bruno-6887956"
+    }
+  ]
+}

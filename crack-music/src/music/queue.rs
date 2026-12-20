@@ -22,7 +22,7 @@ use songbird::input::AuxMetadata;
 use std::str::FromStr;
 use std::time::Duration;
 
-pub use crate::music::songbird_player::play_theme_beside_queue;
+pub use crate::music::songbird_player::{play_clip_beside_queue, play_theme_beside_queue};
 
 fn view_in(channel: Option<ChannelId>, entries: Vec<QueueEntry>) -> QueueView {
     QueueView { channel, entries }

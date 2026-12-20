@@ -1,0 +1,92 @@
+{
+  "id": "2000s",
+  "name": "2000s Hits",
+  "rounds_per_game": 5,
+  "answer_window_seconds": 20,
+  "cards": [
+    {
+      "id": "in-the-end",
+      "artist": "Linkin Park",
+      "song": "In the End",
+      "year": 2000,
+      "youtube_url": "https://www.youtube.com/watch?v=BLZWkjBXfN8",
+      "clip_start_ms": 128900,
+      "clip_cutoff_ms": 134180,
+      "accepted_answers": ["Pushed as far as I can go"],
+      "distractors": ["Held my breath until it hurt", "Kept my guard up through it all", "Gave away more than I knew"],
+      "timing_source": "https://www.lyricdown.com/lrc/linkin-park-ln-the-end-19608818"
+    },
+    {
+      "id": "complicated",
+      "artist": "Avril Lavigne",
+      "song": "Complicated",
+      "year": 2002,
+      "youtube_url": "https://www.youtube.com/watch?v=DTtb9rt1tnk",
+      "clip_start_ms": 50600,
+      "clip_cutoff_ms": 58450,
+      "accepted_answers": ["You look like a fool to me"],
+      "distractors": ["You sound like a bad excuse", "You make it so hard to talk", "You act like it's all a game"],
+      "timing_source": "https://www.lyricdown.com/lrc/avril-lavigne-complicated-13474"
+    },
+    {
+      "id": "since-u-been-gone",
+      "artist": "Kelly Clarkson",
+      "song": "Since U Been Gone",
+      "year": 2004,
+      "youtube_url": "https://www.youtube.com/watch?v=p0BiGek2bKA",
+      "clip_start_ms": 39700,
+      "clip_cutoff_ms": 46230,
+      "accepted_answers": ["I can breathe for the first time"],
+      "distractors": ["I can let the silence in", "I can dance with the curtains open", "I can finally hear myself think"],
+      "timing_source": "https://rclyricsband.com/since%20u%20been%20gone-lyrics-download-by-kelly%20clarkson-18138"
+    },
+    {
+      "id": "no-one",
+      "artist": "Alicia Keys",
+      "song": "No One",
+      "year": 2007,
+      "youtube_url": "https://www.youtube.com/watch?v=6NU-th_NJNs",
+      "clip_start_ms": 28550,
+      "clip_cutoff_ms": 35220,
+      "accepted_answers": ["Through the days and nights"],
+      "distractors": ["Till the blue fades out", "When the world gets loud", "In the quiet hours"],
+      "timing_source": "https://www.lyricdown.com/lrc/keys-alicia-no-one-1777710"
+    },
+    {
+      "id": "umbrella",
+      "artist": "Rihanna feat. Jay-Z",
+      "song": "Umbrella",
+      "year": 2007,
+      "youtube_url": "https://www.youtube.com/watch?v=xXD5tltX9Pg",
+      "clip_start_ms": 50900,
+      "clip_cutoff_ms": 58150,
+      "accepted_answers": ["Told you I'll be here forever"],
+      "distractors": ["Swore that I'd hold on tighter", "Said you'd never face this alone", "Knew we'd find a place to shelter"],
+      "timing_source": "https://www.lyricdown.com/lrc/rihanna-umbrella-featuring-jay-z-18126026"
+    },
+    {
+      "id": "poker-face",
+      "artist": "Lady Gaga",
+      "song": "Poker Face",
+      "year": 2008,
+      "youtube_url": "https://www.youtube.com/watch?v=oG-4Uvhm4lI",
+      "clip_start_ms": 56000,
+      "clip_cutoff_ms": 62070,
+      "accepted_answers": ["She's got me like nobody"],
+      "distractors": ["She's keeping him off balance", "She's got him seeing double", "She's hiding what she knows"],
+      "timing_source": "https://www.lyricdown.com/lrc/lady-gaga-poker-face-14462"
+    },
+    {
+      "id": "viva-la-vida",
+      "artist": "Coldplay",
+      "song": "Viva La Vida",
+      "year": 2008,
+      "youtube_url": "https://www.youtube.com/watch?v=3a-q7vPa-UU",
+      "clip_start_ms": 65000,
+      "clip_cutoff_ms": 72810,
+      "accepted_answers": ["Roman cavalry choirs are singing"],
+      "distractors": ["Distant drums in the valley roll", "Silver trumpets echo off the mountains", "The city watchmen sound their warning"],
+      "timing_source": "https://www.lyricdown.com/lrc/coldplay-viva-la-vida-16164"
+    }
+  ]
+}

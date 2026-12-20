@@ -1,0 +1,386 @@
+{
+  "id": "disney-classics",
+  "name": "Disney Classics",
+  "rounds_per_game": 5,
+  "answer_window_seconds": 20,
+  "cards": [
+    {
+      "id": "whistle-while-you-work",
+      "film": "Snow White and the Seven Dwarfs",
+      "year": 1937,
+      "song": "Whistle While You Work",
+      "youtube_url": "https://www.youtube.com/watch?v=nLPp4u399DM",
+      "clip_start_ms": 6350,
+      "clip_cutoff_ms": 16320,
+      "accepted_answers": [
+        "So hum a merry tune"
+      ],
+      "distractors": [
+        "Now tap a dainty beat",
+        "So sing a little rhyme",
+        "Then play a cheery air"
+      ],
+      "timing_source": "https://www.lyricdown.com/lrc/adriana-caselotti-whistle-while-you-work-1669044"
+    },
+    {
+      "id": "when-you-wish-upon-a-star",
+      "film": "Pinocchio",
+      "year": 1940,
+      "song": "When You Wish Upon a Star",
+      "youtube_url": "https://www.youtube.com/watch?v=oTot6Kr2Q6s",
+      "clip_start_ms": 26350,
+      "clip_cutoff_ms": 31200,
+      "accepted_answers": [
+        "Makes no difference who you are"
+      ],
+      "distractors": [
+        "Dreams can reach you where you are",
+        "Hope can find you from afar",
+        "It can shine on any heart"
+      ],
+      "timing_source": "https://www.lyricdown.com/lrc/cliff-edwards-disney-studio-chorus-when-you-wish-upon-a-star-9734532"
+    },
+    {
+      "id": "baby-mine",
+      "film": "Dumbo",
+      "year": 1941,
+      "song": "Baby Mine",
+      "youtube_url": "https://www.youtube.com/watch?v=u_Y6UoSn3RM",
+      "clip_start_ms": 6650,
+      "clip_cutoff_ms": 15650,
+      "accepted_answers": [
+        "Baby mine, dry your eyes"
+      ],
+      "distractors": [
+        "Baby mine, hear my song",
+        "Baby mine, night is near",
+        "Baby mine, drift to sleep"
+      ],
+      "timing_source": "https://www.lyricdown.com/lrc/betty-noyes-baby-mine-14766286"
+    },
+    {
+      "id": "bella-notte",
+      "film": "Lady and the Tramp",
+      "year": 1955,
+      "song": "Bella Notte",
+      "youtube_url": "https://www.youtube.com/watch?v=IEkJxPFHSCc",
+      "clip_start_ms": 24000,
+      "clip_cutoff_ms": 36690,
+      "accepted_answers": [
+        "You'll find enchantment here"
+      ],
+      "distractors": [
+        "The world will disappear",
+        "You'll feel the stars draw near",
+        "The evening turns so clear"
+      ],
+      "timing_source": "https://www.lyricdown.com/lrc/george-givot-bill-thompson-disney-studio-chorus-bella-notte-from-lady-and-the-tramp-soundtrack-6495176"
+    },
+    {
+      "id": "once-upon-a-dream",
+      "film": "Sleeping Beauty",
+      "year": 1959,
+      "song": "Once Upon a Dream",
+      "youtube_url": "https://www.youtube.com/watch?v=VVo9lZ00zg8",
+      "clip_start_ms": 44250,
+      "clip_cutoff_ms": 49630,
+      "accepted_answers": [
+        "You'll love me at once"
+      ],
+      "distractors": [
+        "You'll ask me to stay",
+        "You'll take me away",
+        "You'll know where to go"
+      ],
+      "timing_source": "https://www.lyricdown.com/lrc/mary-costa-bill-shirley-chorus-sleeping-beauty-once-upon-a-dream-from-sleeping-beauty-soundtrack-version-9583806"
+    },
+    {
+      "id": "chim-chim-cher-ee",
+      "film": "Mary Poppins",
+      "year": 1964,
+      "song": "Chim Chim Cher-ee",
+      "youtube_url": "https://www.youtube.com/watch?v=HLK4onKkIoI",
+      "clip_start_ms": 6400,
+      "clip_cutoff_ms": 16730,
+      "accepted_answers": [
+        "Good luck will rub off when"
+      ],
+      "distractors": [
+        "The soot will wash off when",
+        "Your heart will feel light when",
+        "The dust will settle when"
+      ],
+      "timing_source": "https://www.lyricdown.com/lrc/dick-van-dyke-chim-chim-cher-ee-from-mary-poppins-soundtrack-version-23259893"
+    },
+    {
+      "id": "everybody-wants-to-be-a-cat",
+      "film": "The Aristocats",
+      "year": 1970,
+      "song": "Ev'rybody Wants to Be a Cat",
+      "youtube_url": "https://www.youtube.com/watch?v=nDJockBnjYs",
+      "clip_start_ms": 14300,
+      "clip_cutoff_ms": 23090,
+      "accepted_answers": [
+        "Every time he plays"
+      ],
+      "distractors": [
+        "When he starts to blow",
+        "Till the room goes still",
+        "Once he hits that note"
+      ],
+      "timing_source": "https://www.lyricdown.com/lrc/phil-harris-evrybody-wants-to-be-a-cat-12554249"
+    },
+    {
+      "id": "oo-de-lally",
+      "film": "Robin Hood",
+      "year": 1973,
+      "song": "Oo-De-Lally",
+      "youtube_url": "https://www.youtube.com/watch?v=s3OUaBcA-Fo",
+      "clip_start_ms": 19550,
+      "clip_cutoff_ms": 28620,
+      "accepted_answers": [
+        "Was a-watching them and gathering around"
+      ],
+      "distractors": [
+        "Were hiding in the bushes all around",
+        "Had crept up from the other side of town",
+        "Were waiting just beyond the bend"
+      ],
+      "timing_source": "https://www.lyricdown.com/lrc/roger-miller-oo-de-lally-from-robin-hood-soundtrack-version-6595955"
+    },
+    {
+      "id": "part-of-your-world",
+      "film": "The Little Mermaid",
+      "year": 1989,
+      "song": "Part of Your World",
+      "youtube_url": "https://www.youtube.com/watch?v=qQA5rS1W9PM",
+      "clip_start_ms": 23200,
+      "clip_cutoff_ms": 29500,
+      "accepted_answers": [
+        "How many wonders can one cavern hold?"
+      ],
+      "distractors": [
+        "How many treasures will the tide bring?",
+        "How many secrets does this cavern hold?",
+        "What other wonders are waiting for me?"
+      ],
+      "timing_source": "https://www.lyricdown.com/lrc/jodi-benson-the-little-mermaid-part-of-your-world-25248100"
+    },
+    {
+      "id": "kiss-the-girl",
+      "film": "The Little Mermaid",
+      "year": 1989,
+      "song": "Kiss the Girl",
+      "youtube_url": "https://www.youtube.com/watch?v=JE3umrk39fI",
+      "clip_start_ms": 6800,
+      "clip_cutoff_ms": 11800,
+      "accepted_answers": [
+        "Sitting there across the way"
+      ],
+      "distractors": [
+        "Waiting there beside the bay",
+        "Looking out along the shore",
+        "Standing there beneath the moon"
+      ],
+      "timing_source": "https://www.lyricdown.com/lrc/the-little-mermaid-original-film-cast-feat-samuel-e-wright-kiss-the-girl-4552842"
+    },
+    {
+      "id": "beauty-and-the-beast",
+      "film": "Beauty and the Beast",
+      "year": 1991,
+      "song": "Beauty and the Beast",
+      "youtube_url": "https://www.youtube.com/watch?v=rlBSpPhL4jA",
+      "clip_start_ms": 43850,
+      "clip_cutoff_ms": 53930,
+      "accepted_answers": [
+        "Neither one prepared"
+      ],
+      "distractors": [
+        "Each afraid to move",
+        "Neither knew the way",
+        "Both caught by surprise"
+      ],
+      "timing_source": "https://www.lyricdown.com/lrc/angela-lansbury-disney-beauty-and-the-beast-from-beauty-and-the-beast-soundtrack-version-11245722"
+    },
+    {
+      "id": "friend-like-me",
+      "film": "Aladdin",
+      "year": 1992,
+      "song": "Friend Like Me",
+      "youtube_url": "https://www.youtube.com/watch?v=pF4OH-6NgFY",
+      "clip_start_ms": 23900,
+      "clip_cutoff_ms": 31560,
+      "accepted_answers": [
+        "What will your pleasure be?"
+      ],
+      "distractors": [
+        "Shall we begin the show?",
+        "What would you like to see?",
+        "May I unfold the plan?"
+      ],
+      "timing_source": "https://www.lyricdown.com/lrc/robin-williams-friend-like-me-345081"
+    },
+    {
+      "id": "hakuna-matata",
+      "film": "The Lion King",
+      "year": 1994,
+      "song": "Hakuna Matata",
+      "youtube_url": "https://www.youtube.com/watch?v=MBIWFTXQbi4",
+      "clip_start_ms": 5900,
+      "clip_cutoff_ms": 13980,
+      "accepted_answers": [
+        "For the rest of your days"
+      ],
+      "distractors": [
+        "As we wander away",
+        "When the skies all turn gray",
+        "Through the heat of the day"
+      ],
+      "timing_source": "https://www.lyricdown.com/lrc/disney-nathan-lane-and-ernie-sabella-with-jason-weaver-and-joseph-williams-hakuna-matata-25534047"
+    },
+    {
+      "id": "out-there",
+      "film": "The Hunchback of Notre Dame",
+      "year": 1996,
+      "song": "Out There",
+      "youtube_url": "https://www.youtube.com/watch?v=MrPTHP0mca0",
+      "clip_start_ms": 133900,
+      "clip_cutoff_ms": 142220,
+      "accepted_answers": [
+        "Living in the sun"
+      ],
+      "distractors": [
+        "Walking with the crowd",
+        "Waking with the bells",
+        "Breathing in the dawn"
+      ],
+      "timing_source": "https://www.lyricdown.com/lrc/tony-jay-tom-hulce-out-there-from-the-hunchback-of-notre-dame-13481255"
+    },
+    {
+      "id": "a-girl-worth-fighting-for",
+      "film": "Mulan",
+      "year": 1998,
+      "song": "A Girl Worth Fighting For",
+      "youtube_url": "https://www.youtube.com/watch?v=0RCMM4qwz3U",
+      "clip_start_ms": 34500,
+      "clip_cutoff_ms": 42800,
+      "accepted_answers": [
+        "With eyes that shine like stars"
+      ],
+      "distractors": [
+        "With pride as strong as mine",
+        "With hair that shines like gold",
+        "With grace to charm them all"
+      ],
+      "timing_source": "https://www.lyricdown.com/lrc/disney-a-girl-worth-fighting-for-from-mulan-soundtrack-22332802"
+    },
+    {
+      "id": "down-to-the-sea",
+      "film": "The Little Mermaid II: Return to the Sea",
+      "year": 2000,
+      "song": "Down to the Sea",
+      "youtube_url": "https://www.youtube.com/watch?v=geTqefXshnk",
+      "clip_start_ms": 17250,
+      "clip_cutoff_ms": 22150,
+      "accepted_answers": [
+        "What a wonderful world I see"
+      ],
+      "distractors": [
+        "What a lovely sight to see",
+        "What a little world for two",
+        "What a joy you bring to me"
+      ],
+      "timing_source": "https://www.youtube.com/watch?v=geTqefXshnk&t=22s"
+    },
+    {
+      "id": "for-a-moment",
+      "film": "The Little Mermaid II: Return to the Sea",
+      "year": 2000,
+      "song": "For a Moment",
+      "youtube_url": "https://www.youtube.com/watch?v=w4i7Yz-7BdA",
+      "clip_start_ms": 20900,
+      "clip_cutoff_ms": 25100,
+      "accepted_answers": [
+        "To swim in the sea"
+      ],
+      "distractors": [
+        "To race with the tide",
+        "To glide past the reef",
+        "To spin in the waves"
+      ],
+      "timing_source": "https://www.youtube.com/watch?v=w4i7Yz-7BdA&t=25s"
+    },
+    {
+      "id": "tip-and-dash",
+      "film": "The Little Mermaid II: Return to the Sea",
+      "year": 2000,
+      "song": "Tip and Dash",
+      "youtube_url": "https://www.youtube.com/watch?v=5mN2coKw7mw",
+      "clip_start_ms": 47100,
+      "clip_cutoff_ms": 54180,
+      "accepted_answers": [
+        "Make a splash"
+      ],
+      "distractors": [
+        "Ride the swell",
+        "Lead the charge",
+        "Turn the tide"
+      ],
+      "timing_source": "https://www.youtube.com/watch?v=5mN2coKw7mw&t=54s"
+    },
+    {
+      "id": "almost-there",
+      "film": "The Princess and the Frog",
+      "year": 2009,
+      "song": "Almost There",
+      "youtube_url": "https://www.youtube.com/watch?v=GS-fvMpqg0c",
+      "clip_start_ms": 26200,
+      "clip_cutoff_ms": 36260,
+      "accepted_answers": [
+        "People down here think I'm crazy"
+      ],
+      "distractors": [
+        "Some folks think the door is closing",
+        "Hard to make 'em see what I see",
+        "Someone always tells me to wait"
+      ],
+      "timing_source": "https://www.lyricdown.com/lrc/anika-noni-rose-almost-there-from-the-princess-and-the-frog-soundtrack-version-6514813"
+    },
+    {
+      "id": "for-the-first-time-in-forever",
+      "film": "Frozen",
+      "year": 2013,
+      "song": "For the First Time in Forever",
+      "youtube_url": "https://www.youtube.com/watch?v=BrtibLyqrdw",
+      "clip_start_ms": 31050,
+      "clip_cutoff_ms": 40290,
+      "accepted_answers": [
+        "There'll be music, there'll be light"
+      ],
+      "distractors": [
+        "All the candles will burn bright",
+        "There'll be dancing through the night",
+        "Every room will come to life"
+      ],
+      "timing_source": "https://www.lyricdown.com/lrc/kristen-bell-idina-menzel-for-the-first-time-in-forever-from-frozen-soundtrack-version-4177448"
+    },
+    {
+      "id": "youre-welcome",
+      "film": "Moana",
+      "year": 2016,
+      "song": "You’re Welcome",
+      "youtube_url": "https://www.youtube.com/watch?v=5Txvbp3lgws",
+      "clip_start_ms": 31900,
+      "clip_cutoff_ms": 40160,
+      "accepted_answers": [
+        "For the tides, the sun, the sky"
+      ],
+      "distractors": [
+        "For the stars I hung up high",
+        "For the ships that sail on by",
+        "For the storms I turned aside"
+      ],
+      "timing_source": "https://www.lyricdown.com/lrc/dwayne-johnson-disney-youre-welcome-25958071"
+    }
+  ]
+}

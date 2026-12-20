@@ -196,15 +196,16 @@ impl QueueListener for TrackEndHandler {
             Err(e) => tracing::warn!("Error forgetting skip votes: {}", e),
         };
 
-        // A guilty pleasure game owns playback: its per-track handler advances
-        // the rounds, so no autopause, no autoplay filler and no duplicate
-        // now-playing embed while it runs.
-        if self.data.gp_is_active(self.guild_id) {
+        // A voice game owns playback: it advances its own rounds, so no
+        // autopause, no autoplay filler and no duplicate now-playing embed
+        // while it runs.
+        let owner = self.data.playback_owner(self.guild_id);
+        if owner != PlaybackOwner::Free {
             // A game parked by `/gp end` stayed in the map for exactly this event:
             // `stop()` queues the `End` rather than firing it, so the game has to
             // outlive the command or this handler treats the result as an ordinary
             // track ending and starts autoplay. That `End` is here, so collect it.
-            if self.data.gp_remove_if_parked(self.guild_id) {
+            if owner == PlaybackOwner::Game && self.data.gp_remove_if_parked(self.guild_id) {
                 tracing::trace!("gp: collected the parked game in {}", self.guild_id);
             }
             return;
@@ -292,7 +293,7 @@ impl QueueListener for TrackEndHandler {
         let queue = self.data.queue(self.guild_id);
         let left = tracks.last().map_or(Left::Nothing, |t| t.left);
         let status = track_end_status(
-            self.data.gp_is_active(self.guild_id),
+            self.data.playback_owner(self.guild_id) != PlaybackOwner::Free,
             left,
             live_of(&queue),
             autoplay,
@@ -316,7 +317,7 @@ impl QueueListener for TrackEndHandler {
     /// it: the end of the queue, unless a game owns playback or anything is
     /// queued by now.
     async fn ran_dry(&self) {
-        if self.data.gp_is_active(self.guild_id) {
+        if self.data.playback_owner(self.guild_id) != PlaybackOwner::Free {
             return;
         }
         let queue = self.data.queue(self.guild_id);
@@ -357,6 +358,10 @@ impl TrackEndHandler {
         // credentials production does not have, and Spotify stopped issuing new
         // Web API apps around 2025-12.
         let Some(next) = self.next_autoplay_track(ended).await else {
+            // A game claimed playback during the lookup: autoplay stays on.
+            if self.data.playback_owner(self.guild_id) != PlaybackOwner::Free {
+                return;
+            }
             // Turning a feature the user switched ON back OFF is not something
             // to do silently: from the channel's point of view the music would
             // simply stop.
@@ -379,6 +384,8 @@ impl TrackEndHandler {
             Ok(_) => {
                 self.show_now_playing().await;
             },
+            // A game claimed playback during the lookup: autoplay stays on.
+            Err(CrackedError::GameInProgress) => {},
             Err(e) => {
                 self.data.set_autoplay(self.guild_id, false).await;
                 tracing::warn!("autoplay disabled for {}: {}", self.guild_id, e);
