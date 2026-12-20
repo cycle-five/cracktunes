@@ -10,6 +10,17 @@ checks both.
 
 ## Unreleased
 
+## v0.56.2 (2026-12-20)
+
+### Fixed
+
+- A big playlist loaded far slower than a small one: a 166-track playlist took
+  over four minutes where a 50-track one took ten seconds. While a playlist
+  loads, the queue message is redrawn every few seconds, and the loader waited
+  for each redraw to finish before going back to finding tracks; on a busy
+  channel Discord can take several seconds over one. The redraw now runs
+  alongside the lookups. A redraw that takes a second or more is logged.
+
 ## v0.56.1 (2026-12-20)
 
 ### Fixed

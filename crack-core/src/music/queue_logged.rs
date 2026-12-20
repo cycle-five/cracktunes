@@ -565,7 +565,7 @@ where
     let queue = data.queues.get(guild);
     let ids: Vec<uuid::Uuid> = reservations.iter().map(Reservation::id).collect();
     let mut failure: Option<CrackedError> = None;
-    let mut last_redraw = std::time::Instant::now();
+    let mut last_redraw = tokio::time::Instant::now();
     {
         // A place is worth a lookup only while it is pending in the queue this
         // load reserved in: `/leave` discards the queue, and the orphan keeps
@@ -605,6 +605,12 @@ where
         let window = data.resolver.limit().max(1);
         let mut waiting = queries.into_iter().zip(labels).zip(reservations);
         let mut results = FuturesUnordered::new();
+        // The redraw in flight, if any: at most one. It is polled beside the
+        // lookups, never awaited on its own. 🪤 Awaiting it inline stopped
+        // every lookup in flight for as long as Discord took over the edit
+        // (seconds, once its per-channel edit limit bit): a 166-track list
+        // spent 176 of its 250 seconds that way (v0.56.0).
+        let mut drawing = FuturesUnordered::new();
         loop {
             // Keep the resolver's worth of places asked for; one gone while it
             // waited its turn gets no lookup.
@@ -618,7 +624,16 @@ where
             }
             // A tick, so a lookup that never returns cannot keep a load alive
             // whose places are all gone.
-            let next = match tokio::time::timeout(LIST_TICK, results.next()).await {
+            let waited = loop {
+                tokio::select! {
+                    biased;
+                    Some(took) = drawing.next(), if !drawing.is_empty() => {
+                        note_redraw(took);
+                    },
+                    next = tokio::time::timeout(LIST_TICK, results.next()) => break next,
+                }
+            };
+            let next = match waited {
                 Ok(next) => next,
                 Err(_) => {
                     if ids.iter().any(|id| live(*id)) {
@@ -667,9 +682,14 @@ where
                         outcome.missing.push(label);
                     },
                 }
-                if last_redraw.elapsed() >= REDRAW_INTERVAL {
-                    last_redraw = std::time::Instant::now();
-                    redraw().await;
+                if last_redraw.elapsed() >= REDRAW_INTERVAL && drawing.is_empty() {
+                    let began = tokio::time::Instant::now();
+                    last_redraw = began;
+                    let draw = redraw();
+                    drawing.push(async move {
+                        draw.await;
+                        began.elapsed()
+                    });
                 }
             }
             // Dropping `results` gives up every place still held and cancels
@@ -684,6 +704,14 @@ where
         failure = Some(CrackedError::Other("None of the tracks could be found"));
     }
     (outcome, failure.map_or(Ok(()), Err))
+}
+
+/// A redraw slow enough to have held lookups up, had it been awaited inline,
+/// is worth a log line: it is how the next slow list load gets explained.
+fn note_redraw(took: std::time::Duration) {
+    if took >= std::time::Duration::from_secs(1) {
+        tracing::info!("list load: a queue redraw took {took:?}");
+    }
 }
 
 /// Record a list load's end in `trace`, as the reply and the shop's refund
@@ -2083,6 +2111,46 @@ mod list_tests {
         assert!(result.is_ok());
         assert_eq!(outcome.queued, 3);
         assert_eq!(outcome.missing, ["q0"]);
+    }
+
+    /// v0.56.0 awaited the redraw inline: with a redraw of 30 s begun at 4 s,
+    /// the last four places stayed loading until 34 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_redraw_does_not_hold_the_lookups() {
+        let mut scripted = ScriptedBackend::new();
+        for i in 0..12 {
+            scripted = scripted.delay(&format!("q{i}"), Duration::from_secs(2));
+        }
+        let script = Arc::new(Probe::new(scripted));
+        let data = over(test_music_data(), &script, 4);
+        let replies = FakeReplies::default();
+        let draws = std::sync::atomic::AtomicUsize::new(0);
+        // The first redraw (before any lookup) is instant; each later one
+        // takes half a minute, as a rate-limited Discord edit can.
+        let redraw = || {
+            let nth = draws.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if nth > 0 {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+            }
+        };
+        let loading = load_list(&replies, &7, job(&data, queries(12)), |_, _, _| {}, redraw);
+        let look = async {
+            tokio::time::sleep(Duration::from_secs(7)).await;
+            entries(&data)
+        };
+        let ((outcome, result), during) = tokio::join!(loading, look);
+        assert!(
+            draws.load(Ordering::SeqCst) >= 2,
+            "a redraw ran during the load"
+        );
+        assert!(
+            during.iter().all(|(_, pending)| !pending),
+            "every place is filled at 7 s, redraw or no redraw: {during:?}"
+        );
+        assert!(result.is_ok());
+        assert_eq!(outcome.queued, 12);
     }
 
     #[tokio::test(start_paused = true)]
