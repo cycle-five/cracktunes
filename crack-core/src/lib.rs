@@ -232,7 +232,7 @@ pub struct BotConfig {
     /// Most entries pulled in when playing a playlist link. Unset or 0 means
     /// `DEFAULT_PLAYLIST_LIMIT`.
     pub playlist_limit: Option<u64>,
-    /// How many lookups one list load keeps in flight. Unset means
+    /// How many lookups the whole bot runs at once. Unset means
     /// `DEFAULT_RESOLVE_CONCURRENCY`; the value is clamped to
     /// `1..=MAX_RESOLVE_CONCURRENCY`. `RESOLVE_CONCURRENCY` overrides it.
     pub resolve_concurrency: Option<usize>,
@@ -331,7 +331,7 @@ impl BotConfig {
         }
     }
 
-    /// How many lookups one list load keeps in flight: the configured value
+    /// How many lookups the whole bot runs at once: the configured value
     /// clamped to `1..=MAX_RESOLVE_CONCURRENCY`, or the default when unset.
     pub fn get_resolve_concurrency(&self) -> usize {
         self.resolve_concurrency
@@ -404,9 +404,11 @@ pub struct DataInner {
     // No arc, but we need a lifetime?
     // What fundemental limitation comes up that must be solved by this?
     pub ct_client: CrackTrackClient<'static>,
-    /// Where `/play` lookups are answered. ONE per process, built with
-    /// `ct_client` and shared (same `Arc`) with every `MusicData`.
-    pub backend: Arc<dyn crack_music::music::lookup::Backend>,
+    /// The bot-wide lookup line; it owns the backend that answers `/play`
+    /// lookups, built over `ct_client`. ONE per process, shared (same `Arc`)
+    /// with every `MusicData`; its limit is `BotConfig::get_resolve_concurrency`,
+    /// so it is rebuilt when the settings or the client change.
+    pub resolver: Arc<crack_music::music::resolver::Resolver>,
     /// The voice connections: the one owner of songbird's manager and calls.
     pub voices: crack_music::music::voice::Voices,
     /// Every guild's own queue. ONE per process, shared with `MusicData`.
@@ -449,9 +451,27 @@ impl std::fmt::Debug for DataInner {
 }
 
 impl DataInner {
+    /// The data a running bot starts from: the defaults, with `bot_settings`
+    /// set and the lookup line built to its `resolve_concurrency`. The
+    /// production construction (`config::poise_framework`) builds on this.
+    pub fn with_config(bot_settings: BotConfig) -> Self {
+        Self::default().with_bot_settings(bot_settings)
+    }
+
     /// Set the bot settings for the data.
+    ///
+    /// The result has its OWN resolver (built for the new limit). Calling this
+    /// on a live bot's data would split the bot-wide limit and hide the old
+    /// resolver's jobs from `cancel_guild` and `snapshot`: use it for setup and
+    /// tests.
     pub fn with_bot_settings(&self, bot_settings: BotConfig) -> Self {
         Self {
+            resolver: crack_music::music::resolver::Resolver::new(
+                bot_settings.get_resolve_concurrency(),
+                Arc::new(crack_music::music::lookup::LocalBackend::new(
+                    self.ct_client.clone(),
+                )),
+            ),
             bot_settings,
             ..self.clone()
         }
@@ -466,11 +486,19 @@ impl DataInner {
     }
 
     /// Set the CrackTrack client for the data.
+    ///
+    /// The result has its OWN backend and resolver. Calling this on a live
+    /// bot's data would split the bot-wide limit and hide the old resolver's
+    /// jobs from `cancel_guild` and `snapshot`: use it for setup and tests.
     pub fn with_ct_client(&self, ct_client: CrackTrackClient<'static>) -> Self {
+        let backend: Arc<dyn crack_music::music::lookup::Backend> = Arc::new(
+            crack_music::music::lookup::LocalBackend::new(ct_client.clone()),
+        );
         Self {
-            backend: Arc::new(crack_music::music::lookup::LocalBackend::new(
-                ct_client.clone(),
-            )),
+            resolver: crack_music::music::resolver::Resolver::new(
+                self.bot_settings.get_resolve_concurrency(),
+                backend,
+            ),
             ct_client,
             ..self.clone()
         }
@@ -589,6 +617,9 @@ impl Default for DataInner {
             voices.clone(),
             crack_music::music::lavalink::player_factory(voices.clone(), http_client.clone()),
         );
+        let backend: Arc<dyn crack_music::music::lookup::Backend> = Arc::new(
+            crack_music::music::lookup::LocalBackend::new(CrackTrackClient::default()),
+        );
         Self {
             start_time: SystemTime::now(),
             #[cfg(feature = "crack-activity")]
@@ -596,9 +627,10 @@ impl Default for DataInner {
             #[cfg(feature = "crack-activity")]
             activity_user_map: Arc::new(dashmap::DashMap::new()),
             ct_client: CrackTrackClient::default(),
-            backend: Arc::new(crack_music::music::lookup::LocalBackend::new(
-                CrackTrackClient::default(),
-            )),
+            resolver: crack_music::music::resolver::Resolver::new(
+                DEFAULT_RESOLVE_CONCURRENCY,
+                backend,
+            ),
             voices,
             queues,
             bot_settings: Default::default(),
@@ -701,7 +733,7 @@ impl Data {
             database_pool: self.database_pool.clone(),
             voices: self.voices.clone(),
             ct_client: self.ct_client.clone(),
-            backend: self.backend.clone(),
+            resolver: self.resolver.clone(),
             http_client: self.http_client.clone(),
             audit_tx: self.audit_tx.clone(),
             play_log_writer: self.play_log_writer.clone(),
@@ -988,6 +1020,21 @@ msg_on_dc:     false
         assert_eq!(custom.guild_data().bot_prefix, "x!");
     }
 
+    /// The production construction (`config::poise_framework` builds on
+    /// `DataInner::with_config`) gives the resolver the configured limit.
+    #[tokio::test]
+    async fn the_production_data_runs_the_configured_resolve_concurrency() {
+        let config = BotConfig {
+            resolve_concurrency: Some(7),
+            ..BotConfig::default()
+        };
+        let data = Data(Arc::new(DataInner::with_config(config)));
+        assert_eq!(data.resolver.limit(), 7);
+        assert_eq!(data.music_data().resolver.limit(), 7);
+        let unset = DataInner::with_config(BotConfig::default());
+        assert_eq!(unset.resolver.limit(), DEFAULT_RESOLVE_CONCURRENCY);
+    }
+
     #[tokio::test]
     async fn music_data_shares_the_lease_maps_and_the_pool() {
         let pool = sqlx::postgres::PgPoolOptions::new()
@@ -1001,10 +1048,19 @@ msg_on_dc:     false
         assert!(data.voices.same_manager(&data.music_data().voices));
         assert!(Arc::ptr_eq(&music.autoplay_buffer, &data.autoplay_buffer));
         assert!(
-            Arc::ptr_eq(&music.backend, &data.music_data().backend),
-            "one backend for the process, not one per call"
+            Arc::ptr_eq(&music.resolver, &data.music_data().resolver),
+            "one resolver for the process, not one per call"
         );
-        assert!(Arc::ptr_eq(&music.backend, &data.backend));
+        assert!(Arc::ptr_eq(&music.resolver, &data.resolver));
+        assert_eq!(music.resolver.limit(), DEFAULT_RESOLVE_CONCURRENCY);
+        let tuned = data.0.with_bot_settings(BotConfig {
+            resolve_concurrency: Some(7),
+            ..BotConfig::default()
+        });
+        assert_eq!(tuned.resolver.snapshot().limit, 7);
+        let rebuilt = tuned.with_ct_client(CrackTrackClient::default());
+        assert_eq!(rebuilt.resolver.snapshot().limit, 7);
+        assert!(!Arc::ptr_eq(&rebuilt.resolver, &tuned.resolver));
         assert!(Arc::ptr_eq(&music.guild_cache_map, &data.guild_cache_map));
         assert!(Arc::ptr_eq(
             &music.guild.guild_settings_map,

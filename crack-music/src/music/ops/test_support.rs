@@ -44,13 +44,14 @@ pub fn test_music_data_on(voices: crate::music::voice::Voices) -> MusicData {
 
 /// One `voices`, shared by the data and its queues.
 fn music_data_over(voices: crate::music::voice::Voices) -> MusicData {
+    let backend: Arc<dyn crate::music::lookup::Backend> = Arc::new(
+        crate::music::lookup::LocalBackend::new(crack_testing::CrackTrackClient::default()),
+    );
     MusicData {
         database_pool: None,
         voices: voices.clone(),
         ct_client: crack_testing::CrackTrackClient::default(),
-        backend: Arc::new(crate::music::lookup::LocalBackend::new(
-            crack_testing::CrackTrackClient::default(),
-        )),
+        resolver: crate::music::resolver::Resolver::new(4, backend),
         http_client: crate::http_utils::get_client().clone(),
         audit_tx: None,
         play_log_writer: None,

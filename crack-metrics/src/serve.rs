@@ -92,6 +92,8 @@ fn start(bind: &str, version: &'static str) -> Result<SocketAddr, ServeError> {
         names::VOICE_CONNECTIONS,
         names::TRACKS_PLAYING,
         names::QUEUED_TRACKS,
+        names::RESOLVER_WAITING,
+        names::RESOLVER_RUNNING,
     ] {
         gauge!(zeroed).set(0.0);
     }
@@ -174,10 +176,12 @@ async fn scrape(State(s): State<Scrape>) -> String {
 }
 
 fn install_recorder() -> Result<PrometheusHandle, ServeError> {
-    let histograms: [(&str, &[f64]); 4] = [
+    let histograms: [(&str, &[f64]); 6] = [
         (names::COMMAND_DURATION, &names::COMMAND_BUCKETS),
         (names::TRACK_RESOLVE_DURATION, &names::COMMAND_BUCKETS),
         (names::AUTOCOMPLETE_DURATION, &names::AUTOCOMPLETE_BUCKETS),
+        (names::RESOLVER_WAIT, &names::RESOLVER_BUCKETS),
+        (names::RESOLVER_RUN, &names::RESOLVER_BUCKETS),
         (
             names::SLEEVENOTE_REQUEST_DURATION,
             &names::SLEEVENOTE_BUCKETS,
@@ -248,6 +252,21 @@ fn describe_all() {
         "Tracks that started playing, by source."
     );
     describe_counter!(names::TRACKS_ENDED, "Tracks that ended, by outcome.");
+    describe_gauge!(
+        names::RESOLVER_WAITING,
+        "Lookups waiting for a resolver slot."
+    );
+    describe_gauge!(names::RESOLVER_RUNNING, "Lookups holding a resolver slot.");
+    describe_histogram!(
+        names::RESOLVER_WAIT,
+        Unit::Seconds,
+        "Time a lookup waited for a resolver slot."
+    );
+    describe_histogram!(
+        names::RESOLVER_RUN,
+        Unit::Seconds,
+        "Time a lookup held a resolver slot."
+    );
     describe_gauge!(names::GUILD_INFO, "Always 1; maps a guild_id to its name.");
     describe_counter!(names::GUILD_COMMANDS, "Commands invoked per server.");
     describe_counter!(names::GUILD_TRACKS_STARTED, "Tracks started per server.");
@@ -342,6 +361,8 @@ mod tests {
             "cracktunes_voice_connections 0",
             "cracktunes_tracks_playing 0",
             "cracktunes_queued_tracks 0",
+            "cracktunes_resolver_waiting 0",
+            "cracktunes_resolver_running 0",
             "cracktunes_gateway_last_event_timestamp_seconds 0",
             "cracktunes_proxy_fallback_total{outcome=\"recovered\"} 0",
             "cracktunes_proxy_fallback_total{outcome=\"exhausted\"} 0",

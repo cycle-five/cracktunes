@@ -10,6 +10,29 @@ checks both.
 
 ## Unreleased
 
+## v0.56.0 (2026-12-19)
+
+### Changed
+
+- Finding the tracks for `/play` now shares one limit across the whole bot
+  (`resolve_concurrency`, default 4; it used to apply to each playlist on its
+  own), and servers and people take turns, so one big playlist cannot take
+  every turn.
+- A playlist's tracks fill in as each is found. The playlist still plays in
+  its own order, so a track that is slow to find holds the tracks after it from
+  playing until it is found or given up (60 seconds at most). If the playlist
+  has been shuffled, or a track has been moved into or out of it, whatever is
+  ready plays.
+- A single `/play` now also waits for a free turn, and gives up after 60
+  seconds with "The lookup timed out".
+- The play history rows of a playlist, and the names after "Couldn't find:",
+  follow the order the lookups finished, not the playlist's order.
+- `/stop` and `/leave`, and the bot leaving on its own (idle timeout, being
+  kicked), end a load at once.
+- Four new metrics describe the lookup line; see `docs/metrics.md`.
+- A playlist added with `mode:next`, a playlist's listing, autoplay and the
+  guessing game are unchanged.
+
 ## v0.55.3 (2026-12-19)
 
 ### Changed

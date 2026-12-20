@@ -15,6 +15,7 @@ pub mod play_order;
 pub mod player;
 pub mod playing;
 pub mod query;
+pub mod resolver;
 pub(crate) use query::NewQueryType;
 pub mod queue;
 pub mod remote;
@@ -35,8 +36,8 @@ pub struct MusicData {
     /// The voice connections: the one owner of songbird's manager and calls.
     pub voices: voice::Voices,
     pub ct_client: crack_testing::CrackTrackClient<'static>,
-    /// Where lookups are answered.
-    pub backend: std::sync::Arc<dyn lookup::Backend>,
+    /// The bot-wide lookup line: every `/play` lookup goes through it.
+    pub resolver: std::sync::Arc<resolver::Resolver>,
     pub http_client: reqwest::Client,
     pub audit_tx: Option<tokio::sync::mpsc::Sender<audit::AuditEvent>>,
     pub play_log_writer: Option<tokio::sync::mpsc::Sender<crate::db::MetadataMsg>>,

@@ -1,6 +1,6 @@
 //! Ops that end playback: stop everything, or leave voice.
 use super::{begin, Done, OpCx, OpRefused, QueueGuard, Settle};
-use crate::music::{disconnect::disconnect, queue::stop_queue};
+use crate::music::{disconnect::disconnect, queue::stop_queue, MusicData};
 use crack_common::message::CrackedMessage;
 use songbird::error::JoinError;
 
@@ -31,19 +31,22 @@ pub async fn stop(cx: &OpCx) -> Result<Done<Stopped>, OpRefused> {
     // be held across it.
     let g = begin(cx).await?;
     cx.data.set_autoplay(cx.guild_id, false).await;
-    stop_on(&g).await
+    stop_on(&g, &cx.data).await
 }
 
 #[expect(
     clippy::disallowed_methods,
     reason = "music::ops is where these are orchestrated"
 )]
-pub(crate) async fn stop_on(g: &QueueGuard) -> Result<Done<Stopped>, OpRefused> {
+pub(crate) async fn stop_on(g: &QueueGuard, data: &MusicData) -> Result<Done<Stopped>, OpRefused> {
     let removed = g.queue().len();
     if removed == 0 {
         return Err(OpRefused::NothingPlaying);
     }
     stop_queue(g).await;
+    // Then the lookups still out for this server's places end: the queue is
+    // already empty, so nothing they were for can start playing meanwhile.
+    data.resolver.cancel_guild(g.guild_id());
     Ok(Done {
         outcome: Stopped { removed },
         settle: Settle::Finished,
@@ -76,12 +79,13 @@ mod test {
     use super::*;
     use crate::music::{audit::Action, ops::test_support::*};
     use crack_common::errors::CrackedError;
+    use std::sync::Arc;
 
     #[tokio::test]
     async fn stop_empties_the_queue_and_settles_finished() {
         let (data, _, mut rx) = queue_of(3).await;
         let g = guard(&data).await;
-        let d = stop_on(&g).await.unwrap();
+        let d = stop_on(&g, &data).await.unwrap();
         assert_eq!(
             (d.outcome().removed, d.settle().clone()),
             (3, Settle::Finished)
@@ -93,11 +97,69 @@ mod test {
         ));
     }
 
+    /// A lookup of `guild` that never returns, started on `data`'s resolver.
+    fn hanging_lookup(
+        data: &crate::music::MusicData,
+        guild: serenity::all::GuildId,
+    ) -> tokio::task::JoinHandle<(
+        Result<crate::music::lookup::Found, crate::music::resolver::RunError>,
+        usize,
+    )> {
+        use crate::music::{lookup::*, resolver::*, view::Requester};
+        let resolver = data.resolver.clone();
+        let queues = data.queues.clone();
+        tokio::spawn(async move {
+            let result = resolver
+                .run(
+                    Job {
+                        guild,
+                        owner: Requester::User(serenity::all::UserId::new(9)),
+                        kind: Kind::List,
+                        block: None,
+                        place: None,
+                        label: "q".to_owned(),
+                    },
+                    Lookup {
+                        query: crack_types::QueryType::Keywords("q".to_owned()),
+                        at: For::Back,
+                    },
+                )
+                .await;
+            // What the queue held when the lookup learned it was cancelled.
+            (result, queues.len_of(guild))
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopping_ends_the_servers_lookups_and_no_others() {
+        use crate::music::resolver::{Resolver, RunError};
+        let (data, _, _) = queue_of(1).await;
+        let scripted = Arc::new(crate::music::lookup::ScriptedBackend::new().hanging("q"));
+        let data = crate::music::MusicData {
+            resolver: Resolver::new(4, scripted),
+            ..data
+        };
+        let ours = hanging_lookup(&data, GUILD);
+        let other = hanging_lookup(&data, serenity::all::GuildId::new(77));
+        tokio::task::yield_now().await;
+        let g = guard(&data).await;
+        let _ = stop_on(&g, &data).await.unwrap();
+        let (result, left) = ours.await.unwrap();
+        assert!(matches!(result, Err(RunError::Cancelled)));
+        assert_eq!(left, 0, "the queue was cleared before the cancel");
+        tokio::task::yield_now().await;
+        assert!(!other.is_finished(), "another server's lookup runs on");
+        other.abort();
+    }
+
     #[tokio::test]
     async fn stopping_nothing_is_nothing_playing() {
         let (data, _, _) = queue_of(0).await;
         let g = guard(&data).await;
-        assert!(matches!(stop_on(&g).await, Err(OpRefused::NothingPlaying)));
+        assert!(matches!(
+            stop_on(&g, &data).await,
+            Err(OpRefused::NothingPlaying)
+        ));
     }
 
     #[tokio::test]
