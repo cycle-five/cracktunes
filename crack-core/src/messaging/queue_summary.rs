@@ -13,7 +13,9 @@ use crack_model::{Card, Field, Footer, Mention};
 use crack_music::music::view::{BlockView, QueueEntry, Requester};
 use crack_types::discord::ToRef;
 use serenity::all::UserId;
+use std::collections::HashMap;
 use std::time::Duration;
+use uuid::Uuid;
 
 /// Most people listed in "Turn order"; the rest are counted.
 pub const TURNS_MAX: usize = 10;
@@ -47,13 +49,25 @@ pub struct QueueSummary {
     pub at_least: bool,
 }
 
-/// A block still in the queue: it has tracks left or holds the current one.
-fn in_queue(block: &BlockView, current: &QueueEntry) -> bool {
-    !block.remaining.is_empty() || block.remaining.contains(&current.id)
+/// A block still in the queue: it holds the current track or tracks to come.
+fn in_queue(block: &BlockView) -> bool {
+    !block.remaining.is_empty()
+}
+
+/// The length of a track that has one: loading tracks have none yet.
+fn known_length(entry: &QueueEntry) -> Option<Duration> {
+    if entry.pending {
+        None
+    } else {
+        entry.duration()
+    }
 }
 
 /// The summary of a queue. `entries` is in play order, `[0]` the current
 /// track, `position` how far into it we are. `None`: nothing is playing.
+///
+/// A turn belongs to the owner of the block its track is in, which is what
+/// decides play order; a track moved into someone else's block is theirs.
 #[must_use]
 pub fn summarize(
     entries: &[QueueEntry],
@@ -61,34 +75,33 @@ pub fn summarize(
     position: Duration,
 ) -> Option<QueueSummary> {
     let (current, upcoming) = entries.split_first()?;
-    let live: Vec<&BlockView> = blocks.iter().filter(|b| in_queue(b, current)).collect();
-
-    let played_all: usize = live.iter().map(|b| b.played.len()).sum();
-    let counted = live
+    let live: Vec<&BlockView> = blocks.iter().filter(|b| in_queue(b)).collect();
+    let lane_of: HashMap<Uuid, Requester> = live
         .iter()
-        .flat_map(|b| b.played.iter())
-        .chain(entries.iter());
-    let mut total = Duration::ZERO;
-    let mut at_least = false;
-    for entry in counted {
-        match entry.duration() {
-            Some(d) if !entry.pending => total += d,
-            _ => at_least = true,
+        .flat_map(|b| b.remaining.iter().map(|id| (*id, b.owner)))
+        .collect();
+    let lane = |entry: &QueueEntry| -> Option<Requester> {
+        lane_of.get(&entry.id).copied().or(entry.requester)
+    };
+
+    let played_all: usize = live.iter().map(|b| b.played_count).sum();
+    let mut total: Duration = live.iter().map(|b| b.played_time).sum();
+    let mut at_least = live.iter().any(|b| b.played_unknown > 0);
+    for entry in entries {
+        match known_length(entry) {
+            Some(d) => total += d,
+            None => at_least = true,
         }
     }
-    let mut remaining = current
-        .duration()
+    let mut remaining = known_length(current)
         .unwrap_or_default()
         .saturating_sub(position);
-    remaining += upcoming
-        .iter()
-        .filter_map(QueueEntry::duration)
-        .sum::<Duration>();
+    remaining += upcoming.iter().filter_map(known_length).sum::<Duration>();
 
     // One turn per person, in the order of their first upcoming track.
     let mut turns: Vec<Turn> = Vec::new();
     for entry in upcoming {
-        let Some(owner) = entry.requester else {
+        let Some(owner) = lane(entry) else {
             continue;
         };
         if turns.iter().any(|t| t.owner == owner) {
@@ -97,13 +110,10 @@ pub fn summarize(
         let played: usize = live
             .iter()
             .filter(|b| b.owner == owner)
-            .map(|b| b.played.len())
+            .map(|b| b.played_count)
             .sum();
-        let holds_current = usize::from(current.requester == Some(owner));
-        let left = upcoming
-            .iter()
-            .filter(|e| e.requester == Some(owner))
-            .count();
+        let holds_current = usize::from(lane(current) == Some(owner));
+        let left = upcoming.iter().filter(|e| lane(e) == Some(owner)).count();
         turns.push(Turn {
             owner,
             place: played + holds_current + 1,
@@ -307,6 +317,9 @@ mod tests {
             played: (0..played)
                 .map(|i| entry(&format!("p{i}"), owner, Some(100)))
                 .collect(),
+            played_count: played,
+            played_time: secs(100 * played as u64),
+            played_unknown: 0,
             remaining: entries.iter().map(|e| e.id).collect(),
         }
     }
@@ -449,6 +462,110 @@ mod tests {
         assert!(s.turns.is_empty());
         assert_eq!(s.total, secs(140));
         assert_eq!(s.of, 2);
+    }
+
+    #[test]
+    fn a_block_that_played_more_than_the_cap_still_reports_the_true_place_and_total() {
+        use crack_music::music::guild_queue::PLAYED_CAP;
+        // 300 tracks of 100 s; 250 have played but only the cap is kept.
+        let cur = entry("cur", who(A), Some(100));
+        let next: Vec<_> = (0..49)
+            .map(|i| entry(&format!("n{i}"), who(A), Some(100)))
+            .collect();
+        let mut held = vec![&cur];
+        held.extend(next.iter());
+        let mut live = block(who(A), 250, &held);
+        live.played.truncate(PLAYED_CAP);
+        assert_eq!(live.played.len(), PLAYED_CAP);
+        let mut entries = vec![cur];
+        entries.extend(next);
+        let s = summarize(&entries, &[live], Duration::ZERO).unwrap();
+        assert_eq!((s.place, s.of), (251, 300));
+        assert_eq!((s.turns[0].place, s.turns[0].of), (252, 300));
+        assert_eq!(s.total, secs(30_000));
+        assert!(!s.at_least);
+    }
+
+    #[test]
+    fn a_played_track_with_no_length_makes_the_times_at_least() {
+        let cur = entry("cur", who(A), Some(100));
+        let mut live = block(who(A), 3, &[&cur]);
+        live.played_unknown = 1;
+        let s = summarize(&[cur], &[live], Duration::ZERO).unwrap();
+        assert!(s.at_least);
+    }
+
+    #[test]
+    fn a_track_moved_into_another_persons_block_counts_in_that_persons_turn() {
+        // B asked for `b1`, but it was moved into A's block: it plays in A's
+        // turn. B's own block holds `b2`.
+        let [a1, b1, b2, a2] = [
+            entry("a1", who(A), Some(10)),
+            entry("b1", who(B), Some(10)),
+            entry("b2", who(B), Some(10)),
+            entry("a2", who(A), Some(10)),
+        ];
+        let blocks = [block(who(A), 0, &[&a1, &b1, &a2]), block(who(B), 0, &[&b2])];
+        let s = summarize(&[a1, b1, b2, a2], &blocks, Duration::ZERO).unwrap();
+        assert_eq!(owners(&s), [who(A), who(B)]);
+        // A holds the current track, b1 and a2: the next is its 2nd of 3.
+        assert_eq!((s.turns[0].place, s.turns[0].of), (2, 3));
+        assert_eq!(s.turns[0].next_title.as_deref(), Some("b1"));
+        assert_eq!((s.turns[1].place, s.turns[1].of), (1, 1));
+    }
+
+    #[test]
+    fn a_loading_track_is_left_out_of_total_and_remaining_alike() {
+        let a1 = entry("a1", who(A), Some(100));
+        let mut b1 = pending(who(B));
+        b1.meta = entry("b1", who(B), Some(50)).meta;
+        let blocks = [block(who(A), 0, &[&a1]), block(who(B), 0, &[&b1])];
+        let s = summarize(&[a1, b1], &blocks, Duration::ZERO).unwrap();
+        assert_eq!(s.total, secs(100));
+        assert_eq!(s.remaining, secs(100));
+        assert!(s.at_least);
+    }
+
+    /// The contract the summary relies on, on a real queue: the current track
+    /// is among its block's `remaining`, and a finished block keeps its count.
+    async fn real_queue_summaries(mode: crack_music::music::play_order::PlayMode) {
+        use crate::music::ops::test_support::{
+            fake_player, guard, queue_on, test_music_data, GUILD,
+        };
+        let music = test_music_data();
+        let ids = queue_on(&music, 4).await;
+        let queue = music.queues.get(GUILD);
+        crate::music::ops::set_mode(&guard(&music).await, mode);
+        let summary = |q: &crack_music::music::guild_queue::GuildQueue| {
+            summarize(&q.entries(), &q.blocks(), Duration::ZERO).unwrap()
+        };
+        // Four one-track blocks, none of whom has played.
+        let s = summary(&queue);
+        assert_eq!((s.place, s.of), (1, 4));
+
+        // The first track ends: its block is finished, and is not counted.
+        fake_player(&music).finish(ids[0], Duration::from_secs(1));
+        queue.settled().await;
+        let s = summary(&queue);
+        assert_eq!(queue.entries().len(), 3);
+        assert_eq!((s.place, s.of), (1, 3));
+
+        // A removal shrinks the whole.
+        let g = guard(&music).await;
+        assert!(crate::music::queue::remove_by_id(&g, ids[3]).await);
+        drop(g);
+        let s = summary(&queue);
+        assert_eq!((s.place, s.of), (1, 2));
+    }
+
+    #[tokio::test]
+    async fn a_real_queue_counts_after_a_play_and_a_removal_in_round_robin() {
+        real_queue_summaries(crack_music::music::play_order::PlayMode::RoundRobin).await;
+    }
+
+    #[tokio::test]
+    async fn a_real_queue_counts_after_a_play_and_a_removal_in_linear_mode() {
+        real_queue_summaries(crack_music::music::play_order::PlayMode::Linear).await;
     }
 
     fn field<'a>(card: &'a Card, name: &str) -> Option<&'a str> {
