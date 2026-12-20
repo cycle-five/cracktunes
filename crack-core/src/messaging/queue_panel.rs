@@ -14,7 +14,6 @@ use crack_music::music::view::QueueEntry;
 use crack_types::QueueForm;
 use serenity::all::{ComponentInteraction, GuildId};
 use std::cmp::min;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -110,17 +109,19 @@ pub fn after(press: QueuePress, view: View, num_pages: usize) -> View {
 /// One server's queue panel.
 ///
 /// 🔑 The flags are only decided under the slot's mutex, which is never held
-/// across a Discord call. They are atomics so a redraw that is cancelled
-/// mid-edit can still clear `in_flight` from its drop guard.
+/// across a Discord call. Each redraw that goes in flight takes a fresh
+/// generation, so a guard can only ever release the flag it set itself.
 #[derive(Debug, Default)]
 pub struct QueueSlot {
     /// The queue message, once there is one.
     pub message: Option<Tracked>,
     pub view: View,
-    /// A redraw is editing the message now.
-    in_flight: AtomicBool,
+    /// The generation of the redraw editing the message now, if any.
+    in_flight: Option<u64>,
     /// Something asked for a redraw while one was in flight.
-    dirty: AtomicBool,
+    dirty: bool,
+    /// The last generation handed out.
+    generation: u64,
 }
 
 impl crate::Data {
@@ -185,8 +186,8 @@ pub async fn adopt(
         let replaced = slot.message.replace(message);
         slot.view = view;
         // A redraw in flight is editing the old message: have it look again.
-        if slot.in_flight.load(Ordering::SeqCst) {
-            slot.dirty.store(true, Ordering::SeqCst);
+        if slot.in_flight.is_some() {
+            slot.dirty = true;
         }
         replaced
     };
@@ -195,24 +196,42 @@ pub async fn adopt(
     }
 }
 
-/// Clears `in_flight` however the redraw ends, even if it is dropped mid-edit.
-struct InFlight(Arc<tokio::sync::Mutex<QueueSlot>>);
+/// Releases a redraw's claim on `in_flight` if the redraw is dropped mid-edit.
+///
+/// 🔑 A redraw that ends normally clears the flag itself, under the lock, and
+/// disarms this. Whatever way it is released, only the claim of its own
+/// generation is cleared, so a stale guard can never free a newer redraw's.
+///
+/// A request folded into a cancelled redraw (`dirty`) is not drawn by a
+/// background pass: the next `redraw` call starts from a clear flag and draws
+/// the queue as it then is.
+struct InFlight {
+    slot: Arc<tokio::sync::Mutex<QueueSlot>>,
+    generation: u64,
+    armed: bool,
+}
+
+impl InFlight {
+    fn release(slot: &mut QueueSlot, generation: u64) {
+        if slot.in_flight == Some(generation) {
+            slot.in_flight = None;
+        }
+    }
+}
 
 impl Drop for InFlight {
     fn drop(&mut self) {
-        // Cancelled redraws only: a finished one has already cleared it under
-        // the lock. The flag is an atomic, so no lock is needed to clear it.
-        if let Ok(slot) = self.0.try_lock() {
-            slot.in_flight.store(false, Ordering::SeqCst);
-        } else {
-            // Locked right now by someone who will read the flag: the atomic
-            // lives inside the mutex, so wait for it on a short task.
-            let slot = self.0.clone();
-            if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                rt.spawn(async move {
-                    slot.lock().await.in_flight.store(false, Ordering::SeqCst);
-                });
-            }
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut slot) = self.slot.try_lock() {
+            Self::release(&mut slot, self.generation);
+        } else if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            // Locked right now, and only ever briefly: release on a short task.
+            let (slot, generation) = (self.slot.clone(), self.generation);
+            rt.spawn(async move {
+                Self::release(&mut *slot.lock().await, generation);
+            });
         }
     }
 }
@@ -222,17 +241,24 @@ impl Drop for InFlight {
 /// in flight then runs once more, from the queue as it is by then.
 pub async fn redraw(data: &Data, transport: &dyn Transport, guild: GuildId) {
     let slot = data.queue_panel(guild);
-    let (mut at, mut view) = {
-        let slot = slot.lock().await;
+    let (mut at, mut view, generation) = {
+        let mut slot = slot.lock().await;
         let Some(at) = slot.message else { return };
-        if slot.in_flight.swap(true, Ordering::SeqCst) {
-            slot.dirty.store(true, Ordering::SeqCst);
+        if slot.in_flight.is_some() {
+            slot.dirty = true;
             return;
         }
-        slot.dirty.store(false, Ordering::SeqCst);
-        (at, slot.view)
+        slot.generation += 1;
+        let generation = slot.generation;
+        slot.in_flight = Some(generation);
+        slot.dirty = false;
+        (at, slot.view, generation)
     };
-    let _guard = InFlight(slot.clone());
+    let mut guard = InFlight {
+        slot: slot.clone(),
+        generation,
+        armed: true,
+    };
     loop {
         // 🔑 The queue is read before the lock, and the lock is not held
         // across the render or the edit.
@@ -253,13 +279,15 @@ pub async fn redraw(data: &Data, transport: &dyn Transport, guild: GuildId) {
                 Edited::Failed => {},
             }
         }
-        match slot.message {
-            Some(next) if slot.dirty.swap(false, Ordering::SeqCst) => {
+        let tracked = slot.message;
+        match tracked {
+            Some(next) if std::mem::take(&mut slot.dirty) => {
                 at = next;
                 view = slot.view;
             },
             _ => {
-                slot.in_flight.store(false, Ordering::SeqCst);
+                InFlight::release(&mut slot, generation);
+                guard.armed = false;
                 return;
             },
         }
@@ -284,8 +312,8 @@ pub async fn press(data: &Data, guild: GuildId, pressed: Tracked, id: &str) -> O
                 let view = after(press, slot.view, num_pages);
                 slot.view = view;
                 // A redraw in flight picks the new view up on its trailing pass.
-                if slot.in_flight.load(Ordering::SeqCst) {
-                    slot.dirty.store(true, Ordering::SeqCst);
+                if slot.in_flight.is_some() {
+                    slot.dirty = true;
                 }
                 view
             },
@@ -338,16 +366,20 @@ pub(crate) async fn answer(
 /// The gateway entry for `q:` presses: answers with an update of the pressed
 /// message.
 pub async fn handle(data: &Data, ctx: &serenity::all::Context, i: &ComponentInteraction) {
+    let via = DiscordPress {
+        http: &ctx.http,
+        interaction: i,
+    };
     let Some(guild) = i.guild_id else {
+        // A stale message outside a server: close the interaction quietly.
+        if let Err(err) = via.acknowledge().await {
+            tracing::warn!("{WHAT}: could not acknowledge a press outside a server: {err:?}");
+        }
         return;
     };
     let pressed = Tracked {
         channel: i.channel_id,
         id: i.message.id,
-    };
-    let via = DiscordPress {
-        http: &ctx.http,
-        interaction: i,
     };
     answer(data, &via, guild, pressed, &i.data.custom_id).await;
 }
@@ -359,7 +391,7 @@ mod tests {
     use crate::messaging::transport::TransportError;
     use crack_model::Row;
     use serenity::all::{GenericChannelId, MessageId};
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use crate::music::ops::test_support::{queue_on, GUILD};
 
@@ -656,6 +688,8 @@ mod tests {
     #[derive(Default)]
     struct Held {
         inner: FakeTransport,
+        /// Edits held beyond the first.
+        extra_holds: AtomicUsize,
         edits: AtomicUsize,
         entered: tokio::sync::Notify,
         release: tokio::sync::Notify,
@@ -676,7 +710,8 @@ mod tests {
             id: MessageId,
             out: Rendered,
         ) -> Result<(), TransportError> {
-            if self.edits.fetch_add(1, Ordering::SeqCst) == 0 {
+            let n = self.edits.fetch_add(1, Ordering::SeqCst);
+            if n <= self.extra_holds.load(Ordering::SeqCst) {
                 self.entered.notify_one();
                 self.release.notified().await;
             }
@@ -758,6 +793,106 @@ mod tests {
         tokio::task::yield_now().await;
         settle(redraw(&data, &*held, GUILD)).await;
         assert_eq!(held.edits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_redraw_does_not_disturb_a_newer_one() {
+        let data = data_with_queue(3).await;
+        track(&data, tracked(100), View::default()).await;
+        let held = Arc::new(Held::default());
+        held.extra_holds.store(1, Ordering::SeqCst);
+        let spawn = || {
+            tokio::spawn({
+                let (data, held) = (data.clone(), held.clone());
+                async move { redraw(&data, &*held, GUILD).await }
+            })
+        };
+        let first = spawn();
+        settle(held.entered.notified()).await;
+        first.abort();
+        let _ = first.await;
+        // The slot can redraw again: a second one gets to its edit.
+        let second = spawn();
+        settle(held.entered.notified()).await;
+        assert_eq!(held.edits.load(Ordering::SeqCst), 2);
+        // The dropped one's release must not have freed the second's claim:
+        // later requests fold into it instead of starting edits of their own.
+        for _ in 0..3 {
+            settle(redraw(&data, &*held, GUILD)).await;
+        }
+        assert_eq!(held.edits.load(Ordering::SeqCst), 2);
+        held.release.notify_one();
+        settle(second).await.unwrap();
+        // One trailing pass for the folded requests, and the slot is idle.
+        assert_eq!(held.edits.load(Ordering::SeqCst), 3);
+        assert_eq!(data.queue_panel(GUILD).lock().await.in_flight, None);
+    }
+
+    #[tokio::test]
+    async fn a_stale_guard_leaves_a_newer_redraws_claim_alone() {
+        let data = data_with_queue(3).await;
+        let slot = data.queue_panel(GUILD);
+        slot.lock().await.in_flight = Some(2);
+        // An armed guard of generation 1 (a redraw that long since ended).
+        drop(InFlight {
+            slot: slot.clone(),
+            generation: 1,
+            armed: true,
+        });
+        assert_eq!(slot.lock().await.in_flight, Some(2));
+        // Its own claim it does release, and a disarmed guard releases nothing.
+        drop(InFlight {
+            slot: slot.clone(),
+            generation: 2,
+            armed: false,
+        });
+        assert_eq!(slot.lock().await.in_flight, Some(2));
+        drop(InFlight {
+            slot: slot.clone(),
+            generation: 2,
+            armed: true,
+        });
+        assert_eq!(slot.lock().await.in_flight, None);
+    }
+
+    #[tokio::test]
+    async fn a_stale_guard_on_the_spawned_path_is_just_as_careful() {
+        let data = data_with_queue(3).await;
+        let slot = data.queue_panel(GUILD);
+        slot.lock().await.in_flight = Some(2);
+        // Hold the lock so the drop cannot `try_lock` and must spawn.
+        let held = slot.lock().await;
+        drop(InFlight {
+            slot: slot.clone(),
+            generation: 1,
+            armed: true,
+        });
+        drop(held);
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        assert_eq!(slot.lock().await.in_flight, Some(2));
+    }
+
+    #[tokio::test]
+    async fn a_normal_exit_leaves_the_slot_idle_and_ready() {
+        let data = data_with_queue(3).await;
+        track(&data, tracked(100), View::default()).await;
+        let fake = FakeTransport::default();
+        redraw(&data, &fake, GUILD).await;
+        assert_eq!(data.queue_panel(GUILD).lock().await.in_flight, None);
+        redraw(&data, &fake, GUILD).await;
+        assert_eq!(fake.ops().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_one_page_message_has_distinct_ids() {
+        let data = data_with_queue(2).await;
+        let entries = data.queue(GUILD).entries();
+        let (out, _) = render(&data, GUILD, &entries, View::default()).await;
+        assert_eq!(
+            button_ids(&out),
+            ["q:first", "q:prev:0", "q:next:1", "q:last", "q:collapse:0"]
+        );
     }
 
     // ---- press ----
