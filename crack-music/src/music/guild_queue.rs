@@ -296,12 +296,20 @@ impl State {
 
     /// The storage index of the entry that plays next: the first ready one
     /// of play order after the current entry. 🔑 A pending entry is never
-    /// next while something ready waits behind it.
+    /// next while something ready waits behind it. 🔑 A block plays in its
+    /// own order: a ready entry is not next while an entry of the same block
+    /// that precedes it in storage order is still pending. Other blocks are
+    /// unaffected.
     fn next_up(&self) -> Option<usize> {
-        self.order()
-            .into_iter()
-            .skip(1)
-            .find(|&at| self.entries[at].ready())
+        self.order().into_iter().skip(1).find(|&at| {
+            let item = &self.entries[at];
+            item.ready()
+                && !self
+                    .entries
+                    .iter()
+                    .take(at)
+                    .any(|before| before.block == item.block && !before.ready())
+        })
     }
 
     /// With a pending entry in front, the first ready one of play order
@@ -3041,8 +3049,91 @@ mod tests {
         q.settled().await;
         assert_eq!(q.blocks().len(), 1);
         let state: Vec<_> = q.entries().iter().map(|e| (e.id, e.pending)).collect();
-        // A ready entry sorts ahead of a pending one, so the filled place is first.
-        assert_eq!(state, [(c.id(), false), (rs[0].id(), true)]);
+        // A block plays in its own order: the filled place stays behind the
+        // pending one before it, and nothing plays.
+        assert_eq!(state, [(rs[0].id(), true), (c.id(), false)]);
+    }
+
+    #[tokio::test]
+    async fn a_later_place_of_a_list_does_not_play_before_an_earlier_loading_one() {
+        let (q, fake) = queue();
+        let rs = q.reserve_many(
+            user(1),
+            "list".into(),
+            vec!["a".into(), "b".into(), "c".into()],
+        );
+        assert!(q.fill(rs[2].id(), entry("c")));
+        q.settled().await;
+        assert!(play_of(&fake.calls()).is_empty());
+        assert!(q.fill(rs[0].id(), entry("a")));
+        q.settled().await;
+        assert_eq!(play_of(&fake.calls()), vec![rs[0].id()]);
+        assert!(q.skip_current().is_some());
+        q.settled().await;
+        assert_eq!(play_of(&fake.calls()), vec![rs[0].id()]);
+        assert!(q.fill(rs[1].id(), entry("b")));
+        q.settled().await;
+        assert_eq!(play_of(&fake.calls()), vec![rs[0].id(), rs[1].id()]);
+        assert!(q.skip_current().is_some());
+        q.settled().await;
+        assert_eq!(
+            play_of(&fake.calls()),
+            vec![rs[0].id(), rs[1].id(), rs[2].id()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_list_with_a_given_up_place_plays_on() {
+        let (q, fake) = queue();
+        let mut rs = q.reserve_many(
+            user(1),
+            "list".into(),
+            vec!["a".into(), "b".into(), "c".into()],
+        );
+        let c = rs.pop().unwrap();
+        let b = rs.pop().unwrap();
+        assert!(q.fill(b.id(), entry("b")));
+        assert!(q.fill(c.id(), entry("c")));
+        q.settled().await;
+        assert!(play_of(&fake.calls()).is_empty());
+        drop(rs);
+        q.settled().await;
+        assert_eq!(play_of(&fake.calls()), vec![b.id()]);
+    }
+
+    #[tokio::test]
+    async fn another_blocks_ready_track_still_plays_past_a_loading_list() {
+        for mode in [PlayMode::Linear, PlayMode::RoundRobin] {
+            let (q, fake) = queue();
+            q.set_mode(mode);
+            let _rs = q.reserve_many(user(1), "list".into(), vec!["a".into(), "b".into()]);
+            let x = push_by(&q, user(2), &["x"]);
+            q.settled().await;
+            assert_eq!(play_of(&fake.calls()), x, "{mode:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn filling_out_of_order_keeps_list_order() {
+        for mode in [PlayMode::Linear, PlayMode::RoundRobin] {
+            let (q, fake) = queue();
+            q.set_mode(mode);
+            let rs = q.reserve_many(
+                user(1),
+                "list".into(),
+                vec!["a".into(), "b".into(), "c".into()],
+            );
+            for i in [2, 1, 0] {
+                assert!(q.fill(rs[i].id(), entry("t")));
+            }
+            q.settled().await;
+            for _ in 0..2 {
+                assert!(q.skip_current().is_some());
+                q.settled().await;
+            }
+            let want: Vec<_> = rs.iter().map(Reservation::id).collect();
+            assert_eq!(play_of(&fake.calls()), want, "{mode:?}");
+        }
     }
 
     #[tokio::test]
