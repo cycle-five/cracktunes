@@ -3,6 +3,7 @@ pub use crack_common::{cards, failure, format, message, messages, render, thrott
 pub mod courier;
 pub mod discord;
 pub mod interface;
+pub mod panel;
 #[cfg(test)]
 mod pins;
 pub(crate) mod placeholder;
