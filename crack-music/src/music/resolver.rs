@@ -16,6 +16,8 @@ use crate::music::{
     lookup::{Backend, Found, Lookup, LookupError},
     view::Requester,
 };
+use crack_common::errors::CrackedError;
+use futures::FutureExt;
 use serenity::all::GuildId;
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -27,6 +29,9 @@ use uuid::Uuid;
 
 /// How long one lookup may hold a slot.
 pub const LOOKUP_LIMIT: Duration = Duration::from_secs(60);
+/// What a caller is told when the lookup itself panicked.
+pub const LOOKUP_CRASHED: &str =
+    "The lookup failed unexpectedly. Try again, or try a different search.";
 /// How many finished jobs are kept.
 pub const KEPT: usize = 500;
 
@@ -527,7 +532,13 @@ impl Resolver {
         // The cancel sender lives in `Running` and is only ever fired, never
         // dropped, while the job runs; a closed channel is not a cancel.
         let ran = tokio::select! {
-            r = tokio::time::timeout(LOOKUP_LIMIT, self.backend.resolve(lookup)) => Some(r),
+            r = tokio::time::timeout(
+                LOOKUP_LIMIT,
+                // A panic inside the lookup (a library `unwrap`) must come back
+                // as an error the command can report, not unwind through it and
+                // leave its reply on "loading…".
+                std::panic::AssertUnwindSafe(self.backend.resolve(lookup)).catch_unwind(),
+            ) => Some(r),
             Ok(()) = cancel_rx => None,
         };
         let (outcome, result) = match ran {
@@ -536,12 +547,21 @@ impl Resolver {
                 Outcome::TimedOut,
                 Err(RunError::Lookup(LookupError::TimedOut)),
             ),
-            Some(Ok(Ok(found))) => (Outcome::Found, Ok(found)),
-            Some(Ok(Err(LookupError::TimedOut))) => (
+            Some(Ok(Err(_panic))) => {
+                tracing::error!("lookup {id:?} panicked; reported as a failed lookup");
+                (
+                    Outcome::NotFound,
+                    Err(RunError::Lookup(LookupError::Failed(CrackedError::Other(
+                        LOOKUP_CRASHED,
+                    )))),
+                )
+            },
+            Some(Ok(Ok(Ok(found)))) => (Outcome::Found, Ok(found)),
+            Some(Ok(Ok(Err(LookupError::TimedOut)))) => (
                 Outcome::TimedOut,
                 Err(RunError::Lookup(LookupError::TimedOut)),
             ),
-            Some(Ok(Err(e))) => (Outcome::NotFound, Err(RunError::Lookup(e))),
+            Some(Ok(Ok(Err(e)))) => (Outcome::NotFound, Err(RunError::Lookup(e))),
         };
         // Settle once, under the lock: whether a cancel came first is decided
         // here, so what is returned and what is recorded always agree.
@@ -576,7 +596,6 @@ impl Resolver {
 mod tests {
     use super::*;
     use crate::music::lookup::{For, ScriptedBackend};
-    use crack_common::errors::CrackedError;
     use crack_types::QueryType;
     use serenity::all::UserId;
     use tokio::task::JoinHandle;
@@ -921,11 +940,16 @@ mod tests {
         let boom = go(&r, A, U1, Kind::List, "boom");
         let after = go(&r, A, U1, Kind::List, "after");
         pass(SEC).await;
-        assert!(boom.await.unwrap_err().is_panic());
+        assert!(matches!(
+            boom.await.unwrap(),
+            Err(RunError::Lookup(LookupError::Failed(CrackedError::Other(
+                LOOKUP_CRASHED
+            ))))
+        ));
         assert!(after.await.unwrap().is_ok(), "the next job got the slot");
         let v = r.snapshot();
         assert_eq!((v.running.len(), v.waiting.len()), (0, 0));
-        assert_eq!(v.recent[0].outcome, Outcome::Dropped);
+        assert_eq!(v.recent[0].outcome, Outcome::NotFound);
         // And the limit did not shrink: one job runs, as before.
         let again = go(&r, A, U1, Kind::List, "again");
         assert!(again.await.unwrap().is_ok());

@@ -10,6 +10,19 @@ checks both.
 
 ## Unreleased
 
+## v0.56.1 (2026-12-20)
+
+### Fixed
+
+- A `/play` whose text contained a line break, a `"` or a `\` (for example a
+  title pasted together with a link on the next line) crashed the search: the
+  reply stayed on "loading…" for good, and autocomplete crashed on every
+  keystroke while it was typed. Such characters are now turned into spaces
+  before the text is searched for.
+- If a lookup crashes for any other reason, `/play` now answers with an error
+  and gives its place in the queue up, where it would leave the reply on
+  "loading…".
+
 ## v0.56.0 (2026-12-19)
 
 ### Changed
