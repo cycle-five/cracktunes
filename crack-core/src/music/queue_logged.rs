@@ -461,7 +461,8 @@ struct ListJob<'a> {
     /// linear whatever the guild's setting, v0.55.0 to v0.56.2.
     mode: crack_music::music::play_order::PlayMode,
     /// Where the block goes: the back, or where a single play-next track goes.
-    /// Each lookup is asked for as a single track at that place would be.
+    /// Placement only: every lookup of a list is asked for the back, so it
+    /// keeps the node rescue a single play-next lookup does without.
     at: Place,
 }
 
