@@ -223,7 +223,6 @@ pub const PREMIUM_PLUG: &str = "👑 Like the bot? Support my development and un
 pub const PREMIUM_THANKS: &str = "👑 Thanks for supporting CrackTunes! Your server has premium.";
 pub const PROGRESS: &str = "Progress";
 pub const PHONE_NUMBER_INFO_ERROR: &str = "⚠️ Failed to fetch phone number info!";
-pub const QUEUE_EXPIRED: &str = "This command has expired.\nPlease feel free to reinvoke it!";
 pub const QUEUE_IS_EMPTY: &str = "Queue is empty!";
 pub const QUEUE_NO_SONGS: &str = "There's no songs up next!";
 pub const QUEUE_NO_TITLE: &str = "Unknown title";

@@ -286,7 +286,6 @@ impl QueryModes for NewQueryType {
                     trace,
                 )
                 .await?;
-                // update_queue_messages(ctx.http(), ctx.data(), &queue, guild_id).await;
                 Ok(true)
             },
             QueryType::None => send_no_query_provided(&ctx).await.map(|_| false),

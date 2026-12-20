@@ -1,11 +1,11 @@
 use crate::{
-    commands::music::queue::{keep_clamped_page, render_queue_message},
     errors::CrackedError,
     guild::operations::GuildSettingsOperations,
     messaging::{
         courier::{self, Destination},
         message::CrackedMessage,
         messages::{AUTOPLAY_NEEDS_MUSICRECO, AUTOPLAY_STOPPED},
+        queue_panel,
         render::RenderCx,
         status::DiscordTransport,
         track_failed,
@@ -15,7 +15,6 @@ use crate::{
     music::query::NewQueryType,
     music::queue::{enqueue_input_back, pause_queue, preload_from_metadata, set_current_volume},
     music::PlaybackOwner,
-    utils::forget_queue_message,
     Data, //, Error,
 };
 use ::serenity::{
@@ -43,15 +42,6 @@ pub struct TrackEndHandler {
     pub data: Arc<Data>,
     pub cache: Arc<Cache>,
     pub http: Arc<Http>,
-}
-
-// use crate::commands::play_utils::queue_track_ready_front;
-// use crate::commands::play_utils::ready_query2;
-pub struct ModifyQueueHandler {
-    pub guild_id: GuildId,
-    pub data: Arc<Data>,
-    pub http: Arc<Http>,
-    pub cache: Arc<Cache>,
 }
 
 /// How a queue track ended, for the playback metrics.
@@ -156,6 +146,48 @@ fn live_of(queue: &crack_music::music::guild_queue::GuildQueue) -> Live {
 #[async_trait]
 impl QueueListener for TrackEndHandler {
     async fn tracks_ended(&self, tracks: &[TrackEnded]) {
+        self.settle_ended(tracks).await;
+        let transport = DiscordTransport {
+            http: self.http.clone(),
+            cache: self.cache.clone(),
+        };
+        self.after_ended(Arc::new(transport)).await;
+    }
+
+    /// The queue's last loading entry was lost after playback stopped into
+    /// it: the end of the queue, unless a game owns playback or anything is
+    /// queued by now.
+    async fn ran_dry(&self) {
+        if self.data.gp_is_active(self.guild_id) {
+            return;
+        }
+        let queue = self.data.queue(self.guild_id);
+        let autoplay = self.data.get_autoplay(self.guild_id).await;
+        // Check and mark in one step: entries queued since are owed the end.
+        let status = ran_dry_status(false, queue.owe_end(), autoplay);
+        if matches!(status, TrackEndStatus::Finished | TrackEndStatus::Autoplay) {
+            let music_channel = self.data.get_music_channel(self.guild_id).await;
+            self.end_of_queue(status, music_channel, queue.last_played())
+                .await;
+        }
+    }
+}
+
+impl TrackEndHandler {
+    /// What every track ending owes whatever else happened, a game included:
+    /// the server's saved volume is applied to the queue, and the queue
+    /// message is redrawn for the queue as it is now.
+    async fn after_ended(&self, transport: Arc<dyn Transport>) {
+        if let Some(settings) = self.data.get_guild_settings(self.guild_id).await {
+            set_current_volume(&self.data.queue(self.guild_id), settings.volume);
+        }
+        queue_panel::redraw(&self.data, transport, self.guild_id).await;
+    }
+
+    /// Everything a track ending owes besides the queue message: metrics,
+    /// autopause, failure notice, and the now-playing status or the end of
+    /// the queue.
+    async fn settle_ended(&self, tracks: &[TrackEnded]) {
         // A walk-on theme is played beside the queue and never reaches this
         // listener: only the queue's own tracks end here.
         for track in tracks {
@@ -174,19 +206,14 @@ impl QueueListener for TrackEndHandler {
 
         tracing::trace!("Autoplay: {}", autoplay);
 
-        let (autopause, _volume) = {
+        let autopause = {
             let settings = self.data.guild_settings_map.read().await.clone();
             let autopause = settings
                 .get(&self.guild_id)
                 .map(|guild_settings| guild_settings.autopause)
                 .unwrap_or_default();
             tracing::trace!("Autopause: {}", autopause);
-            let volume = settings
-                .get(&self.guild_id)
-                .map(|guild_settings| guild_settings.volume)
-                .unwrap_or(crate::guild::settings::DEFAULT_VOLUME_LEVEL);
-            tracing::trace!("Volume: {}", volume);
-            (autopause, volume)
+            autopause
         };
 
         tracing::trace!("Forgetting skip votes");
@@ -309,24 +336,6 @@ impl QueueListener for TrackEndHandler {
             TrackEndStatus::Finished | TrackEndStatus::Autoplay => {
                 self.end_of_queue(status, music_channel, ended).await;
             },
-        }
-    }
-
-    /// The queue's last loading entry was lost after playback stopped into
-    /// it: the end of the queue, unless a game owns playback or anything is
-    /// queued by now.
-    async fn ran_dry(&self) {
-        if self.data.gp_is_active(self.guild_id) {
-            return;
-        }
-        let queue = self.data.queue(self.guild_id);
-        let autoplay = self.data.get_autoplay(self.guild_id).await;
-        // Check and mark in one step: entries queued since are owed the end.
-        let status = ran_dry_status(false, queue.owe_end(), autoplay);
-        if matches!(status, TrackEndStatus::Finished | TrackEndStatus::Autoplay) {
-            let music_channel = self.data.get_music_channel(self.guild_id).await;
-            self.end_of_queue(status, music_channel, queue.last_played())
-                .await;
         }
     }
 }
@@ -519,81 +528,6 @@ async fn enqueue_resolved_autoplay(
     Ok(enqueue_input_back(&guard, source, metadata, preload).await)
 }
 
-/// Set the volume of the playing track to the volume set in the guild
-/// settings after a queue modification, and refresh the queue messages.
-#[async_trait]
-impl QueueListener for ModifyQueueHandler {
-    async fn tracks_ended(&self, _ended: &[TrackEnded]) {
-        let vol = {
-            let guild_settings = self.data.get_guild_settings(self.guild_id).await;
-            guild_settings.map(|x| x.volume)
-        };
-
-        if let Some(vol) = vol {
-            set_current_volume(&self.data.queue(self.guild_id), vol);
-        }
-        let transport = DiscordTransport {
-            http: self.http.clone(),
-            cache: self.cache.clone(),
-        };
-        let entries = self.data.queue(self.guild_id).entries();
-        update_queue_messages(&transport, self.data.clone(), &entries, self.guild_id).await;
-    }
-}
-
-/// This function goes through all the active "queue" messages that are still
-/// being updated and updates them with the current.
-pub async fn update_queue_messages(
-    transport: &dyn Transport,
-    data: Arc<Data>,
-    tracks: &[QueueEntry],
-    guild_id: GuildId,
-) {
-    let cache_map = data.guild_cache_map.lock().await.clone();
-
-    let mut messages = match cache_map.get(&guild_id) {
-        Some(cache) => cache.queue_messages.clone(),
-        None => return,
-    };
-
-    for (message, state_lock) in messages.iter_mut() {
-        // Each message in its own form. A press can change the state while
-        // the render or the edit is in flight, so look again afterwards and
-        // redraw from the new state if it did; the lock is never held across
-        // either.
-        let mut failed = false;
-        for _ in 0..REDRAW_ATTEMPTS {
-            let wanted = *state_lock.read().await;
-            let (rendered, drawn) = render_queue_message(&data, guild_id, tracks, wanted).await;
-            // The queue may have shrunk under the page: keep the clamp, but
-            // only on the state it was drawn from. A press that landed since
-            // owns the state, and is drawn on the next try.
-            keep_clamped_page(state_lock, wanted, drawn).await;
-
-            let edited =
-                courier::edit_rendered_message(transport, message.channel_id, message.id, rendered)
-                    .await;
-            if edited.is_err() {
-                failed = true;
-                break;
-            }
-            if *state_lock.read().await == drawn {
-                break;
-            }
-        }
-
-        if failed {
-            forget_queue_message(data.clone(), message, guild_id)
-                .await
-                .ok();
-        }
-    }
-}
-
-/// How often one redraw draws a message again because a button press changed
-/// its form while the edit was in flight.
-const REDRAW_ATTEMPTS: usize = 3;
-
 impl TrackEndHandler {
     /// Send a one-line notice to a channel, best effort.
     ///
@@ -727,221 +661,52 @@ mod tests {
         );
     }
 
-    /// A redraw draws each tracked message in the form that message is in.
+    /// A track ending applies the server's saved volume and redraws the
+    /// tracked queue message, in every server.
     #[tokio::test]
-    async fn a_redraw_keeps_each_message_in_its_own_form() {
-        use crate::messaging::test_support::FakeTransport;
-        use crate::music::ops::test_support::{queue_on, GUILD};
-        use crack_guild::cache::QueueMessageState;
-        use crack_model::Row;
-        use crack_types::QueueForm;
-        use serenity::all::Message;
-        use tokio::sync::RwLock;
+    async fn a_track_ending_applies_the_saved_volume_and_redraws_the_queue_message() {
+        use crate::messaging::panel::Tracked;
+        use crate::messaging::test_support::{FakeTransport, Op};
+        use crate::music::ops::test_support::{fake_player, queue_on, GUILD};
+        use crack_music::music::player::FakeCall;
 
         let data = Data(Arc::new(crate::DataInner::default()));
-        queue_on(&data.music_data(), 3).await;
-        let tracked = |id: u64, form: QueueForm| {
-            let mut message = Message::default();
-            message.id = serenity::all::MessageId::new(id);
-            (
-                message,
-                Arc::new(RwLock::new(QueueMessageState { page: 0, form })),
-            )
-        };
-        data.guild_cache_map
-            .lock()
-            .await
-            .entry(GUILD)
-            .or_default()
-            .queue_messages = vec![
-            tracked(11, QueueForm::Full),
-            tracked(12, QueueForm::Collapsed),
-        ];
-
-        let transport = FakeTransport::default();
-        let entries = data.queue(GUILD).entries();
-        update_queue_messages(&transport, Arc::new(data.clone()), &entries, GUILD).await;
-
-        let ids = |r: &crate::messaging::render::Rendered| -> Vec<String> {
-            r.rows
-                .iter()
-                .flat_map(|row| match row {
-                    Row::Buttons(b) => b.iter().map(|b| b.id.clone()).collect(),
-                    _ => Vec::new(),
-                })
-                .collect()
-        };
-        let sent = transport.sent.lock().unwrap();
-        assert_eq!(sent.len(), 2);
-        assert_eq!(ids(&sent[0]), ["<<", "<", ">", ">>", "collapse"]);
-        assert_eq!(ids(&sent[1]), ["expand"]);
-    }
-
-    /// A transport that runs `press` once, during the first edit: a button
-    /// press landing while a redraw is in flight.
-    struct PressDuringEdit {
-        inner: crate::messaging::test_support::FakeTransport,
-        press: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    }
-
-    #[serenity::async_trait]
-    impl Transport for PressDuringEdit {
-        async fn send(
-            &self,
-            channel: serenity::all::GenericChannelId,
-            out: crate::messaging::render::Rendered,
-        ) -> Result<serenity::all::MessageId, crate::messaging::transport::TransportError> {
-            self.inner.send(channel, out).await
-        }
-        async fn edit(
-            &self,
-            channel: serenity::all::GenericChannelId,
-            id: serenity::all::MessageId,
-            out: crate::messaging::render::Rendered,
-        ) -> Result<(), crate::messaging::transport::TransportError> {
-            let press = self.press.lock().unwrap().take();
-            if let Some(press) = press {
-                press();
-            }
-            self.inner.edit(channel, id, out).await
-        }
-        async fn delete(
-            &self,
-            channel: serenity::all::GenericChannelId,
-            id: serenity::all::MessageId,
-        ) -> Result<(), crate::messaging::transport::TransportError> {
-            self.inner.delete(channel, id).await
-        }
-        async fn clear_components(
-            &self,
-            channel: serenity::all::GenericChannelId,
-            id: serenity::all::MessageId,
-        ) -> Result<(), crate::messaging::transport::TransportError> {
-            self.inner.clear_components(channel, id).await
-        }
-        fn last_message_id(
-            &self,
-            guild: GuildId,
-            channel: serenity::all::GenericChannelId,
-        ) -> Option<serenity::all::MessageId> {
-            self.inner.last_message_id(guild, channel)
-        }
-    }
-
-    /// One tracked message over a 45-track queue (two pages), in `start`;
-    /// a redraw during which `press` changes its state. Returns the final
-    /// state and the footer text of each edit sent.
-    async fn redraw_with_press(
-        start: crack_guild::cache::QueueMessageState,
-        press: impl FnOnce(&mut crack_guild::cache::QueueMessageState) + Send + 'static,
-    ) -> (crack_guild::cache::QueueMessageState, Vec<Vec<String>>) {
-        use crate::music::ops::test_support::{queue_on, GUILD};
-        use crack_model::Row;
-        use serenity::all::Message;
-        use tokio::sync::RwLock;
-
-        let data = Data(Arc::new(crate::DataInner::default()));
-        queue_on(&data.music_data(), 45).await;
-        let mut message = Message::default();
-        message.id = serenity::all::MessageId::new(11);
-        let state = Arc::new(RwLock::new(start));
-        data.guild_cache_map
-            .lock()
-            .await
-            .entry(GUILD)
-            .or_default()
-            .queue_messages = vec![(message, state.clone())];
-
-        let hook_state = state.clone();
-        let transport = PressDuringEdit {
-            inner: crate::messaging::test_support::FakeTransport::default(),
-            press: std::sync::Mutex::new(Some(Box::new(move || {
-                press(&mut hook_state.try_write().unwrap());
-            }))),
-        };
-        let entries = data.queue(GUILD).entries();
-        update_queue_messages(&transport, Arc::new(data.clone()), &entries, GUILD).await;
-
-        let sent = transport.inner.sent.lock().unwrap();
-        let ids = sent
-            .iter()
-            .map(|r| {
-                r.rows
-                    .iter()
-                    .flat_map(|row| match row {
-                        Row::Buttons(b) => b.iter().map(|b| b.id.clone()).collect(),
-                        _ => Vec::new(),
-                    })
-                    .collect()
-            })
-            .collect();
-        let end = *state.try_read().unwrap();
-        (end, ids)
-    }
-
-    /// A paging press landing during the redraw is kept, and drawn.
-    #[tokio::test]
-    async fn a_page_pressed_during_a_redraw_is_not_written_back() {
-        use crack_guild::cache::QueueMessageState;
-        use crack_types::QueueForm;
-        let (end, edits) = redraw_with_press(
-            QueueMessageState {
-                page: 0,
-                form: QueueForm::Full,
-            },
-            |state| state.page = 1,
-        )
-        .await;
-        assert_eq!(end.page, 1, "the press's page survives the redraw");
-        // Drawn from the old state, then again from the pressed one.
-        assert_eq!(edits.len(), 2);
-    }
-
-    /// A form press landing during the redraw is drawn on the next try.
-    #[tokio::test]
-    async fn a_form_pressed_during_a_redraw_is_drawn_next() {
-        use crack_guild::cache::QueueMessageState;
-        use crack_types::QueueForm;
-        let (end, edits) = redraw_with_press(
-            QueueMessageState {
-                page: 0,
-                form: QueueForm::Full,
-            },
-            |state| state.form = QueueForm::Collapsed,
-        )
-        .await;
-        assert_eq!(end.form, QueueForm::Collapsed);
-        assert_eq!(edits.len(), 2);
-        assert_eq!(edits[0], ["<<", "<", ">", ">>", "collapse"]);
-        assert_eq!(edits[1], ["expand"]);
-    }
-
-    fn entries_of_45() -> Vec<crack_music::music::view::QueueEntry> {
-        (0..45)
-            .map(|_| crack_music::music::view::QueueEntry::new(uuid::Uuid::new_v4(), None, None))
-            .collect()
-    }
-
-    /// With no press, one edit.
-    #[tokio::test]
-    async fn a_redraw_with_no_press_edits_once_and_clamps_the_page() {
-        use crack_guild::cache::QueueMessageState;
-        use crack_types::QueueForm;
-        let (end, edits) = redraw_with_press(
-            QueueMessageState {
-                page: 9,
-                form: QueueForm::Full,
-            },
-            |_| {},
-        )
-        .await;
-        // The press hook ran (a no-op) during the first edit, so the state is
-        // unchanged from what was drawn: one edit.
-        assert_eq!(
-            end.page,
-            crate::utils::calculate_num_pages(&entries_of_45()) - 1
+        let music = data.music_data();
+        queue_on(&music, 2).await;
+        let mut settings = crate::guild::settings::GuildSettings::new(
+            crack_types::discord::ToRef::to_ref(&GUILD),
+            None,
+            None,
         );
-        assert_eq!(edits.len(), 1);
+        settings.volume = 0.25;
+        data.set_guild_settings(GUILD, settings).await;
+        {
+            let slot = data.queue_panel(GUILD);
+            slot.lock().await.message = Some(Tracked {
+                channel: serenity::all::GenericChannelId::new(5),
+                id: serenity::all::MessageId::new(100),
+            });
+        }
+        let handler = TrackEndHandler {
+            guild_id: GUILD,
+            data: Arc::new(data.clone()),
+            cache: Arc::new(Cache::default()),
+            http: Arc::new(Http::new(crack_types::get_valid_token())),
+        };
+        let fake = Arc::new(FakeTransport::default());
+        handler.after_ended(fake.clone()).await;
+        queue_panel::wait_idle(&data, GUILD).await;
+        data.queue(GUILD).settled().await;
+
+        assert!(
+            fake.ops().iter().any(|op| matches!(op, Op::Edit(5, 100))),
+            "{:?}",
+            fake.ops()
+        );
+        assert!(fake_player(&music)
+            .calls()
+            .iter()
+            .any(|c| matches!(c, FakeCall::Volume(v) if (*v - 0.25).abs() < f32::EPSILON)));
     }
 
     /// What `owe_end` and `ran_dry` decide, without Discord.

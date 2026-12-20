@@ -734,18 +734,27 @@ mod tests {
     fn the_full_form_has_paging_and_a_collapse_button() {
         let b = buttons(&create_queue_btns(QueueForm::Full, 0, 3));
         let ids: Vec<_> = b.iter().map(|b| b.id.as_str()).collect();
-        assert_eq!(ids, ["<<", "<", ">", ">>", "collapse"]);
+        assert_eq!(
+            ids,
+            ["q:first", "q:prev:0", "q:next:1", "q:last", "q:collapse:0"]
+        );
         assert_eq!(b[4].label.as_deref(), Some("Collapse"));
         assert!(!b[4].disabled);
+        // Labels, styles and disabled states are the plain navigation row's.
         let plain = buttons(&crate::messaging::interface::create_nav_btns(0, 3));
-        assert_eq!(&b[..4], &plain[..]);
+        for (mine, theirs) in b[..4].iter().zip(&plain) {
+            assert_eq!(
+                (&mine.label, &mine.style, mine.disabled),
+                (&theirs.label, &theirs.style, theirs.disabled)
+            );
+        }
     }
 
     #[test]
     fn the_collapsed_form_has_only_expand() {
         let b = buttons(&create_queue_btns(QueueForm::Collapsed, 2, 3));
         assert_eq!(b.len(), 1);
-        assert_eq!(b[0].id, "expand");
+        assert_eq!(b[0].id, "q:expand:2");
         assert_eq!(b[0].label.as_deref(), Some("Expand"));
     }
 }
