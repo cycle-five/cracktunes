@@ -271,6 +271,42 @@ pub fn play_mode_set(mode: &str, is_default: bool) -> String {
         play_mode_blurb(mode)
     )
 }
+/// What each queue form shows, for `/queueview`.
+fn queue_view_blurb(form: &str) -> &'static str {
+    match form {
+        "collapsed" => "A short summary of what plays next and whose turn it is.",
+        _ => "Every upcoming track, ten to a page.",
+    }
+}
+
+/// The `/queueview` report: the form in force and who chose it.
+#[must_use]
+pub fn queue_view_is(form: &str, is_default: bool) -> String {
+    let chosen = if is_default {
+        "the bot's default"
+    } else {
+        "this server's choice"
+    };
+    format!(
+        "📋 New queue messages start in the **{form}** queue view ({chosen}). {}",
+        queue_view_blurb(form)
+    )
+}
+
+/// The `/queueview` confirmation after a change.
+#[must_use]
+pub fn queue_view_set(form: &str, is_default: bool) -> String {
+    let how = if is_default {
+        "now follows the bot's default: "
+    } else {
+        "now starts in "
+    };
+    format!(
+        "📋 New queue messages {how}the **{form}** queue view. {}",
+        queue_view_blurb(form)
+    )
+}
+
 pub const CONTROL_ECHOES_ON: &str =
     "📣 Button and dashboard controls now post a line in the channel.";
 pub const CONTROL_ECHOES_OFF: &str =

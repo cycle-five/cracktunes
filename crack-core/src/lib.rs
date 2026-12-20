@@ -430,6 +430,9 @@ pub struct DataInner {
     /// The play mode a guild with no setting gets. Read once at startup from
     /// `QUEUE_PLAY_MODE` (see `default_mode_from`); `linear` when it is unset.
     pub play_mode_default: crack_music::music::play_order::PlayMode,
+    /// The queue form a guild with no setting gets. Read once at startup from
+    /// `QUEUE_VIEW` (see `default_queue_form_from`); `full` when it is unset.
+    pub queue_form_default: crack_types::QueueForm,
 }
 
 impl std::fmt::Debug for DataInner {
@@ -659,6 +662,7 @@ impl Default for DataInner {
             modlog: Default::default(),
             economy: Default::default(),
             play_mode_default: Default::default(),
+            queue_form_default: Default::default(),
         }
     }
 }

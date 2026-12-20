@@ -10,6 +10,21 @@ checks both.
 
 ## Unreleased
 
+### Added
+
+- `/queueview` sets, per server, which form a new queue message starts in:
+  `full` (every upcoming track, ten to a page) or `collapsed` (a short
+  summary), or `default`, which clears the server's setting so it follows the
+  bot default. With no argument it reports the current form. `QUEUE_VIEW` sets
+  the bot-wide default for servers that have not chosen: `full` or
+  `collapsed`; unset or anything else means `full`.
+
+### Notes
+
+- One migration adds a nullable `queue_view` column to `guild_settings`. Run
+  the migrate image before the bot starts. An older release runs against the
+  migrated table unchanged.
+
 ## v0.56.3 (2026-12-20)
 
 ### Fixed

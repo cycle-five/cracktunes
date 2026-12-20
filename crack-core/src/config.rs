@@ -365,6 +365,14 @@ pub async fn poise_framework(
         play_mode_default: crack_music::music::play_order::default_mode_from(|key| {
             std::env::var(key).ok()
         }),
+        queue_form_default: crack_types::default_queue_form_from(|key| match std::env::var(key) {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(error @ std::env::VarError::NotUnicode(_)) => {
+                tracing::warn!("{key}: {error}; using full");
+                None
+            },
+        }),
         // The resolver comes from here: its limit is `resolve_concurrency`.
         ..DataInner::with_config(config.clone())
     }));

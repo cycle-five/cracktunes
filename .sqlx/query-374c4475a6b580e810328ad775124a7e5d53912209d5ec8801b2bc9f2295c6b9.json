@@ -6,92 +6,211 @@
       {
         "ordinal": 0,
         "name": "guild_id",
-        "type_info": "Int8"
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "guild_settings",
+            "name": "guild_id"
+          }
+        }
       },
       {
         "ordinal": 1,
         "name": "guild_name",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "guild_settings",
+            "name": "guild_name"
+          }
+        }
       },
       {
         "ordinal": 2,
         "name": "prefix",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "guild_settings",
+            "name": "prefix"
+          }
+        }
       },
       {
         "ordinal": 3,
         "name": "premium",
-        "type_info": "Bool"
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "guild_settings",
+            "name": "premium"
+          }
+        }
       },
       {
         "ordinal": 4,
         "name": "autopause",
-        "type_info": "Bool"
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "guild_settings",
+            "name": "autopause"
+          }
+        }
       },
       {
         "ordinal": 5,
         "name": "allow_all_domains",
-        "type_info": "Bool"
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "guild_settings",
+            "name": "allow_all_domains"
+          }
+        }
       },
       {
         "ordinal": 6,
         "name": "allowed_domains",
-        "type_info": "TextArray"
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "guild_settings",
+            "name": "allowed_domains"
+          }
+        }
       },
       {
         "ordinal": 7,
         "name": "banned_domains",
-        "type_info": "TextArray"
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "guild_settings",
+            "name": "banned_domains"
+          }
+        }
       },
       {
         "ordinal": 8,
         "name": "ignored_channels",
-        "type_info": "Int8Array"
+        "type_info": "Int8Array",
+        "origin": {
+          "Table": {
+            "table": "guild_settings",
+            "name": "ignored_channels"
+          }
+        }
       },
       {
         "ordinal": 9,
         "name": "old_volume",
-        "type_info": "Float8"
+        "type_info": "Float8",
+        "origin": {
+          "Table": {
+            "table": "guild_settings",
+            "name": "old_volume"
+          }
+        }
       },
       {
         "ordinal": 10,
         "name": "volume",
-        "type_info": "Float8"
+        "type_info": "Float8",
+        "origin": {
+          "Table": {
+            "table": "guild_settings",
+            "name": "volume"
+          }
+        }
       },
       {
         "ordinal": 11,
         "name": "self_deafen",
-        "type_info": "Bool"
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "guild_settings",
+            "name": "self_deafen"
+          }
+        }
       },
       {
         "ordinal": 12,
         "name": "timeout_seconds",
-        "type_info": "Int4"
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "guild_settings",
+            "name": "timeout_seconds"
+          }
+        }
       },
       {
         "ordinal": 13,
         "name": "additional_prefixes",
-        "type_info": "TextArray"
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "guild_settings",
+            "name": "additional_prefixes"
+          }
+        }
       },
       {
         "ordinal": 14,
         "name": "ephemeral_replies",
-        "type_info": "Bool"
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "guild_settings",
+            "name": "ephemeral_replies"
+          }
+        }
       },
       {
         "ordinal": 15,
         "name": "control_echoes",
-        "type_info": "Bool"
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "guild_settings",
+            "name": "control_echoes"
+          }
+        }
       },
       {
         "ordinal": 16,
         "name": "now_playing_buttons",
-        "type_info": "Bool"
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "guild_settings",
+            "name": "now_playing_buttons"
+          }
+        }
       },
       {
         "ordinal": 17,
         "name": "play_mode",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "guild_settings",
+            "name": "play_mode"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "queue_view",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "guild_settings",
+            "name": "queue_view"
+          }
+        }
       }
     ],
     "parameters": {
@@ -118,6 +237,7 @@
       false,
       false,
       false,
+      true,
       true
     ]
   },

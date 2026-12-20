@@ -12,6 +12,7 @@ pub mod gambling;
 pub mod get_metadata;
 pub mod gp;
 pub mod playmode;
+pub mod queueview;
 pub mod gp_persist {
     pub use super::gp_resume::gp_resume_guild;
     pub use crack_gp::gp_persist::{
@@ -96,6 +97,7 @@ pub fn music_commands() -> Vec<crate::Command> {
             playlog(),
             auditlog(),
             playmode::playmode(),
+            queueview::queueview(),
             playnext(),
             playytplaylist(),
             queue(),
