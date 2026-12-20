@@ -71,6 +71,24 @@ pub fn set_queued_tracks(count: usize) {
     gauge!(names::QUEUED_TRACKS).set(count as f64);
 }
 
+pub fn set_resolver_waiting(count: usize) {
+    gauge!(names::RESOLVER_WAITING).set(count as f64);
+}
+
+pub fn set_resolver_running(count: usize) {
+    gauge!(names::RESOLVER_RUNNING).set(count as f64);
+}
+
+/// A lookup left the line: how long it waited for a slot.
+pub fn resolver_waited(elapsed: Duration) {
+    histogram!(names::RESOLVER_WAIT).record(elapsed.as_secs_f64());
+}
+
+/// A lookup that held a slot finished: how long it held it.
+pub fn resolver_ran(elapsed: Duration) {
+    histogram!(names::RESOLVER_RUN).record(elapsed.as_secs_f64());
+}
+
 pub fn track_resolved(source: Source, outcome: ResolveOutcome, elapsed: Duration) {
     counter!(names::TRACK_RESOLVES, "source" => source.as_str(), "outcome" => outcome.as_str())
         .increment(1);

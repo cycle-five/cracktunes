@@ -24,6 +24,12 @@ pub const TRACK_FAILURES: &str = "cracktunes_track_failures_total";
 pub const TRACKS_STARTED: &str = "cracktunes_tracks_started_total";
 pub const TRACKS_ENDED: &str = "cracktunes_tracks_ended_total";
 
+// The lookup scheduler.
+pub const RESOLVER_WAITING: &str = "cracktunes_resolver_waiting";
+pub const RESOLVER_RUNNING: &str = "cracktunes_resolver_running";
+pub const RESOLVER_WAIT: &str = "cracktunes_resolver_wait_seconds";
+pub const RESOLVER_RUN: &str = "cracktunes_resolver_run_seconds";
+
 // Per guild (the only metrics that carry `guild_id`).
 pub const GUILD_INFO: &str = "cracktunes_guild_info";
 pub const GUILD_COMMANDS: &str = "cracktunes_guild_commands_total";
@@ -43,6 +49,7 @@ pub const SUGGESTION_LABEL: &str = "cracktunes_suggestion_label_total";
 pub const COMMAND_BUCKETS: [f64; 9] = [0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0, 30.0];
 pub const AUTOCOMPLETE_BUCKETS: [f64; 7] = [0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0];
 pub const SLEEVENOTE_BUCKETS: [f64; 7] = [0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0];
+pub const RESOLVER_BUCKETS: [f64; 10] = [0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0];
 
 /// Every metric name above, for the docs test and the completeness test below.
 pub const ALL: &[&str] = &[
@@ -64,6 +71,10 @@ pub const ALL: &[&str] = &[
     TRACK_FAILURES,
     TRACKS_STARTED,
     TRACKS_ENDED,
+    RESOLVER_WAITING,
+    RESOLVER_RUNNING,
+    RESOLVER_WAIT,
+    RESOLVER_RUN,
     GUILD_INFO,
     GUILD_COMMANDS,
     GUILD_TRACKS_STARTED,
