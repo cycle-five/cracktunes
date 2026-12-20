@@ -10,6 +10,15 @@ checks both.
 
 ## Unreleased
 
+### Added
+
+- `/gp start` has a Wrong Prompt mode. Each player privately gets one of two
+  paired prompts, everyone's song plays as an anonymous numbered clip, and a
+  private ballot picks out who had the other prompt before the round's reveal.
+  Choose Random, one theme, or several of 72 pairs in 12 themes. A round with
+  too few songs is retried with a fresh pair, and a game in progress survives a
+  restart.
+
 ## v0.56.0 (2026-12-19)
 
 ### Changed

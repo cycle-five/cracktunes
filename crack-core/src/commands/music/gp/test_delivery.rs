@@ -19,6 +19,7 @@ fn playback(data: &Data, fake: &Arc<FakeTransport>) -> GpPlayback {
     GpPlayback {
         data: Arc::new(data.clone()),
         transport: fake.clone(),
+        cache: None,
         guild_id: G,
     }
 }
