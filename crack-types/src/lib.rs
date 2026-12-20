@@ -20,7 +20,9 @@ use metadata::{video_details_to_aux_metadata, VideoInfo};
 #[cfg(feature = "poise")]
 pub mod reply_handle;
 pub mod saved_track;
+pub mod search_text;
 pub use saved_track::SavedTrack;
+pub use search_text::search_text;
 
 use rspotify::model::SimplifiedAlbum;
 use rspotify::model::SimplifiedArtist;

@@ -39,7 +39,9 @@ async fn rusty_search_hit(
         ..Default::default()
     };
     let rytdl = rusty_ytdl::search::YouTube::new_with_options(&req_options)?;
-    let result = rytdl.search_one(query, None).await?;
+    let result = rytdl
+        .search_one(crack_types::search_text(query), None)
+        .await?;
     Ok(result.as_ref().map(search_result_to_aux_metadata))
 }
 
@@ -72,9 +74,11 @@ pub async fn search_query_to_source_and_metadata_rusty(
         tracing::warn!("search_query_to_source_and_metadata_rusty: {:?}", rusty_yt);
         let results = rusty_yt
             .search_one(
-                NewQueryType(query.clone())
-                    .build_query()
-                    .ok_or(CrackedError::Other("No query given"))?,
+                crack_types::search_text(
+                    &NewQueryType(query.clone())
+                        .build_query()
+                        .ok_or(CrackedError::Other("No query given"))?,
+                ),
                 None,
             )
             .await?;
