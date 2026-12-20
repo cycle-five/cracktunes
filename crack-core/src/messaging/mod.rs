@@ -6,6 +6,7 @@ pub mod interface;
 #[cfg(test)]
 mod pins;
 pub(crate) mod placeholder;
+pub mod queue_summary;
 pub mod status;
 #[cfg(test)]
 pub(crate) mod test_support;

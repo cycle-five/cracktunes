@@ -5,6 +5,7 @@ pub mod discord;
 pub mod fallback;
 pub mod http;
 pub mod metadata;
+pub mod queue_form;
 pub use fallback::or_ask_ytdlp;
 pub use http::{
     canonical_youtube_playlist_url, is_public_http_url, parse_url, ytdl_for_url, ytdl_search,
@@ -14,6 +15,7 @@ pub use metadata::{
     search_result_to_aux_metadata, video_info_to_aux_metadata, AuxMetadata, Duration, FullTrack,
     NewAuxMetadata, SearchResult, YoutubeDl,
 };
+pub use queue_form::{default_queue_form_from, QueueForm, QUEUE_VIEW_ENV};
 // Names only this crate's tests reach, through `use super::*`.
 #[cfg(test)]
 use metadata::{video_details_to_aux_metadata, VideoInfo};
