@@ -10,6 +10,17 @@ checks both.
 
 ## Unreleased
 
+### Added
+
+- `/finishlyrics start` plays a short clip of a song in voice and stops before
+  the missing words; players guess privately, typed or multiple choice, and
+  score each round. Eight packs, among them Green Day, Top Hits, four decades
+  and Disney Classics. `/finishlyrics end` lets the host stop it.
+- While a game runs it owns playback: music commands are refused, and a
+  walk-on theme or the idle timeout waits. Its clip plays beside the empty
+  queue through `music::voice`, as a walk-on theme does, so the queue and
+  `/queue` never see it.
+
 ## v0.56.1 (2026-12-20)
 
 ### Fixed

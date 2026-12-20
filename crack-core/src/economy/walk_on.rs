@@ -101,7 +101,12 @@ async fn play_on_join(
     let turn = data.economy.try_theme_guard(guild);
     let voice = data.voices.of(guild);
     let bot_in = voice.channel().await;
-    let plan = theme_plan(bot_in, channel, (data.playback_owner(guild) != PlaybackOwner::Free), turn.is_none());
+    let plan = theme_plan(
+        bot_in,
+        channel,
+        data.playback_owner(guild) != PlaybackOwner::Free,
+        turn.is_none(),
+    );
     let (voice, plan) = match (plan, bot_in) {
         (ThemePlan::MixHere, Some(_)) => (voice, ThemePlan::MixHere),
         (ThemePlan::JoinPlayLeave, _) => match join_for_theme(data, ctx, guild, channel).await {
@@ -143,7 +148,12 @@ async fn join_for_theme(
     let now = data.voices.of(guild);
     let bot_in = now.channel().await;
     match (
-        theme_plan(bot_in, channel, (data.playback_owner(guild) != PlaybackOwner::Free), false),
+        theme_plan(
+            bot_in,
+            channel,
+            data.playback_owner(guild) != PlaybackOwner::Free,
+            false,
+        ),
         bot_in,
     ) {
         (ThemePlan::JoinPlayLeave, _) => {},
@@ -347,7 +357,7 @@ async fn leave_if_idle(data: &Data, guild: GuildId, voice: &Voice, joined: Chann
         here,
         joined,
         turn.is_none(),
-        (data.playback_owner(guild) != PlaybackOwner::Free),
+        data.playback_owner(guild) != PlaybackOwner::Free,
     ) {
         return;
     }
