@@ -10,6 +10,12 @@ checks both.
 
 ## Unreleased
 
+### Fixed
+
+- A playlist queued to play next was filed under "Autoplay" instead of the
+  person who asked, so it took Autoplay's turns in round robin; and it looked
+  every track up at once instead of a few at a time like other playlists.
+
 ## v0.57.0 (2026-12-20)
 
 ### Added
