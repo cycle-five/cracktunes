@@ -452,6 +452,11 @@ impl std::fmt::Debug for DataInner {
 
 impl DataInner {
     /// Set the bot settings for the data.
+    ///
+    /// The result has its OWN resolver (built for the new limit). Calling this
+    /// on a live bot's data would split the bot-wide limit and hide the old
+    /// resolver's jobs from `cancel_guild` and `snapshot`: use it for setup and
+    /// tests.
     pub fn with_bot_settings(&self, bot_settings: BotConfig) -> Self {
         Self {
             resolver: crack_music::music::resolver::Resolver::new(
@@ -474,6 +479,10 @@ impl DataInner {
     }
 
     /// Set the CrackTrack client for the data.
+    ///
+    /// The result has its OWN backend and resolver. Calling this on a live
+    /// bot's data would split the bot-wide limit and hide the old resolver's
+    /// jobs from `cancel_guild` and `snapshot`: use it for setup and tests.
     pub fn with_ct_client(&self, ct_client: CrackTrackClient<'static>) -> Self {
         let backend: Arc<dyn crack_music::music::lookup::Backend> = Arc::new(
             crack_music::music::lookup::LocalBackend::new(ct_client.clone()),

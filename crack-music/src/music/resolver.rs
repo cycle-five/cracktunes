@@ -361,8 +361,10 @@ impl State {
 
     /// Finish a job as `outcome` (a running job that was told to stop ends
     /// `Cancelled` whatever it says), free its slot and grant it onward. A job
-    /// already finished is left alone.
-    fn end(&mut self, id: JobId, outcome: Outcome, now: Instant) {
+    /// already finished is left alone. Returns the outcome recorded, so a
+    /// caller that holds a result can make it agree with the record.
+    fn end(&mut self, id: JobId, outcome: Outcome, now: Instant) -> Outcome {
+        let mut settled = outcome;
         if let Some(w) = self.waiting.remove(&id) {
             self.schedule.remove(id);
             self.record(Record {
@@ -376,21 +378,20 @@ impl State {
             self.publish();
         } else if let Some(r) = self.running.remove(&id) {
             crack_metrics::resolver_ran(now.saturating_duration_since(r.started));
-            let outcome = if r.cancelled() {
-                Outcome::Cancelled
-            } else {
-                outcome
-            };
+            if r.cancelled() {
+                settled = Outcome::Cancelled;
+            }
             self.record(Record {
                 id,
                 job: r.job,
                 submitted: r.submitted,
                 started: Some(r.started),
                 finished: now,
-                outcome,
+                outcome: settled,
             });
             self.grant(now);
         }
+        settled
     }
 
     fn cancel_guild(&mut self, guild: GuildId, now: Instant) -> usize {
@@ -523,9 +524,11 @@ impl Resolver {
             guard.outcome = Some(Outcome::Cancelled);
             return Err(RunError::Cancelled);
         }
+        // The cancel sender lives in `Running` and is only ever fired, never
+        // dropped, while the job runs; a closed channel is not a cancel.
         let ran = tokio::select! {
             r = tokio::time::timeout(LOOKUP_LIMIT, self.backend.resolve(lookup)) => Some(r),
-            _ = cancel_rx => None,
+            Ok(()) = cancel_rx => None,
         };
         let (outcome, result) = match ran {
             None => (Outcome::Cancelled, Err(RunError::Cancelled)),
@@ -540,7 +543,13 @@ impl Resolver {
             ),
             Some(Ok(Err(e))) => (Outcome::NotFound, Err(RunError::Lookup(e))),
         };
-        guard.outcome = Some(outcome);
+        // Settle once, under the lock: whether a cancel came first is decided
+        // here, so what is returned and what is recorded always agree.
+        let settled = self.lock().end(id, outcome, Instant::now());
+        guard.outcome = Some(settled);
+        if settled == Outcome::Cancelled && outcome != Outcome::Cancelled {
+            return Err(RunError::Cancelled);
+        }
         result
     }
 
@@ -561,6 +570,7 @@ impl Resolver {
 mod tests {
     use super::*;
     use crate::music::lookup::{For, ScriptedBackend};
+    use crack_common::errors::CrackedError;
     use crack_types::QueryType;
     use serenity::all::UserId;
     use tokio::task::JoinHandle;
@@ -980,5 +990,50 @@ mod tests {
             .collect();
         assert_eq!(waiting, [("b", 2 * SEC, None), ("c", 2 * SEC, None)]);
         assert_eq!(v.waiting[0].job.owner, U1);
+    }
+
+    /// A backend that cancels its own guild just before it answers: the
+    /// cancel lands after the answer exists and before `run` has settled.
+    struct CancelsThenAnswers {
+        resolver: std::sync::OnceLock<Arc<Resolver>>,
+        answer: fn() -> Result<Found, LookupError>,
+    }
+
+    #[serenity::async_trait]
+    impl Backend for CancelsThenAnswers {
+        async fn resolve(&self, _: Lookup) -> Result<Found, LookupError> {
+            let told = self.resolver.get().unwrap().cancel_guild(A);
+            assert_eq!(told, 1, "the running job is told");
+            (self.answer)()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_job_cancelled_before_run_returns_is_cancelled_to_its_caller_too() {
+        let answers: [fn() -> Result<Found, LookupError>; 3] = [
+            || {
+                Ok(Found {
+                    source: crate::music::player::PlaySource::url("https://example.invalid/x"),
+                    metadata: None,
+                    via: crate::music::lookup::Via::Client,
+                })
+            },
+            || Err(LookupError::TimedOut),
+            || Err(LookupError::Failed(CrackedError::Other("no luck"))),
+        ];
+        for answer in answers {
+            let backend = Arc::new(CancelsThenAnswers {
+                resolver: std::sync::OnceLock::new(),
+                answer,
+            });
+            let r = Resolver::new(1, backend.clone());
+            backend.resolver.set(r.clone()).ok().unwrap();
+            let out = r.run(job(A, U1, Kind::Single, "x"), lookup("x")).await;
+            assert!(matches!(out, Err(RunError::Cancelled)), "{out:?}");
+            let v = r.snapshot();
+            assert_eq!(v.recent.len(), 1);
+            assert_eq!(v.recent[0].outcome, Outcome::Cancelled);
+            assert_eq!(v.running.len(), 0);
+        }
     }
 }
