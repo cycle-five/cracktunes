@@ -69,6 +69,16 @@ pub trait GuildSettingsOperations {
         guild_id: GuildId,
         mode: Option<String>,
     ) -> impl Future<Output = Result<(), CrackedError>>;
+    /// The guild's chosen queue view, as `QueueForm` spells it. `None`: the
+    /// guild has not chosen, so the bot's default applies.
+    fn get_queue_view(&self, guild_id: GuildId) -> impl Future<Output = Option<String>>;
+    /// Choose the guild's queue view, or `None` to follow the bot's default,
+    /// and save it. Without a database pool the choice is in memory only.
+    fn set_queue_view(
+        &self,
+        guild_id: GuildId,
+        form: Option<String>,
+    ) -> impl Future<Output = Result<(), CrackedError>>;
     fn get_ephemeral_replies(&self, guild_id: GuildId) -> impl Future<Output = bool>;
     fn toggle_ephemeral_replies(
         &self,
@@ -458,6 +468,36 @@ impl GuildSettingsOperations for GuildData {
             .and_then(|settings| settings.play_mode.clone())
     }
 
+    async fn get_queue_view(&self, guild_id: GuildId) -> Option<String> {
+        self.guild_settings_map
+            .read()
+            .await
+            .get(&guild_id)
+            .and_then(|settings| settings.queue_view.clone())
+    }
+
+    /// 🔑 As with `set_play_mode`: load the stored row first, or the full-row
+    /// upsert writes defaults over it.
+    async fn set_queue_view(
+        &self,
+        guild_id: GuildId,
+        form: Option<String>,
+    ) -> Result<(), CrackedError> {
+        self.ensure_settings_loaded(guild_id).await?;
+        let settings = {
+            let mut map = self.guild_settings_map.write().await;
+            let settings = map.entry(guild_id).or_insert_with(|| {
+                GuildSettings::new(guild_id.to_ref(), Some(&self.bot_prefix), None)
+            });
+            settings.queue_view = form;
+            settings.clone()
+        };
+        if let Some(pool) = self.database_pool.as_ref() {
+            settings.save(pool).await?;
+        }
+        Ok(())
+    }
+
     /// 🔑 As with `toggle_ephemeral_replies`: load the stored row first, or
     /// the full-row upsert writes defaults over it.
     async fn set_play_mode(
@@ -802,6 +842,40 @@ mod test {
 
         data.set_play_mode(guild_id, None).await.unwrap();
         assert_eq!(data.get_play_mode(guild_id).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_guild_without_a_queue_view_has_none_chosen() {
+        let data = GuildData::default();
+        let guild_id = GuildId::new(123);
+        assert_eq!(data.get_queue_view(guild_id).await, None, "no settings");
+
+        data.guild_settings_map
+            .write()
+            .await
+            .insert(guild_id, GuildSettings::new(guild_id.to_ref(), None, None));
+        assert_eq!(
+            data.get_queue_view(guild_id).await,
+            None,
+            "settings, no queue view"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_chosen_queue_view_is_read_back_and_can_be_cleared() {
+        let data = GuildData::default();
+        let guild_id = GuildId::new(123);
+
+        data.set_queue_view(guild_id, Some("collapsed".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            data.get_queue_view(guild_id).await.as_deref(),
+            Some("collapsed")
+        );
+
+        data.set_queue_view(guild_id, None).await.unwrap();
+        assert_eq!(data.get_queue_view(guild_id).await, None);
     }
 
     #[tokio::test]

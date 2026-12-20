@@ -4,6 +4,7 @@
 use super::lease::{PlaybackOwner, QueueGuard};
 use crate::{errors::CrackedError, guild::operations::GuildSettingsOperations, Data};
 use crack_music::music::play_order::PlayMode;
+use crack_types::QueueForm;
 use serenity::all::GuildId;
 
 /// The mode this guild's queue plays in: its setting, else the process
@@ -15,6 +16,19 @@ pub async fn effective_play_mode(data: &Data, guild: GuildId) -> PlayMode {
         Some(raw) => raw.parse().unwrap_or_else(|error| {
             tracing::warn!(%guild, "stored play mode: {error}; using the default");
             data.play_mode_default
+        }),
+    }
+}
+
+/// The form a new queue message starts in: the guild's setting, else the
+/// process default. A guild with no settings loaded, or a stored value that is
+/// not a form, gets the default.
+pub async fn effective_queue_form(data: &Data, guild: GuildId) -> QueueForm {
+    match data.get_queue_view(guild).await {
+        None => data.queue_form_default,
+        Some(raw) => raw.parse().unwrap_or_else(|error| {
+            tracing::warn!(%guild, "stored queue view: {error}; using the default");
+            data.queue_form_default
         }),
     }
 }
@@ -109,6 +123,65 @@ mod tests {
 
     fn actor() -> Actor {
         Actor::web(UserId::new(9), "test")
+    }
+
+    fn data_defaulting_to_form(form: QueueForm) -> Data {
+        Data(Arc::new(DataInner {
+            queue_form_default: form,
+            ..DataInner::default()
+        }))
+    }
+
+    #[tokio::test]
+    async fn a_guild_without_a_queue_view_uses_the_default() {
+        let data = data_defaulting_to_form(QueueForm::Collapsed);
+        assert_eq!(
+            effective_queue_form(&data, GUILD).await,
+            QueueForm::Collapsed,
+            "no settings at all"
+        );
+
+        data.insert_guild(GUILD, crate::GuildSettings::new(GUILD.to_ref(), None, None))
+            .await;
+        assert_eq!(
+            effective_queue_form(&data, GUILD).await,
+            QueueForm::Collapsed,
+            "settings, no queue view"
+        );
+        assert_eq!(
+            effective_queue_form(&data_defaulting_to_form(QueueForm::Full), GUILD).await,
+            QueueForm::Full
+        );
+    }
+
+    #[tokio::test]
+    async fn a_guild_queue_view_overrides_the_default() {
+        let data = data_defaulting_to_form(QueueForm::Collapsed);
+        data.set_queue_view(GUILD, Some("full".to_owned()))
+            .await
+            .unwrap();
+        assert_eq!(effective_queue_form(&data, GUILD).await, QueueForm::Full);
+
+        let data = data_defaulting_to_form(QueueForm::Full);
+        data.set_queue_view(GUILD, Some("collapsed".to_owned()))
+            .await
+            .unwrap();
+        assert_eq!(
+            effective_queue_form(&data, GUILD).await,
+            QueueForm::Collapsed
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stored_value_that_is_not_a_form_uses_the_default() {
+        let data = data_defaulting_to_form(QueueForm::Collapsed);
+        data.set_queue_view(GUILD, Some("tiny".to_owned()))
+            .await
+            .unwrap();
+        assert_eq!(
+            effective_queue_form(&data, GUILD).await,
+            QueueForm::Collapsed
+        );
     }
 
     #[tokio::test]

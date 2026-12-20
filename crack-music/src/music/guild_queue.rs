@@ -149,8 +149,49 @@ struct Block {
     /// block is shuffled or an entry is moved into, out of or within it.
     /// Removal keeps it.
     ordered: bool,
-    /// Oldest first.
+    /// Oldest first; the queue trims it to [`PLAYED_CAP`] tracks overall.
     played: Vec<Played>,
+    /// Every track this block has played that was not taken back by
+    /// `previous`: unlike `played`, never trimmed.
+    played_count: usize,
+    /// The summed length of those tracks whose length is known.
+    played_time: Duration,
+    /// How many of them have no known length.
+    played_unknown: usize,
+}
+
+impl Block {
+    fn new(id: Uuid, owner: Requester, label: String, loading: bool, ordered: bool) -> Self {
+        Self {
+            id,
+            owner,
+            label,
+            loading,
+            ordered,
+            played: Vec::new(),
+            played_count: 0,
+            played_time: Duration::ZERO,
+            played_unknown: 0,
+        }
+    }
+
+    /// Count a track as played.
+    fn count_played(&mut self, entry: &QueueEntry) {
+        self.played_count += 1;
+        match entry.duration() {
+            Some(d) => self.played_time += d,
+            None => self.played_unknown += 1,
+        }
+    }
+
+    /// Undo [`Self::count_played`] for a track taken back.
+    fn uncount_played(&mut self, entry: &QueueEntry) {
+        self.played_count = self.played_count.saturating_sub(1);
+        match entry.duration() {
+            Some(d) => self.played_time = self.played_time.saturating_sub(d),
+            None => self.played_unknown = self.played_unknown.saturating_sub(1),
+        }
+    }
 }
 
 /// A skipped current entry that has left the list but whose `Ended` has not
@@ -513,6 +554,9 @@ impl GuildQueue {
                     label: b.label.clone(),
                     loading: b.loading,
                     played: b.played.iter().map(|p| p.entry.clone()).collect(),
+                    played_count: b.played_count,
+                    played_time: b.played_time,
+                    played_unknown: b.played_unknown,
                     remaining,
                 };
                 (first, view)
@@ -701,14 +745,8 @@ impl GuildQueue {
         let block = Uuid::new_v4();
         let item = Item::pending(label.clone(), block, owner);
         let id = item.entry.id;
-        st.blocks.push(Block {
-            id: block,
-            owner,
-            label,
-            loading: false,
-            ordered: false,
-            played: Vec::new(),
-        });
+        st.blocks
+            .push(Block::new(block, owner, label, false, false));
         st.entries.insert(slot, item);
         st.sync_turns();
         self.reconcile(&mut st, None);
@@ -739,14 +777,7 @@ impl GuildQueue {
         let mut st = self.st();
         let slot = st.slot(st.entries.len(), owner);
         let block = Uuid::new_v4();
-        st.blocks.push(Block {
-            id: block,
-            owner,
-            label,
-            loading: false,
-            ordered: true,
-            played: Vec::new(),
-        });
+        st.blocks.push(Block::new(block, owner, label, false, true));
         let mut ids = Vec::with_capacity(labels.len());
         for (offset, title) in labels.into_iter().enumerate() {
             let item = Item::pending(title, block, owner);
@@ -871,14 +902,13 @@ impl GuildQueue {
         new: Vec<NewEntry>,
     ) -> (Uuid, Vec<QueueEntry>) {
         let id = Uuid::new_v4();
-        st.blocks.push(Block {
+        st.blocks.push(Block::new(
             id,
-            owner: block.owner,
-            label: block.label,
-            loading: block.loading,
-            ordered: false,
-            played: Vec::new(),
-        });
+            block.owner,
+            block.label,
+            block.loading,
+            false,
+        ));
         let added = self.insert_locked(st, index, id, new);
         (id, added)
     }
@@ -930,6 +960,7 @@ impl GuildQueue {
             return;
         };
         st.history.push_back(entry.id);
+        b.count_played(&entry);
         b.played.push(Played { entry, link });
         while st.history.len() > PLAYED_CAP {
             let Some(oldest) = st.history.pop_front() else {
@@ -1018,6 +1049,7 @@ impl GuildQueue {
         let b = st.blocks.iter_mut().find(|b| b.id == block)?;
         let at = b.played.iter().position(|p| p.entry.id == id)?;
         let played = b.played.remove(at);
+        b.uncount_played(&played.entry);
         st.history.retain(|h| *h != id);
         // A pending front was never playing: nothing to stop.
         let stop = st.entries.front().filter(|i| i.ready()).map(|i| i.entry.id);
@@ -2134,6 +2166,31 @@ mod tests {
         assert_eq!(kept, all[5..].to_vec());
         // The blocks of the five oldest are gone with them.
         assert_eq!(q.blocks().len(), PLAYED_CAP);
+    }
+
+    #[tokio::test]
+    async fn a_blocks_play_count_and_time_are_not_trimmed_with_its_history() {
+        let (q, fake) = queue();
+        let n = PLAYED_CAP + 20;
+        let titles: Vec<String> = (0..n + 1).map(|i| format!("t{i}")).collect();
+        let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+        let v = push(&q, &refs);
+        for id in &v[..n] {
+            q.settled().await;
+            fake.finish(*id, SECS(1));
+        }
+        q.settled().await;
+        let blocks = q.blocks();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].played.len(), PLAYED_CAP);
+        assert_eq!(blocks[0].played_count, n);
+        assert_eq!(blocks[0].played_time, SECS(200 * n as u64));
+        assert_eq!(blocks[0].played_unknown, 0);
+        // Taking one back un-counts it.
+        q.previous().expect("the last was played");
+        let blocks = q.blocks();
+        assert_eq!(blocks[0].played_count, n - 1);
+        assert_eq!(blocks[0].played_time, SECS(200 * (n as u64 - 1)));
     }
 
     #[tokio::test]

@@ -5,7 +5,7 @@ pub use crack_music::music::{
 pub mod context;
 pub mod core_surface;
 mod data_impl;
-pub use data_impl::effective_play_mode;
+pub use data_impl::{effective_play_mode, effective_queue_form};
 pub mod from_ctx;
 pub mod query_modes;
 pub(crate) mod queue_logged;

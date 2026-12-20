@@ -314,6 +314,18 @@ pub enum CrackedMessage {
         mode: String,
         is_default: bool,
     },
+    /// What `/queueview` reports: the form in force, and whether it is the
+    /// bot's default rather than the server's own choice.
+    QueueViewIs {
+        form: String,
+        is_default: bool,
+    },
+    /// `/queueview` changed it. `is_default`: the server now follows the bot's
+    /// default.
+    QueueViewSet {
+        form: String,
+        is_default: bool,
+    },
 }
 
 impl CrackedMessage {
@@ -666,6 +678,12 @@ impl Display for CrackedMessage {
             Self::PlayModeSet { mode, is_default } => {
                 f.write_str(&crate::messages::play_mode_set(mode, *is_default))
             },
+            Self::QueueViewIs { form, is_default } => {
+                f.write_str(&crate::messages::queue_view_is(form, *is_default))
+            },
+            Self::QueueViewSet { form, is_default } => {
+                f.write_str(&crate::messages::queue_view_set(form, *is_default))
+            },
             Self::ControlEchoesOn => f.write_str(crate::messages::CONTROL_ECHOES_ON),
             Self::ControlEchoesOff => f.write_str(crate::messages::CONTROL_ECHOES_OFF),
             Self::ButtonOutOfDate => f.write_str(crate::messages::BUTTON_OUT_OF_DATE),
@@ -763,6 +781,40 @@ mod test {
         assert!(set.contains("round_robin"), "{set}");
         let reset = CrackedMessage::PlayModeSet {
             mode: "linear".into(),
+            is_default: true,
+        }
+        .to_string();
+        assert!(reset.contains("the bot's default"), "{reset}");
+    }
+
+    #[test]
+    fn queue_view_messages_name_the_form_and_who_chose_it() {
+        let own = CrackedMessage::QueueViewIs {
+            form: "collapsed".into(),
+            is_default: false,
+        }
+        .to_string();
+        assert!(own.contains("collapsed"), "{own}");
+        assert!(own.contains("queue view"), "{own}");
+        assert!(own.contains("this server's choice"), "{own}");
+
+        let default = CrackedMessage::QueueViewIs {
+            form: "full".into(),
+            is_default: true,
+        }
+        .to_string();
+        assert!(default.contains("full"), "{default}");
+        assert!(default.contains("the bot's default"), "{default}");
+
+        let set = CrackedMessage::QueueViewSet {
+            form: "collapsed".into(),
+            is_default: false,
+        }
+        .to_string();
+        assert!(set.contains("collapsed"), "{set}");
+        assert!(set.contains("queue view"), "{set}");
+        let reset = CrackedMessage::QueueViewSet {
+            form: "full".into(),
             is_default: true,
         }
         .to_string();
