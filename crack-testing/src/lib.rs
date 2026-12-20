@@ -240,7 +240,11 @@ impl<'a> CrackTrackClient<'a> {
 
     /// rusty_ytdl's top hit for `keywords`, or `None` if it found no video.
     async fn rusty_search_track(&self, keywords: &str) -> Result<Option<ResolvedTrack<'a>>, Error> {
-        let video = match self.yt_client.search_one(keywords, None).await? {
+        let video = match self
+            .yt_client
+            .search_one(crack_types::search_text(keywords), None)
+            .await?
+        {
             Some(SearchResult::Video(video)) => video,
             _ => return Ok(None),
         };
@@ -300,7 +304,10 @@ impl<'a> CrackTrackClient<'a> {
 
     /// Resolve a search query and return a single track.
     pub async fn resolve_search_one(&self, query: &str) -> Result<ResolvedTrack<'a>, Error> {
-        let search_results = self.yt_client.search_one(query, None).await?;
+        let search_results = self
+            .yt_client
+            .search_one(crack_types::search_text(query), None)
+            .await?;
         let video = match search_results {
             Some(SearchResult::Video(result)) => result,
             _ => return Err(TrackResolveError::NotFound.into()),
@@ -322,7 +329,10 @@ impl<'a> CrackTrackClient<'a> {
             limit,
             ..Default::default()
         };
-        let results = self.yt_client.search(query, Some(&options)).await?;
+        let results = self
+            .yt_client
+            .search(crack_types::search_text(query), Some(&options))
+            .await?;
         Ok(results
             .into_iter()
             .filter_map(|r| match r {
@@ -340,7 +350,10 @@ impl<'a> CrackTrackClient<'a> {
             limit: 5,
             ..Default::default()
         };
-        let search_results = self.yt_client.search(query, Some(&search_options)).await?;
+        let search_results = self
+            .yt_client
+            .search(crack_types::search_text(query), Some(&search_options))
+            .await?;
         let mut queue = Vec::new();
         for result in search_results {
             let video = match result {
@@ -361,7 +374,10 @@ impl<'a> CrackTrackClient<'a> {
             limit: 5,
             ..Default::default()
         };
-        let search_results = self.yt_client.search(query, Some(&search_options)).await?;
+        let search_results = self
+            .yt_client
+            .search(crack_types::search_text(query), Some(&search_options))
+            .await?;
         let mut queue = Vec::new();
         let mut tasks =
             FuturesUnordered::<Pin<Box<dyn Future<Output = Result<ResolvedTrack, Error>>>>>::new();
@@ -512,7 +528,7 @@ pub async fn suggestion(query: &str) -> Result<Vec<String>, Error> {
 
 /// Get a suggestion from a query. Passthrough to [rusty_ytdl::search::YouTube::suggestion].
 pub async fn suggestion_yt(client: YouTube, query: &str) -> Result<Vec<String>, Error> {
-    let query = query.replace("\"", "");
+    let query = crack_types::search_text(query);
     if query.is_empty() {
         return Ok(Vec::new());
     }

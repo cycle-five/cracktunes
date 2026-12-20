@@ -1191,7 +1191,9 @@ pub async fn queue_aux_metadata(
             )
             .await;
 
-            let res = rusty_ytdl.search_one(search_query, None).await?;
+            let res = rusty_ytdl
+                .search_one(crack_types::search_text(&search_query), None)
+                .await?;
             let res = res.ok_or(CrackedError::Other("No results found"))?;
             let new_aux_metadata = search_result_to_aux_metadata(&res);
 
