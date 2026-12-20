@@ -10,6 +10,18 @@ checks both.
 
 ## Unreleased
 
+## v0.56.0 (2026-12-19)
+
+### Changed
+
+- Looking tracks up for `/play` now shares one limit across the whole bot
+  (`resolve_concurrency`, default 4; before, each list had its own), and
+  servers and people take turns, so one big list cannot make everyone else
+  wait. A list's tracks fill in as each is found, still playing in list order,
+  and a slow track no longer holds up the rest. `/stop` and `/leave` end a
+  load at once. A list added with `mode:next`, a playlist's listing, autoplay
+  and the guessing game are unchanged.
+
 ## v0.55.3 (2026-12-19)
 
 ### Changed

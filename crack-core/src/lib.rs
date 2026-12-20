@@ -404,13 +404,10 @@ pub struct DataInner {
     // No arc, but we need a lifetime?
     // What fundemental limitation comes up that must be solved by this?
     pub ct_client: CrackTrackClient<'static>,
-    /// Where `/play` lookups are answered. ONE per process, built with
-    /// `ct_client` and shared (same `Arc`) with every `MusicData`.
-    pub backend: Arc<dyn crack_music::music::lookup::Backend>,
-    /// The bot-wide lookup line over `backend`. ONE per process, shared (same
-    /// `Arc`) with every `MusicData`; its limit is
-    /// `BotConfig::get_resolve_concurrency`, so it is rebuilt when the settings
-    /// or the backend change.
+    /// The bot-wide lookup line; it owns the backend that answers `/play`
+    /// lookups, built over `ct_client`. ONE per process, shared (same `Arc`)
+    /// with every `MusicData`; its limit is `BotConfig::get_resolve_concurrency`,
+    /// so it is rebuilt when the settings or the client change.
     pub resolver: Arc<crack_music::music::resolver::Resolver>,
     /// The voice connections: the one owner of songbird's manager and calls.
     pub voices: crack_music::music::voice::Voices,
@@ -459,7 +456,9 @@ impl DataInner {
         Self {
             resolver: crack_music::music::resolver::Resolver::new(
                 bot_settings.get_resolve_concurrency(),
-                self.backend.clone(),
+                Arc::new(crack_music::music::lookup::LocalBackend::new(
+                    self.ct_client.clone(),
+                )),
             ),
             bot_settings,
             ..self.clone()
@@ -482,9 +481,8 @@ impl DataInner {
         Self {
             resolver: crack_music::music::resolver::Resolver::new(
                 self.bot_settings.get_resolve_concurrency(),
-                backend.clone(),
+                backend,
             ),
-            backend,
             ct_client,
             ..self.clone()
         }
@@ -615,9 +613,8 @@ impl Default for DataInner {
             ct_client: CrackTrackClient::default(),
             resolver: crack_music::music::resolver::Resolver::new(
                 DEFAULT_RESOLVE_CONCURRENCY,
-                backend.clone(),
+                backend,
             ),
-            backend,
             voices,
             queues,
             bot_settings: Default::default(),
@@ -720,7 +717,6 @@ impl Data {
             database_pool: self.database_pool.clone(),
             voices: self.voices.clone(),
             ct_client: self.ct_client.clone(),
-            backend: self.backend.clone(),
             resolver: self.resolver.clone(),
             http_client: self.http_client.clone(),
             audit_tx: self.audit_tx.clone(),
@@ -1021,11 +1017,6 @@ msg_on_dc:     false
         assert!(data.voices.same_manager(&data.music_data().voices));
         assert!(Arc::ptr_eq(&music.autoplay_buffer, &data.autoplay_buffer));
         assert!(
-            Arc::ptr_eq(&music.backend, &data.music_data().backend),
-            "one backend for the process, not one per call"
-        );
-        assert!(Arc::ptr_eq(&music.backend, &data.backend));
-        assert!(
             Arc::ptr_eq(&music.resolver, &data.music_data().resolver),
             "one resolver for the process, not one per call"
         );
@@ -1036,10 +1027,9 @@ msg_on_dc:     false
             ..BotConfig::default()
         });
         assert_eq!(tuned.resolver.snapshot().limit, 7);
-        assert!(Arc::ptr_eq(&tuned.backend, &data.backend));
         let rebuilt = tuned.with_ct_client(CrackTrackClient::default());
         assert_eq!(rebuilt.resolver.snapshot().limit, 7);
-        assert!(!Arc::ptr_eq(&rebuilt.backend, &tuned.backend));
+        assert!(!Arc::ptr_eq(&rebuilt.resolver, &tuned.resolver));
         assert!(Arc::ptr_eq(&music.guild_cache_map, &data.guild_cache_map));
         assert!(Arc::ptr_eq(
             &music.guild.guild_settings_map,

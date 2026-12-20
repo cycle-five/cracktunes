@@ -23,6 +23,8 @@ pub async fn disconnect(
     // Only a leave that happened is recorded: a failed one (gateway down) leaves
     // the Call and its queue in place.
     if let Ok(voice) = &result {
+        // The queue is gone: lookups still out for its places end with it.
+        data.resolver.cancel_guild(guild_id);
         data.queues.discard(guild_id);
         if discarded > 0 {
             emit(
@@ -123,6 +125,74 @@ mod test {
             .await
             .expect("an unconnected Call leaves Ok");
         assert_eq!(data.queues.len_of(G), 0);
+    }
+
+    /// A lookup of `G` that never returns, started on `data`'s resolver.
+    fn hanging_lookup(
+        data: &MusicData,
+    ) -> tokio::task::JoinHandle<
+        Result<crate::music::lookup::Found, crate::music::resolver::RunError>,
+    > {
+        use crate::music::{lookup::*, resolver::*, view::Requester};
+        let resolver = data.resolver.clone();
+        tokio::spawn(async move {
+            resolver
+                .run(
+                    Job {
+                        guild: G,
+                        owner: Requester::User(serenity::all::UserId::new(9)),
+                        kind: Kind::List,
+                        block: None,
+                        place: None,
+                        label: "q".to_owned(),
+                    },
+                    Lookup {
+                        query: crack_types::QueryType::Keywords("q".to_owned()),
+                        at: For::Back,
+                    },
+                )
+                .await
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn leaving_ends_the_servers_lookups() {
+        use crate::music::resolver::{Resolver, RunError};
+        let (data, _rx) = data_with_audit();
+        let scripted =
+            std::sync::Arc::new(crate::music::lookup::ScriptedBackend::new().hanging("q"));
+        let data = MusicData {
+            resolver: Resolver::new(4, scripted),
+            ..data
+        };
+        register(&data, 1).await;
+        let lookup = hanging_lookup(&data);
+        tokio::task::yield_now().await;
+        disconnect(&data, G, Actor::bot(BotReason::IdleTimeout))
+            .await
+            .expect("an unconnected Call leaves Ok");
+        assert!(matches!(lookup.await.unwrap(), Err(RunError::Cancelled)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_leave_leaves_the_lookups_running() {
+        use crate::music::resolver::Resolver;
+        let (data, _rx) = data_with_audit();
+        let scripted =
+            std::sync::Arc::new(crate::music::lookup::ScriptedBackend::new().hanging("q"));
+        let data = MusicData {
+            resolver: Resolver::new(4, scripted),
+            ..data
+        };
+        let lookup = hanging_lookup(&data);
+        tokio::task::yield_now().await;
+        // No Call is registered, so the leave fails.
+        assert!(disconnect(&data, G, Actor::bot(BotReason::IdleTimeout))
+            .await
+            .is_err());
+        tokio::task::yield_now().await;
+        assert!(!lookup.is_finished());
+        lookup.abort();
     }
 
     #[tokio::test]
