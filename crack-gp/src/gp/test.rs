@@ -149,6 +149,7 @@ fn resubmit_replaces() {
             replaced: false,
             submitted: 1,
             everyone_in: false,
+            of: 0,
             generation: 1
         }
     );
@@ -2920,16 +2921,20 @@ fn user_players(players: &[(UserId, String)]) -> Vec<(crack_model::UserRef, Stri
 }
 
 fn wrong_prompt_game(data: &GpData) -> GpWindowOpened {
+    wrong_prompt_game_with(data, &["one", "two", "three"], 1)
+}
+
+fn wrong_prompt_game_with(data: &GpData, pairs: &[&str], rounds: usize) -> GpWindowOpened {
     use crate::gp_prompts::WrongPromptPair;
 
-    let deck = ["one", "two", "three"]
-        .into_iter()
+    let deck = pairs
+        .iter()
         .map(|name| WrongPromptPair {
             majority: format!("{name} majority"),
             alternate: format!("{name} alternate"),
         })
         .collect();
-    data.gp_start_wrong_prompt(G, A, "alice".into(), VC, TC, deck, 1, 90, None, NOW)
+    data.gp_start_wrong_prompt(G, A, "alice".into(), VC, TC, deck, rounds, 90, None, NOW)
         .unwrap()
 }
 
@@ -3141,4 +3146,103 @@ fn wrong_prompt_unheard_and_empty_ballots_retry_with_fresh_pairs() {
     let third_card = data.gp_wrong_prompt_card(G, third.generation, A).unwrap();
     assert_ne!(card, third_card);
     assert_ne!(second_card, third_card);
+}
+
+#[test]
+fn wrong_prompt_ends_when_a_retry_used_the_last_pair() {
+    let data = data();
+    let members = vec![A, B, C, D];
+    let first = wrong_prompt_game_with(&data, &["one", "two"], 2);
+    data.gp_prepare_wrong_prompt(G, first.generation, members.clone(), &mut rng(), NOW)
+        .unwrap();
+    let track = submit_wrong_prompt(&data, &first);
+    let GpNext::Retry { next, .. } = play_wrong_prompt_attempt(&data, track, GpPlayed::CutShort)
+    else {
+        panic!("fewer than four songs heard should retry");
+    };
+    let GpNext::Window(second) = *next else {
+        panic!("the second pair is still in the deck");
+    };
+    data.gp_prepare_wrong_prompt(G, second.generation, members.clone(), &mut rng(), NOW)
+        .unwrap();
+    let odd_player = members
+        .iter()
+        .copied()
+        .find(|&player| {
+            data.gp_wrong_prompt_card(G, second.generation, player)
+                .unwrap()
+                .ends_with("alternate")
+        })
+        .unwrap();
+    let track = submit_wrong_prompt(&data, &second);
+    let GpNext::Discuss(discussion) = play_wrong_prompt_attempt(&data, track, GpPlayed::Heard)
+    else {
+        panic!("all four clips played");
+    };
+    let ballot = data
+        .gp_open_wrong_prompt_ballot(G, discussion.generation, discussion.closes_at)
+        .unwrap();
+    let odd = game(&data).rounds[0]
+        .tracks
+        .iter()
+        .position(|t| t.submitter == odd_player)
+        .unwrap();
+    let voter = game(&data).rounds[0].tracks[(odd + 1) % 4].submitter;
+    data.gp_wrong_prompt_vote(G, ballot.generation, voter, odd, ballot.closes_at - 1)
+        .unwrap();
+    let finished = data
+        .gp_finish_wrong_prompt_ballot(G, ballot.generation, ballot.closes_at)
+        .unwrap();
+    assert!(finished.result.is_some(), "the round counted");
+    let GpNext::Retry {
+        round_idx,
+        reason,
+        next,
+        ..
+    } = finished.next
+    else {
+        panic!("round two has no pair left");
+    };
+    assert_eq!(round_idx, 1);
+    assert_eq!(reason, "All prompt pairs have been used.");
+    assert!(matches!(*next, GpNext::Finished(_)));
+}
+
+#[test]
+fn wrong_prompt_retries_when_the_alternate_player_sends_nothing() {
+    let data = data();
+    let e = UserId::new(600);
+    let members = vec![A, B, C, D, e];
+    let opened = wrong_prompt_game(&data);
+    data.gp_prepare_wrong_prompt(G, opened.generation, members.clone(), &mut rng(), NOW)
+        .unwrap();
+    let odd = members
+        .iter()
+        .copied()
+        .find(|&player| {
+            data.gp_wrong_prompt_card(G, opened.generation, player)
+                .unwrap()
+                .ends_with("alternate")
+        })
+        .unwrap();
+    for player in members.iter().copied().filter(|&player| player != odd) {
+        let generation = data.gp_submission_generation(G, player).unwrap();
+        let outcome = data
+            .gp_submit_if(
+                G,
+                player,
+                player.to_string(),
+                track(&player.to_string()),
+                &members,
+                generation,
+            )
+            .unwrap();
+        assert_eq!(outcome.of, members.len(), "the dealt roster is counted");
+    }
+    let closed = data.gp_close_window(G, A, &mut rng(), NOW + 1).unwrap();
+    let GpNext::Retry { reason, next, .. } = closed.next else {
+        panic!("a round without the alternate prompt cannot be played");
+    };
+    assert_eq!(reason, "The alternate prompt had no submission.");
+    assert!(matches!(*next, GpNext::Window(_)), "a fresh pair is dealt");
 }

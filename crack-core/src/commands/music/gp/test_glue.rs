@@ -279,6 +279,7 @@ fn command_registration() {
             assert_eq!(
                 params,
                 vec![
+                    "mode",
                     "category",
                     "rounds",
                     "timer",
@@ -286,19 +287,18 @@ fn command_registration() {
                     "clip_start",
                     "clip_length",
                     "reveal",
-                    "results",
-                    "mode"
+                    "results"
                 ]
             );
-            assert!(!sub.parameters[0].required, "no category is Random");
+            assert!(!sub.parameters[1].required, "no category is Random");
             let reveal = sub.parameters.iter().find(|p| p.name == "reveal").unwrap();
             assert_eq!(reveal.choices.len(), 2, "after each song, or at the end");
             let mode = sub.parameters.iter().find(|p| p.name == "mode").unwrap();
             assert_eq!(mode.choices.len(), 2);
             assert_eq!(mode.choices[0].name, "Classic GP");
             assert_eq!(mode.choices[1].name, "Wrong Prompt");
-            assert!(sub.parameters[0].choices.is_empty());
-            assert!(sub.parameters[0].autocomplete_callback.is_some());
+            assert!(sub.parameters[1].choices.is_empty());
+            assert!(sub.parameters[1].autocomplete_callback.is_some());
             // Nothing is required; everything has a default.
             assert!(sub.parameters.iter().all(|p| !p.required));
         }

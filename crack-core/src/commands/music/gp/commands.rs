@@ -522,6 +522,9 @@ async fn gp_category_autocomplete<'a>(
 )]
 pub async fn gp_start(
     ctx: Context<'_>,
+    // Before `category`: its autocomplete reads `mode`, and Discord only
+    // passes the options already filled in, which hosts fill in order.
+    #[description = "Play Classic GP (default) or Wrong Prompt."] mode: Option<GpModeChoice>,
     #[description = "Choose a category or theme for your mode. Defaults to Random."]
     #[autocomplete = "gp_category_autocomplete"]
     category: Option<GpCategorySelection>,
@@ -548,7 +551,6 @@ pub async fn gp_start(
     reveal: Option<GpRevealChoice>,
     #[description = "Sum each round up in a results embed when it ends (default yes; always on with reveal:round)."]
     results: Option<bool>,
-    #[description = "Play Classic GP (default) or Wrong Prompt."] mode: Option<GpModeChoice>,
 ) -> Result<(), Error> {
     let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
     let data = ctx.data();
@@ -721,16 +723,17 @@ pub async fn gp_start(
                 reveal,
                 round_results,
                 cleared_queue,
+                capped_from: (opened.total_rounds < rounds).then_some(rounds),
             }
             .into(),
             true,
         )
         .await;
+    // The game exists and owns playback by now, so a lost acknowledgement must
+    // not stop its first round from opening: returning here would strand it
+    // until `/gp end`.
     if let Err(e) = acknowledgement {
-        if !wrong_prompt {
-            return Err(e.into());
-        }
-        tracing::warn!("gp: acknowledging Wrong Prompt start in {guild_id}: {e}");
+        tracing::warn!("gp: acknowledging the start in {guild_id}: {e}");
     }
 
     let pb = gp_playback(ctx, guild_id);
@@ -892,7 +895,7 @@ pub async fn gp_submit_internal(ctx: Context<'_>, query: String) -> CrackedResul
         title,
         replaced: outcome.replaced,
         submitted: outcome.submitted,
-        of: vc_members.len(),
+        of: outcome.of,
     })
 }
 

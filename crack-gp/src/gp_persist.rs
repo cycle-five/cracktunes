@@ -522,6 +522,17 @@ fn validate_wrong_prompt(game: &GpGame) -> Result<(), GpLoadError> {
             "Wrong Prompt round count does not match the game".into(),
         ));
     }
+    // Every phase but Finished plays the current round as Wrong Prompt, which
+    // needs its private entry: without one, closing the window would start
+    // Classic clips and the discussion would find no round to run.
+    if game.phase != GpPhase::Finished
+        && !matches!(mode.rounds.get(game.current_round), Some(Some(_)))
+    {
+        return Err(GpLoadError(format!(
+            "Wrong Prompt round {} has no private entry",
+            game.current_round
+        )));
+    }
     let in_ballot = matches!(game.phase, GpPhase::Discussing | GpPhase::Voting);
     if in_ballot && game.wrong_prompt_window().is_none() {
         return Err(GpLoadError(
@@ -1384,6 +1395,13 @@ mod test {
         assert!(
             GpGame::from_saved(&s).is_err(),
             "current round past the end"
+        );
+
+        let mut s = good.clone();
+        s.game.wrong_prompt = Some(serde_json::json!({"deck": [], "rounds": [null]}));
+        assert!(
+            GpGame::from_saved(&s).is_err(),
+            "a Wrong Prompt game must have the current round's private entry"
         );
 
         // Finished games may point past the last round; that is what finished means.

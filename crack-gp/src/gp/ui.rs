@@ -32,6 +32,7 @@ use crack_model::{
     UserRef,
 };
 use crack_types::discord::ToRef;
+use std::borrow::Cow;
 
 /// A submitted song's title is third-party text; YouTube caps titles at 100,
 /// so a real one is never cut and only a pathological one is.
@@ -79,6 +80,8 @@ pub enum GpCard {
         reveal: GpReveal,
         round_results: bool,
         cleared_queue: bool,
+        /// The rounds asked for, when the chosen themes had fewer pairs.
+        capped_from: Option<usize>,
     },
 }
 
@@ -399,7 +402,7 @@ pub enum WrongPromptCard {
     Voided {
         round_idx: usize,
         total_rounds: usize,
-        reason: &'static str,
+        reason: Cow<'static, str>,
     },
 }
 
@@ -719,9 +722,10 @@ impl std::fmt::Display for GpCard {
                 reveal,
                 round_results,
                 cleared_queue,
+                capped_from,
             } => {
                 return f.write_str(&format!(
-                    "{} {} {} {} — {} {}{}{}{}{}",
+                    "{} {} {} {} — {} {}{}{}{}{}{}",
                     GP_STARTED,
                     rounds,
                     GP_STARTED_ROUNDS,
@@ -751,6 +755,12 @@ impl std::fmt::Display for GpCard {
                         format!(" {}", GP_QUEUE_CLEARED)
                     } else {
                         String::new()
+                    },
+                    match capped_from {
+                        Some(asked) => format!(
+                            " You asked for {asked} rounds, but the chosen themes only have {rounds} prompt pairs."
+                        ),
+                        None => String::new(),
                     }
                 ))
             },
@@ -1540,6 +1550,7 @@ mod tests {
             reveal: GpReveal::Song,
             round_results: true,
             cleared_queue: false,
+            capped_from: None,
         }));
         assert_eq!(
             render(&plain, &RenderCx::default()),
@@ -1560,6 +1571,7 @@ mod tests {
             reveal: GpReveal::Song,
             round_results: true,
             cleared_queue: false,
+            capped_from: None,
         }));
         assert_eq!(
             render(&clipped, &RenderCx::default()),
@@ -1581,6 +1593,7 @@ mod tests {
             reveal: GpReveal::Song,
             round_results: true,
             cleared_queue: false,
+            capped_from: None,
         }));
         let s = msg.to_string();
         assert!(s.starts_with(&format!("{} 5", GP_STARTED)), "{s}");
@@ -1594,6 +1607,7 @@ mod tests {
             reveal: GpReveal::Round,
             round_results: true,
             cleared_queue: true,
+            capped_from: None,
         }));
         assert!(msg.to_string().ends_with(&format!(" {}", GP_QUEUE_CLEARED)));
         let s = msg.to_string();
@@ -1609,6 +1623,7 @@ mod tests {
             reveal: GpReveal::Song,
             round_results: true,
             cleared_queue: false,
+            capped_from: None,
         }));
         let s = msg.to_string();
         assert!(s.ends_with(GP_STARTED_REVEAL_SONG), "{s}");
@@ -1621,8 +1636,24 @@ mod tests {
             reveal: GpReveal::Song,
             round_results: false,
             cleared_queue: false,
+            capped_from: None,
         }));
         let s = msg.to_string();
         assert!(s.ends_with(GP_STARTED_NO_RESULTS), "{s}");
+        let msg = CrackedMessage::Gp(Box::new(GpCard::Started {
+            category: "🎬 Movies".into(),
+            rounds: 6,
+            timer_secs: 90,
+            clip: None,
+            reveal: GpReveal::Round,
+            round_results: true,
+            cleared_queue: false,
+            capped_from: Some(10),
+        }));
+        let s = msg.to_string();
+        assert!(
+            s.ends_with("You asked for 10 rounds, but the chosen themes only have 6 prompt pairs."),
+            "{s}"
+        );
     }
 }

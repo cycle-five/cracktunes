@@ -9,6 +9,7 @@ use crack_testing::ResolvedTrack;
 use rand::{seq::SliceRandom, Rng};
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     sync::Arc,
     time::Duration,
@@ -915,7 +916,10 @@ impl GpGame {
         let prompt_message = round.prompt_message;
         let next = if let Some(wrong) = self.wrong_prompt_round(idx) {
             if count < GP_WRONG_PROMPT_MIN_PLAYERS {
-                self.retry_wrong_prompt(now, "Fewer than four players submitted a song.")
+                self.retry_wrong_prompt(
+                    now,
+                    format!("Fewer than {GP_WRONG_PROMPT_MIN_PLAYERS} players submitted a song."),
+                )
             } else if !self.rounds[idx]
                 .tracks
                 .iter()
@@ -962,7 +966,7 @@ impl GpGame {
             return GpNext::Retry {
                 round_idx: self.current_round,
                 total_rounds: self.rounds.len(),
-                reason: "All prompt pairs have been used.",
+                reason: "All prompt pairs have been used.".into(),
                 next: Box::new(self.finish()),
             };
         }
@@ -975,7 +979,7 @@ impl GpGame {
         GpNext::Finished(self.sorted_scores())
     }
 
-    fn retry_wrong_prompt(&mut self, now: i64, reason: &'static str) -> GpNext {
+    fn retry_wrong_prompt(&mut self, now: i64, reason: impl Into<Cow<'static, str>>) -> GpNext {
         let next = if self
             .wrong_prompt
             .as_ref()
@@ -989,7 +993,7 @@ impl GpGame {
         GpNext::Retry {
             round_idx: self.current_round,
             total_rounds: self.rounds.len(),
-            reason,
+            reason: reason.into(),
             next: Box::new(next),
         }
     }
@@ -1001,7 +1005,10 @@ impl GpGame {
             .iter()
             .filter(|t| t.played == GpPlayed::Heard);
         if heard.clone().count() < GP_WRONG_PROMPT_MIN_PLAYERS {
-            return self.retry_wrong_prompt(now, "Fewer than four tracks could be heard.");
+            return self.retry_wrong_prompt(
+                now,
+                format!("Fewer than {GP_WRONG_PROMPT_MIN_PLAYERS} tracks could be heard."),
+            );
         }
         let wrong = self.wrong_prompt_round(idx).expect("wrong prompt round");
         if !heard.any(|t| Some(t.submitter) == wrong.odd_player) {
@@ -1086,7 +1093,7 @@ pub enum GpNext {
     Retry {
         round_idx: usize,
         total_rounds: usize,
-        reason: &'static str,
+        reason: Cow<'static, str>,
         next: Box<GpNext>,
     },
     /// Final scores, sorted.
@@ -1124,6 +1131,9 @@ pub struct GpSubmitOutcome {
     pub submitted: usize,
     /// Every non-bot member of the voice channel has a song in.
     pub everyone_in: bool,
+    /// Who the window waits for: the dealt roster in Wrong Prompt, else the
+    /// voice channel's members.
+    pub of: usize,
     /// Pass to `gp_close_window_if` to close early.
     pub generation: u64,
 }
@@ -1566,6 +1576,7 @@ impl GpData {
             replaced,
             submitted,
             everyone_in,
+            of: members.len(),
             generation: game.generation,
         })
     }
