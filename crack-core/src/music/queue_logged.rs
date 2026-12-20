@@ -477,6 +477,11 @@ struct ListJob<'a> {
     user: UserId,
     username: String,
     queries: Vec<QueryType>,
+    /// The mode the guild's queue plays in. 🪤 The lease below is taken on
+    /// [`MusicData`], which knows no settings and so sets no mode: a list
+    /// loaded into a fresh queue (after a restart or a `/leave`) played
+    /// linear whatever the guild's setting, v0.55.0 to v0.56.2.
+    mode: crack_music::music::play_order::PlayMode,
 }
 
 /// Put every query of `job` in the queue at once as loading places of one
@@ -520,6 +525,7 @@ where
         user,
         username,
         queries,
+        mode,
     } = job;
     let total = queries.len();
     let mut outcome = ListOutcome {
@@ -538,6 +544,7 @@ where
         Ok(guard) => guard,
         Err(e) => return (outcome, Err(e)),
     };
+    ops::set_mode(&guard, mode);
     // One block for the whole list; each place stops loading as it is given up
     // or filled, and the block when the last of them is.
     let reservations = ops::reserve_many(
@@ -767,6 +774,7 @@ pub async fn queue_keyword_list_back(
         user,
         username,
         queries,
+        mode: crate::music::effective_play_mode(&ctx.data(), guild_id).await,
     };
     let (outcome, result) = load_list(
         &PoiseReplies(ctx),
@@ -1829,6 +1837,7 @@ mod list_tests {
     use crate::messaging::test_support::{FakeReplies, ReplyOp};
     use crack_music::music::lookup::{Found, LookupError, ScriptedBackend};
     use crack_music::music::ops::test_support::{fake_player, test_music_data, GUILD};
+    use crack_music::music::play_order::PlayMode;
     use crack_music::music::player::FakeCall;
     use crack_music::music::resolver::Resolver;
     use serenity::async_trait;
@@ -1946,6 +1955,7 @@ mod list_tests {
             user: USER,
             username: "tester".to_owned(),
             queries,
+            mode: PlayMode::Linear,
         }
     }
 
@@ -2111,6 +2121,27 @@ mod list_tests {
         assert!(result.is_ok());
         assert_eq!(outcome.queued, 3);
         assert_eq!(outcome.missing, ["q0"]);
+    }
+
+    /// v0.55.0 to v0.56.2 left a fresh queue linear: only a lease taken
+    /// through `Data` set the mode, and the list load takes its own.
+    #[tokio::test(start_paused = true)]
+    async fn a_list_sets_the_queue_to_the_guilds_play_mode() {
+        let script = Arc::new(Probe::new(ScriptedBackend::new()));
+        let data = over(test_music_data(), &script, 4);
+        let replies = FakeReplies::default();
+        assert_eq!(
+            data.queues.get(GUILD).mode(),
+            PlayMode::Linear,
+            "a fresh queue"
+        );
+        let round_robin = ListJob {
+            mode: PlayMode::RoundRobin,
+            ..job(&data, queries(2))
+        };
+        let (outcome, _) = load_list(&replies, &7, round_robin, |_, _, _| {}, || async {}).await;
+        assert_eq!(outcome.queued, 2);
+        assert_eq!(data.queues.get(GUILD).mode(), PlayMode::RoundRobin);
     }
 
     /// v0.56.0 awaited the redraw inline: with a redraw of 30 s begun at 4 s,

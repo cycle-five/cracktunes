@@ -10,6 +10,15 @@ checks both.
 
 ## Unreleased
 
+## v0.56.3 (2026-12-20)
+
+### Fixed
+
+- A playlist queued into an empty queue (after a restart, or after the bot
+  left the voice channel) played in plain queue order even on a server set to
+  round robin, until someone queued a single track. The playlist load now
+  applies the server's play mode itself. Present since v0.55.0.
+
 ## v0.56.2 (2026-12-20)
 
 ### Fixed
