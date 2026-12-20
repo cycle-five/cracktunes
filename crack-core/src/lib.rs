@@ -370,6 +370,11 @@ pub struct DataInner {
         serenity::GuildId,
         Arc<tokio::sync::Mutex<crate::messaging::status::StatusSlot>>,
     >,
+    /// Per-guild queue message; see `messaging::queue_panel`.
+    pub queue_panels: dashmap::DashMap<
+        serenity::GuildId,
+        Arc<tokio::sync::Mutex<crate::messaging::queue_panel::QueueSlot>>,
+    >,
     /// Per-guild notice of tracks that failed to play; see
     /// `messaging::track_failed`.
     pub failure_notices: dashmap::DashMap<
@@ -640,6 +645,7 @@ impl Default for DataInner {
             playback_owners: Arc::default(),
             queue_locks: Arc::default(),
             status_slots: Default::default(),
+            queue_panels: Default::default(),
             failure_notices: Default::default(),
             np_presses: crate::messaging::throttle::Throttle::new(
                 crate::messaging::buttons::NP_PRESS_WINDOW,

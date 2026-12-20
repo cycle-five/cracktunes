@@ -773,8 +773,11 @@ mod tests {
         };
         let sent = transport.sent.lock().unwrap();
         assert_eq!(sent.len(), 2);
-        assert_eq!(ids(&sent[0]), ["<<", "<", ">", ">>", "collapse"]);
-        assert_eq!(ids(&sent[1]), ["expand"]);
+        assert_eq!(
+            ids(&sent[0]),
+            ["q:first", "q:prev:0", "q:next:1", "q:last", "q:collapse:0"]
+        );
+        assert_eq!(ids(&sent[1]), ["q:expand:0"]);
     }
 
     /// A transport that runs `press` once, during the first edit: a button
@@ -912,8 +915,11 @@ mod tests {
         .await;
         assert_eq!(end.form, QueueForm::Collapsed);
         assert_eq!(edits.len(), 2);
-        assert_eq!(edits[0], ["<<", "<", ">", ">>", "collapse"]);
-        assert_eq!(edits[1], ["expand"]);
+        assert_eq!(
+            edits[0],
+            ["q:first", "q:prev:0", "q:next:1", "q:last", "q:collapse:0"]
+        );
+        assert_eq!(edits[1], ["q:expand:0"]);
     }
 
     fn entries_of_45() -> Vec<crack_music::music::view::QueueEntry> {

@@ -215,6 +215,16 @@ impl EventHandler for SerenityHandler {
             {
                 crate::messaging::buttons::handle(&self.data, ctx, mci).await;
             },
+            // Queue panel buttons: routed by custom-id prefix, like `np:`.
+            FullEvent::InteractionCreate {
+                interaction: Interaction::Component(mci),
+            } if mci
+                .data
+                .custom_id
+                .starts_with(crate::messaging::queue_panel::Q_PREFIX) =>
+            {
+                crate::messaging::queue_panel::handle(&self.data, ctx, mci).await;
+            },
             // Voice room panel buttons (`room:`), and the modals some of them
             // open (`roomm:`). Neither prefix starts with the other.
             FullEvent::InteractionCreate {

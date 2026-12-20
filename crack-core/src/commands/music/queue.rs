@@ -5,10 +5,9 @@ use crate::{
     handlers::track_end::ModifyQueueHandler,
     messaging::{
         courier,
-        interface::{create_queue_btns, create_queue_embed},
         message::CrackedMessage,
         messages::QUEUE_EXPIRED,
-        queue_summary::create_collapsed_queue_embed,
+        queue_panel::{self, View},
         render::Rendered,
         transport::DiscordTransport,
     },
@@ -91,28 +90,22 @@ pub(crate) async fn render_queue_message(
     entries: &[QueueEntry],
     state: QueueMessageState,
 ) -> (Rendered, QueueMessageState) {
-    let num_pages = calculate_num_pages(entries);
-    let state = QueueMessageState {
-        page: min(state.page, num_pages - 1),
-        ..state
-    };
-    let card = match state.form {
-        QueueForm::Full => create_queue_embed(entries, state.page).await,
-        QueueForm::Collapsed => {
-            let queue = data.queue(guild);
-            // The position of the snapshot's current track, not of whichever
-            // track is current by now.
-            let position = match entries.first() {
-                Some(current) => queue.playback_of(current.id).await,
-                None => None,
-            }
-            .map_or(Duration::ZERO, |playback| playback.position);
-            create_collapsed_queue_embed(entries, &queue.blocks(), position)
+    let (rendered, view) = queue_panel::render(
+        data,
+        guild,
+        entries,
+        View {
+            page: state.page,
+            form: state.form,
         },
-    };
+    )
+    .await;
     (
-        Rendered::card(card).with_rows(create_queue_btns(state.form, state.page, num_pages)),
-        state,
+        rendered,
+        QueueMessageState {
+            page: view.page,
+            form: view.form,
+        },
     )
 }
 
@@ -284,11 +277,18 @@ mod pins {
         let (rendered, kept) =
             render_queue_message(&data, GUILD, &entries, state(1, QueueForm::Full)).await;
         assert_eq!(kept, state(1, QueueForm::Full));
-        assert_eq!(button_ids(&rendered), ["<<", "<", ">", ">>", "collapse"]);
+        assert_eq!(
+            button_ids(&rendered),
+            ["q:first", "q:prev:0", "q:next:2", "q:last", "q:collapse:1"]
+        );
         let card = &rendered.cards[0];
         assert_eq!(
             card.footer.as_ref().unwrap().text,
-            create_queue_embed(&entries, 1).await.footer.unwrap().text
+            crate::messaging::interface::create_queue_embed(&entries, 1)
+                .await
+                .footer
+                .unwrap()
+                .text
         );
     }
 
@@ -299,7 +299,7 @@ mod pins {
         let (rendered, kept) =
             render_queue_message(&data, GUILD, &entries, state(1, QueueForm::Collapsed)).await;
         assert_eq!(kept.form, QueueForm::Collapsed);
-        assert_eq!(button_ids(&rendered), ["expand"]);
+        assert_eq!(button_ids(&rendered), ["q:expand:1"]);
         let footer = rendered.cards[0].footer.as_ref().unwrap().text.clone();
         assert!(footer.contains("Track 1 of 25"), "{footer}");
     }
