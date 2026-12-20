@@ -1043,14 +1043,21 @@ pub async fn gp_saved(ctx: Context<'_>) -> Result<(), Error> {
         .await?;
         return Ok(());
     }
-    get_call_or_join_author(ctx).await?;
+    crate::commands::music_utils::voice_or_join_author(ctx).await?;
     let reply = courier::reply_as(
         ctx,
         GpCard::Line("Queuing your saved GP songs.".into()).into(),
         true,
     )
     .await?;
-    let message = reply.into_message().await?;
-    crate::commands::music::doplay::queue_aux_metadata(ctx, &tracks, message).await?;
+    // Through the list loader, as playlists load: every song takes its place
+    // at once, the lookups run in parallel, and the reply ends with what was
+    // queued and what could not be found.
+    let queries = tracks
+        .into_iter()
+        .map(crack_types::QueryType::VideoLink)
+        .collect();
+    let mut trace = crate::music::queue::PlayTrace::default();
+    crate::music::queue::queue_keyword_list_back(ctx, queries, &reply, &mut trace).await?;
     Ok(())
 }

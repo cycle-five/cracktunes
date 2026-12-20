@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO gp_saved_playlist (user_id, playlist_id) VALUES ($1, $2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a8e95d1d1dc3bb486ff38b262b828afffc3a5cd06e73efd66918cd59887aaaf4"
+}

@@ -1,10 +1,14 @@
 //! Private GP bookmarks backed by playlists. All writes for one owner serialize
 //! on the user row, including the URL duplicate check and first-list creation.
-use super::{Metadata, MetadataRead, User};
+use super::User;
 use crack_common::{errors::CrackedError, CrackedResult};
-use crack_types::NewAuxMetadata;
 use songbird::input::AuxMetadata;
 use sqlx::PgPool;
+
+/// The name a new saved list takes. It is an ordinary playlist row, so the
+/// `/playlist` commands can see it; when the owner already has a playlist by
+/// this name, the new list takes the first free "GP saved N" instead.
+const LIST_NAME: &str = "GP saved";
 
 pub async fn save(
     pool: &PgPool,
@@ -21,39 +25,49 @@ pub async fn save(
         .ok_or(CrackedError::Other("This song has no playable URL."))?;
     User::insert_or_update_user(pool, owner, username).await?;
     let mut tx = pool.begin().await?;
-    sqlx::query("SELECT id FROM public.user WHERE id = $1 FOR UPDATE")
-        .bind(owner)
-        .execute(&mut *tx)
+    sqlx::query!("SELECT id FROM public.user WHERE id = $1 FOR UPDATE", owner)
+        .fetch_one(&mut *tx)
         .await?;
-    let existing: Option<i32> =
-        sqlx::query_scalar("SELECT playlist_id FROM gp_saved_playlist WHERE user_id = $1")
-            .bind(owner)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let existing = sqlx::query_scalar!(
+        "SELECT playlist_id FROM gp_saved_playlist WHERE user_id = $1",
+        owner
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
     let playlist = match existing {
         Some(id) => id,
         None => {
-            let id: i32 = sqlx::query_scalar(
-                "INSERT INTO playlist (name, user_id) VALUES ('GP saved', $1) RETURNING id",
+            let taken = sqlx::query_scalar!(
+                "SELECT name FROM playlist WHERE user_id = $1 AND name LIKE 'GP saved%'",
+                owner
             )
-            .bind(owner)
+            .fetch_all(&mut *tx)
+            .await?;
+            let name = free_name(&taken);
+            let id = sqlx::query_scalar!(
+                "INSERT INTO playlist (name, user_id) VALUES ($1, $2) RETURNING id",
+                name,
+                owner
+            )
             .fetch_one(&mut *tx)
             .await?;
-            sqlx::query("INSERT INTO gp_saved_playlist (user_id, playlist_id) VALUES ($1, $2)")
-                .bind(owner)
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query!(
+                "INSERT INTO gp_saved_playlist (user_id, playlist_id) VALUES ($1, $2)",
+                owner,
+                id
+            )
+            .execute(&mut *tx)
+            .await?;
             id
         },
     };
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM playlist_track pt
+    let exists = sqlx::query_scalar!(
+        r#"SELECT EXISTS(SELECT 1 FROM playlist_track pt
          JOIN metadata m ON m.id = pt.metadata_id
-         WHERE pt.playlist_id = $1 AND m.source_url = $2)",
+         WHERE pt.playlist_id = $1 AND m.source_url = $2) AS "exists!""#,
+        playlist,
+        url
     )
-    .bind(playlist)
-    .bind(url)
     .fetch_one(&mut *tx)
     .await?;
     if exists {
@@ -63,62 +77,65 @@ pub async fn save(
     // Store our own full-song metadata: never reuse a row containing a clip offset.
     let super::metadata::MetadataAnd::Track(metadata, _) =
         super::metadata::aux_metadata_to_db_structures(aux, guild, channel)?;
-    let id: i32 = sqlx::query_scalar(
+    let id = sqlx::query_scalar!(
         "INSERT INTO metadata
          (source_url, title, track, artist, album, thumbnail, start_time,
           duration, date, channels, channel, sample_rate)
          VALUES ($1, $2, $3, $4, $5, $6, 0, $7, $8, $9, $10, $11)
          RETURNING id",
+        url,
+        metadata.title,
+        metadata.track,
+        metadata.artist,
+        metadata.album,
+        metadata.thumbnail,
+        metadata.duration,
+        metadata.date,
+        metadata.channels,
+        metadata.channel,
+        metadata.sample_rate
     )
-    .bind(url)
-    .bind(&metadata.title)
-    .bind(&metadata.track)
-    .bind(&metadata.artist)
-    .bind(&metadata.album)
-    .bind(&metadata.thumbnail)
-    .bind(metadata.duration)
-    .bind(metadata.date)
-    .bind(metadata.channels)
-    .bind(&metadata.channel)
-    .bind(metadata.sample_rate)
     .fetch_one(&mut *tx)
     .await?;
-    sqlx::query(
+    sqlx::query!(
         "INSERT INTO playlist_track (playlist_id, metadata_id, guild_id, channel_id)
          VALUES ($1, $2, $3, $4)",
+        playlist,
+        id,
+        guild,
+        channel
     )
-    .bind(playlist)
-    .bind(id)
-    .bind(guild)
-    .bind(channel)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
     Ok(true)
 }
 
-pub async fn load(pool: &PgPool, owner: i64) -> CrackedResult<Vec<NewAuxMetadata>> {
-    let rows = sqlx::query_as::<_, MetadataRead>(
-        "SELECT m.* FROM metadata m
+/// The first of "GP saved", "GP saved 2", "GP saved 3", ... not in `taken`.
+fn free_name(taken: &[String]) -> String {
+    std::iter::once(LIST_NAME.to_owned())
+        .chain((2..).map(|n| format!("{LIST_NAME} {n}")))
+        .find(|name| !taken.contains(name))
+        .expect("an unbounded sequence has a free name")
+}
+
+/// The owner's saved songs' links, in the order they were saved.
+pub async fn load(pool: &PgPool, owner: i64) -> CrackedResult<Vec<String>> {
+    let urls = sqlx::query_scalar!(
+        r#"SELECT m.source_url AS "source_url!" FROM metadata m
          JOIN playlist_track pt ON pt.metadata_id = m.id
          JOIN gp_saved_playlist p ON p.playlist_id = pt.playlist_id
-         WHERE p.user_id = $1 ORDER BY pt.id",
+         WHERE p.user_id = $1 AND m.source_url <> '' ORDER BY pt.id"#,
+        owner
     )
-    .bind(owner)
     .fetch_all(pool)
     .await?;
-    rows.into_iter()
-        .map(|row| {
-            let mut aux = super::metadata::aux_metadata_from_db(&Metadata::from(row))?;
-            aux.start_time = None;
-            Ok(NewAuxMetadata(aux))
-        })
-        .collect()
+    Ok(urls)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{load, save};
+    use super::{free_name, load, save};
     use songbird::input::AuxMetadata;
     use sqlx::PgPool;
     static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../crack-core/test_migrations");
@@ -141,9 +158,13 @@ mod tests {
             .await
             .unwrap());
         let tracks = load(&pool, 100).await.unwrap();
-        assert_eq!(tracks.len(), 1);
-        assert_eq!(tracks[0].0.source_url, aux.source_url);
-        assert!(tracks[0].0.start_time.is_none());
+        assert_eq!(tracks, vec!["https://example.com/song".to_owned()]);
+        // The clip offset is not kept: the saved song plays in full.
+        let start: Vec<i64> = sqlx::query_scalar("SELECT start_time FROM metadata")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert!(start.iter().all(|s| *s == 0));
         assert!(load(&pool, 200).await.unwrap().is_empty());
         assert!(save(&pool, 200, "other".into(), 1, 2, &aux).await.unwrap());
         assert_eq!(load(&pool, 100).await.unwrap().len(), 1);
@@ -157,5 +178,42 @@ mod tests {
         );
         assert_ne!(a.unwrap(), b.unwrap());
         assert_eq!(load(&pool, 100).await.unwrap().len(), 2);
+    }
+
+    #[test]
+    fn free_name_skips_names_the_owner_already_uses() {
+        assert_eq!(free_name(&[]), "GP saved");
+        assert_eq!(free_name(&["GP saved".into()]), "GP saved 2");
+        assert_eq!(
+            free_name(&["GP saved".into(), "GP saved 2".into()]),
+            "GP saved 3"
+        );
+    }
+
+    #[cfg_attr(
+        not(feature = "db-tests"),
+        ignore = "needs a postgres at DATABASE_URL; enable the db-tests feature"
+    )]
+    #[crack_test_macros::db_test(migrator = "MIGRATOR")]
+    async fn save_does_not_take_a_users_own_playlist_name(pool: PgPool) {
+        crate::db::User::insert_or_update_user(&pool, 300, "owner".into())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO playlist (name, user_id) VALUES ('GP saved', 300)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let aux = AuxMetadata {
+            source_url: Some("https://example.com/song".into()),
+            ..Default::default()
+        };
+        assert!(save(&pool, 300, "owner".into(), 1, 2, &aux).await.unwrap());
+        let mut names: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM playlist WHERE user_id = 300")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        names.sort();
+        assert_eq!(names, ["GP saved", "GP saved 2"]);
     }
 }
