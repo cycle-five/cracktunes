@@ -284,7 +284,9 @@ impl NewQueryType {
                     ..Default::default()
                 };
 
-                let search_results = ytclient.search(query, Some(&search_options)).await?;
+                let search_results = ytclient
+                    .search(crack_types::search_text(query), Some(&search_options))
+                    .await?;
                 Ok(search_results
                     .into_iter()
                     .map(NewAuxMetadata::from)
@@ -305,7 +307,7 @@ impl NewQueryType {
                 Ok(vec![NewAuxMetadata(metadata)])
             },
             QueryType::Keywords(query) => ytclient
-                .search_one(query.clone(), None)
+                .search_one(crack_types::search_text(query), None)
                 .await?
                 .map(NewAuxMetadata::from)
                 .map(|metadata| vec![metadata])
@@ -326,7 +328,9 @@ impl NewQueryType {
                     ..Default::default()
                 };
 
-                let search_results = ytclient.search(url, Some(&search_options)).await?;
+                let search_results = ytclient
+                    .search(crack_types::search_text(url), Some(&search_options))
+                    .await?;
                 Ok(search_results
                     .into_iter()
                     .map(NewAuxMetadata::from)
@@ -335,7 +339,10 @@ impl NewQueryType {
             QueryType::KeywordList(keywords_list) => {
                 let mut metadatas = Vec::with_capacity(keywords_list.len());
                 for keyword in keywords_list {
-                    let res = ytclient.search_one(keyword, None).await?.unwrap();
+                    let res = ytclient
+                        .search_one(crack_types::search_text(keyword), None)
+                        .await?
+                        .unwrap();
                     let my_metadata = search_result_to_aux_metadata(&res);
                     let my_metadata = NewAuxMetadata(my_metadata);
                     metadatas.push(my_metadata);
@@ -470,7 +477,9 @@ impl NewQueryType {
                     ..Default::default()
                 };
 
-                let res = rusty_ytdl.search(url, Some(&search_options)).await?;
+                let res = rusty_ytdl
+                    .search(crack_types::search_text(url), Some(&search_options))
+                    .await?;
                 let mut metadata = Vec::with_capacity(res.len());
                 for r in res {
                     metadata.push(NewAuxMetadata(search_result_to_aux_metadata(&r)));
