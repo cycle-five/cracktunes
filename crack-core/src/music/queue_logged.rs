@@ -582,9 +582,15 @@ where
                 place: Some(r.id()),
                 label: label.clone(),
             };
+            // 🪤 Always `For::Back`, whatever the list's place. `For::Front` is
+            // the yt-dlp path alone: it skips the client and the Lavalink
+            // node, so a play-next list asked that way lost the rescue and its
+            // notice. Where the list goes in the queue is `at`'s business; how
+            // a track is looked up is not, so this does not follow the
+            // single-track mapping in `lookup_and_settle`.
             let lookup = Lookup {
                 query,
-                at: for_place(at),
+                at: For::Back,
             };
             let result = data.resolver.run(job, lookup).await;
             if let Ok(found) = &result {
@@ -2566,6 +2572,37 @@ mod list_tests {
         let (outcome, result) = load(&data, &replies, 4).await;
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(outcome.queued, 4);
+        let notices = replies
+            .ops()
+            .into_iter()
+            .filter(|op| matches!(op, ReplyOp::Send { text, .. } if text.contains("YouTube blocked your link")))
+            .count();
+        assert_eq!(notices, 1, "{:?}", replies.ops());
+    }
+
+    #[tokio::test]
+    async fn a_next_lists_lookups_are_asked_for_back() {
+        let script = Arc::new(Probe::new(ScriptedBackend::new()));
+        let data = over(test_music_data(), &script, 2);
+        let replies = FakeReplies::default();
+        let (outcome, result) = load_at(&data, &replies, named("n", 3), Place::Next).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(outcome.queued, 3);
+        let asked = script.inner.lookups();
+        assert_eq!(asked.len(), 3);
+        assert!(asked.iter().all(|l| l.at == For::Back), "{asked:?}");
+    }
+
+    #[tokio::test]
+    async fn a_rescued_track_on_a_next_list_sends_the_notice_once() {
+        let script = Arc::new(Probe::new(
+            ScriptedBackend::new().rescued("n0").rescued("n2"),
+        ));
+        let data = over(test_music_data(), &script, 4);
+        let replies = FakeReplies::default();
+        let (outcome, result) = load_at(&data, &replies, named("n", 3), Place::Next).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(outcome.queued, 3);
         let notices = replies
             .ops()
             .into_iter()

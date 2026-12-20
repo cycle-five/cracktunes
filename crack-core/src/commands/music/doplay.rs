@@ -210,9 +210,9 @@ pub async fn playfile(
 }
 
 // `enqueue_resolved_tracks` (called `handler.enqueue_input(...)` directly,
-// bypassing the guard funnel) was removed here: both its call sites were
-// already commented out (below, and in the play-next list path),
-// and being `pub` it never tripped `dead_code`, so it sat as an unguarded
+// bypassing the guard funnel) was removed here: one of its call sites was
+// already commented out (below) and the other (the old play-next list path)
+// has since been deleted; and being `pub` it never tripped `dead_code`, so it sat as an unguarded
 // public escape hatch of exactly the class this funnel exists to close. Use
 // `enqueue_resolved_tracks_back` instead if this is ever needed again.
 

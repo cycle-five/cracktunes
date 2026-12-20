@@ -3118,7 +3118,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_next_list_into_an_empty_queue_starts_at_the_current_place() {
+    async fn a_next_list_into_an_empty_queue_is_the_current_entry() {
         let (q, _fake) = queue();
         let rs = q.reserve_many(
             user(1),
@@ -3128,6 +3128,24 @@ mod tests {
         );
         q.settled().await;
         assert_eq!(ids(&q), rs.iter().map(Reservation::id).collect::<Vec<_>>());
+        assert_eq!(q.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_next_list_goes_after_a_current_entry_someone_else_owns() {
+        let (q, _fake) = queue();
+        let queued = push_by(&q, user(2), &["cur", "x"]);
+        let rs = q.reserve_many(
+            user(1),
+            "list".into(),
+            vec!["a".into(), "b".into()],
+            Place::Next,
+        );
+        q.settled().await;
+        let mut want = vec![queued[0]];
+        want.extend(rs.iter().map(Reservation::id));
+        want.push(queued[1]);
+        assert_eq!(ids(&q), want, "ahead of x, behind the current entry");
     }
 
     #[tokio::test]
