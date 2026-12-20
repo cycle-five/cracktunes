@@ -17,8 +17,7 @@ checks both.
 - Finding the tracks for `/play` now shares one limit across the whole bot
   (`resolve_concurrency`, default 4; it used to apply to each playlist on its
   own), and servers and people take turns, so one big playlist cannot take
-  every turn. The setting now really takes effect: earlier it was read but the
-  value was never passed on.
+  every turn.
 - A playlist's tracks fill in as each is found. The playlist still plays in
   its own order, so a track that is slow to find holds the tracks after it from
   playing until it is found or given up (60 seconds at most). If the playlist
