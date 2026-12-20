@@ -1,9 +1,9 @@
 //! The Discord-backed [`Surface`]: settles through the status and queue
 //! messages, and echoes through the courier.
 
-use crate::handlers::track_end::update_queue_messages;
 use crate::messaging::courier::{self, Destination};
 use crate::messaging::message::CrackedMessage;
+use crate::messaging::queue_panel;
 use crate::messaging::render::RenderCx;
 use crate::messaging::status;
 use crate::messaging::transport::Transport;
@@ -28,9 +28,7 @@ impl Surface for CoreSurface {
     ) {
         match (settle, connected) {
             (Settle::QueueMessages, true) => {
-                let queue = self.data.queue(cx.guild_id).entries();
-                update_queue_messages(&cx.transport(), self.data.clone(), &queue, cx.guild_id)
-                    .await;
+                queue_panel::redraw(&self.data, &cx.transport(), cx.guild_id).await;
             },
             (Settle::NowPlaying, true) => {
                 if self.data.queue(cx.guild_id).has_current() {

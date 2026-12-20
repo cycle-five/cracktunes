@@ -6,7 +6,6 @@ use super::queue::{new_track, ListLoad, QueuedTrack};
 use crate::music::from_ctx::ActorFromCtx;
 use crate::{
     errors::CrackedError,
-    handlers::track_end::update_queue_messages,
     http_utils,
     messaging::{
         courier::{self, PoiseReplies, ReplySink},
@@ -727,11 +726,9 @@ fn end_list(
 
 /// Repaint the queue message from the queue as it is now.
 async fn redraw_queue(ctx: CrackContext<'_>, guild_id: GuildId) {
-    let snapshot = ctx.data().queue(guild_id).entries();
-    update_queue_messages(
+    crate::messaging::queue_panel::redraw(
+        &ctx.data(),
         &crate::messaging::transport::DiscordTransport::of(ctx.serenity_context()),
-        ctx.data(),
-        &snapshot,
         guild_id,
     )
     .await;
@@ -868,12 +865,10 @@ pub async fn queue_resolved_list_back(
     let inserted = load.add(&guard, tracks, client).await?;
     let queued = inserted.count();
     note_started(std::iter::repeat_n(Source::Youtube, queued), guild_id);
-    let snapshot = ctx.data().queue(guild_id).entries();
     drop(guard);
-    update_queue_messages(
+    crate::messaging::queue_panel::redraw(
+        &ctx.data(),
         &crate::messaging::transport::DiscordTransport::of(ctx.serenity_context()),
-        ctx.data(),
-        &snapshot,
         guild_id,
     )
     .await;

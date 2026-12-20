@@ -10,6 +10,20 @@ checks both.
 
 ## Unreleased
 
+## v0.58.0 (2026-12-20)
+
+### Changed
+
+- One queue message per server. `/queue` again moves it to the bottom of the
+  chat and removes the old one. It no longer expires after an hour, its
+  buttons keep working after a restart, and it is redrawn at most once at a
+  time, so it keeps up while several playlists load.
+
+### Notes
+
+- Queue messages posted before this release have buttons that no longer
+  respond; run `/queue` once to get a new one.
+
 ## v0.57.1 (2026-12-20)
 
 ### Fixed

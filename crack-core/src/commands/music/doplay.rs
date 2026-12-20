@@ -20,7 +20,6 @@ use crate::CrackedResult;
 use crate::{
     errors::{verify, CrackedError},
     guild::operations::GuildSettingsOperations,
-    handlers::track_end::update_queue_messages,
     messaging::cards::QueuedCard,
     messaging::courier,
     messaging::format::{duration_text, escape, http_url, TrackLabel},
@@ -1213,11 +1212,9 @@ pub async fn queue_aux_metadata(
         let _ = queue_track_back(ctx, &query_type).await?;
     }
 
-    let queue = ctx.data().queue(guild_id).entries();
-    update_queue_messages(
+    crate::messaging::queue_panel::redraw(
+        &ctx.data(),
         &crate::messaging::transport::DiscordTransport::of(ctx.serenity_context()),
-        ctx.data(),
-        &queue,
         guild_id,
     )
     .await;
