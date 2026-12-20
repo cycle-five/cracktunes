@@ -10,6 +10,19 @@ checks both.
 
 ## Unreleased
 
+## v0.57.1 (2026-12-20)
+
+### Fixed
+
+- A playlist queued to play next (`/playnext`, or `/play` with `mode:next`)
+  was filed under "Autoplay" instead of the person who asked, so it took
+  Autoplay's turns in round robin; and it looked every track up at once
+  instead of a few at a time like other playlists. It now loads like any other
+  playlist: its places appear in the queue at once, in front of the
+  requester's own tracks, the reply comes straight away and names any tracks
+  that could not be found, and a track YouTube blocks is retried through the
+  Lavalink node.
+
 ## v0.57.0 (2026-12-20)
 
 ### Added

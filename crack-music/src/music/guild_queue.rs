@@ -761,21 +761,27 @@ impl GuildQueue {
 
     /// Hold a place for every track of a list still being resolved: one new
     /// block labelled `label` owned by `owner`, with one pending entry per
-    /// element of `labels` (titled with it), together at the back and in
-    /// order. Every reservation is `Place::Back` in the same block; each
-    /// gives its place up when dropped without a fill. `labels` empty:
-    /// nothing is reserved and no block is made.
+    /// element of `labels` (titled with it), together and in order: at the
+    /// back, or where [`reserve`](Self::reserve) puts a `Next` place. Every
+    /// reservation is at `at`, in the same block; each gives its place up
+    /// when dropped without a fill. `labels` empty: nothing is reserved and
+    /// no block is made.
     pub(crate) fn reserve_many(
         self: &Arc<Self>,
         owner: Requester,
         label: String,
         labels: Vec<String>,
+        at: Place,
     ) -> Vec<Reservation> {
         if labels.is_empty() {
             return Vec::new();
         }
         let mut st = self.st();
-        let slot = st.slot(st.entries.len(), owner);
+        let index = match at {
+            Place::Back => st.entries.len(),
+            Place::Next => 1,
+        };
+        let slot = st.slot(index, owner);
         let block = Uuid::new_v4();
         st.blocks.push(Block::new(block, owner, label, false, true));
         let mut ids = Vec::with_capacity(labels.len());
@@ -792,7 +798,7 @@ impl GuildQueue {
                 queue: self.clone(),
                 id,
                 block,
-                at: Place::Back,
+                at,
             })
             .collect()
     }
@@ -3047,6 +3053,7 @@ mod tests {
             user(1),
             "3 tracks".into(),
             vec!["a".into(), "b".into(), "c".into()],
+            Place::Back,
         );
         q.settled().await;
         assert_eq!(q.len(), 3);
@@ -3066,12 +3073,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_next_list_lands_after_the_current_entry_in_list_order() {
+        let (q, _fake) = queue();
+        let queued = push(&q, &["cur", "b1", "b2"]);
+        let rs = q.reserve_many(
+            user(1),
+            "list".into(),
+            vec!["a".into(), "b".into(), "c".into()],
+            Place::Next,
+        );
+        q.settled().await;
+        let mut want = vec![queued[0]];
+        want.extend(rs.iter().map(Reservation::id));
+        want.extend(&queued[1..]);
+        assert_eq!(ids(&q), want);
+        assert!(rs.iter().all(|r| r.at() == Place::Next));
+        assert!(rs.iter().all(|r| r.block() == rs[0].block()));
+    }
+
+    #[tokio::test]
+    async fn a_next_list_in_round_robin_goes_before_its_owners_lane() {
+        let (q, _fake) = queue();
+        q.set_mode(PlayMode::RoundRobin);
+        let cur = push_by(&q, user(1), &["cur"]);
+        let mine = push_by(&q, user(2), &["m"]);
+        let other = push_by(&q, user(1), &["o"]);
+        let rs = q.reserve_many(
+            user(2),
+            "list".into(),
+            vec!["a".into(), "b".into()],
+            Place::Next,
+        );
+        q.settled().await;
+        let got = ids(&q);
+        assert_eq!(got[0], cur[0], "after nothing but the current entry");
+        let list: Vec<_> = rs.iter().map(Reservation::id).collect();
+        let pos = |id: Uuid| got.iter().position(|i| *i == id).unwrap();
+        // Round robin takes turns between owners, so the list is not
+        // contiguous; it keeps its own order and goes before the owner's lane.
+        assert!(pos(list[0]) < pos(list[1]), "in list order");
+        assert!(pos(list[1]) < pos(mine[0]), "in front of the owner's lane");
+        assert!(pos(cur[0]) < pos(list[0]));
+        assert!(got.contains(&other[0]));
+    }
+
+    #[tokio::test]
+    async fn a_next_list_into_an_empty_queue_is_the_current_entry() {
+        let (q, _fake) = queue();
+        let rs = q.reserve_many(
+            user(1),
+            "list".into(),
+            vec!["a".into(), "b".into()],
+            Place::Next,
+        );
+        q.settled().await;
+        assert_eq!(ids(&q), rs.iter().map(Reservation::id).collect::<Vec<_>>());
+        assert_eq!(q.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_next_list_goes_after_a_current_entry_someone_else_owns() {
+        let (q, _fake) = queue();
+        let queued = push_by(&q, user(2), &["cur", "x"]);
+        let rs = q.reserve_many(
+            user(1),
+            "list".into(),
+            vec!["a".into(), "b".into()],
+            Place::Next,
+        );
+        q.settled().await;
+        let mut want = vec![queued[0]];
+        want.extend(rs.iter().map(Reservation::id));
+        want.push(queued[1]);
+        assert_eq!(ids(&q), want, "ahead of x, behind the current entry");
+    }
+
+    #[tokio::test]
+    async fn a_next_list_is_owned_by_the_owner_given() {
+        let (q, _fake) = queue();
+        push(&q, &["cur", "x"]);
+        let _rs = q.reserve_many(
+            user(4),
+            "list".into(),
+            vec!["a".into(), "b".into()],
+            Place::Next,
+        );
+        let blocks = q.blocks();
+        let block = blocks.iter().find(|b| b.label == "list").unwrap();
+        assert_eq!(block.owner, user(4));
+        assert_ne!(block.owner, Requester::Auto);
+    }
+
+    #[tokio::test]
     async fn a_list_plays_its_first_filled_place_and_never_a_pending_one() {
         let (q, fake) = queue();
         let rs = q.reserve_many(
             user(1),
             "list".into(),
             vec!["a".into(), "b".into(), "c".into()],
+            Place::Back,
         );
         assert!(q.fill(rs[0].id(), entry("a")));
         q.settled().await;
@@ -3084,7 +3184,12 @@ mod tests {
     #[tokio::test]
     async fn dropping_every_reservation_leaves_no_entry_and_no_block() {
         let (q, _fake) = queue();
-        let rs = q.reserve_many(user(1), "list".into(), vec!["a".into(), "b".into()]);
+        let rs = q.reserve_many(
+            user(1),
+            "list".into(),
+            vec!["a".into(), "b".into()],
+            Place::Back,
+        );
         drop(rs);
         q.settled().await;
         assert_eq!(q.len(), 0);
@@ -3095,7 +3200,12 @@ mod tests {
     async fn round_robin_plays_another_owners_ready_track_while_a_list_loads() {
         let (q, fake) = queue();
         q.set_mode(PlayMode::RoundRobin);
-        let _rs = q.reserve_many(user(1), "list".into(), vec!["a".into(), "b".into()]);
+        let _rs = q.reserve_many(
+            user(1),
+            "list".into(),
+            vec!["a".into(), "b".into()],
+            Place::Back,
+        );
         let x = push_by(&q, user(2), &["x"]);
         q.settled().await;
         assert_eq!(play_of(&fake.calls()), x);
@@ -3109,6 +3219,7 @@ mod tests {
             user(1),
             "list".into(),
             vec!["a".into(), "b".into(), "c".into()],
+            Place::Back,
         );
         q.settled().await;
         let mut want = ready;
@@ -3125,6 +3236,7 @@ mod tests {
             user(1),
             "list".into(),
             vec!["a".into(), "b".into(), "c".into()],
+            Place::Back,
         );
         let c = rs.pop().unwrap();
         let b = rs.pop().unwrap();
@@ -3145,6 +3257,7 @@ mod tests {
             user(1),
             "list".into(),
             vec!["a".into(), "b".into(), "c".into()],
+            Place::Back,
         );
         assert!(q.fill(rs[2].id(), entry("c")));
         q.settled().await;
@@ -3179,6 +3292,7 @@ mod tests {
                 user(1),
                 "list".into(),
                 vec!["a".into(), "b".into(), "c".into()],
+                Place::Back,
             );
             assert!(q.fill(rs[2].id(), entry("c")));
             assert!(q.fill(rs[1].id(), entry("b")));
@@ -3204,6 +3318,7 @@ mod tests {
                 user(1),
                 "list".into(),
                 vec!["a".into(), "b".into(), "c".into()],
+                Place::Back,
             );
             assert!(q.fill(rs[1].id(), entry("b")));
             q.settled().await;
@@ -3232,6 +3347,7 @@ mod tests {
                 user(1),
                 "list".into(),
                 vec!["a".into(), "b".into(), "c".into()],
+                Place::Back,
             );
             assert!(q.fill(rs[1].id(), entry("b")));
             q.settled().await;
@@ -3252,6 +3368,7 @@ mod tests {
                 user(1),
                 "list".into(),
                 vec!["a".into(), "b".into(), "c".into()],
+                Place::Back,
             );
             assert!(q.fill(rs[2].id(), entry("c")));
             assert!(q.remove_by_id(rs[1].id()).is_some());
@@ -3272,6 +3389,7 @@ mod tests {
             user(1),
             "list".into(),
             vec!["a".into(), "b".into(), "c".into()],
+            Place::Back,
         );
         let c = rs.pop().unwrap();
         let b = rs.pop().unwrap();
@@ -3300,6 +3418,7 @@ mod tests {
             user(1),
             "list".into(),
             vec!["a".into(), "b".into(), "c".into()],
+            Place::Back,
         );
         let c = rs.pop().unwrap();
         let b = rs.pop().unwrap();
@@ -3317,7 +3436,12 @@ mod tests {
         for mode in [PlayMode::Linear, PlayMode::RoundRobin] {
             let (q, fake) = queue();
             q.set_mode(mode);
-            let _rs = q.reserve_many(user(1), "list".into(), vec!["a".into(), "b".into()]);
+            let _rs = q.reserve_many(
+                user(1),
+                "list".into(),
+                vec!["a".into(), "b".into()],
+                Place::Back,
+            );
             let x = push_by(&q, user(2), &["x"]);
             q.settled().await;
             assert_eq!(play_of(&fake.calls()), x, "{mode:?}");
@@ -3333,6 +3457,7 @@ mod tests {
                 user(1),
                 "list".into(),
                 vec!["a".into(), "b".into(), "c".into()],
+                Place::Back,
             );
             for i in [2, 1, 0] {
                 assert!(q.fill(rs[i].id(), entry("t")));
@@ -3350,7 +3475,12 @@ mod tests {
     #[tokio::test]
     async fn is_pending_follows_fill_and_removal() {
         let (q, _fake) = queue();
-        let rs = q.reserve_many(user(1), "list".into(), vec!["a".into(), "b".into()]);
+        let rs = q.reserve_many(
+            user(1),
+            "list".into(),
+            vec!["a".into(), "b".into()],
+            Place::Back,
+        );
         assert!(q.is_pending(rs[0].id()));
         assert!(q.is_pending(rs[1].id()));
         assert!(q.fill(rs[0].id(), entry("a")));
@@ -3363,7 +3493,7 @@ mod tests {
     #[tokio::test]
     async fn an_empty_list_reserves_nothing() {
         let (q, _fake) = queue();
-        let rs = q.reserve_many(user(1), "none".into(), Vec::new());
+        let rs = q.reserve_many(user(1), "none".into(), Vec::new(), Place::Back);
         assert!(rs.is_empty());
         assert_eq!(q.len(), 0);
         assert!(q.blocks().is_empty());
