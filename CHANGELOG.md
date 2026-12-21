@@ -10,6 +10,8 @@ checks both.
 
 ## Unreleased
 
+## v0.59.0 (2026-12-21)
+
 ### Added
 
 - GP has a 💾 Save button next to Like. It keeps the song playing now in your
