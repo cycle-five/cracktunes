@@ -3,10 +3,10 @@ use crate::{
     guild::operations::GuildSettingsOperations,
     messaging::{
         courier::{self, Destination},
-        interface::{create_nav_btns, create_queue_embed},
         message::CrackedMessage,
         messages::{AUTOPLAY_NEEDS_MUSICRECO, AUTOPLAY_STOPPED},
-        render::{RenderCx, Rendered},
+        queue_panel,
+        render::RenderCx,
         status::DiscordTransport,
         track_failed,
         transport::Transport,
@@ -15,7 +15,6 @@ use crate::{
     music::query::NewQueryType,
     music::queue::{enqueue_input_back, pause_queue, preload_from_metadata, set_current_volume},
     music::PlaybackOwner,
-    utils::{calculate_num_pages, forget_queue_message},
     Data, //, Error,
 };
 use ::serenity::{
@@ -43,15 +42,6 @@ pub struct TrackEndHandler {
     pub data: Arc<Data>,
     pub cache: Arc<Cache>,
     pub http: Arc<Http>,
-}
-
-// use crate::commands::play_utils::queue_track_ready_front;
-// use crate::commands::play_utils::ready_query2;
-pub struct ModifyQueueHandler {
-    pub guild_id: GuildId,
-    pub data: Arc<Data>,
-    pub http: Arc<Http>,
-    pub cache: Arc<Cache>,
 }
 
 /// How a queue track ended, for the playback metrics.
@@ -156,6 +146,48 @@ fn live_of(queue: &crack_music::music::guild_queue::GuildQueue) -> Live {
 #[async_trait]
 impl QueueListener for TrackEndHandler {
     async fn tracks_ended(&self, tracks: &[TrackEnded]) {
+        self.settle_ended(tracks).await;
+        let transport = DiscordTransport {
+            http: self.http.clone(),
+            cache: self.cache.clone(),
+        };
+        self.after_ended(Arc::new(transport)).await;
+    }
+
+    /// The queue's last loading entry was lost after playback stopped into
+    /// it: the end of the queue, unless a game owns playback or anything is
+    /// queued by now.
+    async fn ran_dry(&self) {
+        if self.data.gp_is_active(self.guild_id) {
+            return;
+        }
+        let queue = self.data.queue(self.guild_id);
+        let autoplay = self.data.get_autoplay(self.guild_id).await;
+        // Check and mark in one step: entries queued since are owed the end.
+        let status = ran_dry_status(false, queue.owe_end(), autoplay);
+        if matches!(status, TrackEndStatus::Finished | TrackEndStatus::Autoplay) {
+            let music_channel = self.data.get_music_channel(self.guild_id).await;
+            self.end_of_queue(status, music_channel, queue.last_played())
+                .await;
+        }
+    }
+}
+
+impl TrackEndHandler {
+    /// What every track ending owes whatever else happened, a game included:
+    /// the server's saved volume is applied to the queue, and the queue
+    /// message is redrawn for the queue as it is now.
+    async fn after_ended(&self, transport: Arc<dyn Transport>) {
+        if let Some(settings) = self.data.get_guild_settings(self.guild_id).await {
+            set_current_volume(&self.data.queue(self.guild_id), settings.volume);
+        }
+        queue_panel::redraw(&self.data, transport, self.guild_id).await;
+    }
+
+    /// Everything a track ending owes besides the queue message: metrics,
+    /// autopause, failure notice, and the now-playing status or the end of
+    /// the queue.
+    async fn settle_ended(&self, tracks: &[TrackEnded]) {
         // A walk-on theme is played beside the queue and never reaches this
         // listener: only the queue's own tracks end here.
         for track in tracks {
@@ -174,19 +206,14 @@ impl QueueListener for TrackEndHandler {
 
         tracing::trace!("Autoplay: {}", autoplay);
 
-        let (autopause, _volume) = {
+        let autopause = {
             let settings = self.data.guild_settings_map.read().await.clone();
             let autopause = settings
                 .get(&self.guild_id)
                 .map(|guild_settings| guild_settings.autopause)
                 .unwrap_or_default();
             tracing::trace!("Autopause: {}", autopause);
-            let volume = settings
-                .get(&self.guild_id)
-                .map(|guild_settings| guild_settings.volume)
-                .unwrap_or(crate::guild::settings::DEFAULT_VOLUME_LEVEL);
-            tracing::trace!("Volume: {}", volume);
-            (autopause, volume)
+            autopause
         };
 
         tracing::trace!("Forgetting skip votes");
@@ -309,24 +336,6 @@ impl QueueListener for TrackEndHandler {
             TrackEndStatus::Finished | TrackEndStatus::Autoplay => {
                 self.end_of_queue(status, music_channel, ended).await;
             },
-        }
-    }
-
-    /// The queue's last loading entry was lost after playback stopped into
-    /// it: the end of the queue, unless a game owns playback or anything is
-    /// queued by now.
-    async fn ran_dry(&self) {
-        if self.data.gp_is_active(self.guild_id) {
-            return;
-        }
-        let queue = self.data.queue(self.guild_id);
-        let autoplay = self.data.get_autoplay(self.guild_id).await;
-        // Check and mark in one step: entries queued since are owed the end.
-        let status = ran_dry_status(false, queue.owe_end(), autoplay);
-        if matches!(status, TrackEndStatus::Finished | TrackEndStatus::Autoplay) {
-            let music_channel = self.data.get_music_channel(self.guild_id).await;
-            self.end_of_queue(status, music_channel, queue.last_played())
-                .await;
         }
     }
 }
@@ -519,68 +528,6 @@ async fn enqueue_resolved_autoplay(
     Ok(enqueue_input_back(&guard, source, metadata, preload).await)
 }
 
-/// Set the volume of the playing track to the volume set in the guild
-/// settings after a queue modification, and refresh the queue messages.
-#[async_trait]
-impl QueueListener for ModifyQueueHandler {
-    async fn tracks_ended(&self, _ended: &[TrackEnded]) {
-        let vol = {
-            let guild_settings = self.data.get_guild_settings(self.guild_id).await;
-            guild_settings.map(|x| x.volume)
-        };
-
-        if let Some(vol) = vol {
-            set_current_volume(&self.data.queue(self.guild_id), vol);
-        }
-        let transport = DiscordTransport {
-            http: self.http.clone(),
-            cache: self.cache.clone(),
-        };
-        let entries = self.data.queue(self.guild_id).entries();
-        update_queue_messages(&transport, self.data.clone(), &entries, self.guild_id).await;
-    }
-}
-
-/// This function goes through all the active "queue" messages that are still
-/// being updated and updates them with the current.
-pub async fn update_queue_messages(
-    transport: &dyn Transport,
-    data: Arc<Data>,
-    tracks: &[QueueEntry],
-    guild_id: GuildId,
-) {
-    let cache_map = data.guild_cache_map.lock().await.clone();
-
-    let mut messages = match cache_map.get(&guild_id) {
-        Some(cache) => cache.queue_messages.clone(),
-        None => return,
-    };
-
-    for (message, page_lock) in messages.iter_mut() {
-        // has the page size shrunk?
-        let num_pages = calculate_num_pages(tracks);
-        let page = *page_lock.read().await;
-        let page_val = usize::min(page, num_pages - 1);
-        *page_lock.write().await = page_val;
-
-        let embed = create_queue_embed(tracks, page_val).await;
-
-        let edit_message = courier::edit_rendered_message(
-            transport,
-            message.channel_id,
-            message.id,
-            Rendered::card(embed).with_rows(create_nav_btns(page_val, num_pages)),
-        )
-        .await;
-
-        if edit_message.is_err() {
-            forget_queue_message(data.clone(), message, guild_id)
-                .await
-                .ok();
-        };
-    }
-}
-
 impl TrackEndHandler {
     /// Send a one-line notice to a channel, best effort.
     ///
@@ -712,6 +659,54 @@ mod tests {
             Some(ids[1]),
             "the second track is current"
         );
+    }
+
+    /// A track ending applies the server's saved volume and redraws the
+    /// tracked queue message, in every server.
+    #[tokio::test]
+    async fn a_track_ending_applies_the_saved_volume_and_redraws_the_queue_message() {
+        use crate::messaging::panel::Tracked;
+        use crate::messaging::test_support::{FakeTransport, Op};
+        use crate::music::ops::test_support::{fake_player, queue_on, GUILD};
+        use crack_music::music::player::FakeCall;
+
+        let data = Data(Arc::new(crate::DataInner::default()));
+        let music = data.music_data();
+        queue_on(&music, 2).await;
+        let mut settings = crate::guild::settings::GuildSettings::new(
+            crack_types::discord::ToRef::to_ref(&GUILD),
+            None,
+            None,
+        );
+        settings.volume = 0.25;
+        data.set_guild_settings(GUILD, settings).await;
+        {
+            let slot = data.queue_panel(GUILD);
+            slot.lock().await.message = Some(Tracked {
+                channel: serenity::all::GenericChannelId::new(5),
+                id: serenity::all::MessageId::new(100),
+            });
+        }
+        let handler = TrackEndHandler {
+            guild_id: GUILD,
+            data: Arc::new(data.clone()),
+            cache: Arc::new(Cache::default()),
+            http: Arc::new(Http::new(crack_types::get_valid_token())),
+        };
+        let fake = Arc::new(FakeTransport::default());
+        handler.after_ended(fake.clone()).await;
+        queue_panel::wait_idle(&data, GUILD).await;
+        data.queue(GUILD).settled().await;
+
+        assert!(
+            fake.ops().iter().any(|op| matches!(op, Op::Edit(5, 100))),
+            "{:?}",
+            fake.ops()
+        );
+        assert!(fake_player(&music)
+            .calls()
+            .iter()
+            .any(|c| matches!(c, FakeCall::Volume(v) if (*v - 0.25).abs() < f32::EPSILON)));
     }
 
     /// What `owe_end` and `ran_dry` decide, without Discord.

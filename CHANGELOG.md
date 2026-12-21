@@ -18,6 +18,107 @@ checks both.
   game. The list is a playlist named "GP saved" (or "GP saved 2" and so on, if
   you already have a playlist by that name).
 
+## v0.58.1 (2026-12-21)
+
+### Fixed
+
+- `/play` with a playlist link from YouTube Music (`music.youtube.com`), the
+  mobile site or `youtube.com` without `www` now loads it as a playlist.
+  Before, the whole list was read as one track, which took over a minute and
+  failed with "Couldn't load audio from that link or search!" when any video
+  in it had been removed.
+
+### Removed
+
+- `/playytplaylist` is switched off. It never queued anything, and replied
+  with an "Invalid Form Body" error. Give the playlist link to `/play`.
+
+## v0.58.0 (2026-12-20)
+
+### Changed
+
+- One queue message per server. `/queue` again moves it to the bottom of the
+  chat and removes the old one. It no longer expires after an hour, its
+  buttons keep working after a restart, and it is redrawn at most once at a
+  time, so it keeps up while several playlists load.
+- A server's saved volume is now applied each time a track ends, in every
+  server. Before, it was only applied where `/queue` had been run.
+
+### Notes
+
+- Queue messages posted before this release have buttons that no longer
+  respond; run `/queue` once to get a new one.
+- After the bot restarts, the queue message stops updating until someone
+  presses one of its buttons or runs `/queue`.
+
+## v0.57.1 (2026-12-20)
+
+### Fixed
+
+- A playlist queued to play next (`/playnext`, or `/play` with `mode:next`)
+  was filed under "Autoplay" instead of the person who asked, so it took
+  Autoplay's turns in round robin; and it looked every track up at once
+  instead of a few at a time like other playlists. It now loads like any other
+  playlist: its places appear in the queue at once, in front of the
+  requester's own tracks, the reply comes straight away and names any tracks
+  that could not be found, and a track YouTube blocks is retried through the
+  Lavalink node.
+
+## v0.57.0 (2026-12-20)
+
+### Added
+
+- A collapsed queue message. Instead of every upcoming track, ten to a page,
+  it shows what is playing (and who asked for it), the next track, the turn
+  order (one line per person with tracks left: their next track, and where it
+  sits among their own), and a bottom line with the current track's place in
+  the queue, the total length and the time remaining. While a track is still
+  loading the times are marked "at least".
+- A button on the queue message flips that one message between the two forms:
+  "Collapse" on the full view (beside the paging buttons), "Expand" on the
+  collapsed one, which returns to the page it was on. The button changes only
+  that message, never the server's setting, and the redraw as tracks end or a
+  playlist loads keeps each message in the form it was left in.
+- `/queueview` sets, per server, which form a new queue message starts in:
+  `full` (every upcoming track, ten to a page) or `collapsed` (the summary), or
+  `default`, which clears the server's setting so it follows the bot default.
+  With no argument it reports the current form. `QUEUE_VIEW` sets the bot-wide
+  default for servers that have not chosen: `full` or `collapsed`; unset or
+  anything else means `full`. Changing the setting does not change queue
+  messages already posted.
+
+### Fixed
+
+- The paging buttons on a queue message worked out the number of pages once,
+  when `/queue` ran, so after the queue grew or shrank they could page to a
+  page that no longer existed. They now use the queue as it is when pressed.
+
+### Notes
+
+- One migration adds a nullable `queue_view` column to `guild_settings`. Run
+  the migrate image before the bot starts. An older release runs against the
+  migrated table unchanged.
+
+## v0.56.3 (2026-12-20)
+
+### Fixed
+
+- A playlist queued into an empty queue (after a restart, or after the bot
+  left the voice channel) played in plain queue order even on a server set to
+  round robin, until someone queued a single track. The playlist load now
+  applies the server's play mode itself. Present since v0.55.0.
+
+## v0.56.2 (2026-12-20)
+
+### Fixed
+
+- A big playlist loaded far slower than a small one: a 166-track playlist took
+  over four minutes where a 50-track one took ten seconds. While a playlist
+  loads, the queue message is redrawn every few seconds, and the loader waited
+  for each redraw to finish before going back to finding tracks; on a busy
+  channel Discord can take several seconds over one. The redraw now runs
+  alongside the lookups. A redraw that takes a second or more is logged.
+
 ## v0.56.1 (2026-12-20)
 
 ### Fixed

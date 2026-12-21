@@ -1,32 +1,22 @@
-use crate::messaging::discord::ToDiscord;
 use crate::{
     commands::cmd_check_music,
     errors::CrackedError,
-    handlers::track_end::ModifyQueueHandler,
     messaging::{
         courier,
-        interface::{create_nav_btns, create_queue_embed},
-        message::CrackedMessage,
-        messages::QUEUE_EXPIRED,
-        render::Rendered,
+        panel::Tracked,
+        queue_panel::{self, View},
         transport::DiscordTransport,
     },
-    utils::{calculate_num_pages, forget_queue_message},
-    Context, Error,
+    Context, Data, Error,
 };
-use ::serenity::builder::CreateInteractionResponse;
-use ::serenity::futures::StreamExt;
-use crack_model::Card;
-use std::{cmp::min, ops::Add, sync::Arc, time::Duration};
-use tokio::sync::RwLock;
+use serenity::all::GuildId;
 
-const EMBED_TIMEOUT: u64 = 3600;
-
-/// What an expired queue message is edited to say.
-fn expired_card() -> Card {
-    Card {
-        description: Some(QUEUE_EXPIRED.to_string()),
-        ..Card::default()
+/// The view a new queue message starts in: page one, in the form the server
+/// chose (else the bot's default).
+pub(crate) async fn initial_view(data: &Data, guild: GuildId) -> View {
+    View {
+        page: 0,
+        form: crate::music::effective_queue_form(data, guild).await,
     }
 }
 
@@ -51,9 +41,12 @@ pub async fn queue(
     queue_internal(ctx).await
 }
 
-use poise::serenity_prelude::CollectComponentInteractions;
-
 /// Internal queue function.
+///
+/// Posts the queue as the command's reply and makes that reply the server's
+/// queue message (the previous one is deleted). Returns at once: the buttons
+/// are answered by the global `q:` handler, and redraws come from
+/// [`queue_panel::redraw`].
 pub async fn queue_internal(ctx: Context<'_>) -> Result<(), Error> {
     let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
     ctx.data()
@@ -62,101 +55,91 @@ pub async fn queue_internal(ctx: Context<'_>) -> Result<(), Error> {
         .channel()
         .await
         .ok_or(CrackedError::NotConnected)?;
-    let own_queue = ctx.data().queue(guild_id);
 
-    // FIXME
-    let tracks = own_queue.entries();
-    tracing::info!("tracks: {:?}", tracks.len());
+    let data = ctx.data();
+    let entries = data.queue(guild_id).entries();
+    tracing::info!("tracks: {:?}", entries.len());
 
-    let num_pages = calculate_num_pages(&tracks);
-    tracing::info!("num_pages: {}", num_pages);
-
-    let first = Rendered::card(create_queue_embed(&tracks, 0).await)
-        .with_rows(create_nav_btns(0, num_pages));
+    let (first, view) = queue_panel::render(
+        &data,
+        guild_id,
+        &entries,
+        initial_view(&data, guild_id).await,
+    )
+    .await;
+    // `into_message` fetches the reply back from Discord, so for a slash
+    // command this is the real message and not the interaction's token.
     let message = courier::reply_rendered(ctx, first, false)
         .await?
         .into_message()
         .await?;
-
-    let page: Arc<RwLock<usize>> = Arc::new(RwLock::new(0));
-
-    // store this interaction to context.data for later edits
-    let data = ctx.data();
-    data.guild_cache_map
-        .lock()
-        .await
-        .entry(guild_id)
-        .or_default()
-        .queue_messages
-        .push((message.clone(), page.clone()));
-
-    // refresh the queue interaction whenever a track ends
-    own_queue.add_listener(Arc::new(ModifyQueueHandler {
-        http: ctx.serenity_context().http.clone(),
-        cache: ctx.serenity_context().cache.clone(),
-        data: data.clone(),
-        guild_id,
-    }));
-
-    let mut cib = message
-        .id
-        .collect_component_interactions(ctx.serenity_context())
-        .timeout(Duration::from_secs(EMBED_TIMEOUT))
-        .stream();
-
-    while let Some(mci) = cib.next().await {
-        let btn_id = &mci.data.custom_id;
-
-        // refetch the queue in case it changed
-        let tracks = own_queue.entries();
-
-        let page_num = {
-            let mut page_wlock = page.write().await;
-
-            *page_wlock = match btn_id.as_str() {
-                "<<" => 0,
-                "<" => min(page_wlock.saturating_sub(1), num_pages - 1),
-                ">" => min(page_wlock.add(1), num_pages - 1),
-                ">>" => num_pages - 1,
-                _ => continue,
-            };
-            *page_wlock
-        };
-
-        let flipped = Rendered::card(create_queue_embed(&tracks, page_num).await)
-            .with_rows(create_nav_btns(page_num, num_pages));
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "component responses move in PR 2"
-        )]
-        mci.create_response(
-            ctx.http(),
-            CreateInteractionResponse::UpdateMessage(flipped.to_interaction_message()),
-        )
-        .await?;
-    }
-
     let transport = DiscordTransport::of(ctx.serenity_context());
-    let expired = CrackedMessage::Card(Box::new(expired_card()));
-    if let Err(err) =
-        courier::edit_message(&transport, message.channel_id, message.id, &expired).await
-    {
-        tracing::warn!("could not mark the queue expired (message deleted?): {err:?}");
-    }
-
-    forget_queue_message(data, &message, guild_id)
-        .await
-        .map_err(Into::into)
+    let posted = Tracked {
+        channel: message.channel_id,
+        id: message.id,
+    };
+    queue_panel::adopt(&data, &transport, guild_id, posted, view).await;
+    // The queue may have changed between the render and the adopt, when a
+    // redraw had no message to edit: bring the new one up to date.
+    queue_panel::redraw(&data, std::sync::Arc::new(transport), guild_id).await;
+    Ok(())
 }
 
 #[cfg(test)]
 mod pins {
     use super::*;
-    #[test]
-    fn the_expired_embed_is_byte_stable() {
+    use crate::messaging::test_support::{FakeTransport, Op};
+    use crate::music::ops::test_support::GUILD;
+    use crack_types::QueueForm;
+    use serenity::all::{GenericChannelId, MessageId};
+    use std::sync::Arc;
+
+    fn tracked(id: u64) -> Tracked {
+        Tracked {
+            channel: GenericChannelId::new(5),
+            id: MessageId::new(id),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_queue_message_starts_in_the_servers_form() {
+        let collapsed = Data(Arc::new(crate::DataInner {
+            queue_form_default: QueueForm::Collapsed,
+            ..crate::DataInner::default()
+        }));
         assert_eq!(
-            serde_json::to_string(&crate::messaging::discord::embed(&expired_card())).unwrap(),
-            r#"{"type":"rich","description":"This command has expired.\nPlease feel free to reinvoke it!"}"#
+            initial_view(&collapsed, GUILD).await,
+            View {
+                page: 0,
+                form: QueueForm::Collapsed
+            }
         );
+        let full = Data(Arc::new(crate::DataInner::default()));
+        assert_eq!(
+            initial_view(&full, GUILD).await,
+            View {
+                page: 0,
+                form: QueueForm::Full
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_queue_reply_replaces_the_previous_queue_message() {
+        let data = Data(Arc::new(crate::DataInner {
+            queue_form_default: QueueForm::Collapsed,
+            ..crate::DataInner::default()
+        }));
+        let fake = FakeTransport::default();
+        let view = initial_view(&data, GUILD).await;
+        queue_panel::adopt(&data, &fake, GUILD, tracked(100), view).await;
+        assert!(fake.ops().is_empty(), "the first one replaces nothing");
+
+        queue_panel::adopt(&data, &fake, GUILD, tracked(200), view).await;
+        assert_eq!(fake.ops(), vec![Op::Delete(5, 100)]);
+        let slot = data.queue_panel(GUILD);
+        let slot = slot.lock().await;
+        assert_eq!(slot.message, Some(tracked(200)));
+        assert_eq!(slot.view, view);
     }
 }

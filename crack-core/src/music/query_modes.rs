@@ -5,7 +5,7 @@
 use super::{
     query::{play_all_plan, NewQueryType, PlayAll, Queries, ResolvedQuery},
     queue::{
-        queue_keyword_list_back, queue_query_list_offset, queue_resolved_list_back,
+        queue_keyword_list_back, queue_keyword_list_next, queue_resolved_list_back,
         queue_track_back, reserve_and_resolve, PlayTrace,
     },
 };
@@ -160,8 +160,7 @@ impl QueryModes for NewQueryType {
         search_reply: ReplyHandle<'_>,
         trace: &mut PlayTrace,
     ) -> Result<bool, CrackedError> {
-        let reply = search_reply.clone();
-        let search_msg = &mut search_reply.into_message().await?;
+        let reply = search_reply;
         let NewQueryType(qt) = self;
         match qt {
             QueryType::Keywords(_)
@@ -180,18 +179,17 @@ impl QueryModes for NewQueryType {
                     }),
                 )
                 .await?;
-                // queue_query_list_offset acquires its own guard internally,
-                // after it resolves -- no guard passed in here. See its doc
-                // comment.
-                queue_query_list_offset(ctx, Queries::from(playlist).to_vec(), 1, search_msg)
+                // Loaded as a back list is: the places at once, the lookups
+                // through the bot-wide resolver.
+                queue_keyword_list_next(ctx, Queries::from(playlist).to_vec(), &reply, trace)
                     .await?;
             },
             QueryType::KeywordList(keywords_list) => {
-                queue_query_list_offset(
+                queue_keyword_list_next(
                     ctx,
                     Queries::from(keywords_list.clone()).to_vec(),
-                    1,
-                    search_msg,
+                    &reply,
+                    trace,
                 )
                 .await?;
             },
@@ -288,7 +286,6 @@ impl QueryModes for NewQueryType {
                     trace,
                 )
                 .await?;
-                // update_queue_messages(ctx.http(), ctx.data(), &queue, guild_id).await;
                 Ok(true)
             },
             QueryType::None => send_no_query_provided(&ctx).await.map(|_| false),

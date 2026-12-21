@@ -7,9 +7,10 @@ use crate::messaging::format::{
 };
 use crate::messaging::messages::{PROGRESS_LOADING, UNKNOWN};
 use crate::messaging::messages::{
-    QUEUE_NOTHING_IS_PLAYING, QUEUE_NOW_PLAYING, QUEUE_NO_SONGS, QUEUE_PAGE, QUEUE_PAGE_OF,
-    QUEUE_UP_NEXT,
+    QUEUE_COLLAPSE, QUEUE_EXPAND, QUEUE_NOTHING_IS_PLAYING, QUEUE_NOW_PLAYING, QUEUE_NO_SONGS,
+    QUEUE_PAGE, QUEUE_PAGE_OF, QUEUE_UP_NEXT,
 };
+use crate::messaging::queue_panel::QueuePress;
 use crate::messaging::render::Rendered;
 use crate::utils::EMBED_PAGE_SIZE;
 use crate::utils::{calculate_num_pages, send_embed_response_poise};
@@ -22,6 +23,7 @@ use crate::{messaging::message::CrackedMessage, Context as CrackContext, Error};
 use crack_model::{Author, Button, ButtonStyle, Card, Field, Footer, Row};
 use crack_music::music::view::{Playback, QueueEntry};
 use crack_types::discord::ToRef;
+use crack_types::QueueForm;
 /// Contains functions for creating embeds and other messages which are used
 /// to communicate with the user.
 use lyric_finder::LyricResult;
@@ -169,12 +171,12 @@ async fn create_queue_page(tracks: &[QueueEntry], page: usize) -> String {
 }
 
 /// One line of "Up next", before it is rendered.
-struct QueueLine {
-    number: usize,
-    label: TrackLabel,
+pub(super) struct QueueLine {
+    pub(super) number: usize,
+    pub(super) label: TrackLabel,
     /// Still resolving: "loading…" stands where its length would.
-    pending: bool,
-    requester: UserId,
+    pub(super) pending: bool,
+    pub(super) requester: UserId,
 }
 
 impl QueueLine {
@@ -207,7 +209,7 @@ impl QueueLine {
 /// the page is still listed, by title; a cut line would be a cut link. A page
 /// of title-only lines always fits (six at the 60-character title cap, fully
 /// escaped, are about 1000), so dropping whole lines is only a last resort.
-fn fit_page(entries: &[QueueLine]) -> String {
+pub(super) fn fit_page(entries: &[QueueLine]) -> String {
     let mut linked = vec![true; entries.len()];
     let render = |linked: &[bool]| -> String {
         entries
@@ -238,7 +240,7 @@ fn fit_page(entries: &[QueueLine]) -> String {
 /// A queued track: `[**title**](url) • 4:33`. The link and the length are
 /// each left out when unknown; a length is never `00:00`. A `pending` track
 /// has no length yet and says so.
-fn track_text(label: &TrackLabel, pending: bool) -> String {
+pub(super) fn track_text(label: &TrackLabel, pending: bool) -> String {
     let length = if pending {
         Some(PROGRESS_LOADING.to_owned())
     } else {
@@ -444,6 +446,41 @@ pub fn create_nav_btns(page: usize, num_pages: usize) -> Vec<Row> {
         create_single_nav_btn(">", cant_right),
         create_single_nav_btn(">>", cant_right),
     ])]
+}
+
+/// The queue message's buttons. Full: the four paging buttons and `collapse`
+/// (five is Discord's limit for a row). Collapsed: `expand` alone. Each id says
+/// what its press leads to (see `queue_panel`); the neighbouring pages
+/// saturate at 0 and are clamped to the queue when pressed.
+pub fn create_queue_btns(form: QueueForm, page: usize, num_pages: usize) -> Vec<Row> {
+    let button = |label: &str, press: QueuePress, style: ButtonStyle, disabled: bool| Button {
+        id: press.id(),
+        label: Some(label.to_owned()),
+        emoji: None,
+        style,
+        disabled,
+    };
+    let toggle =
+        |label: &str, press: QueuePress| button(label, press, ButtonStyle::Secondary, false);
+    match form {
+        QueueForm::Full => {
+            let (cant_left, cant_right) = (page < 1, page >= num_pages.saturating_sub(1));
+            let nav = |label: &str, press: QueuePress, disabled: bool| {
+                button(label, press, ButtonStyle::Primary, disabled)
+            };
+            vec![Row::Buttons(vec![
+                nav("<<", QueuePress::First, cant_left),
+                nav("<", QueuePress::Prev(page.saturating_sub(1)), cant_left),
+                nav(">", QueuePress::Next(page.saturating_add(1)), cant_right),
+                nav(">>", QueuePress::Last, cant_right),
+                toggle(QUEUE_COLLAPSE, QueuePress::Collapse(page)),
+            ])]
+        },
+        QueueForm::Collapsed => vec![Row::Buttons(vec![toggle(
+            QUEUE_EXPAND,
+            QueuePress::Expand(page),
+        )])],
+    }
 }
 
 // -------- Search Results -------- //

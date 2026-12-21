@@ -5,7 +5,7 @@ pub use crack_music::music::{
 pub mod context;
 pub mod core_surface;
 mod data_impl;
-pub use data_impl::effective_play_mode;
+pub use data_impl::{effective_play_mode, effective_queue_form};
 pub mod from_ctx;
 pub mod query_modes;
 pub(crate) mod queue_logged;
@@ -13,7 +13,7 @@ pub mod resume;
 pub use context::QueryContext;
 pub mod queue {
     pub use super::queue_logged::{
-        label_of, list_reply_line, queue_into, queue_keyword_list_back, queue_query_list_offset,
+        label_of, list_reply_line, queue_into, queue_keyword_list_back, queue_keyword_list_next,
         queue_resolved_list_back, queue_track_back, queue_track_front, reserve_and_resolve,
         reserve_track, settle, truncate_label, ListOutcome, PlayTrace, PlayedInto, LABEL_MAX,
     };

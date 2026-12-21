@@ -26,7 +26,8 @@ const SPOTIFY_HOSTS: [&str; 3] = ["open.spotify.com", "play.spotify.com", "spoti
 pub enum Request {
     /// Not a link: search words.
     Search(String),
-    /// A link whose host is exactly `www.youtube.com`. `raw` is the input, untouched.
+    /// A link whose host is exactly `www.youtube.com`, or a playlist link on
+    /// any YouTube host. `raw` is the input, untouched.
     Youtube { raw: String, link: YoutubeLink },
     /// A Spotify URL (`open.spotify.com`, `play.spotify.com`, `spotify.link`) or a `spotify:` URI, unparsed.
     Spotify(String),
@@ -125,6 +126,15 @@ pub fn classify(input: &str, attachment: Option<serenity::all::Attachment>) -> R
             Request::Youtube {
                 raw: input.to_string(),
                 link,
+            }
+        },
+        // A playlist link on another YouTube host (`music.`, `m.`, bare):
+        // the same rebuilt URL as above. Handed to yt-dlp as one track, a
+        // list with a single removed video failed as a whole.
+        Some(_) if let Some(canonical) = canonical_youtube_playlist_url(input) => {
+            Request::Youtube {
+                raw: input.to_string(),
+                link: YoutubeLink::Playlist { canonical },
             }
         },
         // For all other domains fall back to yt-dlp.
@@ -321,11 +331,34 @@ mod tests {
                 "https://www.youtube.com/playlist?playlist=-x",
                 "yt-bad-playlist",
             ),
-            // Only `www.youtube.com` is special-cased; the rest go to yt-dlp.
+            // Only `www.youtube.com` videos are special-cased; the rest go to yt-dlp.
             ("https://youtu.be/dQw4w9WgXcQ", "other-url"),
             ("https://youtube.com/watch?v=dQw4w9WgXcQ", "other-url"),
             ("https://m.youtube.com/watch?v=dQw4w9WgXcQ", "other-url"),
             ("https://music.youtube.com/watch?v=dQw4w9WgXcQ", "other-url"),
+            // A playlist on any YouTube host is a playlist: handed to yt-dlp
+            // as one track, a list with a removed video failed as a whole.
+            (
+                "https://music.youtube.com/playlist?list=PL0123456789",
+                "yt-playlist",
+            ),
+            (
+                "https://music.youtube.com/watch?v=abc&list=PL0123456789",
+                "yt-playlist",
+            ),
+            (
+                "https://youtube.com/playlist?list=PL0123456789",
+                "yt-playlist",
+            ),
+            (
+                "https://m.youtube.com/playlist?list=PL0123456789",
+                "yt-playlist",
+            ),
+            // A bad id is not rebuilt; the link goes on as any other link.
+            (
+                "https://music.youtube.com/playlist?list=--batch-file",
+                "other-url",
+            ),
             (
                 "https://open.spotify.com/track/3Vr5jdQHibI2q0A0KW4RWk",
                 "spotify",

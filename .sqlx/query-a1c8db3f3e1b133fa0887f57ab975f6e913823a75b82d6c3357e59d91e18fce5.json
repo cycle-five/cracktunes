@@ -92,6 +92,11 @@
         "ordinal": 17,
         "name": "play_mode",
         "type_info": "Text"
+      },
+      {
+        "ordinal": 18,
+        "name": "queue_view",
+        "type_info": "Text"
       }
     ],
     "parameters": {
@@ -117,6 +122,7 @@
       false,
       false,
       false,
+      true,
       true
     ]
   },

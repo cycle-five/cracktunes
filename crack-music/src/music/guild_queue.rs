@@ -149,8 +149,49 @@ struct Block {
     /// block is shuffled or an entry is moved into, out of or within it.
     /// Removal keeps it.
     ordered: bool,
-    /// Oldest first.
+    /// Oldest first; the queue trims it to [`PLAYED_CAP`] tracks overall.
     played: Vec<Played>,
+    /// Every track this block has played that was not taken back by
+    /// `previous`: unlike `played`, never trimmed.
+    played_count: usize,
+    /// The summed length of those tracks whose length is known.
+    played_time: Duration,
+    /// How many of them have no known length.
+    played_unknown: usize,
+}
+
+impl Block {
+    fn new(id: Uuid, owner: Requester, label: String, loading: bool, ordered: bool) -> Self {
+        Self {
+            id,
+            owner,
+            label,
+            loading,
+            ordered,
+            played: Vec::new(),
+            played_count: 0,
+            played_time: Duration::ZERO,
+            played_unknown: 0,
+        }
+    }
+
+    /// Count a track as played.
+    fn count_played(&mut self, entry: &QueueEntry) {
+        self.played_count += 1;
+        match entry.duration() {
+            Some(d) => self.played_time += d,
+            None => self.played_unknown += 1,
+        }
+    }
+
+    /// Undo [`Self::count_played`] for a track taken back.
+    fn uncount_played(&mut self, entry: &QueueEntry) {
+        self.played_count = self.played_count.saturating_sub(1);
+        match entry.duration() {
+            Some(d) => self.played_time = self.played_time.saturating_sub(d),
+            None => self.played_unknown = self.played_unknown.saturating_sub(1),
+        }
+    }
 }
 
 /// A skipped current entry that has left the list but whose `Ended` has not
@@ -513,6 +554,9 @@ impl GuildQueue {
                     label: b.label.clone(),
                     loading: b.loading,
                     played: b.played.iter().map(|p| p.entry.clone()).collect(),
+                    played_count: b.played_count,
+                    played_time: b.played_time,
+                    played_unknown: b.played_unknown,
                     remaining,
                 };
                 (first, view)
@@ -701,14 +745,8 @@ impl GuildQueue {
         let block = Uuid::new_v4();
         let item = Item::pending(label.clone(), block, owner);
         let id = item.entry.id;
-        st.blocks.push(Block {
-            id: block,
-            owner,
-            label,
-            loading: false,
-            ordered: false,
-            played: Vec::new(),
-        });
+        st.blocks
+            .push(Block::new(block, owner, label, false, false));
         st.entries.insert(slot, item);
         st.sync_turns();
         self.reconcile(&mut st, None);
@@ -723,30 +761,29 @@ impl GuildQueue {
 
     /// Hold a place for every track of a list still being resolved: one new
     /// block labelled `label` owned by `owner`, with one pending entry per
-    /// element of `labels` (titled with it), together at the back and in
-    /// order. Every reservation is `Place::Back` in the same block; each
-    /// gives its place up when dropped without a fill. `labels` empty:
-    /// nothing is reserved and no block is made.
+    /// element of `labels` (titled with it), together and in order: at the
+    /// back, or where [`reserve`](Self::reserve) puts a `Next` place. Every
+    /// reservation is at `at`, in the same block; each gives its place up
+    /// when dropped without a fill. `labels` empty: nothing is reserved and
+    /// no block is made.
     pub(crate) fn reserve_many(
         self: &Arc<Self>,
         owner: Requester,
         label: String,
         labels: Vec<String>,
+        at: Place,
     ) -> Vec<Reservation> {
         if labels.is_empty() {
             return Vec::new();
         }
         let mut st = self.st();
-        let slot = st.slot(st.entries.len(), owner);
+        let index = match at {
+            Place::Back => st.entries.len(),
+            Place::Next => 1,
+        };
+        let slot = st.slot(index, owner);
         let block = Uuid::new_v4();
-        st.blocks.push(Block {
-            id: block,
-            owner,
-            label,
-            loading: false,
-            ordered: true,
-            played: Vec::new(),
-        });
+        st.blocks.push(Block::new(block, owner, label, false, true));
         let mut ids = Vec::with_capacity(labels.len());
         for (offset, title) in labels.into_iter().enumerate() {
             let item = Item::pending(title, block, owner);
@@ -761,7 +798,7 @@ impl GuildQueue {
                 queue: self.clone(),
                 id,
                 block,
-                at: Place::Back,
+                at,
             })
             .collect()
     }
@@ -871,14 +908,13 @@ impl GuildQueue {
         new: Vec<NewEntry>,
     ) -> (Uuid, Vec<QueueEntry>) {
         let id = Uuid::new_v4();
-        st.blocks.push(Block {
+        st.blocks.push(Block::new(
             id,
-            owner: block.owner,
-            label: block.label,
-            loading: block.loading,
-            ordered: false,
-            played: Vec::new(),
-        });
+            block.owner,
+            block.label,
+            block.loading,
+            false,
+        ));
         let added = self.insert_locked(st, index, id, new);
         (id, added)
     }
@@ -930,6 +966,7 @@ impl GuildQueue {
             return;
         };
         st.history.push_back(entry.id);
+        b.count_played(&entry);
         b.played.push(Played { entry, link });
         while st.history.len() > PLAYED_CAP {
             let Some(oldest) = st.history.pop_front() else {
@@ -1018,6 +1055,7 @@ impl GuildQueue {
         let b = st.blocks.iter_mut().find(|b| b.id == block)?;
         let at = b.played.iter().position(|p| p.entry.id == id)?;
         let played = b.played.remove(at);
+        b.uncount_played(&played.entry);
         st.history.retain(|h| *h != id);
         // A pending front was never playing: nothing to stop.
         let stop = st.entries.front().filter(|i| i.ready()).map(|i| i.entry.id);
@@ -2137,6 +2175,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_blocks_play_count_and_time_are_not_trimmed_with_its_history() {
+        let (q, fake) = queue();
+        let n = PLAYED_CAP + 20;
+        let titles: Vec<String> = (0..n + 1).map(|i| format!("t{i}")).collect();
+        let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+        let v = push(&q, &refs);
+        for id in &v[..n] {
+            q.settled().await;
+            fake.finish(*id, SECS(1));
+        }
+        q.settled().await;
+        let blocks = q.blocks();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].played.len(), PLAYED_CAP);
+        assert_eq!(blocks[0].played_count, n);
+        assert_eq!(blocks[0].played_time, SECS(200 * n as u64));
+        assert_eq!(blocks[0].played_unknown, 0);
+        // Taking one back un-counts it.
+        q.previous().expect("the last was played");
+        let blocks = q.blocks();
+        assert_eq!(blocks[0].played_count, n - 1);
+        assert_eq!(blocks[0].played_time, SECS(200 * (n as u64 - 1)));
+    }
+
+    #[tokio::test]
     async fn previous_brings_back_the_blocks_last_played() {
         let (q, fake) = queue();
         let v = push(&q, &["a", "b", "c"]);
@@ -2990,6 +3053,7 @@ mod tests {
             user(1),
             "3 tracks".into(),
             vec!["a".into(), "b".into(), "c".into()],
+            Place::Back,
         );
         q.settled().await;
         assert_eq!(q.len(), 3);
@@ -3009,12 +3073,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_next_list_lands_after_the_current_entry_in_list_order() {
+        let (q, _fake) = queue();
+        let queued = push(&q, &["cur", "b1", "b2"]);
+        let rs = q.reserve_many(
+            user(1),
+            "list".into(),
+            vec!["a".into(), "b".into(), "c".into()],
+            Place::Next,
+        );
+        q.settled().await;
+        let mut want = vec![queued[0]];
+        want.extend(rs.iter().map(Reservation::id));
+        want.extend(&queued[1..]);
+        assert_eq!(ids(&q), want);
+        assert!(rs.iter().all(|r| r.at() == Place::Next));
+        assert!(rs.iter().all(|r| r.block() == rs[0].block()));
+    }
+
+    #[tokio::test]
+    async fn a_next_list_in_round_robin_goes_before_its_owners_lane() {
+        let (q, _fake) = queue();
+        q.set_mode(PlayMode::RoundRobin);
+        let cur = push_by(&q, user(1), &["cur"]);
+        let mine = push_by(&q, user(2), &["m"]);
+        let other = push_by(&q, user(1), &["o"]);
+        let rs = q.reserve_many(
+            user(2),
+            "list".into(),
+            vec!["a".into(), "b".into()],
+            Place::Next,
+        );
+        q.settled().await;
+        let got = ids(&q);
+        assert_eq!(got[0], cur[0], "after nothing but the current entry");
+        let list: Vec<_> = rs.iter().map(Reservation::id).collect();
+        let pos = |id: Uuid| got.iter().position(|i| *i == id).unwrap();
+        // Round robin takes turns between owners, so the list is not
+        // contiguous; it keeps its own order and goes before the owner's lane.
+        assert!(pos(list[0]) < pos(list[1]), "in list order");
+        assert!(pos(list[1]) < pos(mine[0]), "in front of the owner's lane");
+        assert!(pos(cur[0]) < pos(list[0]));
+        assert!(got.contains(&other[0]));
+    }
+
+    #[tokio::test]
+    async fn a_next_list_into_an_empty_queue_is_the_current_entry() {
+        let (q, _fake) = queue();
+        let rs = q.reserve_many(
+            user(1),
+            "list".into(),
+            vec!["a".into(), "b".into()],
+            Place::Next,
+        );
+        q.settled().await;
+        assert_eq!(ids(&q), rs.iter().map(Reservation::id).collect::<Vec<_>>());
+        assert_eq!(q.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_next_list_goes_after_a_current_entry_someone_else_owns() {
+        let (q, _fake) = queue();
+        let queued = push_by(&q, user(2), &["cur", "x"]);
+        let rs = q.reserve_many(
+            user(1),
+            "list".into(),
+            vec!["a".into(), "b".into()],
+            Place::Next,
+        );
+        q.settled().await;
+        let mut want = vec![queued[0]];
+        want.extend(rs.iter().map(Reservation::id));
+        want.push(queued[1]);
+        assert_eq!(ids(&q), want, "ahead of x, behind the current entry");
+    }
+
+    #[tokio::test]
+    async fn a_next_list_is_owned_by_the_owner_given() {
+        let (q, _fake) = queue();
+        push(&q, &["cur", "x"]);
+        let _rs = q.reserve_many(
+            user(4),
+            "list".into(),
+            vec!["a".into(), "b".into()],
+            Place::Next,
+        );
+        let blocks = q.blocks();
+        let block = blocks.iter().find(|b| b.label == "list").unwrap();
+        assert_eq!(block.owner, user(4));
+        assert_ne!(block.owner, Requester::Auto);
+    }
+
+    #[tokio::test]
     async fn a_list_plays_its_first_filled_place_and_never_a_pending_one() {
         let (q, fake) = queue();
         let rs = q.reserve_many(
             user(1),
             "list".into(),
             vec!["a".into(), "b".into(), "c".into()],
+            Place::Back,
         );
         assert!(q.fill(rs[0].id(), entry("a")));
         q.settled().await;
@@ -3027,7 +3184,12 @@ mod tests {
     #[tokio::test]
     async fn dropping_every_reservation_leaves_no_entry_and_no_block() {
         let (q, _fake) = queue();
-        let rs = q.reserve_many(user(1), "list".into(), vec!["a".into(), "b".into()]);
+        let rs = q.reserve_many(
+            user(1),
+            "list".into(),
+            vec!["a".into(), "b".into()],
+            Place::Back,
+        );
         drop(rs);
         q.settled().await;
         assert_eq!(q.len(), 0);
@@ -3038,7 +3200,12 @@ mod tests {
     async fn round_robin_plays_another_owners_ready_track_while_a_list_loads() {
         let (q, fake) = queue();
         q.set_mode(PlayMode::RoundRobin);
-        let _rs = q.reserve_many(user(1), "list".into(), vec!["a".into(), "b".into()]);
+        let _rs = q.reserve_many(
+            user(1),
+            "list".into(),
+            vec!["a".into(), "b".into()],
+            Place::Back,
+        );
         let x = push_by(&q, user(2), &["x"]);
         q.settled().await;
         assert_eq!(play_of(&fake.calls()), x);
@@ -3052,6 +3219,7 @@ mod tests {
             user(1),
             "list".into(),
             vec!["a".into(), "b".into(), "c".into()],
+            Place::Back,
         );
         q.settled().await;
         let mut want = ready;
@@ -3068,6 +3236,7 @@ mod tests {
             user(1),
             "list".into(),
             vec!["a".into(), "b".into(), "c".into()],
+            Place::Back,
         );
         let c = rs.pop().unwrap();
         let b = rs.pop().unwrap();
@@ -3088,6 +3257,7 @@ mod tests {
             user(1),
             "list".into(),
             vec!["a".into(), "b".into(), "c".into()],
+            Place::Back,
         );
         assert!(q.fill(rs[2].id(), entry("c")));
         q.settled().await;
@@ -3122,6 +3292,7 @@ mod tests {
                 user(1),
                 "list".into(),
                 vec!["a".into(), "b".into(), "c".into()],
+                Place::Back,
             );
             assert!(q.fill(rs[2].id(), entry("c")));
             assert!(q.fill(rs[1].id(), entry("b")));
@@ -3147,6 +3318,7 @@ mod tests {
                 user(1),
                 "list".into(),
                 vec!["a".into(), "b".into(), "c".into()],
+                Place::Back,
             );
             assert!(q.fill(rs[1].id(), entry("b")));
             q.settled().await;
@@ -3175,6 +3347,7 @@ mod tests {
                 user(1),
                 "list".into(),
                 vec!["a".into(), "b".into(), "c".into()],
+                Place::Back,
             );
             assert!(q.fill(rs[1].id(), entry("b")));
             q.settled().await;
@@ -3195,6 +3368,7 @@ mod tests {
                 user(1),
                 "list".into(),
                 vec!["a".into(), "b".into(), "c".into()],
+                Place::Back,
             );
             assert!(q.fill(rs[2].id(), entry("c")));
             assert!(q.remove_by_id(rs[1].id()).is_some());
@@ -3215,6 +3389,7 @@ mod tests {
             user(1),
             "list".into(),
             vec!["a".into(), "b".into(), "c".into()],
+            Place::Back,
         );
         let c = rs.pop().unwrap();
         let b = rs.pop().unwrap();
@@ -3243,6 +3418,7 @@ mod tests {
             user(1),
             "list".into(),
             vec!["a".into(), "b".into(), "c".into()],
+            Place::Back,
         );
         let c = rs.pop().unwrap();
         let b = rs.pop().unwrap();
@@ -3260,7 +3436,12 @@ mod tests {
         for mode in [PlayMode::Linear, PlayMode::RoundRobin] {
             let (q, fake) = queue();
             q.set_mode(mode);
-            let _rs = q.reserve_many(user(1), "list".into(), vec!["a".into(), "b".into()]);
+            let _rs = q.reserve_many(
+                user(1),
+                "list".into(),
+                vec!["a".into(), "b".into()],
+                Place::Back,
+            );
             let x = push_by(&q, user(2), &["x"]);
             q.settled().await;
             assert_eq!(play_of(&fake.calls()), x, "{mode:?}");
@@ -3276,6 +3457,7 @@ mod tests {
                 user(1),
                 "list".into(),
                 vec!["a".into(), "b".into(), "c".into()],
+                Place::Back,
             );
             for i in [2, 1, 0] {
                 assert!(q.fill(rs[i].id(), entry("t")));
@@ -3293,7 +3475,12 @@ mod tests {
     #[tokio::test]
     async fn is_pending_follows_fill_and_removal() {
         let (q, _fake) = queue();
-        let rs = q.reserve_many(user(1), "list".into(), vec!["a".into(), "b".into()]);
+        let rs = q.reserve_many(
+            user(1),
+            "list".into(),
+            vec!["a".into(), "b".into()],
+            Place::Back,
+        );
         assert!(q.is_pending(rs[0].id()));
         assert!(q.is_pending(rs[1].id()));
         assert!(q.fill(rs[0].id(), entry("a")));
@@ -3306,7 +3493,7 @@ mod tests {
     #[tokio::test]
     async fn an_empty_list_reserves_nothing() {
         let (q, _fake) = queue();
-        let rs = q.reserve_many(user(1), "none".into(), Vec::new());
+        let rs = q.reserve_many(user(1), "none".into(), Vec::new(), Place::Back);
         assert!(rs.is_empty());
         assert_eq!(q.len(), 0);
         assert!(q.blocks().is_empty());

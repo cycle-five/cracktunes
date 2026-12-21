@@ -20,7 +20,6 @@ use crate::CrackedResult;
 use crate::{
     errors::{verify, CrackedError},
     guild::operations::GuildSettingsOperations,
-    handlers::track_end::update_queue_messages,
     messaging::cards::QueuedCard,
     messaging::courier,
     messaging::format::{duration_text, escape, http_url, TrackLabel},
@@ -210,9 +209,9 @@ pub async fn playfile(
 }
 
 // `enqueue_resolved_tracks` (called `handler.enqueue_input(...)` directly,
-// bypassing the guard funnel) was removed here: both its call sites were
-// already commented out (below, and queue.rs's `queue_query_list_offset`),
-// and being `pub` it never tripped `dead_code`, so it sat as an unguarded
+// bypassing the guard funnel) was removed here: one of its call sites was
+// already commented out (below) and the other (the old play-next list path)
+// has since been deleted; and being `pub` it never tripped `dead_code`, so it sat as an unguarded
 // public escape hatch of exactly the class this funnel exists to close. Use
 // `enqueue_resolved_tracks_back` instead if this is ever needed again.
 
@@ -247,6 +246,10 @@ pub async fn playfile(
 // }
 
 /// Play a youtube playlist.
+///
+/// Switched off (not in the command list) since v0.58.1: it fetched the
+/// playlist, queued nothing and replied with an empty card. `/play` takes a
+/// YouTube playlist link.
 #[tracing::instrument(skip(ctx))]
 #[poise::command(
     slash_command,
@@ -1213,11 +1216,11 @@ pub async fn queue_aux_metadata(
         let _ = queue_track_back(ctx, &query_type).await?;
     }
 
-    let queue = ctx.data().queue(guild_id).entries();
-    update_queue_messages(
-        &crate::messaging::transport::DiscordTransport::of(ctx.serenity_context()),
-        ctx.data(),
-        &queue,
+    crate::messaging::queue_panel::redraw(
+        &ctx.data(),
+        std::sync::Arc::new(crate::messaging::transport::DiscordTransport::of(
+            ctx.serenity_context(),
+        )),
         guild_id,
     )
     .await;
