@@ -87,6 +87,13 @@ pub struct BlockView {
     pub loading: bool,
     /// The tracks it has played, oldest first.
     pub played: Vec<QueueEntry>,
+    /// How many tracks it has played. `played` is trimmed to the queue's
+    /// `PLAYED_CAP`; this is not.
+    pub played_count: usize,
+    /// The summed length of the played tracks whose length is known.
+    pub played_time: Duration,
+    /// How many played tracks have no known length.
+    pub played_unknown: usize,
     /// The ids of the tracks it still holds, in queue order.
     pub remaining: Vec<Uuid>,
 }

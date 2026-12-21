@@ -348,6 +348,11 @@ pub struct GuildSettings {
     /// crack-core parses it.
     #[serde(default)]
     pub play_mode: Option<String>,
+    /// The form a new queue message starts in, as `QueueForm` spells it
+    /// (`full` or `collapsed`). `None`: the guild has not chosen, so the
+    /// bot's default applies. Parsed by crack-core.
+    #[serde(default)]
+    pub queue_view: Option<String>,
     #[serde(default = "allow_all_domains_default")]
     pub allow_all_domains: Option<bool>,
     pub allowed_domains: HashSet<String>,
@@ -389,6 +394,7 @@ impl PartialEq for GuildSettings {
             && self.control_echoes == other.control_echoes
             && self.now_playing_buttons == other.now_playing_buttons
             && self.play_mode == other.play_mode
+            && self.queue_view == other.queue_view
             && self.allow_all_domains == other.allow_all_domains
             && self.allowed_domains == other.allowed_domains
             && self.banned_domains == other.banned_domains
@@ -468,6 +474,7 @@ impl TryFrom<GuildSettingsRead> for GuildSettings {
         settings.control_echoes = settings_db.control_echoes;
         settings.now_playing_buttons = settings_db.now_playing_buttons;
         settings.play_mode = settings_db.play_mode;
+        settings.queue_view = settings_db.queue_view;
         settings.autoplay = true; //settings_db.autoplay;
         settings.allow_all_domains = Some(settings_db.allow_all_domains);
         settings.allowed_domains = settings_db.allowed_domains.into_iter().collect();
@@ -520,6 +527,7 @@ impl GuildSettings {
             control_echoes: true,
             now_playing_buttons: true,
             play_mode: None,
+            queue_view: None,
             allow_all_domains: Some(DEFAULT_ALLOW_ALL_DOMAINS),
             allowed_domains,
             banned_domains: HashSet::new(),
@@ -1132,6 +1140,7 @@ mod test {
             control_echoes: true,
             now_playing_buttons: true,
             play_mode: None,
+            queue_view: None,
         }
     }
 
@@ -1219,6 +1228,39 @@ mod test {
     }
 
     #[test]
+    fn a_new_guild_has_chosen_no_queue_view() {
+        assert_eq!(
+            GuildSettings::new(GuildId::new(123).to_ref(), None, None).queue_view,
+            None
+        );
+    }
+
+    #[test]
+    fn a_database_row_carries_its_queue_view() {
+        let mut stored = row(5, vec![]);
+        stored.queue_view = Some("collapsed".to_string());
+        assert_eq!(
+            GuildSettings::try_from(stored)
+                .unwrap()
+                .queue_view
+                .as_deref(),
+            Some("collapsed")
+        );
+        assert_eq!(
+            GuildSettings::try_from(row(5, vec![])).unwrap().queue_view,
+            None
+        );
+    }
+
+    #[test]
+    fn settings_differing_only_in_queue_view_are_not_equal() {
+        let default = GuildSettings::new(GuildId::new(123).to_ref(), None, None);
+        let mut chosen = default.clone();
+        chosen.queue_view = Some("full".to_string());
+        assert_ne!(default, chosen);
+    }
+
+    #[test]
     fn ephemeral_replies_are_off_by_default() {
         assert!(!GuildSettings::new(GuildId::new(123).to_ref(), None, None).ephemeral_replies);
     }
@@ -1254,6 +1296,7 @@ mod test {
             control_echoes: true,
             now_playing_buttons: true,
             play_mode: None,
+            queue_view: None,
         };
 
         assert!(GuildSettings::try_from(row).unwrap().ephemeral_replies);
@@ -1280,6 +1323,7 @@ mod test {
             control_echoes: true,
             now_playing_buttons: false,
             play_mode: None,
+            queue_view: None,
         };
         assert!(!GuildSettings::try_from(row).unwrap().now_playing_buttons);
     }
@@ -1338,6 +1382,7 @@ mod test {
             control_echoes: false,
             now_playing_buttons: true,
             play_mode: None,
+            queue_view: None,
         };
         assert!(!GuildSettings::try_from(row).unwrap().control_echoes);
     }

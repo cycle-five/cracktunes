@@ -58,20 +58,21 @@ pub async fn reserve(
 }
 
 /// Hold a place for each of `labels` in one new block labelled `label`,
-/// owned by `owner`, at the back. Records one `Reserve` per place, as
+/// owned by `owner`, at the back or next (`at`). Records one `Reserve` per place, as
 /// [`reserve`] does for one.
 pub async fn reserve_many(
     guard: &QueueGuard,
     owner: Requester,
     label: String,
     labels: Vec<String>,
+    at: Place,
 ) -> Vec<Reservation> {
-    let reservations = guard.queue().reserve_many(owner, label, labels.clone());
+    let reservations = guard.queue().reserve_many(owner, label, labels.clone(), at);
     for label in labels {
         guard
             .record(Action::Reserve {
                 label,
-                at: add_at(Place::Back),
+                at: add_at(at),
             })
             .await;
     }
@@ -242,6 +243,7 @@ mod test {
             Requester::Auto,
             "2 tracks".into(),
             vec!["a".into(), "b".into()],
+            Place::Back,
         )
         .await;
         drop(g);
@@ -255,6 +257,35 @@ mod test {
                 Action::Reserve { label: a, at: AddAt::Back },
                 Action::Reserve { label: b, at: AddAt::Back },
             ] if a == "a" && b == "b"
+        ));
+    }
+
+    #[tokio::test]
+    async fn reserve_many_next_records_each_place_as_front() {
+        let (data, mut rx) = data();
+        let g = guard(&data).await;
+        let rs = reserve_many(
+            &g,
+            Requester::Auto,
+            "2 tracks".into(),
+            vec!["a".into(), "b".into()],
+            Place::Next,
+        )
+        .await;
+        drop(g);
+        assert!(rs.iter().all(|r| r.at() == Place::Next));
+        assert!(matches!(
+            &recorded(&mut rx)[..],
+            [
+                Action::Reserve {
+                    at: AddAt::Front,
+                    ..
+                },
+                Action::Reserve {
+                    at: AddAt::Front,
+                    ..
+                },
+            ]
         ));
     }
 }

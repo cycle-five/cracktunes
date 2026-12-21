@@ -7,6 +7,7 @@ use crate::messaging::courier::{post, Destination};
 use crate::messaging::interface::now_playing_status_card;
 use crate::messaging::message::CrackedMessage;
 use crate::messaging::messages::NOW_PLAYING_POINTER;
+use crate::messaging::panel::{self, Tracked};
 use crate::messaging::render::RenderCx;
 use crate::messaging::render::Rendered;
 use crate::music::PlaybackOwner;
@@ -14,6 +15,7 @@ use crate::Data;
 use serenity::all::{Cache, GenericChannelId, GuildId, Http, MessageId, MessageLink};
 use std::sync::Arc;
 
+pub use super::panel::{newest_known, placement, Placement};
 pub use super::transport::{DiscordTransport, Transport, TransportError};
 
 /// Whether the status says something is playing or that playback finished.
@@ -31,6 +33,16 @@ pub struct StatusMessage {
     pub phase: Phase,
 }
 
+impl StatusMessage {
+    /// The tracked-message part, for the shared panel mechanics.
+    pub fn tracked(&self) -> Tracked {
+        Tracked {
+            channel: self.channel,
+            id: self.id,
+        }
+    }
+}
+
 /// Everything the status message needs to remember per guild.
 #[derive(Debug, Default)]
 pub struct StatusSlot {
@@ -38,56 +50,6 @@ pub struct StatusSlot {
     pub message: Option<StatusMessage>,
     /// Where the guild's most recent music command was run.
     pub last_command_channel: Option<GenericChannelId>,
-}
-
-/// How to bring the status up to date.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Placement {
-    /// Still the newest message in its channel: change it in place.
-    Edit,
-    /// Something was posted since, or it is in another channel: delete it and
-    /// send a new one.
-    Replace,
-    /// Nothing is tracked: send one.
-    Send,
-}
-
-/// 🔑 Discord ids grow with time, so the status is still at the bottom exactly
-/// when the channel's last message is not newer than it. A cached id *older*
-/// than ours is our own send not yet echoed back through the gateway, which is
-/// still "nothing posted since". An unknown last message (channel not cached)
-/// moves rather than guesses.
-pub fn placement(
-    current: Option<&StatusMessage>,
-    target: GenericChannelId,
-    channel_last: Option<MessageId>,
-) -> Placement {
-    let Some(current) = current else {
-        return Placement::Send;
-    };
-    if current.channel != target {
-        return Placement::Replace;
-    }
-    match channel_last {
-        Some(last) if last <= current.id => Placement::Edit,
-        _ => Placement::Replace,
-    }
-}
-
-/// The newest message id known in `target`: the cache's, or a reply the caller just posted
-/// there and whose gateway echo may not have arrived yet. A reply in another channel says
-/// nothing about `target`.
-pub fn newest_known(
-    cached: Option<MessageId>,
-    after: Option<(GenericChannelId, MessageId)>,
-    target: GenericChannelId,
-) -> Option<MessageId> {
-    // `None < Some`, so the max keeps whichever is known, and the newest.
-    cached.max(
-        after
-            .filter(|(channel, _)| *channel == target)
-            .map(|(_, id)| id),
-    )
 }
 
 /// Whether a Finished update has anything to change: a status must be on
@@ -134,59 +96,24 @@ pub async fn apply_after(
     after: Option<(GenericChannelId, MessageId)>,
 ) -> Option<StatusMessage> {
     let current = slot.message;
-    let last = newest_known(transport.last_message_id(guild, target), after, target);
-    match (placement(current.as_ref(), target, last), current) {
-        (Placement::Edit, Some(current)) => {
-            match transport
-                .edit(current.channel, current.id, out.clone())
-                .await
-            {
-                Ok(()) => {
-                    let shown = StatusMessage { phase, ..current };
-                    slot.message = Some(shown);
-                    return Some(shown);
-                },
-                // Deleted by hand or by `/clean`: a fresh one is sent below.
-                Err(TransportError::UnknownMessage) => {},
-                Err(TransportError::Other(err)) => {
-                    tracing::warn!(
-                        "status: could not edit {} in {}: {err}",
-                        current.id,
-                        current.channel
-                    );
-                    slot.message = None;
-                    return None;
-                },
-            }
-        },
-        (Placement::Replace, Some(current)) => {
-            match transport.delete(current.channel, current.id).await {
-                Ok(()) | Err(TransportError::UnknownMessage) => {},
-                Err(TransportError::Other(err)) => tracing::warn!(
-                    "status: could not delete {} in {}: {err}",
-                    current.id,
-                    current.channel
-                ),
-            }
-        },
-        _ => {},
-    }
-    match transport.send(target, out).await {
-        Ok(id) => {
-            let shown = StatusMessage {
-                channel: target,
-                id,
-                phase,
-            };
-            slot.message = Some(shown);
-            Some(shown)
-        },
-        Err(err) => {
-            tracing::warn!("status: could not send to {target}: {err:?}");
-            slot.message = None;
-            None
-        },
-    }
+    let shown = panel::float(
+        transport,
+        current.map(|m| m.tracked()),
+        guild,
+        target,
+        out,
+        after,
+        "status",
+    )
+    .await;
+    // 🔑 An edit in place keeps the id, so the phase is the only thing to carry over.
+    let shown = shown.map(|at| StatusMessage {
+        channel: at.channel,
+        id: at.id,
+        phase,
+    });
+    slot.message = shown;
+    shown
 }
 
 impl crate::Data {
@@ -458,109 +385,8 @@ mod tests {
         })
     }
 
-    // ---- placement ----
-
-    #[test]
-    fn nothing_tracked_is_sent() {
-        assert_eq!(
-            placement(None, ch(5), Some(MessageId::new(9))),
-            Placement::Send
-        );
-    }
-
-    #[test]
-    fn a_status_in_another_channel_is_moved() {
-        let current = tracked(5, 100, Phase::Playing);
-        assert_eq!(
-            placement(Some(&current), ch(6), Some(MessageId::new(100))),
-            Placement::Replace
-        );
-    }
-
-    #[test]
-    fn a_message_posted_since_moves_the_status() {
-        let current = tracked(5, 100, Phase::Playing);
-        assert_eq!(
-            placement(Some(&current), ch(5), Some(MessageId::new(101))),
-            Placement::Replace
-        );
-    }
-
-    #[test]
-    fn a_quiet_channel_edits_in_place() {
-        let current = tracked(5, 100, Phase::Playing);
-        assert_eq!(
-            placement(Some(&current), ch(5), Some(MessageId::new(100))),
-            Placement::Edit
-        );
-    }
-
-    /// Our own send has not echoed back through the gateway yet, so the cache
-    /// still holds an older id. That is not "someone posted".
-    #[test]
-    fn our_own_send_not_yet_echoed_still_edits() {
-        let current = tracked(5, 100, Phase::Playing);
-        assert_eq!(
-            placement(Some(&current), ch(5), Some(MessageId::new(99))),
-            Placement::Edit
-        );
-    }
-
-    #[test]
-    fn an_uncached_channel_moves_rather_than_guesses() {
-        let current = tracked(5, 100, Phase::Playing);
-        assert_eq!(placement(Some(&current), ch(5), None), Placement::Replace);
-    }
-
-    // ---- newest_known ----
-
     fn reply(channel: u64, id: u64) -> Option<(GenericChannelId, MessageId)> {
         Some((ch(channel), MessageId::new(id)))
-    }
-
-    #[test]
-    fn with_no_reply_the_cache_is_the_newest_known() {
-        assert_eq!(
-            newest_known(Some(MessageId::new(100)), None, ch(5)),
-            Some(MessageId::new(100))
-        );
-        assert_eq!(newest_known(None, None, ch(5)), None);
-    }
-
-    /// The reply's gateway echo has not arrived, and the channel is not even
-    /// cached: the reply is still known to be there.
-    #[test]
-    fn a_reply_in_the_target_is_known_before_the_cache_hears_of_it() {
-        assert_eq!(
-            newest_known(None, reply(5, 101), ch(5)),
-            Some(MessageId::new(101))
-        );
-    }
-
-    #[test]
-    fn a_reply_in_another_channel_says_nothing_about_the_target() {
-        assert_eq!(
-            newest_known(Some(MessageId::new(100)), reply(6, 101), ch(5)),
-            Some(MessageId::new(100))
-        );
-        assert_eq!(newest_known(None, reply(6, 101), ch(5)), None);
-    }
-
-    #[test]
-    fn a_reply_newer_than_the_cache_wins() {
-        assert_eq!(
-            newest_known(Some(MessageId::new(100)), reply(5, 101), ch(5)),
-            Some(MessageId::new(101))
-        );
-    }
-
-    /// Someone chatted after the reply, and the cache has already heard.
-    #[test]
-    fn a_cache_newer_than_the_reply_wins() {
-        assert_eq!(
-            newest_known(Some(MessageId::new(102)), reply(5, 101), ch(5)),
-            Some(MessageId::new(102))
-        );
     }
 
     // ---- finish_needed ----
