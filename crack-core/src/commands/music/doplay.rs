@@ -246,6 +246,10 @@ pub async fn playfile(
 // }
 
 /// Play a youtube playlist.
+///
+/// Switched off (not in the command list) since v0.58.1: it fetched the
+/// playlist, queued nothing and replied with an empty card. `/play` takes a
+/// YouTube playlist link.
 #[tracing::instrument(skip(ctx))]
 #[poise::command(
     slash_command,
