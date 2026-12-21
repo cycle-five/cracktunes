@@ -10,6 +10,14 @@ checks both.
 
 ## Unreleased
 
+### Added
+
+- GP has a 💾 Save button next to Like. It keeps the song playing now in your
+  own private list, without changing votes or scores; saving the same song
+  again does nothing. `/gp saved` queues your saved songs in full, outside a
+  game. The list is a playlist named "GP saved" (or "GP saved 2" and so on, if
+  you already have a playlist by that name).
+
 ## v0.58.1 (2026-12-21)
 
 ### Fixed
