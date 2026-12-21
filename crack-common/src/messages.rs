@@ -223,7 +223,6 @@ pub const PREMIUM_PLUG: &str = "👑 Like the bot? Support my development and un
 pub const PREMIUM_THANKS: &str = "👑 Thanks for supporting CrackTunes! Your server has premium.";
 pub const PROGRESS: &str = "Progress";
 pub const PHONE_NUMBER_INFO_ERROR: &str = "⚠️ Failed to fetch phone number info!";
-pub const QUEUE_EXPIRED: &str = "This command has expired.\nPlease feel free to reinvoke it!";
 pub const QUEUE_IS_EMPTY: &str = "Queue is empty!";
 pub const QUEUE_NO_SONGS: &str = "There's no songs up next!";
 pub const QUEUE_NO_TITLE: &str = "Unknown title";
@@ -271,6 +270,42 @@ pub fn play_mode_set(mode: &str, is_default: bool) -> String {
         play_mode_blurb(mode)
     )
 }
+/// What each queue form shows, for `/queueview`.
+fn queue_view_blurb(form: &str) -> &'static str {
+    match form {
+        "collapsed" => "A short summary of what plays next and whose turn it is.",
+        _ => "Every upcoming track, ten to a page.",
+    }
+}
+
+/// The `/queueview` report: the form in force and who chose it.
+#[must_use]
+pub fn queue_view_is(form: &str, is_default: bool) -> String {
+    let chosen = if is_default {
+        "the bot's default"
+    } else {
+        "this server's choice"
+    };
+    format!(
+        "📋 New queue messages start in the **{form}** queue view ({chosen}). {}",
+        queue_view_blurb(form)
+    )
+}
+
+/// The `/queueview` confirmation after a change.
+#[must_use]
+pub fn queue_view_set(form: &str, is_default: bool) -> String {
+    let how = if is_default {
+        "now follows the bot's default: "
+    } else {
+        "now starts in "
+    };
+    format!(
+        "📋 New queue messages {how}the **{form}** queue view. {}",
+        queue_view_blurb(form)
+    )
+}
+
 pub const CONTROL_ECHOES_ON: &str =
     "📣 Button and dashboard controls now post a line in the channel.";
 pub const CONTROL_ECHOES_OFF: &str =
@@ -281,6 +316,14 @@ pub const NP_BUTTONS_OFF: &str =
 pub const QUEUE_PAGE_OF: &str = "of";
 pub const QUEUE_PAGE: &str = "Page";
 pub const QUEUE_UP_NEXT: &str = "⌛ Up next";
+pub const QUEUE_TURN_ORDER: &str = "🔁 Turn order";
+pub const QUEUE_AUTOPLAY: &str = "Autoplay";
+pub const QUEUE_AT_LEAST: &str = "at least ";
+pub const QUEUE_TRACK: &str = "Track";
+pub const QUEUE_TOTAL: &str = "total";
+pub const QUEUE_REMAINING: &str = "remaining";
+pub const QUEUE_COLLAPSE: &str = "Collapse";
+pub const QUEUE_EXPAND: &str = "Expand";
 pub const REGISTER_OWNER_ONLY: &str = "Can only be used by bot owner";
 pub const REMOVED_QUEUE_MULTIPLE: &str = "❌ Removed multiple tracks from queue!";
 pub const REMOVED_QUEUE: &str = "❌ Removed from queue";

@@ -134,7 +134,6 @@ pub const GP_BLOCKED_COMMANDS: &[&str] = &[
     "play",
     "playnext",
     "playfile",
-    "playytplaylist",
     "optplay",
     "search",
     "clear",

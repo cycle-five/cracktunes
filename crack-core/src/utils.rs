@@ -20,7 +20,6 @@ use ::serenity::{
     all::{CacheHttp, ComponentInteractionDataKind, GenericChannelId, GuildId, Interaction},
     builder::{CreateInteractionResponse, CreateInteractionResponseMessage},
     futures::StreamExt,
-    model::channel::Message,
 };
 use anyhow::Result;
 use crack_model::{Author, Card, Field, Footer, Row, Select, SelectOption};
@@ -353,22 +352,6 @@ async fn build_queue_page_metadata(metadata: &[NewAuxMetadata], page: usize) -> 
 pub fn calculate_num_pages<T>(tracks: &[T]) -> usize {
     let num_pages = ((tracks.len() as f64 - 1.0) / EMBED_PAGE_SIZE as f64).ceil() as usize;
     max(1, num_pages)
-}
-
-/// Forget the current cache of queue messages we need to update.
-pub async fn forget_queue_message(
-    data: Arc<Data>,
-    message: &Message,
-    guild_id: GuildId,
-) -> Result<(), CrackedError> {
-    let mut cache_map = data.guild_cache_map.lock().await;
-
-    let cache = cache_map
-        .get_mut(&guild_id)
-        .ok_or(CrackedError::NoGuildId)?;
-    cache.queue_messages.retain(|(m, _)| m.id != message.id);
-
-    Ok(())
 }
 
 pub async fn build_playlist_list_embed(playlists: &[Playlist], page: usize) -> Card {

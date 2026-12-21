@@ -35,6 +35,7 @@ pub struct GuildSettingsRead {
     pub control_echoes: bool,
     pub now_playing_buttons: bool,
     pub play_mode: Option<String>,
+    pub queue_view: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
@@ -192,10 +193,10 @@ impl GuildEntity {
         let to_write = settings.guild_name.clone();
         sqlx::query!(
             r#"
-            INSERT INTO guild_settings (guild_id, guild_name, prefix, premium, autopause, allow_all_domains, allowed_domains, banned_domains, ignored_channels, old_volume, volume, self_deafen, timeout_seconds, additional_prefixes, ephemeral_replies, control_echoes, now_playing_buttons, play_mode)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::FLOAT, $11::FLOAT, $12, $13, $14, $15, $16, $17, $18)
+            INSERT INTO guild_settings (guild_id, guild_name, prefix, premium, autopause, allow_all_domains, allowed_domains, banned_domains, ignored_channels, old_volume, volume, self_deafen, timeout_seconds, additional_prefixes, ephemeral_replies, control_echoes, now_playing_buttons, play_mode, queue_view)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::FLOAT, $11::FLOAT, $12, $13, $14, $15, $16, $17, $18, $19)
             ON CONFLICT (guild_id)
-            DO UPDATE SET guild_name = $2, prefix = $3, premium = $4, autopause = $5, allow_all_domains = $6, allowed_domains = $7, banned_domains = $8, ignored_channels = $9, old_volume = $10::FLOAT, volume = $11::FLOAT, self_deafen = $12, timeout_seconds = $13, additional_prefixes = $14, ephemeral_replies = $15, control_echoes = $16, now_playing_buttons = $17, play_mode = $18
+            DO UPDATE SET guild_name = $2, prefix = $3, premium = $4, autopause = $5, allow_all_domains = $6, allowed_domains = $7, banned_domains = $8, ignored_channels = $9, old_volume = $10::FLOAT, volume = $11::FLOAT, self_deafen = $12, timeout_seconds = $13, additional_prefixes = $14, ephemeral_replies = $15, control_echoes = $16, now_playing_buttons = $17, play_mode = $18, queue_view = $19
             "#,
             guild_id,
             to_write,
@@ -215,6 +216,7 @@ impl GuildEntity {
             settings.control_echoes,
             settings.now_playing_buttons,
             settings.play_mode,
+            settings.queue_view,
         )
         .execute(pool)
         .await?;
@@ -765,6 +767,41 @@ mod play_mode_db_tests {
             .get_settings(&pool)
             .await?;
         assert_eq!(reloaded.play_mode, None);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod queue_view_db_tests {
+    use super::*;
+
+    pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../crack-core/test_migrations");
+
+    /// A chosen queue view must survive a restart, and so must choosing none.
+    #[crack_test_macros::db_test(migrator = "MIGRATOR")]
+    #[cfg_attr(
+        not(feature = "db-tests"),
+        ignore = "needs a postgres at DATABASE_URL; enable the db-tests feature"
+    )]
+    async fn queue_view_round_trips(pool: PgPool) -> Result<(), SerenityError> {
+        let name = "view test".to_string();
+        let (_guild, mut settings) =
+            GuildEntity::get_or_create(&pool, 464646, name, "r!".to_string()).await?;
+        assert_eq!(settings.queue_view, None, "a new guild has chosen nothing");
+
+        settings.queue_view = Some("collapsed".to_string());
+        GuildEntity::write_settings(&pool, &settings).await?;
+        let reloaded = GuildEntity::new_guild(464646, "view test".to_string())
+            .get_settings(&pool)
+            .await?;
+        assert_eq!(reloaded.queue_view.as_deref(), Some("collapsed"));
+
+        settings.queue_view = None;
+        GuildEntity::write_settings(&pool, &settings).await?;
+        let reloaded = GuildEntity::new_guild(464646, "view test".to_string())
+            .get_settings(&pool)
+            .await?;
+        assert_eq!(reloaded.queue_view, None);
         Ok(())
     }
 }

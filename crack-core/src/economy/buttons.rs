@@ -497,6 +497,7 @@ mod tests {
             crate::rooms::ids::ROOM_MODAL_PREFIX,
             crate::commands::music::gp::GP_CUSTOM_ID_PREFIX,
             crate::messaging::buttons::NP_PREFIX,
+            crate::messaging::queue_panel::Q_PREFIX,
         ];
         for (i, a) in prefixes.iter().enumerate() {
             for (j, b) in prefixes.iter().enumerate() {
