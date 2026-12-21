@@ -10,6 +10,21 @@ checks both.
 
 ## Unreleased
 
+## v0.58.1 (2026-12-21)
+
+### Fixed
+
+- `/play` with a playlist link from YouTube Music (`music.youtube.com`), the
+  mobile site or `youtube.com` without `www` now loads it as a playlist.
+  Before, the whole list was read as one track, which took over a minute and
+  failed with "Couldn't load audio from that link or search!" when any video
+  in it had been removed.
+
+### Removed
+
+- `/playytplaylist` is switched off. It never queued anything, and replied
+  with an "Invalid Form Body" error. Give the playlist link to `/play`.
+
 ## v0.58.0 (2026-12-20)
 
 ### Changed

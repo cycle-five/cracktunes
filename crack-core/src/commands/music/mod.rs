@@ -99,7 +99,8 @@ pub fn music_commands() -> Vec<crate::Command> {
             playmode::playmode(),
             queueview::queueview(),
             playnext(),
-            playytplaylist(),
+            // `playytplaylist` is switched off: it never queued anything. A
+            // YouTube playlist link goes to `/play`.
             queue(),
             remove(),
             repeat(),
