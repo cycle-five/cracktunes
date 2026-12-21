@@ -241,7 +241,10 @@ fn command_registration() {
     names.sort_unstable();
     assert_eq!(
         names,
-        vec!["close", "end", "help", "skip", "start", "status", "submit", "votefull", "voteskip"]
+        vec![
+            "close", "end", "help", "saved", "skip", "start", "status", "submit", "votefull",
+            "voteskip"
+        ]
     );
     for sub in &cmd.subcommands {
         assert!(sub.guild_only, "{} must be guild_only", sub.name);

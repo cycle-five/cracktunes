@@ -509,7 +509,7 @@ pub const GP_HELP_TITLE: &str = "🎭 What's Your Song? · How to play";
 pub const GP_HELP_TEXT: &str = "Everyone in your voice channel plays. Join it, then run `/gp start` and choose a **mode**, then a category or theme.
 
 **🎭 Classic GP** (the default)
-Each round the bot posts a prompt, and everyone secretly sends a song for it with `/gp submit`. The songs then play one by one. While a song plays, pick who you think sent it from the dropdown, and 👍 the ones you like. Submitters are revealed at the end of the round, or after each song with `reveal:song`.
+Each round the bot posts a prompt, and everyone secretly sends a song for it with `/gp submit`. The songs then play one by one. While a song plays, pick who you think sent it from the dropdown, 👍 the ones you like, and 💾 save any you want to keep (`/gp saved` queues them later). Submitters are revealed at the end of the round, or after each song with `reveal:song`.
 **Scoring:** +100 for each right guess · +100 if nobody guesses your song · +10 for each 👍 · +50 if the room votes to hear your song in full.
 
 **🕵️ Wrong Prompt** (4 to 25 players)
@@ -522,7 +522,7 @@ A round is replayed with a fresh pair of prompts if too few songs could be heard
 • `/gp submit <song>` sends your song, or replaces it. Only you see the reply.
 • Submissions close on the timer, when everyone has sent a song, or when the host runs `/gp close`.
 • `/gp skip` (host) ends the current song · `/gp voteskip` votes to end it · `/gp votefull` votes to hear it in full (Classic)
-• `/gp status` shows where things stand · `/gp end` ends the game
+• `/gp status` shows where things stand · `/gp end` ends the game · `/gp saved` queues the songs you saved
 • `/gp help` shows this message";
 pub const GP_PICK_TITLE: &str = "☑️ Pick the categories";
 pub const GP_PICK_TEXT: &str = "Tick the categories to draw prompts from, then press **Start**. Each round's prompt comes from a different one of them.";
@@ -560,6 +560,9 @@ pub const GP_ROUND_HINT: &str =
     "Whose song is this? Pick a name below — you can change your pick until it ends.";
 pub const GP_LIKE_HINT: &str = "Tap 👍 if you like it (+10 to whoever submitted it).";
 pub const GP_SELECT_PLACEHOLDER: &str = "Whose song is this?";
+pub const GP_SAVE_LABEL: &str = "Save";
+pub const GP_SAVED: &str = "Saved to your list. Queue the full songs with /gp saved.";
+pub const GP_ALREADY_SAVED: &str = "Already in your list.";
 pub const GP_LIKE_LABEL: &str = "Like";
 pub const GP_LIKED: &str = "👍 Liked";
 pub const GP_UNLIKED: &str = "👍 Like removed";
