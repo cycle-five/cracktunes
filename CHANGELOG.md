@@ -10,6 +10,8 @@ checks both.
 
 ## Unreleased
 
+## v0.61.0 (2026-12-22)
+
 ### Added
 
 - `/finishlyrics start` plays a short clip of a song in voice and stops before
