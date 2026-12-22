@@ -127,6 +127,21 @@ Read these with care:
   final outcome and total time. A failure the fallback recovered from is not
   counted.
 
+## The resolve pipeline, stage by stage
+
+These split one `/play` into the stages of the resolve pipeline, so a slow
+play can be put down to the stage that was slow.
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `cracktunes_expand_duration_seconds` | histogram | `source`: `spotify`, `lyra`, `youtube_playlist`, `other_url`; `outcome`: `ok`, `error` | Time to turn a link into what will be looked up or queued: a Spotify or Lyra listing (sleevenote included), a YouTube playlist page, or yt-dlp's read of another link. Buckets 0.1 to 30 s. |
+| `cracktunes_lookup_step_duration_seconds` | histogram | `step`: `client`, `fallback`, `node`; `outcome`: `ok`, `error` | One step of a track lookup: the first resolver, the fallback chain run after it failed, or the Lavalink node. Unlike `cracktunes_track_resolve_duration_seconds`, each step is its own sample. Buckets 0.1 to 30 s. |
+| `cracktunes_first_audio_seconds` | histogram | `since`: `reserve`, `play` | A queue that was playing nothing started a track: the time until that track became playable. `reserve` is measured from the place being taken (just after the link was expanded, before the lookup); `play` is for a track queued already resolved, measured from the queue asking the player to play it. Buckets 0.5 to 120 s. |
+
+Time to first audio for a `/play` from an idle queue is about
+`cracktunes_expand_duration_seconds` plus `cracktunes_first_audio_seconds`
+with `since="reserve"`.
+
 ## Lookup scheduler
 
 | Metric | Type | Labels | Meaning |
@@ -162,8 +177,8 @@ the bot restarts.
 | `cracktunes_proxy_fallback_total` | counter | `outcome`: `recovered`, `exhausted`, `error` | Gated tracks sent through the residential proxy, counted once per track. |
 | `cracktunes_proxy_fallback_attempts_total` | counter | none | Residential proxy sessions tried. |
 | `cracktunes_search_fallback_total` | counter | `reason`: `empty`, `error`; `outcome`: `found`, `empty`, `error` | Fallback searches after the first search came back empty or failed. |
-| `cracktunes_sleevenote_requests_total` | counter | `outcome`: `ok`, `error` | Calls to the sleevenote client, one sample per call. |
-| `cracktunes_sleevenote_request_duration_seconds` | histogram | none | Sleevenote request time. Buckets 0.5 to 30 s. |
+| `cracktunes_sleevenote_requests_total` | counter | `outcome`: `ok`, `error`; `served_by`: `fresh`, `stale`, `negative`, `api`, `direct`, `browser`, `unknown` | Calls to the sleevenote client, one sample per call. `served_by` is the service's `X-Cache` on a hit, or its `X-Source` on a miss; `unknown` for a failed call or a service that sent neither. |
+| `cracktunes_sleevenote_request_duration_seconds` | histogram | `served_by` | Sleevenote request time. Buckets 0.1 to 30 s. |
 | `cracktunes_suggestion_label_total` | counter | `outcome`: `remembered`, `stripped` | `/play` suggestion labels that came back in place of a link. |
 
 `cracktunes_proxy_fallback_total` counts once per gated track. After a track has

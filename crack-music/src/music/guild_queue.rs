@@ -209,6 +209,9 @@ struct Item {
     /// still being resolved, which is never played or prepared.
     link: Option<PlayLink>,
     warm: Option<Warm>,
+    /// When the place was taken, for a track that was pending first; see
+    /// [`State::cold_start`].
+    reserved_at: Option<tokio::time::Instant>,
 }
 
 impl Item {
@@ -231,6 +234,7 @@ impl Item {
             block,
             link: None,
             warm: None,
+            reserved_at: Some(tokio::time::Instant::now()),
         }
     }
 }
@@ -281,6 +285,10 @@ struct State {
     hold: bool,
     /// The requesters with a turn, in the order each first had an item.
     turns: Vec<Requester>,
+    /// The track the queue started while it was playing nothing, not yet
+    /// playable: its id, when its wait began and from what. Its `Playable`
+    /// records `cracktunes_first_audio_seconds`.
+    cold_start: Option<(Uuid, tokio::time::Instant, crack_metrics::FirstAudioSince)>,
 }
 
 /// How long a stopped track's `Ended` is still expected. A player that never
@@ -935,6 +943,7 @@ impl GuildQueue {
                     block,
                     link: Some(n.source.link),
                     warm: n.source.warm,
+                    reserved_at: None,
                 },
             );
         }
@@ -1065,6 +1074,7 @@ impl GuildQueue {
             block,
             link: Some(played.link),
             warm: None,
+            reserved_at: None,
         });
         st.sync_turns();
         self.reconcile(&mut st, stop);
@@ -1450,6 +1460,18 @@ impl GuildQueue {
         let current = st.entries.front().filter(|i| i.ready()).map(|i| i.entry.id);
         if current != st.playing {
             let stopped = st.playing.is_some() && current.is_none();
+            let was_idle = st.playing.is_none();
+            st.cold_start = match (current, st.entries.front()) {
+                (Some(id), Some(front)) if was_idle => Some(match front.reserved_at {
+                    Some(at) => (id, at, crack_metrics::FirstAudioSince::Reserve),
+                    None => (
+                        id,
+                        tokio::time::Instant::now(),
+                        crack_metrics::FirstAudioSince::Play,
+                    ),
+                }),
+                _ => None,
+            };
             st.playing = current;
             st.paused = false;
             st.looping = false;
@@ -1513,6 +1535,9 @@ impl GuildQueue {
         let mut st = self.st();
         match event {
             PlayerEvent::Ended(id, ending) => {
+                if st.cold_start.is_some_and(|(started, ..)| started == id) {
+                    st.cold_start = None;
+                }
                 let entry = if st.entries.front().is_some_and(|i| i.entry.id == id) {
                     let Some(item) = st.advance() else {
                         return;
@@ -1550,7 +1575,13 @@ impl GuildQueue {
                     left,
                 })));
             },
-            PlayerEvent::Playable(id) => self.signal(&st, id, TrackSignal::Playable),
+            PlayerEvent::Playable(id) => {
+                if let Some((_, at, since)) = st.cold_start.filter(|(started, ..)| *started == id) {
+                    st.cold_start = None;
+                    crack_metrics::first_audio(since, at.elapsed());
+                }
+                self.signal(&st, id, TrackSignal::Playable);
+            },
             PlayerEvent::Errored(id, ending) => {
                 self.signal(&st, id, TrackSignal::Errored(ending));
             },
@@ -4075,5 +4106,70 @@ mod tests {
         assert_eq!(panic_message(literal.as_ref()), "literal");
         assert_eq!(panic_message(formatted.as_ref()), "formatted");
         assert_eq!(panic_message(neither.as_ref()), "a panic with no message");
+    }
+
+    /// Run `body` on a current-thread runtime with a local metrics recorder:
+    /// the queue's event task records on this thread too.
+    fn measured(body: impl std::future::Future<Output = ()>) -> crack_metrics::testing::Captured {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        crack_metrics::testing::capture(|| rt.block_on(body)).1
+    }
+
+    fn first_audio(c: &crack_metrics::testing::Captured, since: &str) -> usize {
+        c.histogram(crack_metrics::names::FIRST_AUDIO, &[("since", since)])
+            .len()
+    }
+
+    #[test]
+    fn only_a_track_started_from_an_idle_queue_counts_as_first_audio() {
+        let c = measured(async {
+            let (q, fake) = queue();
+            let v = push(&q, &["a", "b"]);
+            q.settled().await;
+            fake.playable(v[0]);
+            q.settled().await;
+            // `b` follows `a`: the queue was not idle, so it is not first audio.
+            fake.finish(v[0], SECS(1));
+            q.settled().await;
+            fake.playable(v[1]);
+            q.settled().await;
+        });
+        assert_eq!(first_audio(&c, "play"), 1);
+        assert_eq!(first_audio(&c, "reserve"), 0);
+    }
+
+    #[test]
+    fn a_reserved_track_is_timed_from_its_place_being_taken() {
+        let c = measured(async {
+            let (q, fake) = queue();
+            let r = q.reserve(user(1), "x".into(), Place::Back);
+            q.settled().await;
+            assert!(q.fill(r.id(), entry("x")));
+            q.settled().await;
+            fake.playable(r.id());
+            q.settled().await;
+            // A second Playable for the same track is not a second sample.
+            fake.playable(r.id());
+            q.settled().await;
+        });
+        assert_eq!(first_audio(&c, "reserve"), 1);
+        assert_eq!(first_audio(&c, "play"), 0);
+    }
+
+    #[test]
+    fn a_track_that_never_became_playable_records_nothing() {
+        let c = measured(async {
+            let (q, fake) = queue();
+            let v = push(&q, &["a"]);
+            q.settled().await;
+            fake.fail(v[0], "no");
+            q.settled().await;
+            fake.playable(v[0]);
+            q.settled().await;
+        });
+        assert_eq!(first_audio(&c, "play"), 0);
     }
 }

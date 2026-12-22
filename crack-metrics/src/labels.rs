@@ -32,6 +32,33 @@ label_enum!(SearchFallbackReason { Empty => "empty", Error => "error" });
 label_enum!(SearchFallbackOutcome { Found => "found", Empty => "empty", Error => "error" });
 label_enum!(RequestOutcome { Ok => "ok", Error => "error" });
 label_enum!(SuggestionLabelOutcome { Remembered => "remembered", Stripped => "stripped" });
+label_enum!(
+    /// How sleevenote served a request: from its cache, or produced on a miss
+    /// by which path. `Unknown` for a failed request or an older service that
+    /// sent no header.
+    SleevenoteServed {
+        Fresh => "fresh", Stale => "stale", Negative => "negative",
+        Api => "api", Direct => "direct", Browser => "browser", Unknown => "unknown"
+    }
+);
+label_enum!(
+    /// What a `/play` link was expanded from before any track was looked up.
+    ExpandSource {
+        Spotify => "spotify", Lyra => "lyra", YoutubePlaylist => "youtube_playlist",
+        OtherUrl => "other_url"
+    }
+);
+label_enum!(
+    /// One step of a track lookup: the first resolver, its fallback, or the
+    /// Lavalink node.
+    LookupStep { Client => "client", Fallback => "fallback", Node => "node" }
+);
+label_enum!(
+    /// Where a first-audio time is measured from: the place being taken in the
+    /// queue, or (for a track queued already resolved) the queue asking the
+    /// player to play it.
+    FirstAudioSince { Reserve => "reserve", Play => "play" }
+);
 
 impl Source {
     /// The source a URL host belongs to. `None` (a keyword search) is YouTube.
@@ -155,8 +182,15 @@ mod tests {
             ]
             .map(SuggestionLabelOutcome::as_str),
         )
+        .chain(SleevenoteServed::ALL.iter().map(|v| v.as_str()))
+        .chain(ExpandSource::ALL.iter().map(|v| v.as_str()))
+        .chain(LookupStep::ALL.iter().map(|v| v.as_str()))
+        .chain(FirstAudioSince::ALL.iter().map(|v| v.as_str()))
         .collect();
-        assert_eq!(all.len(), 5 + 2 + 6 + 3 + 2 + 3 + 3 + 2 + 3 + 2 + 2);
+        assert_eq!(
+            all.len(),
+            5 + 2 + 6 + 3 + 2 + 3 + 3 + 2 + 3 + 2 + 2 + 7 + 4 + 3 + 2
+        );
         for v in all {
             assert!(lower_snake(v), "{v:?} is not lower snake ascii");
         }

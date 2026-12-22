@@ -20,7 +20,8 @@ use crate::{
     Context, CrackedResult, Error,
 };
 use ::serenity::all::{Attachment, CreateAttachment, CreateMessage};
-use crack_music::intake::{classify, resolve, Limits};
+use crack_metrics::ExpandSource;
+use crack_music::intake::{classify, resolve, timed_expand, Limits};
 use crack_music::music::{guild_queue::Place, view::QueueView};
 use crack_types::{ytdl_for_url, QueryType};
 use poise::ReplyHandle;
@@ -257,11 +258,13 @@ impl QueryModes for NewQueryType {
                 // every entry, so the tracks go straight into the queue. The
                 // old path threw that away and re-resolved each entry with a
                 // separate (serial) yt-dlp invocation.
-                let tracks = ctx
-                    .data()
-                    .ct_client
-                    .resolve_playlist_limit(url, ctx.data().bot_settings.get_playlist_limit())
-                    .await?;
+                let tracks = timed_expand(
+                    ExpandSource::YoutubePlaylist,
+                    ctx.data()
+                        .ct_client
+                        .resolve_playlist_limit(url, ctx.data().bot_settings.get_playlist_limit()),
+                )
+                .await?;
                 queue_resolved_list_back(ctx, tracks, url, &search_reply, trace).await?;
                 Ok(true)
             },

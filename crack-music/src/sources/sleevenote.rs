@@ -27,8 +27,8 @@ use crack_common::messages::{
     SPOTIFY_TIMEOUT, SPOTIFY_UNREACHABLE,
 };
 use crack_sleevenote::{
-    Client as Sleevenote, ClientBuilder as SleevenoteBuilder, Error as SleevenoteError, Track,
-    BASE_URL_ENV,
+    CacheStatus, Client as Sleevenote, ClientBuilder as SleevenoteBuilder,
+    Error as SleevenoteError, ProducedBy, Served, Track, BASE_URL_ENV,
 };
 use crack_types::NewAuxMetadata;
 use songbird::input::AuxMetadata;
@@ -365,10 +365,10 @@ pub async fn resolve_spotify(url: &str) -> Result<SpotifyResolution, CrackedErro
     let id = parsed.media_id();
     let started = std::time::Instant::now();
     let resolution = match parsed.media_type() {
-        MediaType::Track => client.track(id).await.map(|track| {
+        MediaType::Track => client.track_served(id).await.map(|(track, served)| {
             let name = track.name.clone();
             let (tracks, episodes_skipped) = songs_only(vec![track]);
-            SpotifyResolution {
+            let resolution = SpotifyResolution {
                 media_type: MediaType::Track,
                 name,
                 tracks,
@@ -379,12 +379,13 @@ pub async fn resolve_spotify(url: &str) -> Result<SpotifyResolution, CrackedErro
                 declared: None,
                 complete: true,
                 items_seen: 1,
-            }
+            };
+            (resolution, served)
         }),
-        MediaType::Album => client.album(id).await.map(|album| {
+        MediaType::Album => client.album_served(id).await.map(|(album, served)| {
             let items_seen = album.total_items();
             let (tracks, episodes_skipped) = songs_only(album.tracks);
-            SpotifyResolution {
+            let resolution = SpotifyResolution {
                 media_type: MediaType::Album,
                 name: album.name,
                 tracks,
@@ -395,12 +396,13 @@ pub async fn resolve_spotify(url: &str) -> Result<SpotifyResolution, CrackedErro
                 // Read before `album.tracks` was split: it counts every item
                 // the service saw, episodes and unresolved included.
                 items_seen,
-            }
+            };
+            (resolution, served)
         }),
-        MediaType::Playlist => client.playlist(id).await.map(|playlist| {
+        MediaType::Playlist => client.playlist_served(id).await.map(|(playlist, served)| {
             let items_seen = playlist.total_items();
             let (tracks, episodes_skipped) = songs_only(playlist.tracks);
-            SpotifyResolution {
+            let resolution = SpotifyResolution {
                 media_type: MediaType::Playlist,
                 name: playlist.name,
                 tracks,
@@ -411,19 +413,26 @@ pub async fn resolve_spotify(url: &str) -> Result<SpotifyResolution, CrackedErro
                 // Read before `playlist.tracks` was split: it counts every item
                 // the service saw, episodes and unresolved included.
                 items_seen,
-            }
+            };
+            (resolution, served)
         }),
     };
 
-    crack_metrics::sleevenote_request(
-        if resolution.is_ok() {
-            crack_metrics::RequestOutcome::Ok
-        } else {
-            crack_metrics::RequestOutcome::Error
-        },
-        started.elapsed(),
+    let (outcome, served_by) = match &resolution {
+        Ok((_, served)) => (crack_metrics::RequestOutcome::Ok, served_by(*served)),
+        Err(_) => (
+            crack_metrics::RequestOutcome::Error,
+            crack_metrics::SleevenoteServed::Unknown,
+        ),
+    };
+    crack_metrics::sleevenote_request(outcome, served_by, started.elapsed());
+    let (resolution, served) = resolution.map_err(|err| CrackedError::Other(user_message(&err)))?;
+    tracing::debug!(
+        cache = served.cache.map(|c| c.as_str()),
+        produced_by = served.produced_by.map(|p| p.as_str()),
+        "sleevenote served {}",
+        parsed.media_type().noun()
     );
-    let resolution = resolution.map_err(|err| CrackedError::Other(user_message(&err)))?;
 
     // Resolving to nothing is a success on the wire and a failure to the user:
     // a podcast-only playlist, or one that is nothing but local files.
@@ -431,6 +440,22 @@ pub async fn resolve_spotify(url: &str) -> Result<SpotifyResolution, CrackedErro
         return Err(CrackedError::Other(SPOTIFY_NOTHING_PLAYABLE));
     }
     Ok(resolution)
+}
+
+/// The metrics label for how sleevenote served a response: its cache
+/// disposition on a hit, or the path that produced it on a miss.
+#[must_use]
+pub fn served_by(served: Served) -> crack_metrics::SleevenoteServed {
+    use crack_metrics::SleevenoteServed as S;
+    match (served.cache, served.produced_by) {
+        (Some(CacheStatus::Fresh), _) => S::Fresh,
+        (Some(CacheStatus::Stale), _) => S::Stale,
+        (Some(CacheStatus::Negative), _) => S::Negative,
+        (_, Some(ProducedBy::Api)) => S::Api,
+        (_, Some(ProducedBy::Direct)) => S::Direct,
+        (_, Some(ProducedBy::Browser)) => S::Browser,
+        (Some(CacheStatus::Miss) | None, None) => S::Unknown,
+    }
 }
 
 /// The message to show a user for a sleevenote failure.
@@ -514,6 +539,33 @@ pub fn user_message(err: &SleevenoteError) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hit_is_labelled_by_its_cache_state_and_a_miss_by_its_path() {
+        use crack_metrics::SleevenoteServed as S;
+        let served = |cache, produced_by| Served { cache, produced_by };
+        assert_eq!(served_by(served(Some(CacheStatus::Fresh), None)), S::Fresh);
+        assert_eq!(served_by(served(Some(CacheStatus::Stale), None)), S::Stale);
+        assert_eq!(
+            served_by(served(Some(CacheStatus::Negative), None)),
+            S::Negative
+        );
+        assert_eq!(
+            served_by(served(Some(CacheStatus::Miss), Some(ProducedBy::Direct))),
+            S::Direct
+        );
+        assert_eq!(
+            served_by(served(Some(CacheStatus::Miss), Some(ProducedBy::Browser))),
+            S::Browser
+        );
+        assert_eq!(
+            served_by(served(Some(CacheStatus::Miss), Some(ProducedBy::Api))),
+            S::Api
+        );
+        // An older service, or a miss with no X-Source.
+        assert_eq!(served_by(served(Some(CacheStatus::Miss), None)), S::Unknown);
+        assert_eq!(served_by(Served::default()), S::Unknown);
+    }
 
     fn detail(status: u16) -> crack_sleevenote::ErrorDetail {
         crack_sleevenote::ErrorDetail {

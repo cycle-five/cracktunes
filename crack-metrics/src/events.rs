@@ -2,8 +2,9 @@
 //! failure never reaches a command. With no recorder installed they do nothing.
 
 use crate::labels::{
-    CommandKind, EndOutcome, FailureReason, GatewayEvent, ProxyOutcome, RequestOutcome,
-    ResolveOutcome, SearchFallbackOutcome, SearchFallbackReason, Source, SuggestionLabelOutcome,
+    CommandKind, EndOutcome, ExpandSource, FailureReason, FirstAudioSince, GatewayEvent,
+    LookupStep, ProxyOutcome, RequestOutcome, ResolveOutcome, SearchFallbackOutcome,
+    SearchFallbackReason, SleevenoteServed, Source, SuggestionLabelOutcome,
 };
 use crate::names;
 use metrics::{counter, gauge, histogram};
@@ -130,9 +131,42 @@ pub fn search_fallback(reason: SearchFallbackReason, outcome: SearchFallbackOutc
         .increment(1);
 }
 
-pub fn sleevenote_request(outcome: RequestOutcome, elapsed: Duration) {
-    counter!(names::SLEEVENOTE_REQUESTS, "outcome" => outcome.as_str()).increment(1);
-    histogram!(names::SLEEVENOTE_REQUEST_DURATION).record(elapsed.as_secs_f64());
+pub fn sleevenote_request(outcome: RequestOutcome, served: SleevenoteServed, elapsed: Duration) {
+    counter!(
+        names::SLEEVENOTE_REQUESTS,
+        "outcome" => outcome.as_str(),
+        "served_by" => served.as_str()
+    )
+    .increment(1);
+    histogram!(names::SLEEVENOTE_REQUEST_DURATION, "served_by" => served.as_str())
+        .record(elapsed.as_secs_f64());
+}
+
+/// A `/play` link was expanded into what will be looked up or queued: a
+/// Spotify or Lyra listing, a YouTube playlist page, or yt-dlp's read of
+/// another link.
+pub fn link_expanded(source: ExpandSource, outcome: ResolveOutcome, elapsed: Duration) {
+    histogram!(
+        names::EXPAND_DURATION,
+        "source" => source.as_str(),
+        "outcome" => outcome.as_str()
+    )
+    .record(elapsed.as_secs_f64());
+}
+
+/// One step of a track lookup ran: which, how it ended, and how long it took.
+pub fn lookup_step(step: LookupStep, outcome: ResolveOutcome, elapsed: Duration) {
+    histogram!(
+        names::LOOKUP_STEP_DURATION,
+        "step" => step.as_str(),
+        "outcome" => outcome.as_str()
+    )
+    .record(elapsed.as_secs_f64());
+}
+
+/// A queue that was playing nothing started a track, and it became playable.
+pub fn first_audio(since: FirstAudioSince, elapsed: Duration) {
+    histogram!(names::FIRST_AUDIO, "since" => since.as_str()).record(elapsed.as_secs_f64());
 }
 
 pub fn suggestion_label(outcome: SuggestionLabelOutcome) {
@@ -259,12 +293,37 @@ mod tests {
             guild_voice_connected_seconds(1, 1);
             proxy_fallback(ProxyOutcome::Error, 1);
             search_fallback(SearchFallbackReason::Empty, SearchFallbackOutcome::Found);
-            sleevenote_request(RequestOutcome::Ok, Duration::from_secs(1));
+            sleevenote_request(
+                RequestOutcome::Ok,
+                SleevenoteServed::Direct,
+                Duration::from_secs(1),
+            );
+            link_expanded(
+                ExpandSource::Spotify,
+                ResolveOutcome::Ok,
+                Duration::from_secs(1),
+            );
+            lookup_step(
+                LookupStep::Client,
+                ResolveOutcome::Ok,
+                Duration::from_secs(1),
+            );
+            first_audio(FirstAudioSince::Reserve, Duration::from_secs(1));
             suggestion_label(SuggestionLabelOutcome::Stripped);
         });
         let allowed: BTreeSet<&str> = [
-            "command", "kind", "event", "source", "outcome", "reason", "guild_id", "name",
+            "command",
+            "kind",
+            "event",
+            "source",
+            "outcome",
+            "reason",
+            "guild_id",
+            "name",
             "version",
+            "served_by",
+            "step",
+            "since",
         ]
         .into_iter()
         .collect();

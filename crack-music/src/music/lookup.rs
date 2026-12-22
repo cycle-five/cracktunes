@@ -14,7 +14,7 @@ use crate::music::{
     NewQueryType,
 };
 use crack_common::errors::{CrackedError, Error};
-use crack_metrics::{FailureReason, ResolveOutcome, Source};
+use crack_metrics::{FailureReason, LookupStep, ResolveOutcome, Source};
 use crack_testing::{CrackTrackClient, ResolvedTrack};
 use crack_types::{NewAuxMetadata, QueryType};
 use serenity::async_trait;
@@ -185,6 +185,23 @@ pub fn note_resolve_attempts<A, E1: std::fmt::Display, B, E2: std::fmt::Display>
     }
 }
 
+/// Run one lookup step and record its time and outcome under `step`: see
+/// `cracktunes_lookup_step_duration_seconds` in docs/metrics.md.
+async fn timed_step<T, E>(
+    step: LookupStep,
+    run: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    let began = std::time::Instant::now();
+    let result = run.await;
+    let outcome = if result.is_ok() {
+        ResolveOutcome::Ok
+    } else {
+        ResolveOutcome::Error
+    };
+    crack_metrics::lookup_step(step, outcome, began.elapsed());
+    result
+}
+
 /// The link a YouTube video query names, if the Lavalink node may be asked
 /// for it when both resolvers fail: a single video link on YouTube's hosts.
 /// Searches, playlists, files and other sites are not.
@@ -263,7 +280,12 @@ impl LocalBackend {
     async fn rescue_on_lavalink(&self, lookup: &Lookup) -> Option<TrackReadyData> {
         let url = lavalink_link(&lookup.query)?;
         let (node, route) = self.steps.node()?;
-        match rescue(node.as_ref(), route, url, None, None).await {
+        match timed_step(
+            LookupStep::Node,
+            rescue(node.as_ref(), route, url, None, None),
+        )
+        .await
+        {
             Ok(ready) => Some(ready),
             Err(reason) => {
                 tracing::warn!("Lavalink could not take {url} either: {reason}");
@@ -278,7 +300,7 @@ impl LocalBackend {
         let query_type = &lookup.query;
         let source = source_of(query_type);
         let begin = std::time::Instant::now();
-        let attempt = self.steps.client(query_type).await;
+        let attempt = timed_step(LookupStep::Client, self.steps.client(query_type)).await;
         let fallback = match &attempt {
             Ok(_) => None,
             // 🪤 Say why before falling back. This once matched `e1.into()` as
@@ -288,7 +310,7 @@ impl LocalBackend {
                 tracing::warn!(
                     "ct_client could not resolve {query_type:?}, falling back to ready_query: {e1}"
                 );
-                Some(self.steps.fallback(query_type).await)
+                Some(timed_step(LookupStep::Fallback, self.steps.fallback(query_type)).await)
             },
         };
         // Both resolvers failed: the Lavalink node may still play it (a signed-in
@@ -314,7 +336,7 @@ impl LocalBackend {
     /// Resolve for the front of the queue: `ready_query` only.
     async fn resolve_front(&self, lookup: &Lookup) -> Result<Found, LookupError> {
         let begin = std::time::Instant::now();
-        let readied = self.steps.fallback(&lookup.query).await;
+        let readied = timed_step(LookupStep::Fallback, self.steps.fallback(&lookup.query)).await;
         note_resolve(source_of(&lookup.query), &readied, begin.elapsed());
         Ok(found_of_ready(readied?, Via::Fallback))
     }

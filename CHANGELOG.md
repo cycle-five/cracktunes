@@ -10,6 +10,16 @@ checks both.
 
 ## Unreleased
 
+### Added
+
+- Metrics for each stage of `/play`: how long a link takes to expand
+  (`cracktunes_expand_duration_seconds`), each step of a track lookup
+  (`cracktunes_lookup_step_duration_seconds`), and the time from an idle
+  queue to its next track becoming playable (`cracktunes_first_audio_seconds`).
+  Sleevenote requests are labelled by how sleevenote served them (cache,
+  direct path, browser or API), and their timings start at 0.1 s.
+  See docs/metrics.md.
+
 ## v0.60.0 (2026-12-21)
 
 ### Added
