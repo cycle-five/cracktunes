@@ -6,7 +6,7 @@ use super::{
     query::{play_all_plan, NewQueryType, PlayAll, Queries, ResolvedQuery},
     queue::{
         queue_keyword_list_back, queue_keyword_list_next, queue_resolved_list_back,
-        queue_track_back, reserve_and_resolve, PlayTrace,
+        queue_resolved_list_next, queue_track_back, reserve_and_resolve, PlayTrace,
     },
 };
 use crate::guild::operations::GuildSettingsOperations;
@@ -24,7 +24,6 @@ use crack_music::intake::{classify, resolve, Limits};
 use crack_music::music::{guild_queue::Place, view::QueueView};
 use crack_types::{ytdl_for_url, QueryType};
 use poise::ReplyHandle;
-use rusty_ytdl::search::Playlist;
 use songbird::input::{Compose as _, YoutubeDl};
 use std::path::Path;
 
@@ -171,18 +170,15 @@ impl QueryModes for NewQueryType {
                 reserve_and_resolve(ctx, qt, Place::Next, &reply, trace).await?;
             },
             QueryType::PlaylistLink(url) => {
-                let playlist: Playlist = rusty_ytdl::search::Playlist::get(
-                    url.clone(),
-                    Some(&rusty_ytdl::search::PlaylistSearchOptions {
-                        limit: ctx.data().bot_settings.get_playlist_limit(),
-                        ..Default::default()
-                    }),
-                )
-                .await?;
-                // Loaded as a back list is: the places at once, the lookups
-                // through the bot-wide resolver.
-                queue_keyword_list_next(ctx, Queries::from(playlist).to_vec(), &reply, trace)
+                // Read as `/play` reads it (`mode_end`): the page reader, whose
+                // entries carry everything the queue needs, so none of them is
+                // looked up again.
+                let tracks = ctx
+                    .data()
+                    .ct_client
+                    .resolve_playlist_limit(url, ctx.data().bot_settings.get_playlist_limit())
                     .await?;
+                queue_resolved_list_next(ctx, tracks, url, &reply, trace).await?;
             },
             QueryType::KeywordList(keywords_list) => {
                 queue_keyword_list_next(

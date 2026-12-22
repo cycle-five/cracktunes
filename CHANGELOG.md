@@ -10,6 +10,13 @@ checks both.
 
 ## Unreleased
 
+### Fixed
+
+- `/playnext` with a YouTube playlist link reads the playlist the way `/play`
+  does. It used an older reader that fails on the pages YouTube serves today,
+  and then looked every song up again; now the songs go in right after the
+  current track at once, in playlist order.
+
 ## v0.60.0 (2026-12-21)
 
 ### Added
