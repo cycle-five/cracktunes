@@ -505,6 +505,25 @@ pub const GP_TITLE: &str = "🎭 What's Your Song?";
 pub const GP_RULES_TEXT: &str = "The host picks where the prompts come from: one category, several ticked from a menu, or 🎲 Random (the default), which takes each round's prompt from a different category. Each round the bot posts a prompt and everyone in the voice channel secretly submits a song for it. The songs then play one by one: guess whose is whose, and 👍 the ones you like. Submitters are revealed at the end of each round (or, with `reveal:song`, as each song ends), and every round ends with its results: each song, whose it was, who got it, and the scores.";
 pub const GP_HOW_TO_TITLE: &str = "How to play";
 pub const GP_HOW_TO: &str = "• `/gp start [category] [rounds] [timer] [reveal]` — start in your voice channel (default 5 rounds, 3 minutes to submit; `reveal:song` names each submitter as their song ends instead of at the end of the round; `results:false` skips the round-results embed)\n• `/gp submit <song>` — your song for the current prompt; only you see the reply; submitting again replaces it\n• The window closes on the timer, as soon as everyone in the voice channel is in, or when the host runs `/gp close`\n• While a song plays: pick who submitted it from the dropdown (you can change your pick until it ends) and tap 👍 if you like it\n• `/gp skip` — host ends the current song · `/gp voteskip` — a majority ends it, or pulls it outright if it is your own (votes are anonymous) · `/gp votefull` — a majority hears it in full · `/gp status` — where things stand · `/gp end` — abort\n• You need to be in the game's voice channel, and to have submitted a song, to guess, 👍 or vote\n\n**Scoring:** +100 for a correct guess · +100 if nobody guesses you · +10 for every 👍 your song gets · +50 if the room votes to hear your song in full. Up to 25 people per round.\n\nBy default each song plays as a 45-second clip starting 30 seconds in, so a round moves; `/gp start ... clips:false` plays them whole, and `clip_start`/`clip_length` tune the clip when clips are on.";
+pub const GP_HELP_TITLE: &str = "🎭 What's Your Song? · How to play";
+pub const GP_HELP_TEXT: &str = "Everyone in your voice channel plays. Join it, then run `/gp start` and choose a **mode**, then a category or theme.
+
+**🎭 Classic GP** (the default)
+Each round the bot posts a prompt, and everyone secretly sends a song for it with `/gp submit`. The songs then play one by one. While a song plays, pick who you think sent it from the dropdown, 👍 the ones you like, and 💾 save any you want to keep (`/gp saved` queues them later). Submitters are revealed at the end of the round, or after each song with `reveal:song`.
+**Scoring:** +100 for each right guess · +100 if nobody guesses your song · +10 for each 👍 · +50 if the room votes to hear your song in full.
+
+**🕵️ Wrong Prompt** (4 to 25 players)
+Each round, press **See my prompt** to read your prompt in private. Everyone gets the same prompt except one player, who gets a different but similar one, and nobody is told who. Send a song for your prompt with `/gp submit`. The songs play as anonymous numbered clips, then you get 20 seconds to discuss and 20 seconds to vote in private: which clip came from the other prompt? The end of the round shows both prompts and the votes. Keep your prompt's wording to yourself!
+**Scoring:** +1 for a vote on the right clip · +2 for the player with the other prompt if they aren't caught (to catch them, their clip needs more votes than any other).
+A round is replayed with a fresh pair of prompts if too few songs could be heard, the other prompt's player sent nothing, or nobody voted.
+
+**Commands**
+• `/gp start` starts a game. Options: `mode`, `category`, `rounds`, `timer`, `clips`, `clip_start`, `clip_length`, `reveal`, `results`
+• `/gp submit <song>` sends your song, or replaces it. Only you see the reply.
+• Submissions close on the timer, when everyone has sent a song, or when the host runs `/gp close`.
+• `/gp skip` (host) ends the current song · `/gp voteskip` votes to end it · `/gp votefull` votes to hear it in full (Classic)
+• `/gp status` shows where things stand · `/gp end` ends the game · `/gp saved` queues the songs you saved
+• `/gp help` shows this message";
 pub const GP_PICK_TITLE: &str = "☑️ Pick the categories";
 pub const GP_PICK_TEXT: &str = "Tick the categories to draw prompts from, then press **Start**. Each round's prompt comes from a different one of them.";
 pub const GP_PICK_PLACEHOLDER: &str = "Categories to draw prompts from";

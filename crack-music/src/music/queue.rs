@@ -93,6 +93,33 @@ pub fn build_track(
     resolved: &ResolvedTrack<'static>,
     http_client: &reqwest::Client,
 ) -> Result<QueuedTrack, CrackedError> {
+    build_resolved_track(
+        resolved,
+        http_client,
+        resolved.metadata.clone(),
+        Some(resolved.user_id),
+    )
+}
+
+/// Build a game clip that exposes only its label to queue and audit readers.
+pub fn build_anonymous_track(
+    resolved: &ResolvedTrack<'static>,
+    http_client: &reqwest::Client,
+    label: String,
+) -> Result<QueuedTrack, CrackedError> {
+    let metadata = AuxMetadata {
+        title: Some(label),
+        ..AuxMetadata::default()
+    };
+    build_resolved_track(resolved, http_client, Some(metadata), None)
+}
+
+fn build_resolved_track(
+    resolved: &ResolvedTrack<'static>,
+    http_client: &reqwest::Client,
+    metadata: Option<AuxMetadata>,
+    requester: Option<UserId>,
+) -> Result<QueuedTrack, CrackedError> {
     // yt-dlp, not rusty_ytdl. rusty_ytdl resolves fine but the googlevideo URL
     // it hands back is rejected: `c=ANDROID` fetches 403, songbird gets an empty
     // stream, and symphonia reports it as "no suitable format reader found",
@@ -103,11 +130,7 @@ pub fn build_track(
     // plays it, and the check here is only that it can.
     let url = resolved.get_url();
     drop(ytdl_for_url(http_client.clone(), &url)?);
-    Ok(new_track(
-        PlaySource::url(url),
-        resolved.metadata.clone(),
-        Some(resolved.user_id),
-    ))
+    Ok(new_track(PlaySource::url(url), metadata, requester))
 }
 
 /// How long before a track ends the next one starts loading.
