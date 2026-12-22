@@ -10,6 +10,8 @@ checks both.
 
 ## Unreleased
 
+## v0.60.0 (2026-12-21)
+
 ### Added
 
 - `/gp start` has a Wrong Prompt mode. Each player privately gets one of two
