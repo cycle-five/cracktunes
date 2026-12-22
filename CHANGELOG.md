@@ -10,6 +10,13 @@ checks both.
 
 ## Unreleased
 
+### Fixed
+
+- A Spotify or Lyra playlist longer than the bot's playlist limit (300 by
+  default) queues its first 300 songs and says so, as YouTube playlists
+  already did. It used to queue every song, so a very long playlist could
+  hold up lookups for every server for minutes.
+
 ## v0.60.0 (2026-12-21)
 
 ### Added

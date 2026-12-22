@@ -582,9 +582,10 @@ async fn download_file_ytdlp(url: &str, mp3: bool) -> Result<(Output, AuxMetadat
 /// forgotten. Since sleevenote serves partial listings, a link that used to
 /// fail outright now succeeds quietly missing songs, and the room has no way to
 /// know unless we say so.
-pub async fn spotify_query(
-    url: &str,
-) -> Result<(QueryType, Option<ListingShortfall>), CrackedError> {
+///
+/// Only the first `limit` songs are kept, as for YouTube and Lyra listings; a
+/// cut comes back as [`ListingCap`] so the reply can say so.
+pub async fn spotify_query(url: &str, limit: u64) -> Result<SpotifyQuery, CrackedError> {
     let resolution = sleevenote::resolve_spotify(url).await?;
     tracing::info!(
         "{}: {} {} -> {} playable, {} unresolved, {} episode(s) skipped",
@@ -597,12 +598,66 @@ pub async fn spotify_query(
     );
     let shortfall = ListingShortfall::of(&resolution);
     let mut queries = resolution.queries();
-    if queries.len() == 1 {
+    let cap = ListingCap::apply(&mut queries, limit);
+    if let Some(cap) = cap {
+        tracing::info!(
+            "{}: listing cut to the first {} of {} songs (playlist_limit)",
+            "spotify".blue(),
+            cap.kept,
+            cap.total,
+        );
+    }
+    let query = if queries.len() == 1 {
         // `swap_remove` over `into_iter().next()` so the `Vec` is not rebuilt
         // for the common case of a single-track link.
-        return Ok((QueryType::Keywords(queries.swap_remove(0)), shortfall));
+        QueryType::Keywords(queries.swap_remove(0))
+    } else {
+        QueryType::KeywordList(queries)
+    };
+    Ok(SpotifyQuery {
+        query,
+        shortfall,
+        cap,
+    })
+}
+
+/// What [`spotify_query`] made of a link: the query, and what is worth saying
+/// about the listing it came from.
+#[derive(Debug)]
+pub struct SpotifyQuery {
+    pub query: QueryType,
+    pub shortfall: Option<ListingShortfall>,
+    pub cap: Option<ListingCap>,
+}
+
+/// A listing cut to the bot's `playlist_limit`.
+///
+/// Spotify listings used to go through whole: a 1,000-song playlist reserved
+/// 1,000 places and ran 1,000 YouTube searches through the bot-wide resolver,
+/// while YouTube and Lyra listings were already cut at the limit. Only
+/// constructed when something was cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListingCap {
+    /// Songs kept: the first `kept` in listing order.
+    pub kept: usize,
+    /// Playable songs the listing held.
+    pub total: usize,
+}
+
+impl ListingCap {
+    /// Cut `songs` to its first `limit` entries, and say so if anything went.
+    ///
+    /// A limit of zero is treated as one: a listing never resolves to nothing
+    /// because of the cap, which would read as "nothing playable".
+    pub fn apply<T>(songs: &mut Vec<T>, limit: u64) -> Option<Self> {
+        let total = songs.len();
+        let kept = usize::try_from(limit).unwrap_or(usize::MAX).max(1);
+        if total <= kept {
+            return None;
+        }
+        songs.truncate(kept);
+        Some(Self { kept, total })
     }
-    Ok((QueryType::KeywordList(queries), shortfall))
 }
 
 /// Resolve a Lyra link to a query.
@@ -614,26 +669,28 @@ pub async fn spotify_query(
 /// # Errors
 /// Whatever [`resolve_lyra`] or [`spotify_query`] refuses with, or
 /// `LYRA_NOTHING_PLAYABLE` for a listing that has no songs.
-pub async fn lyra_query(
-    url: &str,
-    limit: u64,
-) -> Result<(QueryType, Option<ListingShortfall>), CrackedError> {
+pub async fn lyra_query(url: &str, limit: u64) -> Result<SpotifyQuery, CrackedError> {
+    let plain = |query| SpotifyQuery {
+        query,
+        shortfall: None,
+        cap: None,
+    };
     match resolve_lyra(url, limit).await? {
         LyraResolution::Song(query) => {
             tracing::info!("{}: song", "lyra".blue());
-            Ok((QueryType::Keywords(query), None))
+            Ok(plain(QueryType::Keywords(query)))
         },
         LyraResolution::Listing(mut queries) => {
             tracing::info!("{}: listing of {} song(s)", "lyra".blue(), queries.len());
             match queries.len() {
                 0 => Err(CrackedError::Other(LYRA_NOTHING_PLAYABLE)),
-                1 => Ok((QueryType::Keywords(queries.swap_remove(0)), None)),
-                _ => Ok((QueryType::KeywordList(queries), None)),
+                1 => Ok(plain(QueryType::Keywords(queries.swap_remove(0)))),
+                _ => Ok(plain(QueryType::KeywordList(queries))),
             }
         },
         LyraResolution::Spotify(spotify) => {
             tracing::info!("{}: listing from Spotify", "lyra".blue());
-            spotify_query(&spotify).await
+            spotify_query(&spotify, limit).await
         },
     }
 }
@@ -674,6 +731,8 @@ pub struct ResolvedQuery {
     pub query: NewQueryType,
     /// Set only when a Spotify listing came back short. See [`ListingShortfall`].
     pub shortfall: Option<ListingShortfall>,
+    /// Set only when a Spotify listing was cut to `playlist_limit`. See [`ListingCap`].
+    pub cap: Option<ListingCap>,
 }
 
 /// What `mode:all` (and `reverse`, `shuffle`) queues from a query.
@@ -768,5 +827,44 @@ mod play_all_tests {
             })
             .collect();
         assert_eq!(words, ["one", "two"]);
+    }
+}
+
+#[cfg(test)]
+mod listing_cap_tests {
+    use super::ListingCap;
+
+    #[test]
+    fn a_listing_within_the_limit_is_left_whole_and_says_nothing() {
+        let mut songs = vec!["a", "b", "c"];
+        assert_eq!(ListingCap::apply(&mut songs, 3), None);
+        assert_eq!(ListingCap::apply(&mut songs, 300), None);
+        assert_eq!(songs, ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_longer_listing_keeps_its_first_songs_in_order_and_says_how_many() {
+        let mut songs: Vec<u32> = (1..=1000).collect();
+        let cap = ListingCap::apply(&mut songs, 300);
+        assert_eq!(
+            cap,
+            Some(ListingCap {
+                kept: 300,
+                total: 1000
+            })
+        );
+        assert_eq!(songs.len(), 300);
+        assert_eq!(songs.first(), Some(&1));
+        assert_eq!(songs.last(), Some(&300));
+    }
+
+    #[test]
+    fn a_zero_limit_still_keeps_one_song() {
+        let mut songs = vec!["a", "b"];
+        assert_eq!(
+            ListingCap::apply(&mut songs, 0),
+            Some(ListingCap { kept: 1, total: 2 })
+        );
+        assert_eq!(songs, ["a"]);
     }
 }
