@@ -146,6 +146,8 @@ fn playlist_limit_from_env_value(raw: Option<&str>) -> Result<Option<u64>, BadPl
 
 const RESOLVE_CONCURRENCY_ENV: &str = "RESOLVE_CONCURRENCY";
 
+const FINISH_LYRICS_PACKS_DIR_ENV: &str = "FINISH_LYRICS_PACKS_DIR";
+
 /// A `RESOLVE_CONCURRENCY` that is not a whole number.
 #[derive(Clone, PartialEq, Eq)]
 struct BadResolveConcurrency(String);
@@ -225,6 +227,14 @@ fn load_bot_config() -> Result<BotConfig, Error> {
         resolve_concurrency_from_env_value(env::var(RESOLVE_CONCURRENCY_ENV).ok().as_deref())?
     {
         config.resolve_concurrency = Some(n);
+    }
+
+    // The lyric packs are mounted in at deploy time, not shipped.
+    if let Some(dir) = env::var(FINISH_LYRICS_PACKS_DIR_ENV)
+        .ok()
+        .filter(|dir| !dir.trim().is_empty())
+    {
+        config.finish_lyrics_packs_dir = Some(dir);
     }
 
     let config_with_creds = config.set_credentials(BotCredentials {

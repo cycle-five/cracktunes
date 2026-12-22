@@ -289,6 +289,50 @@ pub async fn play_theme_beside_queue(
     PlayingTrack::new(Arc::new(ThemeControl { id: uuid, handle }))
 }
 
+/// Play a game's clip over `voice` rather than in the queue: like a theme,
+/// it is mixed with whatever the queue plays, the queue never sees it, and it
+/// is gone when it ends. `listener` hears each of `on` from the start: the
+/// clip is handed to the driver paused, armed, and only then started, so a
+/// short clip cannot end before anything listens.
+///
+/// # Errors
+///
+/// [`TrackGone`] if the clip was never started: no call is registered,
+/// Lavalink holds the voice, or arming the listener failed.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a game clip is mixed beside the queue on purpose, as a theme is; started here once armed"
+)]
+pub async fn play_clip_beside_queue(
+    voice: &Voice,
+    input: Input,
+    volume: f32,
+    on: &[SignalKind],
+    listener: Arc<dyn TrackListener>,
+) -> Result<PlayingTrack, TrackGone> {
+    let uuid = Uuid::new_v4();
+    if voice.is_lent() {
+        return Err(TrackGone(
+            "a clip cannot play while Lavalink holds the voice".into(),
+        ));
+    }
+    let track = theme_track(input, uuid, volume).pause();
+    let handle = voice
+        .on_driver(|driver| driver.play(track))
+        .await
+        .ok_or_else(|| TrackGone("no voice connection to play the clip in".into()))?;
+    let clip = ThemeControl {
+        id: uuid,
+        handle: Some(handle.clone()),
+    };
+    if let Err(gone) = clip.watch(on, listener) {
+        let _ = handle.stop();
+        return Err(gone);
+    }
+    handle.play().map_err(|e| TrackGone(e.to_string()))?;
+    Ok(PlayingTrack::new(Arc::new(clip)))
+}
+
 #[derive(Default)]
 struct Slots {
     current: Option<(Uuid, TrackHandle)>,

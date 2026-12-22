@@ -14,6 +14,7 @@ use crate::db::economy::{self as db, ActionRow};
 use crate::guild::operations::GuildSettingsOperations;
 use crate::messaging::{courier, render::Rendered, status::DiscordTransport};
 use crate::music::audit::{Actor, BotReason};
+use crate::music::PlaybackOwner;
 use crate::Data;
 use ::serenity::async_trait;
 use chrono::Utc;
@@ -100,7 +101,12 @@ async fn play_on_join(
     let turn = data.economy.try_theme_guard(guild);
     let voice = data.voices.of(guild);
     let bot_in = voice.channel().await;
-    let plan = theme_plan(bot_in, channel, data.gp_is_active(guild), turn.is_none());
+    let plan = theme_plan(
+        bot_in,
+        channel,
+        data.playback_owner(guild) != PlaybackOwner::Free,
+        turn.is_none(),
+    );
     let (voice, plan) = match (plan, bot_in) {
         (ThemePlan::MixHere, Some(_)) => (voice, ThemePlan::MixHere),
         (ThemePlan::JoinPlayLeave, _) => match join_for_theme(data, ctx, guild, channel).await {
@@ -142,7 +148,12 @@ async fn join_for_theme(
     let now = data.voices.of(guild);
     let bot_in = now.channel().await;
     match (
-        theme_plan(bot_in, channel, data.gp_is_active(guild), false),
+        theme_plan(
+            bot_in,
+            channel,
+            data.playback_owner(guild) != PlaybackOwner::Free,
+            false,
+        ),
         bot_in,
     ) {
         (ThemePlan::JoinPlayLeave, _) => {},
@@ -216,6 +227,11 @@ async fn play(
     };
     // The guild's music volume, as the queue's tracks play at.
     let (volume, _) = data.get_volume(guild).await;
+    // A voice game may have claimed playback while the theme was read.
+    if data.playback_owner(guild) != PlaybackOwner::Free {
+        tracing::debug!("economy: theme {} waits (a game owns playback)", row.id);
+        return;
+    }
     let id = Uuid::new_v4();
     let handle = crate::music::queue::play_theme_beside_queue(
         voice,
@@ -341,7 +357,7 @@ async fn leave_if_idle(data: &Data, guild: GuildId, voice: &Voice, joined: Chann
         here,
         joined,
         turn.is_none(),
-        data.gp_is_active(guild),
+        data.playback_owner(guild) != PlaybackOwner::Free,
     ) {
         return;
     }
