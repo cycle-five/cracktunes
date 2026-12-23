@@ -4,6 +4,7 @@ use crate::commands::registration::{
 use crate::messaging::discord;
 use crate::{
     // commands::queue_aux_metadata,
+    commands::music::chain,
     commands::music::finish_lyrics,
     commands::music::gp::{handle_gp_component, GP_CUSTOM_ID_PREFIX},
     db::GuildEntity,
@@ -231,6 +232,22 @@ impl EventHandler for SerenityHandler {
                 }
                 // The generic interaction logger serializes the modal's answer.
                 return;
+            },
+            // Song chain buttons, and the modal "Add a song" opens. The two
+            // kinds of id share a prefix; the interaction says which it is.
+            FullEvent::InteractionCreate {
+                interaction: Interaction::Component(button),
+            } if button.data.custom_id.starts_with(chain::CHAIN_PREFIX) => {
+                if let Err(error) = chain::handle_button(&self.data, ctx, button).await {
+                    tracing::warn!("song chain button: {error}");
+                }
+            },
+            FullEvent::InteractionCreate {
+                interaction: Interaction::Modal(modal),
+            } if modal.data.custom_id.starts_with(chain::CHAIN_PREFIX) => {
+                if let Err(error) = chain::handle_modal(&self.data, ctx, modal).await {
+                    tracing::warn!("song chain modal: {error}");
+                }
             },
             // Now-playing buttons: routed by custom-id prefix, like `/gp`'s.
             FullEvent::InteractionCreate {
@@ -628,6 +645,8 @@ impl SerenityHandler {
             guild_id,
         )
         .await;
+
+        chain::end_on_disconnect(&self.data, &ctx, guild_id).await;
 
         // Kicked or disconnected mid-game: don't leave a zombie game behind.
         if self.data.gp_remove(guild_id).is_some() {

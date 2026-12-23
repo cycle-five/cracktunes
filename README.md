@@ -51,6 +51,18 @@ public-domain song, and `crack-core/src/commands/music/finish_lyrics/packs.rs`
 describes it. Anyone who may use the music commands can stop a game with
 `/finishlyrics end`.
 
+Song chain (`/chain start`) is for building the queue together. People in the
+bot's voice channel take turns adding a song that connects to the one before
+it, and say how: a shared word, the same producer, a cover, anything they can
+explain. Use `/chain add` or the "Add a song" button; each card suggests an
+idea for whoever is stuck. Nobody adds two in a row unless they are listening
+alone, and no song is used twice. Others vote a link Solid (a point for whoever
+added it) or a Stretch (worth nothing). A chain only adds to the back of the
+ordinary queue, so `/play`, `/skip` and the rest still work, and it follows the
+order songs were added: in the `round_robin` play mode they can play in another
+one. `/chain show` lists it so far and `/chain end` sums it up. It is kept in
+memory, and ends when the bot leaves voice or restarts.
+
 Autoplay (`/autoplay`) is off by default and lasts until the bot restarts. It
 picks the next track from the one that just ended: YouTube's own Mix for that
 video first (listed through yt-dlp, which playback already needs), then

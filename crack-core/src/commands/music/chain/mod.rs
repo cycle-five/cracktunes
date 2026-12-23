@@ -1,0 +1,565 @@
+//! `/chain`: build the queue together, each song connecting to the one
+//! before it.
+//!
+//! 🔑 A chain never owns playback, unlike the voice games: it only adds songs
+//! to the back of the ordinary queue, so `/play`, `/skip` and the rest keep
+//! working around it. It lives in memory and ends when the bot leaves voice.
+
+mod state;
+
+pub(crate) use self::state::{Chain, CHAIN_PREFIX};
+use self::state::{Position, Press as ChainPress, Song, CONNECTION_MAX, IDEAS};
+use crate::{
+    commands::{
+        cmd_check_music, music::doplay::autocomplete, permissions::music_access,
+        voice_or_join_author,
+    },
+    errors::CrackedError,
+    messaging::{
+        courier,
+        format::{clip, TrackLabel},
+        message::CrackedMessage,
+        queue_panel,
+        render::{render, RenderCx, Rendered},
+        status,
+        transport::{DiscordModalPress, DiscordPress, DiscordTransport, Press},
+    },
+    music::{
+        audit::Actor, from_ctx::ActorFromCtx, queue::queue_resolved_track_back, PlaybackOwner,
+    },
+    Context, Data, Error,
+};
+use crack_music::intake::{classify, resolve_one};
+use crack_music::music::view::QueueEntry;
+use crack_testing::{query_from_label, ResolvedTrack};
+use rand::seq::IndexedRandom;
+use serenity::all::{
+    Cache, ChannelId, ComponentInteraction, Context as SerenityContext, CreateInputText,
+    CreateLabel, CreateModal, CreateModalComponent, GenericChannelId, GuildId, InputTextStyle,
+    LabelComponent, Member, ModalComponent, ModalInteraction, UserId,
+};
+use std::sync::Arc;
+
+/// The modal's fields.
+const SONG_FIELD: &str = "song";
+const CONNECTION_FIELD: &str = "connection";
+/// Discord's limits on a modal's title and a field's description.
+const MODAL_TITLE_MAX: usize = 45;
+const MODAL_DESC_MAX: usize = 100;
+/// The command the buttons and the modal stand for, for the music check.
+const ADD_COMMAND: &str = "chain add";
+
+const NO_CHAIN: &str = "There’s no song chain running. Start one with `/chain start`.";
+const CHAIN_ENDED: &str = "That song chain has ended. Start a new one with `/chain start`.";
+
+/// Build the queue together: each song connects to the one before it.
+#[poise::command(
+    category = "Games",
+    slash_command,
+    guild_only,
+    subcommands("chain_start", "chain_add", "chain_show", "chain_end"),
+    subcommand_required
+)]
+pub(crate) async fn chain(_: Context<'_>) -> Result<(), Error> {
+    Ok(())
+}
+
+/// Start a song chain. It picks up from the last song in the queue, if there is one.
+#[poise::command(slash_command, guild_only, rename = "start", check = "cmd_check_music")]
+async fn chain_start(ctx: Context<'_>) -> Result<(), Error> {
+    let guild = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
+    let data = ctx.data();
+    ctx.defer_ephemeral().await?;
+    if data.song_chains.contains_key(&guild) {
+        return Err("A song chain is already running. See it with `/chain show`.".into());
+    }
+    let voice = voice_or_join_author(ctx).await?.channel().await;
+    require_same_voice(voice, voice_of(ctx.cache(), guild, ctx.author().id))?;
+
+    let opener = data.queue(guild).entries().last().and_then(queued_song);
+    let idea = idea();
+    let chain = Chain::new(ctx.id(), ctx.channel_id(), opener, idea);
+    let (card, rows) = chain.start_card(idea);
+    match data.song_chains.entry(guild) {
+        dashmap::Entry::Occupied(_) => {
+            return Err("A song chain is already running. See it with `/chain show`.".into());
+        },
+        dashmap::Entry::Vacant(slot) => {
+            slot.insert(chain);
+        },
+    }
+    let transport = DiscordTransport::of(ctx.serenity_context());
+    let out = Rendered::card(card).with_rows(rows);
+    let text = match courier::post_message(&transport, ctx.channel_id(), &out).await {
+        Ok(_) => "Song chain started.",
+        Err(error) => {
+            tracing::warn!(%guild, "posting a song chain's start failed: {error}");
+            "Song chain started, but I can’t post in this channel. Add songs with `/chain add`."
+        },
+    };
+    courier::reply_rendered(ctx, Rendered::text(text), true).await?;
+    Ok(())
+}
+
+/// Queue a song that connects to the last one in the chain.
+#[poise::command(slash_command, guild_only, rename = "add", check = "cmd_check_music")]
+async fn chain_add(
+    ctx: Context<'_>,
+    #[description = "Song link or search query"]
+    #[autocomplete = "autocomplete"]
+    song: String,
+    #[description = "How it connects to the last song, in any way you like"]
+    #[max_length = 200]
+    connection: Option<String>,
+) -> Result<(), Error> {
+    let guild = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
+    // Read before the lookup: the player is answering the song they can see.
+    let at = ctx
+        .data()
+        .song_chains
+        .get(&guild)
+        .map(|chain| chain.position())
+        .ok_or(NO_CHAIN)?;
+    ctx.defer_ephemeral().await?;
+    let adder = Adder {
+        guild,
+        user: ctx.author().id,
+        channel: ctx.channel_id(),
+        actor: Actor::from_ctx(&ctx),
+    };
+    // Discord can submit a suggestion's label in place of its link.
+    let song = query_from_label(&song);
+    let answer = add_song(
+        &ctx.data(),
+        ctx.serenity_context(),
+        adder,
+        at,
+        &song,
+        connection.as_deref(),
+    )
+    .await
+    .unwrap_or_else(Refusal::rendered);
+    courier::reply_rendered(ctx, answer, true).await?;
+    Ok(())
+}
+
+/// See the song chain so far. Only you see the answer.
+#[poise::command(slash_command, guild_only, rename = "show", check = "cmd_check_music")]
+async fn chain_show(ctx: Context<'_>) -> Result<(), Error> {
+    let guild = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
+    let out = match ctx.data().song_chains.get(&guild) {
+        Some(chain) => {
+            let (card, rows) = chain.show_card();
+            Rendered::card(card).with_rows(rows)
+        },
+        None => Rendered::text(NO_CHAIN),
+    };
+    courier::reply_rendered(ctx, out, true).await?;
+    Ok(())
+}
+
+/// End the song chain and see how it went. Its songs stay in the queue.
+#[poise::command(slash_command, guild_only, rename = "end", check = "cmd_check_music")]
+async fn chain_end(ctx: Context<'_>) -> Result<(), Error> {
+    let guild = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
+    // Taken out first, so the map is not held across the reply.
+    let ended = ctx.data().song_chains.remove(&guild);
+    let (out, private) = match ended {
+        Some((_, chain)) => match chain.recap_card() {
+            Some(card) => (Rendered::card(card), false),
+            None => (
+                Rendered::text("Song chain ended. Nobody added a song."),
+                false,
+            ),
+        },
+        None => (Rendered::text(NO_CHAIN), true),
+    };
+    courier::reply_rendered(ctx, out, private).await?;
+    Ok(())
+}
+
+/// The bot left voice, and the queue with it: end the chain, and sum it up
+/// where it was started if anyone played.
+pub(crate) async fn end_on_disconnect(data: &Data, ctx: &SerenityContext, guild: GuildId) {
+    let Some((_, chain)) = data.song_chains.remove(&guild) else {
+        return;
+    };
+    if let Some(card) = chain.recap_card() {
+        let transport = DiscordTransport::of(ctx);
+        courier::post_to_channel(&transport, chain.text(), Rendered::card(card)).await;
+    }
+}
+
+/// Why a song was not added.
+#[derive(Debug)]
+enum Refusal {
+    Rule(String),
+    Failed(CrackedError),
+}
+
+impl From<String> for Refusal {
+    fn from(text: String) -> Self {
+        Self::Rule(text)
+    }
+}
+
+impl From<CrackedError> for Refusal {
+    fn from(error: CrackedError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl Refusal {
+    fn rendered(self) -> Rendered {
+        match self {
+            Self::Rule(text) => Rendered::text(text),
+            Self::Failed(error) => render(&CrackedMessage::from(error), &RenderCx::now()),
+        }
+    }
+}
+
+/// Who is adding a song, and where from.
+struct Adder {
+    guild: GuildId,
+    user: UserId,
+    channel: GenericChannelId,
+    actor: Actor,
+}
+
+/// Look `query` up, queue it at the back and add it to the chain, then post
+/// its card. What to tell whoever added it.
+async fn add_song(
+    data: &Data,
+    ctx: &SerenityContext,
+    who: Adder,
+    at: Position,
+    query: &str,
+    connection: Option<&str>,
+) -> Result<Rendered, Refusal> {
+    let Adder {
+        guild,
+        user,
+        channel,
+        actor,
+    } = who;
+    // Refused before the lookup where it can be: that takes seconds.
+    let voice = data.voices.of(guild).channel().await;
+    require_same_voice(voice, voice_of(&ctx.cache, guild, user))?;
+    let alone = is_alone(&ctx.cache, guild, voice);
+    checked(data, guild, |chain| {
+        chain.check(user, at, connection, alone)
+    })?;
+    let query = query.trim();
+    if query.is_empty() {
+        return Err(CrackedError::NoQuery.into());
+    }
+    let resolved = data
+        .ct_client
+        .resolve_track(resolve_one(classify(query, None)).await?)
+        .await
+        .map_err(CrackedError::TrackFail)?
+        .with_user_id(user);
+
+    let (number, card, started) = {
+        // 🔑 Every add holds this guard from its last check to its push, so
+        // two songs cannot both connect to the same one.
+        let guard = data.lock_queue(guild, PlaybackOwner::Free, actor).await?;
+        let voice = guard.voice().channel().await;
+        require_same_voice(voice, voice_of(&ctx.cache, guild, user))?;
+        let alone = is_alone(&ctx.cache, guild, voice);
+        let song = resolved_song(&resolved);
+        checked(data, guild, |chain| {
+            chain.check(user, at, connection, alone)?;
+            chain.check_new(&song)
+        })?;
+        let was_empty = guard.queue().is_empty();
+        let queue = queue_resolved_track_back(&guard, resolved, data.http_client.clone()).await?;
+        // `/chain end` does not take the guard, so the chain may be gone.
+        let added = data
+            .song_chains
+            .get_mut(&guild)
+            .filter(|chain| chain.id() == at.chain)
+            .and_then(|mut chain| {
+                let number = chain.push(song, user, connection, idea());
+                let (card, rows) = chain.link_card(number)?;
+                Some((number, Rendered::card(card).with_rows(rows)))
+            });
+        let started = status::play_started_song(was_empty, queue.len());
+        match added {
+            Some((number, card)) => (Some(number), Some(card), started),
+            None => (None, None, started),
+        }
+    };
+
+    let transport = Arc::new(DiscordTransport::of(ctx));
+    let mut posted = None;
+    if let Some(card) = card {
+        posted = courier::post_to_channel(transport.as_ref(), channel, card).await;
+    }
+    if started {
+        status::show_now_playing_after(data, ctx.http.clone(), ctx.cache.clone(), guild, posted)
+            .await;
+    }
+    queue_panel::redraw(data, transport, guild).await;
+
+    let text = match (number, posted) {
+        (Some(number), Some(_)) => format!("Added as #{number} in the chain."),
+        (Some(number), None) => {
+            format!("Added as #{number} in the chain, but I can’t post its card in this channel.")
+        },
+        (None, _) => "Your song is queued, but the chain ended while I looked it up.".to_owned(),
+    };
+    Ok(Rendered::text(text))
+}
+
+/// Run `check` on the guild's chain, if it has one.
+fn checked(
+    data: &Data,
+    guild: GuildId,
+    check: impl FnOnce(&Chain) -> Result<(), String>,
+) -> Result<(), String> {
+    match data.song_chains.get(&guild) {
+        Some(chain) => check(&chain),
+        None => Err(CHAIN_ENDED.to_owned()),
+    }
+}
+
+/// The voice channel `user` is in.
+fn voice_of(cache: &Cache, guild: GuildId, user: UserId) -> Option<ChannelId> {
+    cache.guild(guild)?.voice_states.get(&user)?.channel_id
+}
+
+/// A chain is for the people listening: `user` must be where the bot is.
+fn require_same_voice(bot: Option<ChannelId>, user: Option<ChannelId>) -> Result<(), CrackedError> {
+    let bot = bot.ok_or(CrackedError::NotConnected)?;
+    if user == Some(bot) {
+        Ok(())
+    } else {
+        Err(CrackedError::WrongVoiceChannel)
+    }
+}
+
+/// Whether at most one person is listening. `false` when the cache cannot
+/// say: taking turns is the rule.
+fn is_alone(cache: &Cache, guild: GuildId, voice: Option<ChannelId>) -> bool {
+    let me = cache.current_user().id;
+    match (cache.guild(guild), voice) {
+        (Some(guild), Some(voice)) => crack_gp::gp_persist::vc_members(&guild, voice, me) <= 1,
+        _ => false,
+    }
+}
+
+fn idea() -> &'static str {
+    IDEAS.choose(&mut rand::rng()).copied().unwrap_or(IDEAS[0])
+}
+
+/// A queued entry as a song to start from; `None` while it is still loading.
+fn queued_song(entry: &QueueEntry) -> Option<Song> {
+    let meta = entry.meta.as_ref().filter(|_| !entry.pending)?;
+    Some(Song {
+        label: TrackLabel::from_metadata(meta),
+        thumbnail: meta.thumbnail.clone(),
+    })
+}
+
+fn resolved_song(track: &ResolvedTrack<'_>) -> Song {
+    let meta = track.metadata.as_ref();
+    Song {
+        label: TrackLabel {
+            title: Some(track.get_title()),
+            url: Some(track.get_url()),
+            duration: meta.and_then(|m| m.duration),
+        },
+        thumbnail: meta.and_then(|m| m.thumbnail.clone()),
+    }
+}
+
+/// The modal behind "Add a song", naming the song to connect to.
+fn add_modal(chain: &Chain) -> CreateModal<'static> {
+    let song = CreateInputText::new(InputTextStyle::Short, SONG_FIELD)
+        .placeholder("Song link or search")
+        .max_length(300)
+        .required(true);
+    let song = CreateModalComponent::Label(CreateLabel::input_text("Song", song));
+    let at = chain.position();
+    let Some(last) = chain.last_song() else {
+        return CreateModal::new(at.modal_id(), "Open the song chain").components(vec![song]);
+    };
+    // Plain text here: a modal does not render markdown.
+    let title = last.label.title.as_deref().unwrap_or("the last song");
+    let connection = CreateInputText::new(InputTextStyle::Paragraph, CONNECTION_FIELD)
+        .placeholder(format!("Maybe {}", idea()))
+        .max_length(CONNECTION_MAX)
+        .required(true);
+    CreateModal::new(
+        at.modal_id(),
+        clip(&format!("After: {title}"), MODAL_TITLE_MAX),
+    )
+    .components(vec![
+        song,
+        CreateModalComponent::Label(
+            CreateLabel::input_text("How does it connect?", connection)
+                .description(clip(&format!("To {title}, in any way"), MODAL_DESC_MAX)),
+        ),
+    ])
+}
+
+/// What was typed into the modal's `field`.
+fn typed(components: &[ModalComponent], field: &str) -> Option<String> {
+    components.iter().find_map(|component| match component {
+        ModalComponent::Label(label) => match &label.component {
+            LabelComponent::InputText(input) if &*input.custom_id == field => {
+                Some(input.value.to_string())
+            },
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// Who pressed a chain's button.
+struct Presser<'a> {
+    guild: Option<GuildId>,
+    user: UserId,
+    is_bot: bool,
+    member: Option<&'a Member>,
+    channel: GenericChannelId,
+    voice: Option<ChannelId>,
+}
+
+pub(crate) async fn handle_button(
+    data: &Data,
+    ctx: &SerenityContext,
+    button: &ComponentInteraction,
+) -> Result<(), Error> {
+    let press = DiscordPress {
+        http: &ctx.http,
+        interaction: button,
+    };
+    let who = Presser {
+        guild: button.guild_id,
+        user: button.user.id,
+        is_bot: button.user.bot(),
+        member: button.member.as_deref(),
+        channel: button.channel_id,
+        voice: button
+            .guild_id
+            .and_then(|guild| voice_of(&ctx.cache, guild, button.user.id)),
+    };
+    let bot_voice = match button.guild_id {
+        Some(guild) => data.voices.of(guild).channel().await,
+        None => None,
+    };
+    answer_button(data, &press, &button.data.custom_id, who, bot_voice).await
+}
+
+/// [`handle_button`] without Discord.
+async fn answer_button(
+    data: &Data,
+    press: &dyn Press,
+    custom_id: &str,
+    who: Presser<'_>,
+    bot_voice: Option<ChannelId>,
+) -> Result<(), Error> {
+    let answer = match press_answer(data, custom_id, who, bot_voice).await {
+        Ok(answer) => answer,
+        Err(refusal) => return Ok(press.respond(refusal.rendered(), true).await?),
+    };
+    match answer {
+        Answer::Modal(modal) => press.open_modal(*modal).await?,
+        Answer::Redraw(card) => press.update(card).await?,
+    }
+    Ok(())
+}
+
+enum Answer {
+    Modal(Box<CreateModal<'static>>),
+    Redraw(Rendered),
+}
+
+async fn press_answer(
+    data: &Data,
+    custom_id: &str,
+    who: Presser<'_>,
+    bot_voice: Option<ChannelId>,
+) -> Result<Answer, Refusal> {
+    let ended = || Refusal::Rule(CHAIN_ENDED.to_owned());
+    let guild = who.guild.ok_or_else(ended)?;
+    let (id, pressed) = ChainPress::parse(custom_id).ok_or_else(ended)?;
+    music_access(
+        data,
+        guild,
+        who.member,
+        who.is_bot,
+        who.channel,
+        ADD_COMMAND,
+    )
+    .await?;
+    // Asked before the voice check: an old card outlives the bot's visit.
+    let mut chain = data
+        .song_chains
+        .get_mut(&guild)
+        .filter(|chain| chain.id() == id)
+        .ok_or_else(ended)?;
+    require_same_voice(bot_voice, who.voice)?;
+    match pressed {
+        // Any card's button adds to the end of the chain as it is now.
+        ChainPress::Add => Ok(Answer::Modal(Box::new(add_modal(&chain)))),
+        ChainPress::Vote(number, vote) => {
+            chain
+                .vote(number, who.user, vote)
+                .map_err(|text| Refusal::Rule(text.to_owned()))?;
+            let (card, rows) = chain.link_card(number).ok_or_else(ended)?;
+            Ok(Answer::Redraw(Rendered::card(card).with_rows(rows)))
+        },
+    }
+}
+
+pub(crate) async fn handle_modal(
+    data: &Data,
+    ctx: &SerenityContext,
+    modal: &ModalInteraction,
+) -> Result<(), Error> {
+    let press = DiscordModalPress {
+        http: &ctx.http,
+        interaction: modal,
+    };
+    // Deferred first: looking the song up takes longer than Discord waits.
+    courier::acknowledge(&press).await;
+    let answer = submitted(data, ctx, modal)
+        .await
+        .unwrap_or_else(Refusal::rendered);
+    press.followup(answer, true).await?;
+    Ok(())
+}
+
+async fn submitted(
+    data: &Data,
+    ctx: &SerenityContext,
+    modal: &ModalInteraction,
+) -> Result<Rendered, Refusal> {
+    let ended = || Refusal::Rule(CHAIN_ENDED.to_owned());
+    let guild = modal.guild_id.ok_or_else(ended)?;
+    let at = Position::parse(&modal.data.custom_id).ok_or_else(ended)?;
+    music_access(
+        data,
+        guild,
+        modal.member.as_deref(),
+        modal.user.bot(),
+        modal.channel_id,
+        ADD_COMMAND,
+    )
+    .await?;
+    let song = typed(&modal.data.components, SONG_FIELD).unwrap_or_default();
+    let connection = typed(&modal.data.components, CONNECTION_FIELD);
+    let adder = Adder {
+        guild,
+        user: modal.user.id,
+        channel: modal.channel_id,
+        actor: Actor::button(modal.user.id, ADD_COMMAND),
+    };
+    add_song(data, ctx, adder, at, &song, connection.as_deref()).await
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,6 +1,7 @@
 pub mod auditlog;
 pub mod autopause;
 pub mod autoplay;
+pub(crate) mod chain;
 pub mod clear;
 pub mod collector;
 pub mod diagnose;

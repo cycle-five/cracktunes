@@ -154,6 +154,9 @@ pub const GP_BLOCKED_COMMANDS: &[&str] = &[
     // The paid plays run `/play`'s path, so a game refuses them too.
     "shop dedicate",
     "shop jump",
+    // A song chain queues songs too; its buttons are checked as `chain add`.
+    "chain start",
+    "chain add",
     // Mutates nothing, but names the song a round is hiding (the floating
     // status spec, rule 7). Matched on `qualified_name`, so `np` is covered.
     "nowplaying",

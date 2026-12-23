@@ -10,6 +10,18 @@ checks both.
 
 ## Unreleased
 
+### Added
+
+- `/chain start` begins a song chain: people take turns queueing a song that
+  connects to the one before it, in any way they can explain. Add one with
+  `/chain add` or the button on each card. It picks up from the last song in
+  the queue, if there is one, and the rest of the music commands keep working.
+- Everyone else in the voice channel can call a link Solid, worth a point to
+  whoever added it, or a Stretch. `/chain show` lists the chain so far, and
+  `/chain end` sums it up with the strongest link and the points; the songs
+  stay in the queue. A chain also ends when the bot leaves voice, and a restart
+  forgets it.
+
 ## v0.61.0 (2026-12-22)
 
 ### Added

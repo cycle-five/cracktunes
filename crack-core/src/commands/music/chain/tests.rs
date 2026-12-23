@@ -1,0 +1,202 @@
+use super::state::Vote;
+use super::*;
+use crate::messaging::test_support::{FakePress, PressOp};
+use serenity::all::ModalInteractionData;
+
+const G: GuildId = GuildId::new(1);
+const TEXT: GenericChannelId = GenericChannelId::new(20);
+const VOICE: ChannelId = ChannelId::new(10);
+const ANN: UserId = UserId::new(100);
+const BOB: UserId = UserId::new(101);
+
+fn song(title: &str) -> Song {
+    Song {
+        label: TrackLabel {
+            title: Some(title.into()),
+            url: Some(format!("https://example.com/{title}")),
+            duration: None,
+        },
+        thumbnail: None,
+    }
+}
+
+/// A chain Ann opened and Bob connected to.
+fn running() -> Data {
+    let data = Data::default();
+    let mut chain = Chain::new(7, TEXT, None, IDEAS[0]);
+    chain.push(song("one"), ANN, None, IDEAS[0]);
+    chain.push(song("two"), BOB, Some("both are numbers"), IDEAS[0]);
+    data.song_chains.insert(G, chain);
+    data
+}
+
+fn who(user: UserId, voice: Option<ChannelId>) -> Presser<'static> {
+    Presser {
+        guild: Some(G),
+        user,
+        is_bot: false,
+        member: None,
+        channel: TEXT,
+        voice,
+    }
+}
+
+async fn pressed(data: &Data, id: &str, who: Presser<'_>) -> Vec<PressOp> {
+    let press = FakePress::default();
+    answer_button(data, &press, id, who, Some(VOICE))
+        .await
+        .unwrap();
+    press.ops()
+}
+
+/// The one private answer in `ops`.
+fn refusal(ops: &[PressOp]) -> &str {
+    match ops {
+        [PressOp::Respond {
+            ephemeral: true,
+            text,
+        }] => text,
+        other => panic!("expected one private answer, got {other:?}"),
+    }
+}
+
+#[test]
+fn chain_is_registered_and_every_subcommand_runs_the_music_check() {
+    let command = crate::commands::commands_to_register()
+        .into_iter()
+        .find(|command| command.name == "chain")
+        .expect("registered");
+    assert!(command.guild_only);
+    let names: Vec<_> = command
+        .subcommands
+        .iter()
+        .map(|sub| sub.name.as_ref())
+        .collect();
+    assert_eq!(names, ["start", "add", "show", "end"]);
+    for sub in &command.subcommands {
+        assert_eq!(sub.checks.len(), 1, "{}", sub.name);
+    }
+}
+
+/// Both queue songs, or read the queue to start from, so a game refuses them.
+/// Looking at a chain or ending it does neither.
+#[test]
+fn a_game_blocks_only_what_touches_the_queue() {
+    use crate::commands::music::gp::GP_BLOCKED_COMMANDS;
+    assert!(GP_BLOCKED_COMMANDS.contains(&"chain start"));
+    assert!(GP_BLOCKED_COMMANDS.contains(&ADD_COMMAND));
+    assert!(!GP_BLOCKED_COMMANDS.contains(&"chain show"));
+    assert!(!GP_BLOCKED_COMMANDS.contains(&"chain end"));
+}
+
+#[tokio::test]
+async fn add_opens_a_modal_for_the_end_of_the_chain() {
+    let data = running();
+    let id = ChainPress::Add.id(7);
+    assert_eq!(
+        pressed(&data, &id, who(ANN, Some(VOICE))).await,
+        [PressOp::Modal("chain:7:after:2".into())]
+    );
+    // The same button on an old card still means the newest song.
+    data.song_chains
+        .get_mut(&G)
+        .unwrap()
+        .push(song("three"), ANN, Some("why"), IDEAS[0]);
+    assert_eq!(
+        pressed(&data, &id, who(BOB, Some(VOICE))).await,
+        [PressOp::Modal("chain:7:after:3".into())]
+    );
+}
+
+#[tokio::test]
+async fn a_vote_redraws_the_card_and_your_own_link_is_refused() {
+    let data = running();
+    let id = ChainPress::Vote(2, Vote::Solid).id(7);
+    let ops = pressed(&data, &id, who(ANN, Some(VOICE))).await;
+    assert!(
+        matches!(&ops[..], [PressOp::Update { rows: 1, .. }]),
+        "{ops:?}"
+    );
+    let ops = pressed(&data, &id, who(BOB, Some(VOICE))).await;
+    assert!(refusal(&ops).contains("your own link"), "{ops:?}");
+}
+
+#[tokio::test]
+async fn a_press_from_outside_the_voice_channel_is_refused() {
+    let data = running();
+    for id in [
+        ChainPress::Add.id(7),
+        ChainPress::Vote(2, Vote::Solid).id(7),
+    ] {
+        for voice in [None, Some(ChannelId::new(11))] {
+            let ops = pressed(&data, &id, who(ANN, voice)).await;
+            assert!(!refusal(&ops).contains("ended"), "{ops:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_press_on_a_finished_chain_says_so() {
+    let data = running();
+    let ops = pressed(&data, "chain:6:add", who(ANN, Some(VOICE))).await;
+    assert_eq!(refusal(&ops), CHAIN_ENDED);
+    data.song_chains.remove(&G);
+    let ops = pressed(&data, "chain:7:add", who(ANN, None)).await;
+    assert_eq!(refusal(&ops), CHAIN_ENDED);
+}
+
+#[tokio::test]
+async fn a_game_refuses_the_buttons_in_its_own_words() {
+    let data = running();
+    data.claim_playback(G, PlaybackOwner::FinishLyrics).unwrap();
+    let ops = pressed(&data, "chain:7:add", who(ANN, Some(VOICE))).await;
+    let press = FakePress::default();
+    press
+        .respond(
+            Refusal::Failed(CrackedError::GameInProgress).rendered(),
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ops, press.ops());
+}
+
+#[test]
+fn the_modal_asks_for_a_connection_only_when_there_is_a_song_to_connect_to() {
+    let json = |chain: &Chain| serde_json::to_value(add_modal(chain)).unwrap();
+    let mut chain = Chain::new(7, TEXT, None, IDEAS[0]);
+    let modal = json(&chain);
+    assert_eq!(modal["components"].as_array().unwrap().len(), 1);
+    let long = "x".repeat(200);
+    chain.push(song(&long), ANN, None, IDEAS[0]);
+    let modal = json(&chain);
+    let fields = modal["components"].as_array().unwrap();
+    assert_eq!(fields.len(), 2);
+    assert_eq!(fields[1]["component"]["custom_id"], CONNECTION_FIELD);
+    assert_eq!(fields[1]["component"]["required"], true);
+    // Discord refuses a modal over its limits.
+    let length = |value: &serde_json::Value| value.as_str().unwrap().chars().count();
+    assert!(length(&modal["title"]) <= MODAL_TITLE_MAX);
+    assert!(length(&fields[1]["description"]) <= MODAL_DESC_MAX);
+}
+
+#[test]
+fn the_modal_reads_back_by_field() {
+    let data: ModalInteractionData = serde_json::from_str(
+        r#"{"custom_id": "chain:7:after:1", "components": [
+            {"type": 18, "id": 1, "component":
+                {"type": 4, "id": 2, "custom_id": "song", "value": "a song"}},
+            {"type": 18, "id": 3, "component":
+                {"type": 4, "id": 4, "custom_id": "connection", "value": "a reason"}}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        typed(&data.components, SONG_FIELD).as_deref(),
+        Some("a song")
+    );
+    assert_eq!(
+        typed(&data.components, CONNECTION_FIELD).as_deref(),
+        Some("a reason")
+    );
+    assert_eq!(typed(&data.components, "other"), None);
+}
