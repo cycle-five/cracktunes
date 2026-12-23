@@ -136,11 +136,14 @@ pub fn audit_line(row: &AuditRow) -> String {
     )
 }
 
-/// The game's command, `aa` or its old name `gp`, or one of its subcommands
-/// (`aa skip`), not a command that merely starts with those letters. The bot's
+/// The game's command, `aa`, `auxanonymous` or its old name `gp`, or one
+/// of its subcommands (`aa skip`), not a command that merely starts with those letters. The bot's
 /// own rows for a game are recorded as `gp`.
 fn is_gp(command: &str) -> bool {
-    matches!(command.split(' ').next(), Some("aa" | "gp"))
+    matches!(
+        command.split(' ').next(),
+        Some("aa" | "auxanonymous" | "gp")
+    )
 }
 
 /// Whether a running `/gp` game hides this row: one of the game's commands recorded
@@ -613,6 +616,7 @@ mod test {
             row("slash", "gp skip", Some(7), Action::Pause),
             row("slash", "aa", Some(7), Action::Pause),
             row("slash", "aa skip", Some(7), Action::Pause),
+            row("slash", "auxanonymous skip", Some(7), Action::Pause),
             row("slash", "aardvark", Some(7), Action::Pause),
         ];
         let (kept, hid) = hide_running_game(rows, Some(start));
@@ -642,6 +646,7 @@ mod test {
             row("slash", "gp skip", Some(7), Action::Pause),
             row("slash", "aa", Some(7), Action::Pause),
             row("slash", "aa skip", Some(7), Action::Pause),
+            row("slash", "auxanonymous skip", Some(7), Action::Pause),
         ];
         assert_eq!(
             compose_auditlog(rows, Some(start), None),

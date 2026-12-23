@@ -95,7 +95,7 @@ fn gp_playback(ctx: Context<'_>, guild_id: GuildId) -> GpPlayback {
     slash_command,
     prefix_command,
     guild_only,
-    aliases("auxanonymous", "guiltypleasure"),
+    aliases("guiltypleasure"),
     subcommands(
         "gp_start",
         "gp_submit",
@@ -110,6 +110,32 @@ fn gp_playback(ctx: Context<'_>, guild_id: GuildId) -> GpPlayback {
     )
 )]
 pub async fn gp(ctx: Context<'_>) -> Result<(), Error> {
+    courier::reply_as(ctx, GpCard::Rules.into(), false).await?;
+    Ok(())
+}
+
+/// Aux Anonymous by its full name. Works the same as /aa.
+#[poise::command(
+    rename = "auxanonymous",
+    category = "Games",
+    slash_command,
+    prefix_command,
+    guild_only,
+    hide_in_help,
+    subcommands(
+        "gp_start",
+        "gp_submit",
+        "gp_close",
+        "gp_skip",
+        "gp_voteskip",
+        "gp_votefull",
+        "gp_status",
+        "gp_end",
+        "gp_saved",
+        "gp_help"
+    )
+)]
+pub async fn gp_full_name(ctx: Context<'_>) -> Result<(), Error> {
     courier::reply_as(ctx, GpCard::Rules.into(), false).await?;
     Ok(())
 }

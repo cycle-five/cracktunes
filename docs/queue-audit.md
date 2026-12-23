@@ -17,9 +17,9 @@ to 24 per batch), not one row for the whole playlist.
 
 A now-playing button press (v0.23.0) records source `button` and command `button <op>`, for example `button skip`.
 
-⚠️ Game rows (Aux Anonymous) are those with `split_part(command, ' ', 1) IN ('aa', 'gp')`:
+⚠️ Game rows (Aux Anonymous) are those with `split_part(command, ' ', 1) IN ('aa', 'auxanonymous', 'gp')`:
 bot-driven ones have `command = 'gp'`, member-issued ones carry the qualified name
-(`aa start`, or `gp start` through the old name and in rows from before the rename). They
+(`aa start`, `auxanonymous start`, or `gp start` through the old name and in rows from before the rename). They
 carry the round's song titles, so any reader shown to players must hide them while the
 guild's game is running.
 

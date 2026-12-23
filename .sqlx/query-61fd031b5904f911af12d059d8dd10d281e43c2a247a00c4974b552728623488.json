@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, at, actor_user_id, source, command, action,\n                      detail AS \"detail!: Json<Action>\"\n               FROM queue_audit\n               WHERE guild_id = $1\n                 AND ($2::bigint      IS NULL OR actor_user_id = $2)\n                 AND ($3::text        IS NULL OR action = $3)\n                 AND ($4::text        IS NULL OR source = $4)\n                 AND ($5::timestamptz IS NULL OR at >= $5)\n                 AND id > $6\n                 AND NOT ($8::timestamptz IS NOT NULL\n                          AND split_part(command, ' ', 1) IN ('aa', 'gp')\n                          AND at >= $8)\n               ORDER BY id ASC\n               LIMIT $7",
+  "query": "SELECT id, at, actor_user_id, source, command, action,\n                      detail AS \"detail!: Json<Action>\"\n               FROM queue_audit\n               WHERE guild_id = $1\n                 AND ($2::bigint      IS NULL OR actor_user_id = $2)\n                 AND ($3::text        IS NULL OR action = $3)\n                 AND ($4::text        IS NULL OR source = $4)\n                 AND ($5::timestamptz IS NULL OR at >= $5)\n                 AND id > $6\n                 AND NOT ($8::timestamptz IS NOT NULL\n                          AND split_part(command, ' ', 1) IN ('aa', 'auxanonymous', 'gp')\n                          AND at >= $8)\n               ORDER BY id ASC\n               LIMIT $7",
   "describe": {
     "columns": [
       {
@@ -61,5 +61,5 @@
       false
     ]
   },
-  "hash": "f27982570d23c69a56cd40831e0da6d5a6e9b6fdbc9dc57faec94ba66b4cd5a8"
+  "hash": "61fd031b5904f911af12d059d8dd10d281e43c2a247a00c4974b552728623488"
 }

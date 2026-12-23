@@ -27,8 +27,8 @@ pub async fn music_access(
     let owner = data.playback_owner(guild);
     let blocks_music_control =
         owner != PlaybackOwner::Free && GP_BLOCKED_COMMANDS.contains(&command);
-    let blocks_gp_start =
-        owner == PlaybackOwner::FinishLyrics && matches!(command, "aa start" | "gp start");
+    let blocks_gp_start = owner == PlaybackOwner::FinishLyrics
+        && matches!(command, "aa start" | "auxanonymous start" | "gp start");
     if blocks_music_control || blocks_gp_start {
         return Err(CrackedError::GameInProgress);
     }
@@ -210,17 +210,17 @@ mod tests {
             .is_ok());
     }
 
-    /// `/aa start` and its old name are refused alike while the other game runs.
+    /// `/aa start` and its other names are refused alike while the other game runs.
     #[tokio::test]
-    async fn finish_the_lyrics_refuses_a_game_start_under_either_name() {
+    async fn finish_the_lyrics_refuses_a_game_start_under_any_name() {
         let data = Data::default();
-        for start in ["aa start", "gp start"] {
+        for start in ["aa start", "auxanonymous start", "gp start"] {
             let got = music_access(&data, G, None, false, MUSIC, start).await;
             assert!(got.is_ok(), "{start}: {got:?}");
         }
         data.claim_playback(G, PlaybackOwner::FinishLyrics)
             .expect("playback is free");
-        for start in ["aa start", "gp start"] {
+        for start in ["aa start", "auxanonymous start", "gp start"] {
             let got = music_access(&data, G, None, false, MUSIC, start).await;
             assert!(
                 matches!(got, Err(CrackedError::GameInProgress)),

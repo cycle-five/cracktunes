@@ -15,7 +15,7 @@ mod data_impl;
 mod playback;
 mod wrong_prompt;
 
-pub use commands::{gp, gp_old_name, GpCategoryChoice, GpRevealChoice};
+pub use commands::{gp, gp_full_name, gp_old_name, GpCategoryChoice, GpRevealChoice};
 pub use crack_gp::gp::{
     gp_post, now, GpCard, GpClip, GpData, GpGame, GpPhase, GpPlayed, GpReveal, GpSubmitOutcome,
     GpTrackStart, GpWindowOpened, GP_BLOCKED_COMMANDS, GP_CUSTOM_ID_PREFIX, GP_DEAD_LINK,
