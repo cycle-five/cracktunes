@@ -55,8 +55,13 @@ Song chain (`/chain start`) is for building the queue together. People in the
 bot's voice channel take turns adding a song that connects to the one before
 it, and say how: a shared word, the same producer, a cover, anything they can
 explain. Use `/chain add` or the "Add a song" button; each card suggests an
-idea for whoever is stuck. Nobody adds two in a row unless they are listening
-alone, and no song is used twice. Others vote a link Solid (a point for whoever
+idea for whoever is stuck, and no song is used twice. Turns go round the voice
+channel, starting with whoever started the chain. Someone who takes longer than
+`turn_time` (120 seconds unless `/chain start` sets it) or leaves is skipped;
+once everyone in a row has been, anyone can add the next song and the turns
+resume from there. `/chain optout` sits you out, `/chain optin` brings you back,
+and `/chain kick` (Manage Server) removes someone until the next chain. Others
+vote a link Solid (a point for whoever
 added it) or a Stretch (worth nothing). A chain only adds to the back of the
 ordinary queue, so `/play`, `/skip` and the rest still work, and it follows the
 order songs were added: in the `round_robin` play mode they can play in another

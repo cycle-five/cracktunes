@@ -16,6 +16,10 @@ checks both.
   connects to the one before it, in any way they can explain. Add one with
   `/chain add` or the button on each card. It picks up from the last song in
   the queue, if there is one, and the rest of the music commands keep working.
+- Chain turns go round the voice channel. Whoever takes too long is skipped:
+  120 seconds, or `turn_time` on `/chain start`. `/chain optout` sits you out
+  and `/chain optin` brings you back; `/chain kick` (Manage Server) removes
+  someone for the rest of the chain.
 - Everyone else in the voice channel can call a link Solid, worth a point to
   whoever added it, or a Stretch. `/chain show` lists the chain so far, and
   `/chain end` sums it up with the strongest link and the points; the songs

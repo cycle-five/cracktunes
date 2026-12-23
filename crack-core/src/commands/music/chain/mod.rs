@@ -8,10 +8,12 @@
 mod state;
 
 pub(crate) use self::state::{Chain, CHAIN_PREFIX};
-use self::state::{Position, Press as ChainPress, Song, CONNECTION_MAX, IDEAS};
+use self::state::{Passed, Position, Press as ChainPress, Song, CONNECTION_MAX, IDEAS};
 use crate::{
     commands::{
-        cmd_check_music, music::doplay::autocomplete, permissions::music_access,
+        cmd_check_music,
+        music::{doplay::autocomplete, gp::gp_voice_players},
+        permissions::music_access,
         voice_or_join_author,
     },
     errors::CrackedError,
@@ -36,9 +38,9 @@ use rand::seq::IndexedRandom;
 use serenity::all::{
     Cache, ChannelId, ComponentInteraction, Context as SerenityContext, CreateInputText,
     CreateLabel, CreateModal, CreateModalComponent, GenericChannelId, GuildId, InputTextStyle,
-    LabelComponent, Member, ModalComponent, ModalInteraction, UserId,
+    LabelComponent, Member, ModalComponent, ModalInteraction, User, UserId,
 };
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 /// The modal's fields.
 const SONG_FIELD: &str = "song";
@@ -49,6 +51,11 @@ const MODAL_DESC_MAX: usize = 100;
 /// The command the buttons and the modal stand for, for the music check.
 const ADD_COMMAND: &str = "chain add";
 
+/// How long a turn lasts unless `/chain start` says otherwise.
+const TURN_SECS: u16 = 120;
+/// How much longer a turn may last while its song is being looked up.
+const LOOKUP_GRACE_SECS: u64 = 60;
+
 const NO_CHAIN: &str = "There’s no song chain running. Start one with `/chain start`.";
 const CHAIN_ENDED: &str = "That song chain has ended. Start a new one with `/chain start`.";
 
@@ -57,7 +64,15 @@ const CHAIN_ENDED: &str = "That song chain has ended. Start a new one with `/cha
     category = "Games",
     slash_command,
     guild_only,
-    subcommands("chain_start", "chain_add", "chain_show", "chain_end"),
+    subcommands(
+        "chain_start",
+        "chain_add",
+        "chain_show",
+        "chain_optout",
+        "chain_optin",
+        "chain_kick",
+        "chain_end"
+    ),
     subcommand_required
 )]
 pub(crate) async fn chain(_: Context<'_>) -> Result<(), Error> {
@@ -66,7 +81,13 @@ pub(crate) async fn chain(_: Context<'_>) -> Result<(), Error> {
 
 /// Start a song chain. It picks up from the last song in the queue, if there is one.
 #[poise::command(slash_command, guild_only, rename = "start", check = "cmd_check_music")]
-async fn chain_start(ctx: Context<'_>) -> Result<(), Error> {
+async fn chain_start(
+    ctx: Context<'_>,
+    #[description = "Seconds each person gets before they are skipped (default 120)"]
+    #[min = 30]
+    #[max = 600]
+    turn_time: Option<u16>,
+) -> Result<(), Error> {
     let guild = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
     let data = ctx.data();
     ctx.defer_ephemeral().await?;
@@ -77,9 +98,24 @@ async fn chain_start(ctx: Context<'_>) -> Result<(), Error> {
     require_same_voice(voice, voice_of(ctx.cache(), guild, ctx.author().id))?;
 
     let opener = data.queue(guild).entries().last().and_then(queued_song);
-    let idea = idea();
-    let chain = Chain::new(ctx.id(), ctx.channel_id(), opener, idea);
-    let (card, rows) = chain.start_card(idea);
+    // Whoever starts it goes first.
+    let host = ctx.author().id;
+    let mut players = vec![host];
+    players.extend(
+        listeners(ctx.cache(), guild, voice)
+            .into_iter()
+            .filter(|user| *user != host),
+    );
+    let chain = Chain::new(
+        ctx.id(),
+        ctx.channel_id(),
+        opener,
+        players,
+        turn_time.unwrap_or(TURN_SECS),
+        now(),
+    );
+    let (card, rows) = chain.start_card(idea());
+    let out = chain.with_turn(card, rows);
     match data.song_chains.entry(guild) {
         dashmap::Entry::Occupied(_) => {
             return Err("A song chain is already running. See it with `/chain show`.".into());
@@ -89,7 +125,7 @@ async fn chain_start(ctx: Context<'_>) -> Result<(), Error> {
         },
     }
     let transport = DiscordTransport::of(ctx.serenity_context());
-    let out = Rendered::card(card).with_rows(rows);
+    start_timer(&data, ctx.serenity_context(), guild);
     let text = match courier::post_message(&transport, ctx.channel_id(), &out).await {
         Ok(_) => "Song chain started.",
         Err(error) => {
@@ -156,6 +192,209 @@ async fn chain_show(ctx: Context<'_>) -> Result<(), Error> {
     };
     courier::reply_rendered(ctx, out, true).await?;
     Ok(())
+}
+
+/// Sit out the song chain's turns. You can still vote, and rejoin with /chain optin.
+#[poise::command(
+    slash_command,
+    guild_only,
+    rename = "optout",
+    check = "cmd_check_music"
+)]
+async fn chain_optout(ctx: Context<'_>) -> Result<(), Error> {
+    let user = ctx.author().id;
+    change_players(
+        ctx,
+        "You’re out of the turns. Use `/chain optin` to rejoin.",
+        &format!("<@{user}> is sitting out."),
+        |chain, listeners| chain.opt_out(user, listeners, now()),
+    )
+    .await
+}
+
+/// Rejoin the song chain's turns after opting out.
+#[poise::command(slash_command, guild_only, rename = "optin", check = "cmd_check_music")]
+async fn chain_optin(ctx: Context<'_>) -> Result<(), Error> {
+    let user = ctx.author().id;
+    change_players(
+        ctx,
+        "You’re back in. Your turn will come round.",
+        &format!("<@{user}> is back in."),
+        |chain, listeners| chain.opt_in(user, listeners, now()),
+    )
+    .await
+}
+
+/// Remove someone from this song chain (needs Manage Server).
+#[poise::command(
+    slash_command,
+    guild_only,
+    rename = "kick",
+    required_permissions = "MANAGE_GUILD",
+    check = "cmd_check_music"
+)]
+async fn chain_kick(
+    ctx: Context<'_>,
+    #[description = "Who to remove. They can't rejoin until the next chain"] user: User,
+) -> Result<(), Error> {
+    let user = user.id;
+    change_players(
+        ctx,
+        &format!("Removed <@{user}> from this chain. Their songs stay."),
+        &format!("<@{user}> was removed from the chain."),
+        |chain, listeners| chain.kick(user, listeners, now()),
+    )
+    .await
+}
+
+/// Apply `change` to the running chain and answer privately with `done`, or
+/// with why not. If the turn moved, say so to everyone, starting with `why`.
+async fn change_players(
+    ctx: Context<'_>,
+    done: &str,
+    why: &str,
+    change: impl FnOnce(&mut Chain, &[UserId]) -> Result<bool, &'static str>,
+) -> Result<(), Error> {
+    let guild = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
+    let data = ctx.data();
+    let voice = data.voices.of(guild).channel().await;
+    let listeners = listeners(ctx.cache(), guild, voice);
+    let changed = match data.song_chains.get_mut(&guild) {
+        Some(mut chain) => change(&mut chain, &listeners),
+        None => Err(NO_CHAIN),
+    };
+    let text = match changed {
+        Ok(_) => done,
+        Err(refusal) => refusal,
+    };
+    let answered = courier::reply_rendered(ctx, Rendered::text(text), true).await;
+    // The turn is announced even if that answer was lost.
+    if changed == Ok(true) {
+        announce_turn(&data, ctx.serenity_context(), guild, why).await;
+    }
+    answered?;
+    Ok(())
+}
+
+/// `user`'s voice state changed: pass their turn on if they left.
+pub(crate) async fn pass_if_gone(data: &Data, ctx: &SerenityContext, guild: GuildId, user: UserId) {
+    let is_up = |chain: &Chain| chain.up() == Some(user);
+    if !data.song_chains.get(&guild).is_some_and(|c| is_up(&c)) {
+        return;
+    }
+    let voice = data.voices.of(guild).channel().await;
+    // Not connected: the bot is leaving, which ends the chain.
+    if voice.is_none() || voice_of(&ctx.cache, guild, user) == voice {
+        return;
+    }
+    let listeners = listeners(&ctx.cache, guild, voice);
+    let passed = match data.song_chains.get_mut(&guild) {
+        Some(mut chain) if is_up(&chain) => {
+            chain.advance(&listeners, Passed::Out, now());
+            true
+        },
+        _ => false,
+    };
+    if passed {
+        announce_turn(data, ctx, guild, &format!("<@{user}> left.")).await;
+    }
+}
+
+/// Post whose turn it is now, where the chain was started, and time it.
+async fn announce_turn(data: &Data, ctx: &SerenityContext, guild: GuildId, why: &str) {
+    start_timer(data, ctx, guild);
+    let message = data
+        .song_chains
+        .get(&guild)
+        .map(|chain| (chain.text(), chain.turn_message(why, idea())));
+    if let Some((channel, out)) = message {
+        courier::post_to_channel(&DiscordTransport::of(ctx), channel, out).await;
+    }
+}
+
+/// Time the turn the chain is on, and each one after it that runs out. The
+/// task ends at the first turn that ends another way: whatever ended it
+/// started a timer of its own.
+fn start_timer(data: &Data, ctx: &SerenityContext, guild: GuildId) {
+    let Some(mut timed) = data.song_chains.get(&guild).and_then(|c| Timed::of(&c)) else {
+        return;
+    };
+    let data = data.clone();
+    let transport = DiscordTransport::of(ctx);
+    tokio::spawn(async move {
+        loop {
+            timed.wait(&data, guild).await;
+            let voice = data.voices.of(guild).channel().await;
+            let listeners = listeners(&transport.cache, guild, voice);
+            let Some(expired) = timed.expire(&data, guild, &listeners) else {
+                return;
+            };
+            courier::post_to_channel(&transport, expired.channel, expired.message).await;
+            match expired.next {
+                Some(next) => timed = next,
+                None => return,
+            }
+        }
+    });
+}
+
+/// One turn, as its timer knows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Timed {
+    chain: u64,
+    turn: u64,
+    secs: u16,
+}
+
+/// What a turn running out leaves to do.
+struct Expired {
+    channel: GenericChannelId,
+    message: Rendered,
+    /// The turn to time next, unless anyone may go.
+    next: Option<Timed>,
+}
+
+impl Timed {
+    /// The turn `chain` is on; `None` if anyone may go, which is not timed.
+    fn of(chain: &Chain) -> Option<Self> {
+        chain.up().map(|_| Self {
+            chain: chain.id(),
+            turn: chain.turn(),
+            secs: chain.turn_secs(),
+        })
+    }
+
+    fn is_on(self, chain: &Chain) -> bool {
+        Self::of(chain) == Some(self)
+    }
+
+    /// Sleep until the turn is over: its time, and then a little more while
+    /// its song is being looked up.
+    async fn wait(self, data: &Data, guild: GuildId) {
+        tokio::time::sleep(Duration::from_secs(self.secs.into())).await;
+        for _ in 0..LOOKUP_GRACE_SECS {
+            let looking_up = data
+                .song_chains
+                .get(&guild)
+                .is_some_and(|chain| self.is_on(&chain) && chain.is_looking_up());
+            if !looking_up {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    /// Pass the turn on, if the chain is still on it.
+    fn expire(self, data: &Data, guild: GuildId, listeners: &[UserId]) -> Option<Expired> {
+        let mut chain = data.song_chains.get_mut(&guild)?;
+        let slow = chain.up().filter(|_| self.is_on(&chain))?;
+        chain.advance(listeners, Passed::Missed, now());
+        Some(Expired {
+            channel: chain.text(),
+            message: chain.turn_message(&format!("⏭️ <@{slow}> ran out of time."), idea()),
+            next: Self::of(&chain),
+        })
+    }
 }
 
 /// End the song chain and see how it went. Its songs stay in the queue.
@@ -245,20 +484,17 @@ async fn add_song(
     // Refused before the lookup where it can be: that takes seconds.
     let voice = data.voices.of(guild).channel().await;
     require_same_voice(voice, voice_of(&ctx.cache, guild, user))?;
-    let alone = is_alone(&ctx.cache, guild, voice);
-    checked(data, guild, |chain| {
-        chain.check(user, at, connection, alone)
-    })?;
+    checked(data, guild, |chain| chain.check(user, at, connection))?;
     let query = query.trim();
     if query.is_empty() {
         return Err(CrackedError::NoQuery.into());
     }
-    let resolved = data
-        .ct_client
-        .resolve_track(resolve_one(classify(query, None)).await?)
-        .await
-        .map_err(CrackedError::TrackFail)?
-        .with_user_id(user);
+    hold_clock(data, guild, user, true);
+    let resolved = look_up(data, query).await;
+    if resolved.is_err() {
+        hold_clock(data, guild, user, false);
+    }
+    let resolved = resolved?.with_user_id(user);
 
     let (number, card, started) = {
         // 🔑 Every add holds this guard from its last check to its push, so
@@ -266,12 +502,16 @@ async fn add_song(
         let guard = data.lock_queue(guild, PlaybackOwner::Free, actor).await?;
         let voice = guard.voice().channel().await;
         require_same_voice(voice, voice_of(&ctx.cache, guild, user))?;
-        let alone = is_alone(&ctx.cache, guild, voice);
+        let listeners = listeners(&ctx.cache, guild, voice);
         let song = resolved_song(&resolved);
-        checked(data, guild, |chain| {
-            chain.check(user, at, connection, alone)?;
+        let allowed = checked(data, guild, |chain| {
+            chain.check(user, at, connection)?;
             chain.check_new(&song)
-        })?;
+        });
+        if allowed.is_err() {
+            hold_clock(data, guild, user, false);
+        }
+        allowed?;
         let was_empty = guard.queue().is_empty();
         let queue = queue_resolved_track_back(&guard, resolved, data.http_client.clone()).await?;
         // `/chain end` does not take the guard, so the chain may be gone.
@@ -281,8 +521,9 @@ async fn add_song(
             .filter(|chain| chain.id() == at.chain)
             .and_then(|mut chain| {
                 let number = chain.push(song, user, connection, idea());
+                chain.advance(&listeners, Passed::Added(user), now());
                 let (card, rows) = chain.link_card(number)?;
-                Some((number, Rendered::card(card).with_rows(rows)))
+                Some((number, chain.with_turn(card, rows)))
             });
         let started = status::play_started_song(was_empty, queue.len());
         match added {
@@ -291,6 +532,9 @@ async fn add_song(
         }
     };
 
+    if number.is_some() {
+        start_timer(data, ctx, guild);
+    }
     let transport = Arc::new(DiscordTransport::of(ctx));
     let mut posted = None;
     if let Some(card) = card {
@@ -310,6 +554,22 @@ async fn add_song(
         (None, _) => "Your song is queued, but the chain ended while I looked it up.".to_owned(),
     };
     Ok(Rendered::text(text))
+}
+
+/// The one song `query` stands for.
+async fn look_up(data: &Data, query: &str) -> Result<ResolvedTrack<'static>, CrackedError> {
+    let query = resolve_one(classify(query, None)).await?;
+    data.ct_client
+        .resolve_track(query)
+        .await
+        .map_err(CrackedError::TrackFail)
+}
+
+/// Stop or restart the clock on `user`'s turn around a lookup.
+fn hold_clock(data: &Data, guild: GuildId, user: UserId, looking_up: bool) {
+    if let Some(mut chain) = data.song_chains.get_mut(&guild) {
+        chain.hold(user, looking_up);
+    }
 }
 
 /// Run `check` on the guild's chain, if it has one.
@@ -339,14 +599,14 @@ fn require_same_voice(bot: Option<ChannelId>, user: Option<ChannelId>) -> Result
     }
 }
 
-/// Whether at most one person is listening. `false` when the cache cannot
-/// say: taking turns is the rule.
-fn is_alone(cache: &Cache, guild: GuildId, voice: Option<ChannelId>) -> bool {
-    let me = cache.current_user().id;
-    match (cache.guild(guild), voice) {
-        (Some(guild), Some(voice)) => crack_gp::gp_persist::vc_members(&guild, voice, me) <= 1,
-        _ => false,
-    }
+/// The people in the bot's voice channel.
+fn listeners(cache: &Cache, guild: GuildId, voice: Option<ChannelId>) -> Vec<UserId> {
+    voice.map_or_else(Vec::new, |voice| gp_voice_players(cache, guild, voice))
+}
+
+/// Unix seconds.
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
 }
 
 fn idea() -> &'static str {
@@ -504,7 +764,10 @@ async fn press_answer(
     require_same_voice(bot_voice, who.voice)?;
     match pressed {
         // Any card's button adds to the end of the chain as it is now.
-        ChainPress::Add => Ok(Answer::Modal(Box::new(add_modal(&chain)))),
+        ChainPress::Add => {
+            chain.check_turn(who.user)?;
+            Ok(Answer::Modal(Box::new(add_modal(&chain))))
+        },
         ChainPress::Vote(number, vote) => {
             chain
                 .vote(number, who.user, vote)

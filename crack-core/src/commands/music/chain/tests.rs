@@ -23,7 +23,7 @@ fn song(title: &str) -> Song {
 /// A chain Ann opened and Bob connected to.
 fn running() -> Data {
     let data = Data::default();
-    let mut chain = Chain::new(7, TEXT, None, IDEAS[0]);
+    let mut chain = Chain::new(7, TEXT, None, Vec::new(), 120, 0);
     chain.push(song("one"), ANN, None, IDEAS[0]);
     chain.push(song("two"), BOB, Some("both are numbers"), IDEAS[0]);
     data.song_chains.insert(G, chain);
@@ -72,9 +72,71 @@ fn chain_is_registered_and_every_subcommand_runs_the_music_check() {
         .iter()
         .map(|sub| sub.name.as_ref())
         .collect();
-    assert_eq!(names, ["start", "add", "show", "end"]);
+    assert_eq!(
+        names,
+        ["start", "add", "show", "optout", "optin", "kick", "end"]
+    );
     for sub in &command.subcommands {
         assert_eq!(sub.checks.len(), 1, "{}", sub.name);
+    }
+}
+
+#[test]
+fn only_a_moderator_can_kick() {
+    use serenity::all::Permissions;
+    for sub in chain().subcommands {
+        let needs = sub.required_permissions.contains(Permissions::MANAGE_GUILD);
+        assert_eq!(needs, sub.name == "kick", "{}", sub.name);
+    }
+}
+
+/// Ann is up, then Bob.
+fn taking_turns() -> Data {
+    let data = Data::default();
+    data.song_chains
+        .insert(G, Chain::new(7, TEXT, None, vec![ANN, BOB], 120, 0));
+    data
+}
+
+#[tokio::test]
+async fn add_is_refused_out_of_turn() {
+    let data = taking_turns();
+    let ops = pressed(&data, "chain:7:add", who(BOB, Some(VOICE))).await;
+    assert!(refusal(&ops).contains("<@100>’s turn"), "{ops:?}");
+    let ops = pressed(&data, "chain:7:add", who(ANN, Some(VOICE))).await;
+    assert!(matches!(&ops[..], [PressOp::Modal(_)]), "{ops:?}");
+}
+
+#[test]
+fn a_timer_passes_on_only_the_turn_it_was_started_for() {
+    let data = taking_turns();
+    let current = || data.song_chains.get(&G).and_then(|c| Timed::of(&c));
+    let first = current().unwrap();
+    let expired = first.expire(&data, G, &[ANN, BOB]).unwrap();
+    assert_eq!(expired.channel, TEXT);
+    assert!(expired.message.content.unwrap().contains("<@101>"));
+    assert_eq!(expired.next, current());
+    assert!(first.expire(&data, G, &[ANN, BOB]).is_none(), "stale");
+    // Bob is as slow: now anyone may go, and nothing is timed.
+    let expired = current().unwrap().expire(&data, G, &[ANN, BOB]).unwrap();
+    assert_eq!(expired.next, None);
+    assert_eq!(current(), None);
+}
+
+#[tokio::test]
+async fn the_clock_waits_for_a_lookup_but_not_forever() {
+    tokio::time::pause();
+    let data = taking_turns();
+    let timed = data
+        .song_chains
+        .get(&G)
+        .and_then(|c| Timed::of(&c))
+        .unwrap();
+    for (looking_up, secs) in [(false, 120), (true, 120 + LOOKUP_GRACE_SECS)] {
+        hold_clock(&data, G, ANN, looking_up);
+        let started = tokio::time::Instant::now();
+        timed.wait(&data, G).await;
+        assert_eq!(started.elapsed().as_secs(), secs);
     }
 }
 
@@ -164,7 +226,7 @@ async fn a_game_refuses_the_buttons_in_its_own_words() {
 #[test]
 fn the_modal_asks_for_a_connection_only_when_there_is_a_song_to_connect_to() {
     let json = |chain: &Chain| serde_json::to_value(add_modal(chain)).unwrap();
-    let mut chain = Chain::new(7, TEXT, None, IDEAS[0]);
+    let mut chain = Chain::new(7, TEXT, None, Vec::new(), 120, 0);
     let modal = json(&chain);
     assert_eq!(modal["components"].as_array().unwrap().len(), 1);
     let long = "x".repeat(200);

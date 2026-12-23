@@ -50,7 +50,11 @@ pub struct GpPlayback {
     pub guild_id: GuildId,
 }
 
-pub(super) fn gp_voice_players(cache: &Cache, guild_id: GuildId, vc: ChannelId) -> Vec<UserId> {
+pub(in crate::commands::music) fn gp_voice_players(
+    cache: &Cache,
+    guild_id: GuildId,
+    vc: ChannelId,
+) -> Vec<UserId> {
     let me = cache.current_user().id;
     let Some(guild) = guild_id.to_guild_cached(cache) else {
         return Vec::new();

@@ -590,6 +590,10 @@ impl SerenityHandler {
     ) {
         // do nothing if this is a voice update event for a user, not a bot
         if new.user_id != ctx.cache.current_user().id {
+            // Except a song chain, which passes on the turn of whoever left.
+            if let Some(guild) = new.guild_id {
+                chain::pass_if_gone(&self.data, &ctx, guild, new.user_id).await;
+            }
             return;
         }
 
