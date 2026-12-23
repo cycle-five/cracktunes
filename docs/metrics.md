@@ -120,7 +120,7 @@ Read these with care:
   songbird fires the end event for each one, so a stop of N queued tracks adds N
   to `skipped`.
 - `cracktunes_tracks_ended_total` can exceed `cracktunes_tracks_started_total`:
-  ends are counted for every non-theme track, including `/gp` rounds, autoplay,
+  ends are counted for every non-theme track, including `/aa` rounds, autoplay,
   queue resume and playlist loads, while starts are counted only for tracks
   queued through `/play`-style commands.
 - A track that needed a second try (the fallback resolver) is one resolve: its

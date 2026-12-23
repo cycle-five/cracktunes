@@ -1,4 +1,6 @@
-//! "What's your song?" party game (`/gp`).
+//! Aux Anonymous, the party game (`/aa`). It began as Guilty Pleasure (`/gp`),
+//! which is why the code, the tables and the stored audit rows say `gp`; the old
+//! command still works.
 //!
 //! Each round the bot posts a prompt from [`gp_prompts`](crate::gp_prompts) and opens a timed
 //! window for everyone in the voice channel to secretly submit a song. The

@@ -504,7 +504,7 @@ impl WrongPromptCard {
                     Some(id) => wrong_prompt_card(
                         title,
                         format!(
-                            "Open your prompt and keep it private. Pick a song with **/gp submit**.\n\nSubmissions close <t:{closes_at}:R>."
+                            "Open your prompt and keep it private. Pick a song with **/aa submit**.\n\nSubmissions close <t:{closes_at}:R>."
                         ),
                         colour::FOOYOO,
                     )
@@ -518,7 +518,7 @@ impl WrongPromptCard {
             },
             Self::PrivatePrompt { prompt } => wrong_prompt_card(
                 "Your prompt".into(),
-                format!("**{}**\n\nPick a song with **/gp submit**.", escape(prompt)),
+                format!("**{}**\n\nPick a song with **/aa submit**.", escape(prompt)),
                 colour::FOOYOO,
             ),
             Self::Clip {
@@ -1694,11 +1694,11 @@ mod tests {
         let text = card.description.unwrap();
         assert!(text.chars().count() <= 4096, "{}", text.chars().count());
         for needed in [
-            "Classic GP",
+            "Classic",
             "Wrong Prompt",
-            "/gp start",
-            "/gp submit",
-            "/gp help",
+            "/aa start",
+            "/aa submit",
+            "/aa help",
         ] {
             assert!(text.contains(needed), "{needed}");
         }

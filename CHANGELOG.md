@@ -10,6 +10,19 @@ checks both.
 
 ## Unreleased
 
+### Changed
+
+- The party game `/gp` is now **Aux Anonymous**, and its command is `/aa`
+  (#718): `/aa start`, `/aa submit` and so on. Its cards, its help and the
+  dashboard use the new name, and the mode "Classic GP" is now "Classic".
+- `/gp` still works, with the same subcommands, for anyone used to it. It is
+  no longer listed in `/help`.
+- A server that limited `/gp` to some roles or channels under Server Settings →
+  Integrations has to set the same limits on `/aa`: Discord treats it as a new
+  command.
+- A new list of saved songs is a playlist named "Aux Anonymous saved". A list
+  you already have keeps its name, "GP saved", and its songs.
+
 ## v0.61.0 (2026-12-22)
 
 ### Added

@@ -1,4 +1,4 @@
-//! Private GP bookmarks backed by playlists. All writes for one owner serialize
+//! Private Aux Anonymous bookmarks backed by playlists. All writes for one owner serialize
 //! on the user row, including the URL duplicate check and first-list creation.
 use super::User;
 use crack_common::{errors::CrackedError, CrackedResult};
@@ -7,8 +7,10 @@ use sqlx::PgPool;
 
 /// The name a new saved list takes. It is an ordinary playlist row, so the
 /// `/playlist` commands can see it; when the owner already has a playlist by
-/// this name, the new list takes the first free "GP saved N" instead.
-const LIST_NAME: &str = "GP saved";
+/// this name, the new list takes the first free "Aux Anonymous saved N" instead.
+/// Lists made before the game was renamed keep the name "GP saved": the list is
+/// found by id, through `gp_saved_playlist`, so its name does not matter.
+const LIST_NAME: &str = "Aux Anonymous saved";
 
 pub async fn save(
     pool: &PgPool,
@@ -38,7 +40,7 @@ pub async fn save(
         Some(id) => id,
         None => {
             let taken = sqlx::query_scalar!(
-                "SELECT name FROM playlist WHERE user_id = $1 AND name LIKE 'GP saved%'",
+                "SELECT name FROM playlist WHERE user_id = $1 AND name LIKE 'Aux Anonymous saved%'",
                 owner
             )
             .fetch_all(&mut *tx)
@@ -111,7 +113,7 @@ pub async fn save(
     Ok(true)
 }
 
-/// The first of "GP saved", "GP saved 2", "GP saved 3", ... not in `taken`.
+/// The first of "Aux Anonymous saved", "Aux Anonymous saved 2", "Aux Anonymous saved 3", ... not in `taken`.
 fn free_name(taken: &[String]) -> String {
     std::iter::once(LIST_NAME.to_owned())
         .chain((2..).map(|n| format!("{LIST_NAME} {n}")))
@@ -182,11 +184,14 @@ mod tests {
 
     #[test]
     fn free_name_skips_names_the_owner_already_uses() {
-        assert_eq!(free_name(&[]), "GP saved");
-        assert_eq!(free_name(&["GP saved".into()]), "GP saved 2");
+        assert_eq!(free_name(&[]), "Aux Anonymous saved");
         assert_eq!(
-            free_name(&["GP saved".into(), "GP saved 2".into()]),
-            "GP saved 3"
+            free_name(&["Aux Anonymous saved".into()]),
+            "Aux Anonymous saved 2"
+        );
+        assert_eq!(
+            free_name(&["Aux Anonymous saved".into(), "Aux Anonymous saved 2".into()]),
+            "Aux Anonymous saved 3"
         );
     }
 
@@ -199,7 +204,7 @@ mod tests {
         crate::db::User::insert_or_update_user(&pool, 300, "owner".into())
             .await
             .unwrap();
-        sqlx::query("INSERT INTO playlist (name, user_id) VALUES ('GP saved', 300)")
+        sqlx::query("INSERT INTO playlist (name, user_id) VALUES ('Aux Anonymous saved', 300)")
             .execute(&pool)
             .await
             .unwrap();
@@ -214,6 +219,6 @@ mod tests {
                 .await
                 .unwrap();
         names.sort();
-        assert_eq!(names, ["GP saved", "GP saved 2"]);
+        assert_eq!(names, ["Aux Anonymous saved", "Aux Anonymous saved 2"]);
     }
 }
