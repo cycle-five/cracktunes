@@ -517,6 +517,10 @@ Each round, press **See my prompt** to read your prompt in private. Everyone get
 **Scoring:** +1 for a vote on the right clip · +2 for the player with the other prompt if they aren't caught (to catch them, their clip needs more votes than any other).
 A round is replayed with a fresh pair of prompts if too few songs could be heard, the other prompt's player sent nothing, or nobody voted.
 
+**📊 Guess the Statistic** (3 to 25 players, no songs to send)
+Each round shows a fact from this server's queue history about one person in the voice channel. Pick who it is from the dropdown. It is off until someone who can manage the server runs `/aa statistic allow:true`, because it shows who queued what.
+**Scoring:** +100 for each right guess · +100 to the person it was about if they were guessed at and nobody got it.
+
 **Commands**
 • `/aa start` starts a game. Options: `mode`, `category`, `rounds`, `timer`, `clips`, `clip_start`, `clip_length`, `reveal`, `results`
 • `/aa submit <song>` sends your song, or replaces it. Only you see the reply.

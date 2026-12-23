@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT user_id, max(days) AS \"days!\"\n           FROM (SELECT user_id, count(*) AS days\n                 FROM (SELECT user_id,\n                              day - (row_number() OVER (PARTITION BY user_id ORDER BY day))::int\n                                  AS run\n                       FROM (SELECT DISTINCT user_id, created_at::date AS day\n                             FROM play_log\n                             WHERE guild_id = $1 AND user_id = ANY($2)) d) r\n                 GROUP BY user_id, run) s\n           GROUP BY user_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "user_id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "days!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8Array"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "6ff8cdcdcfe161c3e1f51516f01532c55da392fec8e41ed53429c2b8182174d4"
+}

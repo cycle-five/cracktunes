@@ -3,6 +3,7 @@ use super::state::{
     GpWindowClosed, GpWindowOpened, GpWindowWarning, GP_CUSTOM_ID_PREFIX, GP_MAX_PLAYERS,
     GP_PICK_CANCEL_ID, GP_PICK_MENU_ID, GP_PICK_START_ID,
 };
+use super::statistic::StatCard;
 use crate::gp_prompts::{GpCategory, WrongPromptTheme};
 use ::serenity::all::{GenericChannelId, GuildId, UserId};
 use crack_common::format::duration_to_string;
@@ -45,7 +46,7 @@ pub const GP_TITLE_MAX: usize = 100;
 #[derive(Debug, Clone)]
 pub enum GpCard {
     Rules,
-    /// `/gp help`: both modes, their scoring, and the commands.
+    /// `/gp help`: every mode, their scoring, and the commands.
     Help,
     Status(GpStatusView),
     /// The category picker; its menu and Start/Cancel only while `open`.
@@ -66,6 +67,7 @@ pub enum GpCard {
     Reveal(GpRevealView),
     RoundResults(GpRoundView),
     WrongPrompt(WrongPromptCard),
+    Statistic(StatCard),
     /// `lead` rides as content above the embed (a lost game's `GP_LOST`).
     Scoreboard {
         scores: Vec<(UserRef, u32)>,
@@ -778,6 +780,7 @@ impl std::fmt::Display for GpCard {
             Self::Reveal(_) => "reveal",
             Self::RoundResults(_) => "round results",
             Self::WrongPrompt(_) => "Wrong Prompt",
+            Self::Statistic(_) => "Guess the Statistic",
             Self::Scoreboard { .. } => "scoreboard",
         };
         write!(f, "gp: {kind}")
@@ -822,6 +825,7 @@ pub fn render_card(card: &GpCard, _cx: &RenderCx) -> Rendered {
         GpCard::Reveal(res) => Rendered::card(gp_reveal_embed(res)),
         GpCard::RoundResults(r) => Rendered::card(gp_round_results_embed(r)),
         GpCard::WrongPrompt(card) => card.render(),
+        GpCard::Statistic(card) => card.render(),
         GpCard::Scoreboard {
             scores,
             title,
@@ -872,7 +876,7 @@ fn song_link(title: &str, url: &str) -> String {
 }
 
 /// A submitted song's title alone: escaped and capped.
-fn song_name(title: &str) -> String {
+pub(in crate::gp) fn song_name(title: &str) -> String {
     TrackLabel {
         title: Some(title.to_owned()),
         url: None,
@@ -1078,11 +1082,15 @@ pub fn gp_picked<'a>(values: impl IntoIterator<Item = &'a str>) -> Vec<GpCategor
 }
 
 /// A user written into message text.
-fn mention(id: &UserRef) -> String {
+pub(in crate::gp) fn mention(id: &UserRef) -> String {
     Mention::User(id.clone()).to_string()
 }
 
-fn field(name: impl Into<String>, value: impl Into<String>, inline: bool) -> Field {
+pub(in crate::gp) fn field(
+    name: impl Into<String>,
+    value: impl Into<String>,
+    inline: bool,
+) -> Field {
     Field {
         name: name.into(),
         value: value.into(),
@@ -1099,7 +1107,7 @@ pub(in crate::gp) fn gp_pick_embed(text: &str) -> Card {
     }
 }
 
-fn scores_lines(scores: &[(UserRef, u32)]) -> String {
+pub(in crate::gp) fn scores_lines(scores: &[(UserRef, u32)]) -> String {
     if scores.is_empty() {
         return "-".to_string();
     }
@@ -1689,13 +1697,15 @@ mod tests {
     }
 
     #[test]
-    fn help_explains_both_modes_and_fits_a_description() {
+    fn help_explains_every_mode_and_fits_a_description() {
         let card = gp_help_embed();
         let text = card.description.unwrap();
         assert!(text.chars().count() <= 4096, "{}", text.chars().count());
         for needed in [
             "Classic",
             "Wrong Prompt",
+            "Guess the Statistic",
+            "/aa statistic",
             "/aa start",
             "/aa submit",
             "/aa help",

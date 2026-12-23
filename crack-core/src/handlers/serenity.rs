@@ -5,7 +5,9 @@ use crate::messaging::discord;
 use crate::{
     // commands::queue_aux_metadata,
     commands::music::finish_lyrics,
-    commands::music::gp::{handle_gp_component, GP_CUSTOM_ID_PREFIX},
+    commands::music::gp::{
+        handle_gp_component, handle_stat_component, GP_CUSTOM_ID_PREFIX, STAT_CUSTOM_ID_PREFIX,
+    },
     db::GuildEntity,
     errors::CrackedError,
     guild::settings::{GuildSettings, Provenance, DEFAULT_ACTIVITY},
@@ -205,6 +207,15 @@ impl EventHandler for SerenityHandler {
                 if let Err(e) = handle_gp_component(&self.data, ctx, mci).await {
                     tracing::warn!("gp component: {e}");
                 }
+            },
+            FullEvent::InteractionCreate {
+                interaction: Interaction::Component(mci),
+            } if mci.data.custom_id.starts_with(STAT_CUSTOM_ID_PREFIX) => {
+                if let Err(e) = handle_stat_component(&self.data, ctx, mci).await {
+                    tracing::warn!("Guess the Statistic guess: {e}");
+                }
+                // The generic interaction logger would expose the guess.
+                return;
             },
             FullEvent::InteractionCreate {
                 interaction: Interaction::Component(button),

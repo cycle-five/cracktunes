@@ -11,6 +11,7 @@
 //! the game -- see [`gp_persist`](crate::gp_persist).
 
 mod state;
+mod statistic;
 mod ui;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -25,8 +26,12 @@ pub use state::{
     GP_DEFAULT_TIMER_SECS, GP_MAX_CLIP_LENGTH_SECS, GP_MAX_CLIP_START_SECS, GP_MAX_PLAYERS,
     GP_MAX_ROUNDS, GP_MAX_TIMER_SECS, GP_MIN_CLIP_LENGTH_SECS, GP_MIN_PLAYED, GP_MIN_TIMER_SECS,
     GP_PARK_GRACE_SECS, GP_PICK_CANCEL_ID, GP_PICK_START_ID, GP_PICK_TIMEOUT_SECS,
-    GP_RESUME_WINDOW_SECS, GP_REVEAL_PAUSE_SECS, GP_WARNING_SECS, GP_WRONG_PROMPT_BALLOT_SECS,
-    GP_WRONG_PROMPT_DISCUSSION_SECS, GP_WRONG_PROMPT_MIN_PLAYERS,
+    GP_POINTS_FOOLED_ALL, GP_RESUME_WINDOW_SECS, GP_REVEAL_PAUSE_SECS, GP_WARNING_SECS,
+    GP_WRONG_PROMPT_BALLOT_SECS, GP_WRONG_PROMPT_DISCUSSION_SECS, GP_WRONG_PROMPT_MIN_PLAYERS,
+};
+pub use statistic::{
+    parse_stat_id, statistics, StatCard, StatFact, StatGame, StatGuess, StatResult, Statistic,
+    STAT_CUSTOM_ID_PREFIX, STAT_DEFAULT_ROUNDS, STAT_DEFAULT_TIMER_SECS, STAT_MIN_PLAYERS,
 };
 pub use ui::{
     gp_picked, gp_post, gp_rendered, gp_warning_text, parse_custom_id, user_refs,
@@ -39,7 +44,7 @@ pub use ui::{
 #[cfg(test)]
 use state::{
     gp_votes_required, shuffle_against, GpTrackScore, GP_PICK_MENU_ID, GP_POINTS_CORRECT,
-    GP_POINTS_FOOLED_ALL, GP_POINTS_FULL_SONG, GP_POINTS_PER_LIKE,
+    GP_POINTS_FULL_SONG, GP_POINTS_PER_LIKE,
 };
 #[cfg(test)]
 use ui::{
