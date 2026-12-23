@@ -455,8 +455,8 @@ most `12:00:00`).
 - A member can have **one** theme waiting at a time.
 - **Where it plays.** If CrackTunes is already in that channel, the theme is
   mixed over the music. If CrackTunes is idle in the server, it joins, plays,
-  and leaves about 30 seconds later, unless someone started music or a `/gp`
-  game in the meantime. If CrackTunes is busy in another channel, a `/gp` game
+  and leaves about 30 seconds later, unless someone started music or an `/aa`
+  game in the meantime. If CrackTunes is busy in another channel, an `/aa` game
   is running, or another theme is playing in the server, the theme waits for a
   later join.
 - **Volume.** It plays at the server's music volume.
@@ -486,7 +486,7 @@ most `12:00:00`).
   `spotify:` URI, a SoundCloud set) is refused with "Paid plays take one song,
   not a playlist." before anything is charged. Search text is always one song.
 - **The music rules apply:** the music channel. Dedications and jumps are
-  blocked while a `/gp` game is running.
+  blocked while an `/aa` game is running.
 - **Charging.** If nothing is queued, nothing is charged, and a blank song is
   refused. If the song was queued but Discord failed afterwards, the charge
   stands. A dedication or jump interrupted by a restart is refunded.

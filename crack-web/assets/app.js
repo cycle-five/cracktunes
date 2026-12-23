@@ -118,7 +118,7 @@
     if (v.state === "idle") {
       nowEl.appendChild(el("p", "empty", "Nothing is playing."));
     } else if (v.state === "hidden") {
-      nowEl.appendChild(el("p", "empty", "A Guilty Pleasure game is on — the queue is hidden until it ends."));
+      nowEl.appendChild(el("p", "empty", "An Aux Anonymous game is on — the queue is hidden until it ends."));
     } else {
       const now = track(v.now, false);
       now.classList.add("now");
@@ -154,7 +154,7 @@
     if (result === "moved") say("");
     else if (result === "conflict") say("The queue changed while you were dragging — here it is now.");
     else if (result === "not_allowed") say("Join the bot's voice channel to reorder.");
-    else if (result === "game_in_progress") say("A Guilty Pleasure game is on — the queue is locked.");
+    else if (result === "game_in_progress") say("An Aux Anonymous game is on — the queue is locked.");
     else if (result === "not_playing") say("Nothing is playing.");
     else if (status) say(`That did not work (${status}).`);
     // The answer's view is read after the move. Never keep an order the
@@ -199,7 +199,7 @@
       else if (result === "conflict") say("The queue changed — here it is now.");
       else if (result === "not_allowed") say("Join the bot's voice channel to use the controls.");
       else if (result === "premium_required") say("Dashboard controls are a premium feature.");
-      else if (result === "game_in_progress") say("A Guilty Pleasure game is on — the queue is locked.");
+      else if (result === "game_in_progress") say("An Aux Anonymous game is on — the queue is locked.");
       else if (result === "not_playing") say("Nothing is playing.");
       else if (result === "too_many") say("Slow down a little.");
       else if (result === "failed") say("That did not work.");

@@ -17,8 +17,9 @@ to 24 per batch), not one row for the whole playlist.
 
 A now-playing button press (v0.23.0) records source `button` and command `button <op>`, for example `button skip`.
 
-⚠️ Game rows are those with `command LIKE 'gp%'`: bot-driven ones have
-`command = 'gp'`, member-issued ones carry the qualified name (e.g. `gp start`). They
+⚠️ Game rows (Aux Anonymous) are those with `split_part(command, ' ', 1) IN ('aa', 'auxanonymous', 'gp')`:
+bot-driven ones have `command = 'gp'`, member-issued ones carry the qualified name
+(`aa start`, `auxanonymous start`, or `gp start` through the old name and in rows from before the rename). They
 carry the round's song titles, so any reader shown to players must hide them while the
 guild's game is running.
 
@@ -29,7 +30,7 @@ Today only `dashboard move` is recorded by any dashboard surface; the dashboard'
 `command` used to be that literal for any action, and is now `dashboard <op>`, so new
 dashboard controls will record e.g. `dashboard skip`. Every user-initiated
 change is made through `music::ops`, and clippy bans calling the `music::queue`
-primitives from anywhere else (`/gp` and autopause are the two exempt callers).
+primitives from anywhere else (`/aa` and autopause are the two exempt callers).
 
 ## Example queries
 
@@ -55,4 +56,4 @@ the channel instead (a mistyped `since` is still answered privately). By default
 only members with **Manage Server** can run it; server admins can grant or
 remove it per role or member in Server Settings → Integrations. `since` takes
 `90m`, `6h`, `2d` or `1w` (at most 52w). It shows at most 200 entries; a running
-`/gp` game's entries are hidden until the game ends.
+`/aa` game's entries are hidden until the game ends.

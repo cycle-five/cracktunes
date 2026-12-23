@@ -24,19 +24,19 @@ Everything below is optional, and the bot degrades rather than failing without i
 
 | variable | what you lose without it |
 | --- | --- |
-| `DATABASE_URL` | play history, track reactions, playlist storage, guild settings that survive a restart, `/gp` games that survive one too, and the autoplay cache |
-| `SLEEVENOTE_BASE_URL` | Spotify links in `/play`, `/gp submit`, `/spotify` and `/playlist loadspotify` |
+| `DATABASE_URL` | play history, track reactions, playlist storage, guild settings that survive a restart, Aux Anonymous (`/aa`) games that survive one too, and the autoplay cache |
+| `SLEEVENOTE_BASE_URL` | Spotify links in `/play`, `/aa submit`, `/spotify` and `/playlist loadspotify` |
 | `MUSICATLAS_API_KEY` | musicatlas as autoplay's last resort, asked only when YouTube's Mix and Deezer both have nothing. It also needs `DATABASE_URL`, where its daily budget is counted |
 | `OPENAI_API_KEY` | ChatGPT commands |
 | `VIRUSTOTAL_API_KEY` | OSINT URL checking |
 
 `COMMAND_REGISTRATION` decides how the slash commands reach Discord. `global`, the default, registers every command globally at startup. `manual` registers only `/register` globally, for members with Manage Server: a server gets the rest when one of them runs `/register` and presses *Register in guild*, and keeps them (refreshed at each startup) until *Delete in guild*. Before switching a bot back to `global`, press *Delete in guild* in each server that registered, while it is still `manual`: those servers keep their own copy of the commands, and Discord would show every command twice. TuneTitan, the beta bot, runs `manual`, so it only shows up in the servers testing it.
 
-During `/gp`, press **💾 Save** next to 👍 to keep the current song in your
+During Aux Anonymous (`/aa`, once `/gp`), press **💾 Save** next to 👍 to keep the current song in your
 private saved list. Anyone in the game's voice channel can save, including the
 submitter. Saves need `DATABASE_URL`, persist immediately, and repeated clicks
 keep a single entry. The button is available while the song plays. After the
-game, `/gp saved` queues your list in full in your voice channel; the list
+game, `/aa saved` queues your list in full in your voice channel; the list
 follows your account across servers.
 
 Finish the Lyrics (`/finishlyrics start`) plays a song in voice and cuts it

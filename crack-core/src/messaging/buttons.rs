@@ -655,7 +655,7 @@ mod tests {
             (ControlRefused::NotPlaying, "🔈 Nothing is playing!"),
             (
                 ControlRefused::GameInProgress,
-                "🎭 A game is using voice playback. End it with `/gp end` (the host) or `/finishlyrics end`.",
+                "🎭 A game is using voice playback. End it with `/aa end` (the host) or `/finishlyrics end`.",
             ),
             (ControlRefused::Failed, "Fatality! Something went wrong ☹️"),
         ] {

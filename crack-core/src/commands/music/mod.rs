@@ -54,7 +54,7 @@ pub use doplay::{optplay, play, playfile, playnext, playytplaylist, search};
 pub use echoes::echoes;
 pub use gambling::{coinflip, roll_n_d, rolldice};
 pub use get_metadata::get_metadata;
-pub use gp::{gp, GpReveal};
+pub use gp::{gp, gp_full_name, gp_old_name, GpReveal};
 pub use grab::grab;
 pub use leave::leave;
 pub use lyrics::lyrics;
@@ -134,12 +134,12 @@ pub fn game_commands() -> Vec<crate::Command> {
     }
 }
 
-/// The guilty pleasure game. Kept out of [`game_commands`] so that registering
-/// it does not drag in `coinflip` and `rolldice`, which are deliberately not
-/// registered.
+/// Aux Anonymous, as `/aa`, `/auxanonymous` and its old name `/gp`. Kept out of
+/// [`game_commands`] so that registering it does not drag in `coinflip` and
+/// `rolldice`, which are deliberately not registered.
 pub fn gp_commands() -> Vec<crate::Command> {
     if cfg!(feature = "crack-music") {
-        vec![gp()]
+        vec![gp(), gp_full_name(), gp_old_name()]
     } else {
         vec![]
     }

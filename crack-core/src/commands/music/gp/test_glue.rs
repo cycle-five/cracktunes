@@ -179,6 +179,8 @@ fn blocklist_matches_registry() {
     }
     // The game has its own `/gp voteskip`; the music one bypasses the majority.
     assert!(GP_BLOCKED_COMMANDS.contains(&"voteskip"));
+    assert!(!GP_BLOCKED_COMMANDS.contains(&"aa"));
+    assert!(!GP_BLOCKED_COMMANDS.contains(&"auxanonymous"));
     assert!(!GP_BLOCKED_COMMANDS.contains(&"gp"));
     // `resume` used to be left off deliberately, as an escape hatch for a
     // queue somebody had paused. The playback lease withdrew that: `/resume`
@@ -205,8 +207,10 @@ fn blocklist_matches_registry() {
         );
     }
     for sub in &gp().subcommands {
-        let qualified = format!("gp {}", sub.name);
-        assert!(!GP_BLOCKED_COMMANDS.contains(&qualified.as_str()));
+        for name in ["aa", "auxanonymous", "gp"] {
+            let qualified = format!("{name} {}", sub.name);
+            assert!(!GP_BLOCKED_COMMANDS.contains(&qualified.as_str()));
+        }
     }
 }
 
@@ -215,10 +219,15 @@ fn command_registration() {
     let all = crate::commands::all_commands();
     let registered = crate::commands::commands_to_register();
     for list in [&all, &registered] {
-        assert!(list.iter().any(|c| c.name == "gp"), "gp not registered");
-        // `gp` is registered on its own, not by chaining `game_commands()`:
+        for name in ["aa", "auxanonymous", "gp"] {
+            assert!(list.iter().any(|c| c.name == name), "{name} not registered");
+        }
+        // Discord takes at most 100 global slash commands.
+        let slash = list.iter().filter(|c| c.slash_action.is_some()).count();
+        assert!(slash <= 100, "{slash} slash commands");
+        // The game is registered on its own, not by chaining `game_commands()`:
         // rolldice is deliberately still unregistered, and pulling it in as
-        // a side effect of shipping `gp` is the mistake this guards against.
+        // a side effect of shipping it is the mistake this guards against.
         assert!(
             !list.iter().any(|c| c.name == "rolldice"),
             "rolldice must stay unregistered"
@@ -231,10 +240,24 @@ fn command_registration() {
         assert!(coinflips[0].parameters.iter().any(|p| p.name == "bet"));
     }
 
+    // The other names are the same game: every subcommand, nothing else.
     let cmd = gp();
+    assert_eq!(cmd.name, "aa");
+    assert!(!cmd.hide_in_help);
+    let subs = |c: &crate::Command| -> Vec<String> {
+        c.subcommands.iter().map(|s| s.name.to_string()).collect()
+    };
+    for (other, name) in [(gp_full_name(), "auxanonymous"), (gp_old_name(), "gp")] {
+        assert_eq!(other.name, name);
+        assert!(other.hide_in_help, "{name}: /help lists the game once");
+        assert!(other.guild_only, "{name}");
+        assert!(other.slash_action.is_some() && other.prefix_action.is_some());
+        assert_eq!(subs(&other), subs(&cmd), "{name}");
+    }
+
     assert_eq!(cmd.category.as_deref(), Some("Games"));
     assert!(cmd.guild_only);
-    assert!(cmd.aliases.iter().any(|a| a == "guiltypleasure"));
+    assert_eq!(*cmd.aliases, ["guiltypleasure"]);
     assert!(cmd.slash_action.is_some() && cmd.prefix_action.is_some());
 
     let mut names: Vec<&str> = cmd.subcommands.iter().map(|c| c.name.as_ref()).collect();
@@ -298,7 +321,7 @@ fn command_registration() {
             assert_eq!(reveal.choices.len(), 2, "after each song, or at the end");
             let mode = sub.parameters.iter().find(|p| p.name == "mode").unwrap();
             assert_eq!(mode.choices.len(), 2);
-            assert_eq!(mode.choices[0].name, "Classic GP");
+            assert_eq!(mode.choices[0].name, "Classic");
             assert_eq!(mode.choices[1].name, "Wrong Prompt");
             assert!(sub.parameters[1].choices.is_empty());
             assert!(sub.parameters[1].autocomplete_callback.is_some());

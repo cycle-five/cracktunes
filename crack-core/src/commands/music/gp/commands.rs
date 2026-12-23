@@ -88,8 +88,9 @@ fn gp_playback(ctx: Context<'_>, guild_id: GuildId) -> GpPlayback {
     }
 }
 
-/// "What's your song?" party game: a prompt, secret submissions, guess whose is whose.
+/// Aux Anonymous: get a prompt, secretly submit a song, guess whose is whose.
 #[poise::command(
+    rename = "aa",
     category = "Games",
     slash_command,
     prefix_command,
@@ -109,6 +110,58 @@ fn gp_playback(ctx: Context<'_>, guild_id: GuildId) -> GpPlayback {
     )
 )]
 pub async fn gp(ctx: Context<'_>) -> Result<(), Error> {
+    courier::reply_as(ctx, GpCard::Rules.into(), false).await?;
+    Ok(())
+}
+
+/// Aux Anonymous by its full name. Works the same as /aa.
+#[poise::command(
+    rename = "auxanonymous",
+    category = "Games",
+    slash_command,
+    prefix_command,
+    guild_only,
+    hide_in_help,
+    subcommands(
+        "gp_start",
+        "gp_submit",
+        "gp_close",
+        "gp_skip",
+        "gp_voteskip",
+        "gp_votefull",
+        "gp_status",
+        "gp_end",
+        "gp_saved",
+        "gp_help"
+    )
+)]
+pub async fn gp_full_name(ctx: Context<'_>) -> Result<(), Error> {
+    courier::reply_as(ctx, GpCard::Rules.into(), false).await?;
+    Ok(())
+}
+
+/// The old name of /aa, Aux Anonymous. Both work the same.
+#[poise::command(
+    rename = "gp",
+    category = "Games",
+    slash_command,
+    prefix_command,
+    guild_only,
+    hide_in_help,
+    subcommands(
+        "gp_start",
+        "gp_submit",
+        "gp_close",
+        "gp_skip",
+        "gp_voteskip",
+        "gp_votefull",
+        "gp_status",
+        "gp_end",
+        "gp_saved",
+        "gp_help"
+    )
+)]
+pub async fn gp_old_name(ctx: Context<'_>) -> Result<(), Error> {
     courier::reply_as(ctx, GpCard::Rules.into(), false).await?;
     Ok(())
 }
@@ -242,7 +295,7 @@ async fn gp_pick_update(press: &dyn Press, card: GpCard) -> Result<(), Error> {
     Ok(())
 }
 
-/// Classic GP category names and the aliases prefix commands accept.
+/// Classic category names and the aliases prefix commands accept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, poise::ChoiceParameter)]
 pub enum GpCategoryChoice {
     /// First, so it tops the dropdown; also what `/gp start` plays when no
@@ -357,7 +410,7 @@ impl From<GpRevealChoice> for GpReveal {
 /// Choose the rules used by the game. The first name is the Discord label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, poise::ChoiceParameter)]
 pub enum GpModeChoice {
-    #[name = "Classic GP"]
+    #[name = "Classic"]
     #[name = "classic"]
     Classic,
     #[name = "Wrong Prompt"]
@@ -453,7 +506,7 @@ impl<'a> poise::PopArgument<'a> for GpCategorySelection {
             <String as poise::PopArgument<'a>>::pop_from(args, attachment_index, ctx, msg).await?;
         let category = Self::from_name(&value).ok_or_else(|| {
             (
-                CrackedError::Other("Choose a valid GP category.").into(),
+                CrackedError::Other("Choose a valid category.").into(),
                 Some(value),
             )
         })?;
@@ -526,15 +579,15 @@ pub async fn gp_start(
     ctx: Context<'_>,
     // Before `category`: its autocomplete reads `mode`, and Discord only
     // passes the options already filled in, which hosts fill in order.
-    #[description = "Play Classic GP (default) or Wrong Prompt."] mode: Option<GpModeChoice>,
+    #[description = "Play Classic (default) or Wrong Prompt."] mode: Option<GpModeChoice>,
     #[description = "Choose a category or theme for your mode. Defaults to Random."]
     #[autocomplete = "gp_category_autocomplete"]
     category: Option<GpCategorySelection>,
-    #[description = "Number of rounds (Classic GP: 5, Wrong Prompt: 3)."]
+    #[description = "Number of rounds (Classic: 5, Wrong Prompt: 3)."]
     #[min = 1]
     #[max = 20]
     rounds: Option<u32>,
-    #[description = "Seconds to submit each round (Classic GP: 180, Wrong Prompt: 90)."]
+    #[description = "Seconds to submit each round (Classic: 180, Wrong Prompt: 90)."]
     #[min = 30]
     #[max = 600]
     timer: Option<u32>,
@@ -1309,7 +1362,7 @@ pub(super) fn gp_spawn_park_backstop(data: crate::Data, guild_id: GuildId, start
     });
 }
 
-/// Queue your privately saved GP songs in full, outside a game.
+/// Queue the full songs you saved during Aux Anonymous, outside a game.
 #[poise::command(
     category = "Games",
     slash_command,
@@ -1332,7 +1385,10 @@ pub async fn gp_saved(ctx: Context<'_>) -> Result<(), Error> {
     if tracks.is_empty() {
         courier::reply_as(
             ctx,
-            GpCard::Line("Your saved list is empty. Use 💾 Save during a GP song.".into()).into(),
+            GpCard::Line(
+                "Your saved list is empty. Use 💾 Save during an Aux Anonymous song.".into(),
+            )
+            .into(),
             true,
         )
         .await?;
@@ -1341,7 +1397,7 @@ pub async fn gp_saved(ctx: Context<'_>) -> Result<(), Error> {
     crate::commands::music_utils::voice_or_join_author(ctx).await?;
     let reply = courier::reply_as(
         ctx,
-        GpCard::Line("Queuing your saved GP songs.".into()).into(),
+        GpCard::Line("Queuing your saved songs.".into()).into(),
         true,
     )
     .await?;
