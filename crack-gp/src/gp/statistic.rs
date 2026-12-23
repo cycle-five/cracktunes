@@ -120,7 +120,7 @@ impl StatFact {
             Self::TopHour(hour) => {
                 let start = now - now.rem_euclid(DAY_SECS) + i64::from(*hour) * HOUR_SECS;
                 format!(
-                    "Who queues the most songs between <t:{start}:t> and <t:{}:t>?",
+                    "Whose busiest hour for queueing songs is <t:{start}:t> to <t:{}:t>?",
                     start + HOUR_SECS
                 )
             },
@@ -344,7 +344,8 @@ impl StatGame {
     }
 
     /// Open round `number` on a fact about someone in `present`, or `None` when
-    /// there is none left.
+    /// nobody there has one left. The facts about whoever is away are kept: they
+    /// may only have lost their connection.
     ///
     /// The subject is drawn afresh each round from everyone with a fact left,
     /// and then the fact. Drawing from the facts alone would make most rounds
@@ -358,8 +359,12 @@ impl StatGame {
         closes_at: i64,
         rng: &mut impl Rng,
     ) -> Option<StatCard> {
-        self.facts.retain(|s| present.contains(&s.subject));
-        let mut subjects: Vec<UserId> = self.facts.iter().map(|s| s.subject).collect();
+        let mut subjects: Vec<UserId> = self
+            .facts
+            .iter()
+            .map(|s| s.subject)
+            .filter(|subject| present.contains(subject))
+            .collect();
         subjects.sort_unstable();
         subjects.dedup();
         let subject = *subjects.choose(rng)?;
@@ -757,9 +762,9 @@ mod tests {
                 "Who has queued the most music? **2 hours** of it.",
                 "Who has queued the most songs? **100** of them.",
                 "Who pauses the most? **7** times.",
-                "Who queues the most songs between <t:165600:t> and <t:169200:t>?",
                 "Who shuffles the queue the most? **4** times.",
                 "Who skips the most? **5** skips.",
+                "Whose busiest hour for queueing songs is <t:165600:t> to <t:169200:t>?",
                 "Whose first song here was **First**?",
                 "Whose most queued artist is **Zed**? 12 songs.",
             ]
@@ -926,9 +931,11 @@ mod tests {
     }
 
     #[test]
-    fn nobody_who_left_is_asked_about() {
+    fn nobody_who_left_is_asked_about_until_they_are_back() {
         let mut game = about_b();
         assert!(open(&mut game, 1, &[A, C]).is_none());
+        assert!(open(&mut game, 1, &[]).is_none());
+        assert!(open(&mut game, 1, &[A, B, C]).is_some());
     }
 
     /// The subject is drawn by player, not by fact: someone who leads every

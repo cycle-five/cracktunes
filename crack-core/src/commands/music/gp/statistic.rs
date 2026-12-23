@@ -14,6 +14,7 @@ use crate::{
         render::RenderCx,
         transport::{DiscordPress, DiscordTransport, Transport},
     },
+    music::PlaybackOwner,
     Context, CrackedResult, Data, Error,
 };
 use crack_gp::{
@@ -35,6 +36,12 @@ use tokio::sync::watch;
 const NOT_ALLOWED: &str = "📊 Guess the Statistic is off on this server, because it shows who queued what. Someone who can manage the server can turn it on with `/aa statistic allow:true`.";
 const IS_ON: &str = "📊 Guess the Statistic is **on** for this server. Its rounds show facts from the queue history about the people in the voice channel, and then name them. `/aa statistic allow:false` turns it off.";
 const IS_OFF: &str = "📊 Guess the Statistic is **off** for this server. `/aa statistic allow:true` turns it on: its rounds show facts from the queue history about the people in the voice channel, and then name them.";
+
+/// How long the next round waits for someone it could be about to be in the
+/// channel. A dropped connection is usually back well within it.
+const REJOIN_GRACE: Duration = Duration::from_secs(30);
+/// How often that is checked.
+const REJOIN_POLL: Duration = Duration::from_secs(5);
 
 /// `/aa statistic`: change the server's choice if asked to, and say what it is.
 /// Turning it off also ends a game that is running.
@@ -190,7 +197,7 @@ pub(super) fn status(
 struct Session {
     data: Arc<Data>,
     transport: Arc<dyn Transport>,
-    /// `None` only in tests: then everyone stays in the channel.
+    /// `None` only in tests: then `players` is who is in the channel.
     cache: Option<Arc<Cache>>,
     guild: GuildId,
     id: u64,
@@ -222,6 +229,10 @@ impl Session {
     ) -> CrackedResult<Self> {
         if data.gp_is_active(guild) {
             return Err(CrackedError::GameAlreadyRunning);
+        }
+        // Finish the Lyrics: this mode leaves playback alone, but it is still a game.
+        if data.playback_owner(guild) != PlaybackOwner::Free {
+            return Err(CrackedError::GameInProgress);
         }
         let Entry::Vacant(slot) = data.gp_stat_games.entry(guild) else {
             return Err(CrackedError::GameAlreadyRunning);
@@ -273,17 +284,8 @@ impl Session {
 
     async fn run_rounds(&mut self) -> Result<(), Error> {
         for number in 1..=self.total {
-            let present = self.present();
-            let closes_at = now().saturating_add_unsigned(self.timer.as_secs());
-            let opened = self
-                .data
-                .gp_stat_games
-                .get_mut(&self.guild)
-                .and_then(|mut game| {
-                    game.open_round(number, &present, now(), closes_at, &mut rand::rng())
-                });
-            // Everyone there was still something to ask about has left.
-            let Some(card) = opened else {
+            // Everyone there was still something to ask about has left for good.
+            let Some(card) = self.open_round(number).await else {
                 return Ok(());
             };
             let message = courier::post_message(
@@ -328,6 +330,31 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    /// Open round `number`, waiting up to [`REJOIN_GRACE`] while nobody it could
+    /// be about is in the channel. `None` when they stay away or the game ends.
+    async fn open_round(&mut self, number: usize) -> Option<StatCard> {
+        let mut waited = Duration::ZERO;
+        loop {
+            let present = self.present();
+            let closes_at = now().saturating_add_unsigned(self.timer.as_secs());
+            let opened = self
+                .data
+                .gp_stat_games
+                .get_mut(&self.guild)
+                .and_then(|mut game| {
+                    game.open_round(number, &present, now(), closes_at, &mut rand::rng())
+                });
+            if opened.is_some() || waited >= REJOIN_GRACE {
+                return opened;
+            }
+            self.wait(usize::MAX, REJOIN_POLL).await;
+            if self.is_ended() {
+                return None;
+            }
+            waited += REJOIN_POLL;
+        }
     }
 
     /// Sleep for `time`, or until round `number` is over.
@@ -527,6 +554,45 @@ mod tests {
         session(&data, &fake, 1).unwrap().run().await;
         assert_eq!(fake.texts().last().unwrap(), GP_ABORTED);
         assert!(data.gp_stat_games.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_round_waits_for_someone_to_come_back_but_not_forever() {
+        let data = data();
+        let fake = Arc::new(FakeTransport::default());
+        // Both facts are about B, who is away.
+        let mut away = session(&data, &fake, 1).unwrap();
+        away.players = vec![A, C];
+        let started = tokio::time::Instant::now();
+        assert!(away.open_round(1).await.is_none());
+        assert_eq!(started.elapsed(), REJOIN_GRACE);
+        away.players.push(B);
+        assert!(away.open_round(1).await.is_some(), "B is back");
+        drop(away);
+
+        let mut away = session(&data, &fake, 2).unwrap();
+        away.players = vec![A, C];
+        let run = tokio::spawn(away.run());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(end(&data, G, A, false).unwrap());
+        let ending = tokio::time::Instant::now();
+        run.await.unwrap();
+        assert_eq!(ending.elapsed(), Duration::ZERO, "`/aa end` cuts it short");
+        assert_eq!(fake.ops(), [Op::Send(TC.get())], "only the scoreboard");
+    }
+
+    #[tokio::test]
+    async fn it_does_not_start_over_finish_the_lyrics() {
+        let data = data();
+        let fake = Arc::new(FakeTransport::default());
+        data.claim_playback(G, PlaybackOwner::FinishLyrics).unwrap();
+        assert!(matches!(
+            session(&data, &fake, 1),
+            Err(CrackedError::GameInProgress)
+        ));
+        assert!(data.gp_stat_games.is_empty());
+        data.release_playback(G);
+        assert!(session(&data, &fake, 1).is_ok());
     }
 
     #[tokio::test]
