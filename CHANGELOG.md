@@ -16,8 +16,10 @@ checks both.
   (#718): `/aa start`, `/aa submit` and so on. Its cards, its help and the
   dashboard use the new name, and the mode "Classic GP" is now "Classic".
 - `/auxanonymous` is the same command under its full name, so the game can be
-  found by name in Discord's command list. `/gp` still works too. `/help` lists
-  only `/aa`.
+  found by name in Discord's command list. `/gp` still works too.
+- The command metrics count each name on its own: `aa start`,
+  `auxanonymous start` and `gp start` are separate `command` values. A chart or
+  alert that filters on `gp` has to include all three.
 - A server that limited `/gp` to some roles or channels under Server Settings →
   Integrations has to set the same limits on `/aa` and `/auxanonymous`: Discord
   treats them as new commands.
