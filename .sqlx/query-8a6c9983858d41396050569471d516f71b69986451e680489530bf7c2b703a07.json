@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT DISTINCT ON (user_id) user_id, name AS \"name!\", times AS \"times!\",\n                  count(*) OVER (PARTITION BY user_id) AS \"artists!\"\n           FROM (SELECT user_id, min(artist) AS name, count(*) AS times\n                 FROM (SELECT p.user_id,\n                              (CASE WHEN right(m.artist, 8) = ' - Topic'\n                                    THEN left(m.artist, -8)\n                                    ELSE m.artist END) COLLATE \"C\" AS artist\n                       FROM play_log p\n                       JOIN metadata m ON m.id = p.metadata_id\n                       WHERE p.guild_id = $1 AND p.user_id = ANY($2) AND m.artist <> '') n\n                 GROUP BY user_id, lower(artist)) t\n           ORDER BY user_id, times DESC, name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "user_id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "name!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "times!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "artists!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8Array"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "8a6c9983858d41396050569471d516f71b69986451e680489530bf7c2b703a07"
+}

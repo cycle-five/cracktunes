@@ -265,7 +265,16 @@ fn command_registration() {
     assert_eq!(
         names,
         vec![
-            "close", "end", "help", "saved", "skip", "start", "status", "submit", "votefull",
+            "close",
+            "end",
+            "help",
+            "saved",
+            "skip",
+            "start",
+            "statistic",
+            "status",
+            "submit",
+            "votefull",
             "voteskip"
         ]
     );
@@ -300,6 +309,13 @@ fn command_registration() {
         if sub.name == "voteskip" || sub.name == "votefull" {
             assert!(sub.ephemeral, "{} replies must be ephemeral", sub.name);
         }
+        if sub.name == "statistic" {
+            assert_eq!(
+                sub.required_permissions,
+                ::serenity::all::Permissions::MANAGE_GUILD,
+                "it opens the server's history to a game"
+            );
+        }
         if sub.name == "start" {
             let params: Vec<&str> = sub.parameters.iter().map(|p| p.name.as_ref()).collect();
             assert_eq!(
@@ -320,9 +336,10 @@ fn command_registration() {
             let reveal = sub.parameters.iter().find(|p| p.name == "reveal").unwrap();
             assert_eq!(reveal.choices.len(), 2, "after each song, or at the end");
             let mode = sub.parameters.iter().find(|p| p.name == "mode").unwrap();
-            assert_eq!(mode.choices.len(), 2);
+            assert_eq!(mode.choices.len(), 3);
             assert_eq!(mode.choices[0].name, "Classic");
             assert_eq!(mode.choices[1].name, "Wrong Prompt");
+            assert_eq!(mode.choices[2].name, "Guess the Statistic");
             assert!(sub.parameters[1].choices.is_empty());
             assert!(sub.parameters[1].autocomplete_callback.is_some());
             // Nothing is required; everything has a default.

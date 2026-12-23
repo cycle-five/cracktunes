@@ -10,6 +10,20 @@ checks both.
 
 ## Unreleased
 
+### Added
+
+- **Guess the Statistic**, a third mode of Aux Anonymous
+  (`/aa start mode:Guess the Statistic`). Each round shows a fact from the
+  server's queue history, such as who has queued the most songs, whose most
+  queued artist it is or who skips the most, and players guess which person in
+  the voice channel it is about. There are no songs to send, and music keeps
+  playing. It needs at least three people in the channel with queue history on
+  the server.
+- The mode is **off** on every server until someone with Manage Server runs
+  `/aa statistic allow:true`, because its answers show who queued what, which
+  the bot otherwise keeps out of channels. `/aa statistic allow:false` turns it
+  off again and ends a running game. It needs a database.
+
 ### Changed
 
 - The party game `/gp` is now **Aux Anonymous**, and its command is `/aa`

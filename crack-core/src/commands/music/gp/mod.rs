@@ -13,18 +13,20 @@
 mod commands;
 mod data_impl;
 mod playback;
+mod statistic;
 mod wrong_prompt;
 
 pub use commands::{gp, gp_full_name, gp_old_name, GpCategoryChoice, GpRevealChoice};
 pub use crack_gp::gp::{
     gp_post, now, GpCard, GpClip, GpData, GpGame, GpPhase, GpPlayed, GpReveal, GpSubmitOutcome,
     GpTrackStart, GpWindowOpened, GP_BLOCKED_COMMANDS, GP_CUSTOM_ID_PREFIX, GP_DEAD_LINK,
-    GP_MIN_PLAYED, GP_PARK_GRACE_SECS, GP_RESUME_WINDOW_SECS,
+    GP_MIN_PLAYED, GP_PARK_GRACE_SECS, GP_RESUME_WINDOW_SECS, STAT_CUSTOM_ID_PREFIX,
 };
 pub use playback::{
     gp_advance_track, gp_after_close, gp_open_round, gp_play_track, gp_spawn_window_timer_secs,
     handle_gp_component, GpPlayback,
 };
+pub(crate) use statistic::handle_stat_component;
 pub use wrong_prompt::{gp_resume_wrong_prompt, gp_resume_wrong_prompt_submission};
 
 #[cfg(test)]

@@ -39,6 +39,12 @@ keep a single entry. The button is available while the song plays. After the
 game, `/aa saved` queues your list in full in your voice channel; the list
 follows your account across servers.
 
+Guess the Statistic (`/aa start mode:Guess the Statistic`) is a mode of Aux
+Anonymous that asks who in the voice channel a fact from the server's queue
+history is about. It is off on every server until someone with Manage Server
+runs `/aa statistic allow:true`, because it shows who queued what. It needs
+`DATABASE_URL`, and a game does not survive a restart.
+
 Finish the Lyrics (`/finishlyrics start`) plays a song in voice and cuts it
 off at a lyric cue; players then have the pack's answer window to privately
 finish the line they heard, typed or with `mode:multiple-choice`. It needs an
