@@ -32,7 +32,7 @@ use crate::{
         message::CrackedMessage,
         messages::{PLAY_QUEUE, PLAY_TOP},
     },
-    music::query::ListingShortfall,
+    music::query::{ListingCap, ListingShortfall},
     poise_ext::ContextExt,
     sources::youtube::build_query_aux_metadata,
     Context, Data, Error,
@@ -527,6 +527,8 @@ fn post_status(
 /// What `/play` knows once its placeholder has become the reply.
 struct FilledReply {
     shortfall: Option<ListingShortfall>,
+    /// Set when a listing was cut to `playlist_limit`.
+    cap: Option<ListingCap>,
     /// Whether the now-playing status follows the reply.
     post_status: bool,
     /// Whether `match_mode` put a track in the queue.
@@ -562,6 +564,7 @@ async fn fill_search_reply(
     let ResolvedQuery {
         query: query_type,
         shortfall,
+        cap,
     } = resolved;
 
     tracing::warn!("query_type: {:?}", query_type);
@@ -651,6 +654,7 @@ async fn fill_search_reply(
 
     Ok(FilledReply {
         shortfall,
+        cap,
         post_status,
         outcome: play_outcome(
             &watch.trace,
@@ -868,6 +872,7 @@ async fn play_body(
     // in `fill_search_reply`, and its error takes the placeholder down with it.
     let FilledReply {
         shortfall,
+        cap,
         post_status,
         outcome,
         after_query_type: _after_query_type,
@@ -901,6 +906,15 @@ async fn play_body(
             seen: short.seen,
             declared: short.declared,
             missing: short.missing,
+        };
+        footnote = Some(courier::reply_as(ctx, msg, private).await?);
+    }
+    // A listing cut to `playlist_limit` is said the same way, and for the same
+    // reason: what was queued is playing, this says what was left out.
+    if let Some(cap) = cap {
+        let msg = CrackedMessage::ListingCapped {
+            kept: cap.kept,
+            total: cap.total,
         };
         footnote = Some(courier::reply_as(ctx, msg, private).await?);
     }

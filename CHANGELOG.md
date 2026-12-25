@@ -20,6 +20,17 @@ checks both.
   direct path, browser or API), and their timings start at 0.1 s.
   See docs/metrics.md.
 
+### Fixed
+
+- `/playnext` with a YouTube playlist link reads the playlist the way `/play`
+  does. It used an older reader that fails on the pages YouTube serves today,
+  and then looked every song up again; now the songs go in right after the
+  current track at once, in playlist order.
+- A Spotify or Lyra playlist longer than the bot's playlist limit (300 by
+  default) queues its first 300 songs and says so, as YouTube playlists
+  already did. It used to queue every song, so a very long playlist could
+  hold up lookups for every server for minutes.
+
 ## v0.60.0 (2026-12-21)
 
 ### Added
