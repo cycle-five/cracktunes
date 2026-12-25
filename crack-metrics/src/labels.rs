@@ -77,6 +77,11 @@ label_enum!(
     MatchFate { Kept => "kept", QuickSkip => "quick_skip" }
 );
 label_enum!(
+    /// What a lookup waiting for a slot is for: a track asked for by hand, a
+    /// listed song that plays soon, or the rest of a list.
+    LookupKind { Single => "single", List => "list", Fill => "fill" }
+);
+label_enum!(
     /// How a lookup step ended. `CutOff`: it was dropped before it returned,
     /// because the lookup hit its time limit, was cancelled or panicked.
     StepOutcome { Ok => "ok", Error => "error", CutOff => "cut_off" }
@@ -236,10 +241,11 @@ mod tests {
         .chain(MatchFate::ALL.iter().map(|v| v.as_str()))
         .chain(MatchGrade::ALL.iter().map(|v| v.as_str()))
         .chain(CacheOutcome::ALL.iter().map(|v| v.as_str()))
+        .chain(LookupKind::ALL.iter().map(|v| v.as_str()))
         .collect();
         assert_eq!(
             all.len(),
-            5 + 2 + 6 + 3 + 2 + 3 + 3 + 2 + 3 + 2 + 2 + 7 + 4 + 4 + 3 + 2 + 4 + 2 + 4 + 3
+            5 + 2 + 6 + 3 + 2 + 3 + 3 + 2 + 3 + 2 + 2 + 7 + 4 + 4 + 3 + 2 + 4 + 2 + 4 + 3 + 3
         );
         for v in all {
             assert!(lower_snake(v), "{v:?} is not lower snake ascii");

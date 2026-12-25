@@ -9,6 +9,7 @@
 use crate::http_utils;
 use crate::music::{
     lavalink::{self, find, node::NodeApi, rescue::rescue, Route},
+    pace::Pace,
     player::{PlayLink, PlaySource},
     queue::{new_track, QueuedTrack},
     songbird_player::warm_input,
@@ -237,6 +238,11 @@ trait Steps: Send + Sync {
 /// How to play a link, and what is known about it.
 type Resolved = (PlaySource, AuxMetadata);
 
+/// The pace songs are searched for at, over the whole bot: eight a second, so
+/// that lists pasted in many servers at once are not a burst of requests from
+/// one address. A song in the match cache takes no turn.
+static SEARCHES: Pace = Pace::new(std::time::Duration::from_millis(125), 8);
+
 /// The real steps.
 struct Live {
     ct_client: CrackTrackClient<'static>,
@@ -247,10 +253,12 @@ struct Live {
 #[async_trait]
 impl Steps for Live {
     async fn song(&self, song: &Hint) -> Result<SongMatch, Error> {
+        SEARCHES.turn().await;
         self.ct_client.find_song(song).await
     }
 
     async fn words(&self, words: &str) -> Result<SongMatch, Error> {
+        SEARCHES.turn().await;
         self.ct_client.find_words(words).await
     }
 

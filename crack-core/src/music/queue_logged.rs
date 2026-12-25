@@ -409,6 +409,10 @@ const REDRAW_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
 /// for the next result.
 const LIST_TICK: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// How many places behind the front of the queue a song counts as playing soon:
+/// it is looked up ahead of everything that plays later.
+const SOON: usize = 3;
+
 /// What one list load works on: the queries and whose places they fill.
 struct ListJob<'a> {
     data: &'a MusicData,
@@ -433,10 +437,12 @@ struct ListJob<'a> {
 /// resolver and settle each place as its result arrives, in whatever order.
 ///
 /// The queue plays a block in block order whatever order its places fill in,
-/// so a slow first lookup holds up nothing but its own place. The load has at
-/// most as many places with the resolver as the resolver runs at once, and
-/// asks for the next only as one ends: a place removed meanwhile is never
-/// looked up. The load ends when none of its places is pending, or when
+/// so a slow first lookup holds up nothing but its own place. Places are looked
+/// up in the order they will play, whatever the list's order, and as that order
+/// is when each is asked for. Those that play soon ([`SOON`]) are asked for as
+/// [`Kind::List`], the rest as [`Kind::Fill`]. Of either the load has at most as
+/// many places with the resolver as the resolver runs at once, and asks for the
+/// next only as one ends. A place removed meanwhile is never looked up. The load ends when none of its places is pending, or when
 /// `/stop` or `/leave` cancelled it.
 ///
 /// The lease is held for the reservation only. `log` writes the play-log line
@@ -532,7 +538,7 @@ where
         let notice = Noticing::new(sink);
         let (live, notice) = (&live, &notice);
         // One lookup: the resolver's turn, then the notice on a rescue.
-        let start = |query: QueryType, label: String, r: Reservation| async move {
+        let start = |query: QueryType, label: String, r: Reservation, kind: Kind| async move {
             let source = source_of(&query);
             // As when a single track resolves: autoplay may have refilled its
             // buffer meanwhile.
@@ -540,7 +546,7 @@ where
             let job = Job {
                 guild,
                 owner,
-                kind: Kind::List,
+                kind,
                 block: Some(r.block()),
                 place: Some(r.id()),
                 label: label.clone(),
@@ -556,7 +562,14 @@ where
             (label, source, r, result)
         };
         let window = data.resolver.limit().max(1);
-        let mut waiting = queries.into_iter().zip(labels).zip(reservations);
+        let mut waiting: std::collections::HashMap<_, _> = queries
+            .into_iter()
+            .zip(labels)
+            .zip(reservations)
+            .map(|((query, label), r)| (r.id(), (query, label, r)))
+            .collect();
+        // The places that play soon whose lookups are out.
+        let mut near = std::collections::HashSet::new();
         let mut results = FuturesUnordered::new();
         // The redraw in flight, if any: at most one. It is polled beside the
         // lookups, never awaited on its own. 🪤 Awaiting it inline stopped
@@ -565,14 +578,27 @@ where
         // spent 176 of its 250 seconds that way (v0.56.0).
         let mut drawing = FuturesUnordered::new();
         loop {
-            // Keep the resolver's worth of places asked for; one gone while it
-            // waited its turn gets no lookup.
-            while results.len() < window {
-                let Some(((query, label), r)) = waiting.next() else {
+            // What plays soon, then the rest, each up to the resolver's worth at
+            // a time, so that a place gone before its turn gets no lookup. The
+            // songs that play soon do not wait for the rest to make room.
+            for (at, id) in queue.pending() {
+                let soon = at <= SOON;
+                let asked = if soon { near.len() } else { results.len() };
+                if asked >= window {
                     break;
-                };
-                if live(r.id()) {
-                    results.push(start(query, label, r));
+                }
+                if !live(id) {
+                    continue;
+                }
+                if let Some((query, label, r)) = waiting.remove(&id) {
+                    let kind = if soon { Kind::List } else { Kind::Fill };
+                    results.push(start(query, label, r, kind));
+                } else if soon && ids.contains(&id) && !near.contains(&id) {
+                    // Asked for when it was further back.
+                    data.resolver.hurry(id);
+                }
+                if soon && ids.contains(&id) {
+                    near.insert(id);
                 }
             }
             // A tick, so a lookup that never returns cannot keep a load alive
@@ -598,6 +624,7 @@ where
             let Some((label, source, r, result)) = next else {
                 break;
             };
+            near.remove(&r.id());
             let result = match result {
                 // Stopped: give this place and every other up, quietly.
                 Err(RunError::Cancelled) => break,
@@ -1553,7 +1580,7 @@ mod list_tests {
     use super::*;
     use crate::messaging::test_support::{FakeReplies, ReplyOp};
     use crack_music::music::lookup::{Found, LookupError, ScriptedBackend};
-    use crack_music::music::ops::test_support::{fake_player, test_music_data, GUILD};
+    use crack_music::music::ops::test_support::{fake_player, queue_on, test_music_data, GUILD};
     use crack_music::music::play_order::PlayMode;
     use crack_music::music::player::FakeCall;
     use crack_music::music::resolver::Resolver;
@@ -1963,7 +1990,8 @@ mod list_tests {
         };
         let loading = load_list(&replies, &7, job(&data, queries(12)), |_, _, _| {}, redraw);
         let look = async {
-            tokio::time::sleep(Duration::from_secs(7)).await;
+            // Four at once, then two at a time: 2 s and four times 2 s.
+            tokio::time::sleep(Duration::from_secs(11)).await;
             entries(&data)
         };
         let ((outcome, result), during) = tokio::join!(loading, look);
@@ -1973,7 +2001,7 @@ mod list_tests {
         );
         assert!(
             during.iter().all(|(_, pending)| !pending),
-            "every place is filled at 7 s, redraw or no redraw: {during:?}"
+            "every place is filled at 11 s, redraw or no redraw: {during:?}"
         );
         assert!(result.is_ok());
         assert_eq!(outcome.queued, 12);
@@ -2515,6 +2543,88 @@ mod list_tests {
             missing: vec![],
         };
         assert_eq!(list_reply_line(&one), "Queued 1 track.");
+    }
+
+    /// What each finished lookup of `data` was for, in the order they ended.
+    fn kinds(data: &MusicData) -> Vec<(String, Kind)> {
+        let recent = data.resolver.snapshot().recent;
+        recent
+            .into_iter()
+            .map(|r| (r.job.label, r.job.kind))
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_songs_that_play_soon_go_ahead_of_other_servers() {
+        let script = Arc::new(Probe::new(ScriptedBackend::new()));
+        let data = over(test_music_data(), &script, 1);
+        let replies = FakeReplies::default();
+        load(&data, &replies, 6).await.1.unwrap();
+        let soon = |n: usize| if n <= SOON { Kind::List } else { Kind::Fill };
+        let want: Vec<_> = (0..6).map(|n| (format!("q{n}"), soon(n))).collect();
+        assert_eq!(kinds(&data), want);
+
+        // Behind a queue that will play for a while, none of them do.
+        let script = Arc::new(Probe::new(ScriptedBackend::new()));
+        let data = over(test_music_data(), &script, 1);
+        queue_on(&data, 10).await;
+        load(&data, &replies, 3).await.1.unwrap();
+        assert!(kinds(&data).iter().all(|(_, kind)| *kind == Kind::Fill));
+    }
+
+    /// The order the songs play in when each is asked for, not the list's.
+    #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test moves a song, as /movesong would"
+    )]
+    async fn songs_are_looked_up_in_the_order_they_play() {
+        let base = test_music_data();
+        let script = Arc::new(Probe::new(ScriptedBackend::new()).on_lookup(Box::new({
+            let data = base.clone();
+            move |l| {
+                let data = data.clone();
+                let first = matches!(&l.query, QueryType::Keywords(t) if t == "q0");
+                Box::pin(async move {
+                    if first {
+                        let last = data.queues.get(GUILD).len() - 1;
+                        let guard = data
+                            .lock_queue(GUILD, PlaybackOwner::Free, actor())
+                            .await
+                            .unwrap();
+                        crack_music::music::queue::move_track(&guard, last, 1).await;
+                    }
+                })
+            }
+        })));
+        let data = over(base, &script, 1);
+        let replies = FakeReplies::default();
+        load(&data, &replies, 6).await.1.unwrap();
+        assert_eq!(script.asked(), ["q0", "q5", "q1", "q2", "q3", "q4"]);
+    }
+
+    /// A list far back in the queue comes up at once when the songs ahead of it
+    /// are removed: its lookups stop waiting as fills.
+    #[tokio::test(start_paused = true)]
+    async fn a_song_that_comes_up_early_stops_waiting_behind_the_fills() {
+        let script = Arc::new(Probe::new(
+            ScriptedBackend::new().delay("q0", Duration::from_secs(20)),
+        ));
+        let data = over(test_music_data(), &script, 2);
+        queue_on(&data, 6).await;
+        let replies = FakeReplies::default();
+        let skip = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(script.asked(), ["q0"], "one slot of two for fills");
+            for n in 1..6 {
+                remove_place(&data, &format!("t{n}")).await;
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            script.asked()
+        };
+        let ((_, result), asked) = tokio::join!(load(&data, &replies, 3), skip);
+        result.unwrap();
+        assert_eq!(asked, ["q0", "q1", "q2"], "while q0 still runs");
     }
 
     /// The gate itself: a place removed before its turn is not looked up, while
