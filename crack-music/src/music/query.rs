@@ -18,7 +18,7 @@ use itertools::Itertools;
 use rand::seq::SliceRandom as _;
 use rusty_ytdl::search::{SearchOptions, SearchType, YouTube};
 use rusty_ytdl::{RequestOptions, Video, VideoOptions};
-use songbird::input::{AuxMetadata, Compose as _, HttpRequest, Input as SongbirdInput, YoutubeDl};
+use songbird::input::{AuxMetadata, Compose as _, Input as SongbirdInput, YoutubeDl};
 use std::process::{Output, Stdio};
 use tokio::process::Command;
 
@@ -33,19 +33,6 @@ pub const PLAYLIST_SEARCH_LIMIT: u64 = 30;
 /// so the cap costs one request per ~100 entries rather than one lookup per
 /// track. A Spotify or Lyra listing costs a search per song.
 pub const DEFAULT_PLAYLIST_LIMIT: u64 = 300;
-
-// #[derive(Clone, Debug)]
-// /// Enum for type of possible queries we have to handle
-// pub enum QueryType {
-//     Keywords(String),
-//     KeywordList(Vec<String>),
-//     VideoLink(String),
-//     PlaylistLink(String),
-//     File(serenity::Attachment),
-//     NewYoutubeDl((YoutubeDl<'static>, AuxMetadata)),
-//     YoutubeSearch(String),
-//     None,
-// }
 
 #[derive(Clone, Debug)]
 pub struct NewQueryType(pub crack_types::QueryType);
@@ -72,7 +59,6 @@ impl From<NewQueryType> for crack_types::QueryType {
             QueryType::NewYoutubeDl((src, metadata)) => {
                 crack_types::QueryType::NewYoutubeDl((src, metadata))
             },
-            QueryType::YoutubeSearch(query) => crack_types::QueryType::YoutubeSearch(query),
             QueryType::None => crack_types::QueryType::None,
         }
     }
@@ -94,14 +80,8 @@ impl NewQueryType {
             QueryType::PlaylistLink(url) => Some(url.to_string()),
             QueryType::File(file) => Some(file.url.to_string()),
             QueryType::NewYoutubeDl((_src, metadata)) => metadata.source_url.clone(),
-            QueryType::YoutubeSearch(query) => Some(query.clone()),
             QueryType::None => None,
         }
-    }
-
-    /// Build a query string for a explicit result from the query type.
-    pub fn build_query_explicit(&self, query: Option<String>) -> Option<String> {
-        query.map(|x| format!("{} explicit", x))
     }
 
     // FIXME: Do you want to have a reqwest client we keep around and pass into
@@ -118,9 +98,6 @@ impl NewQueryType {
         // tracing::warn!("query_type: {:?}", query_type);
         let NewQueryType(qt) = self;
         match qt {
-            QueryType::YoutubeSearch(_) => Err(Box::new(CrackedError::Other(
-                "Download not valid with search results.",
-            ))),
             QueryType::VideoLink(url) => {
                 tracing::warn!("Mode::Download, QueryType::VideoLink");
                 let (output, metadata) = download_file_ytdlp(url, mp3).await?;
@@ -220,22 +197,6 @@ impl NewQueryType {
     ) -> CrackedResult<Vec<NewAuxMetadata>> {
         let NewQueryType(qt) = self;
         match qt {
-            QueryType::YoutubeSearch(query) => {
-                tracing::error!("In YoutubeSearch");
-                let search_options = SearchOptions {
-                    limit: 5,
-                    search_type: SearchType::All,
-                    ..Default::default()
-                };
-
-                let search_results = ytclient
-                    .search(crack_types::search_text(query), Some(&search_options))
-                    .await?;
-                Ok(search_results
-                    .into_iter()
-                    .map(NewAuxMetadata::from)
-                    .collect_vec())
-            },
             QueryType::VideoLink(query) => {
                 let video_options = VideoOptions {
                     request_options: RequestOptions {
@@ -297,38 +258,6 @@ impl NewQueryType {
         }
     }
 
-    /// Get the source (playable track) for this query.
-    pub async fn get_track_source(
-        &self,
-        client_old: reqwest::Client,
-    ) -> CrackedResult<songbird::input::Input> {
-        let NewQueryType(qt) = self;
-        match qt {
-            QueryType::YoutubeSearch(query) => {
-                tracing::error!("In YoutubeSearch");
-                let ytdl = YoutubeDl::new_search(client_old, query.clone());
-                Ok(ytdl.into())
-            },
-            QueryType::VideoLink(url) => {
-                tracing::warn!("In VideoLink");
-                let ytdl = ytdl_for_url(client_old, url)?;
-                Ok(with_proxy_fallback(ytdl.into(), url.clone()))
-            },
-            // 🔒 `new_search`, never `new`: songbird passes `new`'s string to
-            // yt-dlp as a bare positional argument, so keywords starting with
-            // `-` would be read as an option (see `canonical_youtube_playlist_url`).
-            QueryType::Keywords(query) => {
-                let ytdl = YoutubeDl::new_search(client_old, query.clone());
-                Ok(ytdl.into())
-            },
-            QueryType::File(file) => Ok(HttpRequest::new(client_old, file.url.to_string()).into()),
-            QueryType::NewYoutubeDl(data) => Ok(data.clone().0.into()),
-            QueryType::PlaylistLink(_) | QueryType::KeywordList(_) | QueryType::None => {
-                unimplemented!()
-            },
-        }
-    }
-
     /// Get what to play and the metadata for a given query type. This is the
     /// expensive part: the already-resolved input rides along in the
     /// [`PlaySource`] as its warm input.
@@ -342,19 +271,6 @@ impl NewQueryType {
         tracing::warn!("{}", format!("query_type: {:?}", self).red());
         let NewQueryType(qt) = self;
         match qt {
-            QueryType::YoutubeSearch(query) => {
-                tracing::error!("In YoutubeSearch");
-                let mut ytdl = YoutubeDl::new_search(client_old, query.clone());
-                let mut res = Vec::new();
-                let asdf = ytdl.search(None).await?;
-                for metadata in asdf {
-                    let my_metadata = NewAuxMetadata(metadata);
-                    res.push(my_metadata);
-                }
-                let input: SongbirdInput = ytdl.into();
-                let input = wrap_with_top_source_url(input, &res);
-                Ok((warmed_source(input, &res, query), res))
-            },
             QueryType::VideoLink(url) => {
                 tracing::warn!("In VideoLink");
                 // The gate bites at metadata resolve, so fetch metadata through the wrapper.

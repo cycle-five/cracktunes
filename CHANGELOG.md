@@ -39,6 +39,10 @@ checks both.
   already did. It used to queue every song, so a very long playlist could
   hold up lookups for every server for minutes.
 
+### Internal
+
+- About 1,100 lines of play code that nothing used any more are gone.
+
 ## v0.61.0 (2026-12-22)
 
 ### Added

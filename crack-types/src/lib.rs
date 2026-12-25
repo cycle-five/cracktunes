@@ -43,11 +43,8 @@ use tokio::sync::{Mutex, RwLock};
 // Public types we use to simplify return and parameter types.
 // ------------------------------------------------------------------
 
-pub type ArcTRwLock<T> = Arc<RwLock<T>>;
 pub type ArcTMutex<T> = Arc<Mutex<T>>;
-pub type ArcRwMap<K, V> = Arc<RwLock<HashMap<K, V>>>;
 pub type ArcTRwMap<K, V> = Arc<RwLock<HashMap<K, V>>>;
-pub type ArcMutDMap<K, V> = Arc<Mutex<HashMap<K, V>>>;
 pub type Error = Box<dyn StdError + Send + Sync>;
 // pub type CrackedResult<T> = Result<T, crack_core::CrackedError>;
 // pub type CrackedHowResult<T> = anyhow::Result<T, crack_core::CrackedError>;
@@ -283,7 +280,6 @@ impl SpotifyTrackTrait for SpotifyTrack {
 //           -> NewYoutubeDl   -> ResolvedTrack        X
 //           -> PlaylistLink   -> Vec<ResolvedTrack>
 //           -> KeywordList    -> Vec<ResolvedTrack>
-//           -> YoutubeSearch  -> Vec<ResolvedTrack>
 // The `NewYoutubeDl` variant is ~560 bytes against ~250 for the next largest.
 // Boxing it is worth doing, but it touches every construction and match site
 // across three crates, so it belongs in its own change rather than here.
@@ -296,7 +292,6 @@ pub enum QueryType {
     PlaylistLink(String),
     File(Attachment),
     NewYoutubeDl((YoutubeDl<'static>, AuxMetadata)),
-    YoutubeSearch(String),
     None,
 }
 
@@ -317,7 +312,6 @@ impl QueryType {
             QueryType::PlaylistLink(url) => Some(url.to_string()),
             QueryType::File(file) => Some(file.url.to_string()),
             QueryType::NewYoutubeDl((_src, metadata)) => metadata.source_url.clone(),
-            QueryType::YoutubeSearch(query) => Some(query.clone()),
             QueryType::None => None,
         }
     }

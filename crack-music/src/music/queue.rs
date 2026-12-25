@@ -39,29 +39,6 @@ async fn record_add(guard: &QueueGuard, added: &[QueueEntry], at: AddAt) {
         .await;
 }
 
-/// Takes a resolved track and queues it to the back of the queue.
-/// Returns a snapshot of the new queue.
-///
-/// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
-/// guild. That is what makes forgetting a `GP_BLOCKED_COMMANDS` entry a worse
-/// error message rather than a corrupted `/gp` round.
-/// # Errors
-/// Returns a [`CrackedError`] if the track cannot be queued: its link is not
-/// one yt-dlp may be given.
-pub async fn queue_resolved_track_back(
-    guard: &QueueGuard,
-    track_resolved: ResolvedTrack<'static>,
-    http_client: reqwest::Client,
-) -> Result<QueueView, CrackedError> {
-    // Through `build_track`, not a second copy of it: fixing the source there
-    // fixes every path.
-    let track = build_track(&track_resolved, &http_client)?;
-    let queue = guard.queue();
-    let added = push_one(queue, track.0);
-    record_add(guard, &added, AddAt::Back).await;
-    Ok(view_in(guard.voice().channel().await, queue.entries()))
-}
-
 /// Queue one entry at the back, as a block of its own.
 fn push_one(queue: &GuildQueue, new: NewEntry) -> Vec<QueueEntry> {
     let new = vec![new];
@@ -358,32 +335,6 @@ impl Drop for ListLoad {
     }
 }
 
-/// Queue a batch of resolved tracks so the first lands at `offset` in the
-/// queue and the rest follow it: the i-th lands at `(i + offset).min(len)`.
-/// The playing track stays first. The audit row is [`AddAt::Index`]`(offset)`.
-///
-/// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
-/// guild.
-pub async fn enqueue_resolved_tracks_at(
-    guard: &QueueGuard,
-    tracks: Vec<ResolvedTrack<'static>>,
-    http_client: reqwest::Client,
-    offset: usize,
-) -> Inserted {
-    let queue = guard.queue();
-    let mut built = Vec::with_capacity(tracks.len());
-    for resolved in &tracks {
-        match build_track(resolved, &http_client) {
-            Ok(track) => built.push(track.0),
-            Err(e) => tracing::warn!("Failed to build track {}: {e}", resolved.get_url()),
-        }
-    }
-    // One block for the whole call, its tracks consecutive from `offset`.
-    let entries = queue.insert_at(offset, NewBlock::of(&built), built).1;
-    record_add(guard, &entries, AddAt::Index(offset)).await;
-    Inserted { entries }
-}
-
 /// Queue one resolved track to play next: behind the playing track, ahead of
 /// everything else. Returns its entry.
 ///
@@ -456,66 +407,6 @@ pub fn new_track(
         ),
         source,
     })
-}
-
-/// Pushes a track to the front of the queue (next up), after readying it.
-///
-/// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
-/// guild. That is what makes forgetting a `GP_BLOCKED_COMMANDS` entry a worse
-/// error message rather than a corrupted `/gp` round.
-pub async fn queue_track_ready_front(
-    guard: &QueueGuard,
-    ready_track: TrackReadyData,
-) -> Result<QueueView, CrackedError> {
-    let TrackReadyData {
-        source,
-        metadata,
-        user_id,
-        ..
-    } = ready_track;
-    let track = new_track(source, Some(metadata.into()), user_id);
-    let queue = guard.queue();
-    // Zeroth index: the playing track. First index: the next track. With
-    // three or more entries once added, the new one goes to index 1; otherwise
-    // it is already there or last.
-    let added = if queue.len() >= 2 {
-        insert_one_next(queue, track.0)
-    } else {
-        push_one(queue, track.0)
-    };
-    record_add(guard, &added, AddAt::Front).await;
-    // The snapshot from before the move, as this has always returned: the new
-    // track last.
-    let mut entries = queue.entries();
-    if let Some(new) = added.first() {
-        if let Some(at) = entries.iter().position(|e| e.id == new.id) {
-            let moved = entries.remove(at);
-            entries.push(moved);
-        }
-    }
-    Ok(view_in(guard.voice().channel().await, entries))
-}
-
-/// Pushes a track to the back of the queue, after readying it.
-///
-/// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
-/// guild. That is what makes forgetting a `GP_BLOCKED_COMMANDS` entry a worse
-/// error message rather than a corrupted `/gp` round.
-pub async fn _queue_track_ready_back(
-    guard: &QueueGuard,
-    ready_track: TrackReadyData,
-) -> Result<QueueView, CrackedError> {
-    let TrackReadyData {
-        source,
-        metadata,
-        user_id,
-        ..
-    } = ready_track;
-    let track = new_track(source, Some(metadata.into()), user_id);
-    let queue = guard.queue();
-    let added = push_one(queue, track.0);
-    record_add(guard, &added, AddAt::Back).await;
-    Ok(view_in(guard.voice().channel().await, queue.entries()))
 }
 
 /// Drop everything from `from` onward, stopping each track. Used by `/clear`.
@@ -1033,68 +924,6 @@ mod test {
         assert!(queue.paused());
     }
 
-    /// `queue_track_ready_front`: three or more once added, the new track goes
-    /// to index 1, and the view returned is the one from before the move.
-    #[tokio::test]
-    async fn a_track_ready_front_goes_next_and_returns_the_view_from_before() {
-        let (data, ids, _rx) = queue_of(3).await;
-        let guard = data
-            .lock_queue(GUILD, PlaybackOwner::Free, actor())
-            .await
-            .unwrap();
-        let view = queue_track_ready_front(
-            &guard,
-            TrackReadyData {
-                source: PlaySource::url("https://example.invalid/front"),
-                metadata: NewAuxMetadata(titled("front")),
-                user_id: None,
-                username: None,
-            },
-        )
-        .await
-        .unwrap();
-        let now = order(&data).await;
-        assert_eq!(
-            (now.len(), now[0], now[2], now[3]),
-            (4, ids[0], ids[1], ids[2])
-        );
-        assert_eq!(view.entries.last().map(|e| e.id), Some(now[1]));
-        assert_eq!(
-            view.entries
-                .iter()
-                .take(3)
-                .map(|e| e.id)
-                .collect::<Vec<_>>(),
-            ids
-        );
-    }
-
-    /// The i-th track lands at `(i + offset).min(len)`.
-    #[tokio::test]
-    async fn tracks_enqueued_at_a_far_offset_land_last_in_order() {
-        let (data, ids, _rx) = queue_of(2).await;
-        let guard = data
-            .lock_queue(GUILD, PlaybackOwner::Free, actor())
-            .await
-            .unwrap();
-        let tracks = (0..2)
-            .map(|i| {
-                ResolvedTrack::new(QueryType::VideoLink("https://example.invalid/x".to_owned()))
-                    .with_metadata(titled(&format!("n{i}")))
-            })
-            .collect::<Vec<_>>();
-        enqueue_resolved_tracks_at(&guard, tracks, reqwest::Client::new(), 9).await;
-        let titles = data
-            .queues
-            .get(GUILD)
-            .entries()
-            .iter()
-            .map(|e| e.title().map(str::to_owned))
-            .collect::<Vec<_>>();
-        assert_eq!(titles, ["t0", "t1", "n0", "n1"].map(|t| Some(t.to_owned())));
-        assert_eq!(order(&data).await[..2], ids[..]);
-    }
-
     /// The `/play` track a request refused at build time is not queued, and
     /// the others are.
     #[tokio::test]
@@ -1390,55 +1219,6 @@ mod test {
         assert_eq!(titles_of(&data), ["n0", "n1"]);
     }
 
-    /// The tracks land at the offset, in the order given, and the audit log
-    /// gets one `Add` naming the index.
-    #[tokio::test]
-    async fn enqueueing_at_an_offset_inserts_in_order_and_records_one_add() {
-        let (data, _ids, mut rx) = queue_of(3).await;
-        let guard = data
-            .lock_queue(GUILD, PlaybackOwner::Free, actor())
-            .await
-            .unwrap();
-        let tracks = (0..2)
-            .map(|i| {
-                ResolvedTrack::new(QueryType::VideoLink(
-                    "http://127.0.0.1:9/unreachable".to_owned(),
-                ))
-                .with_metadata(titled(&format!("n{i}")))
-            })
-            .collect::<Vec<_>>();
-        let inserted = enqueue_resolved_tracks_at(&guard, tracks, reqwest::Client::new(), 1).await;
-        assert_eq!(inserted.entries.len(), 2);
-        let titles = data
-            .queues
-            .get(GUILD)
-            .entries()
-            .iter()
-            .map(|e| e.title().map(str::to_owned))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            titles,
-            ["t0", "n0", "n1", "t1", "t2"].map(|t| Some(t.to_owned()))
-        );
-        assert_eq!(
-            next(&mut rx),
-            Action::Add {
-                tracks: vec![
-                    TrackRef {
-                        title: Some("n0".into()),
-                        url: None
-                    },
-                    TrackRef {
-                        title: Some("n1".into()),
-                        url: None
-                    }
-                ],
-                at: AddAt::Index(1)
-            }
-        );
-        assert!(rx.try_recv().is_err(), "one record, not two");
-    }
-
     #[tokio::test]
     async fn removing_by_id_records_one_remove_and_an_unknown_id_records_nothing() {
         let (data, ids, mut rx) = queue_of(3).await;
@@ -1602,14 +1382,12 @@ mod test {
             None,
         )
         .await;
-        let asked = queue_track_ready_front(
+        let asked = enqueue_resolved_track_next(
             &guard,
-            TrackReadyData {
-                source: PlaySource::url("https://example.invalid/b"),
-                metadata: NewAuxMetadata(titled("Asked For")),
-                user_id: Some(UserId::new(7)),
-                username: None,
-            },
+            ResolvedTrack::new(QueryType::VideoLink("https://example.invalid/b".to_owned()))
+                .with_metadata(titled("Asked For"))
+                .with_user_id(UserId::new(7)),
+            reqwest::Client::new(),
         )
         .await
         .unwrap();
@@ -1621,7 +1399,6 @@ mod test {
         let by_id = |id| s.iter().find(|t| t.id == id).expect("summarized");
         assert_eq!(by_id(auto.id).title.as_deref(), Some("Auto Pick"));
         assert!(matches!(by_id(auto.id).requester, Some(Requester::Auto)));
-        let asked = asked.entries.last().unwrap();
         assert_eq!(by_id(asked.id).title.as_deref(), Some("Asked For"));
         assert!(matches!(
             by_id(asked.id).requester,
@@ -1650,18 +1427,18 @@ mod test {
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
             .unwrap();
-        let ready = TrackReadyData {
-            source: PlaySource::url("https://example.invalid/next"),
-            metadata: NewAuxMetadata(titled("Hit That")),
-            user_id: Some(UserId::new(7)),
-            username: None,
-        };
+        let track = enqueue_resolved_track_next(
+            &guard,
+            ResolvedTrack::new(QueryType::VideoLink(
+                "https://example.invalid/next".to_owned(),
+            ))
+            .with_metadata(titled("Hit That"))
+            .with_user_id(UserId::new(7)),
+            reqwest::Client::new(),
+        )
+        .await
+        .expect("queued");
 
-        let queue = queue_track_ready_front(&guard, ready)
-            .await
-            .expect("queued");
-
-        let track = queue.entries.last().expect("the queued track");
         assert_eq!(track.title(), Some("Hit That"));
         assert_eq!(track.requester_id(), Some(UserId::new(7)));
     }

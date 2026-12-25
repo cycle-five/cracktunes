@@ -21,7 +21,7 @@ use crack_music::music::guild_queue::{Place, Reservation};
 use crack_music::music::lookup::{source_of, Lookup, Via};
 use crack_music::music::ops::{self, Filled};
 use crack_music::music::resolver::{Job, Kind, RunError};
-use crack_music::music::view::{QueueEntry, QueueView, Requester};
+use crack_music::music::view::{QueueEntry, Requester};
 use crack_music::music::MusicData;
 use crack_testing::ResolvedTrack;
 use crack_types::QueryType;
@@ -103,10 +103,9 @@ pub fn truncate_label(s: &str) -> String {
 #[must_use]
 pub fn label_of(query: &QueryType) -> String {
     let raw = match query {
-        QueryType::VideoLink(text)
-        | QueryType::PlaylistLink(text)
-        | QueryType::Keywords(text)
-        | QueryType::YoutubeSearch(text) => text.clone(),
+        QueryType::VideoLink(text) | QueryType::PlaylistLink(text) | QueryType::Keywords(text) => {
+            text.clone()
+        },
         QueryType::KeywordList(list) => format!("{} tracks", list.len()),
         QueryType::File(file) => file.filename.to_string(),
         QueryType::NewYoutubeDl((_, metadata)) => metadata
@@ -383,30 +382,6 @@ pub async fn reserve_and_resolve(
         PlayedInto::GameInProgress => return Err(CrackedError::GameInProgress),
     }
     Ok(())
-}
-
-/// Queue a track at the back of the queue, resolving it first. No reply is
-/// edited: for the callers that have none.
-///
-/// # Errors
-/// As [`reserve_and_resolve`].
-pub async fn queue_track_back(
-    ctx: CrackContext<'_>,
-    query_type: &QueryType,
-) -> Result<QueueView, CrackedError> {
-    let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
-    let r = reserve_track(ctx, query_type, Place::Back).await?;
-    finish_unshown(queue_into(ctx, query_type, r).await?)?;
-    Ok(ctx.data().queue(guild_id).view().await)
-}
-
-/// For a caller with nowhere to say it: a game is an error, a place removed
-/// meanwhile is just nothing queued.
-fn finish_unshown(played: PlayedInto) -> Result<(), CrackedError> {
-    match played {
-        PlayedInto::GameInProgress => Err(CrackedError::GameInProgress),
-        PlayedInto::Queued(_) | PlayedInto::Removed => Ok(()),
-    }
 }
 
 /// Minimum gap between redraws of the queue message while a list fills.
@@ -861,8 +836,6 @@ mod play_history_wiring_tests {
     enum Expect {
         /// Takes `ctx` and must contain a live metadata-sender call.
         Logs,
-        /// Takes `ctx` but enqueues only via the named entry point, which logs.
-        Delegates(&'static str),
         /// Takes a `QueueGuard` and NO `ctx`, so it structurally cannot log --
         /// it has no channel to send on. Its ctx-bearing callers do.
         ///
@@ -874,23 +847,14 @@ mod play_history_wiring_tests {
         /// someone adds the variant along with a written reason.
         Primitive(&'static str),
     }
-    use Expect::{Delegates, Logs, Primitive};
+    use Expect::{Logs, Primitive};
 
     /// THE PINNED SURFACE. Adding a `pub async fn queue_*`/`enqueue_*` without
     /// adding it here fails `the_enqueue_surface_is_exactly_what_we_reviewed`.
     const SURFACE: &[(&str, Expect)] = &[
         ("queue_into", Logs),
-        ("queue_track_back", Delegates("queue_into")),
         ("queue_resolved_list", Logs),
         ("queue_keyword_list", Logs),
-        (
-            "queue_track_ready_front",
-            Primitive("no production caller: /play reserves and fills instead"),
-        ),
-        (
-            "queue_resolved_track_back",
-            Primitive("no production caller: /play reserves and fills instead"),
-        ),
         (
             "enqueue_resolved_tracks_back",
             Primitive("callers: ops::add (which sends its own play-log message)"),
@@ -898,10 +862,6 @@ mod play_history_wiring_tests {
         (
             "enqueue_resolved_tracks_into",
             Primitive("caller: queue_resolved_list, via ListLoad"),
-        ),
-        (
-            "enqueue_resolved_tracks_at",
-            Primitive("no production caller: play-next lists go through the list loader"),
         ),
         (
             "enqueue_saved_runs",
@@ -989,7 +949,7 @@ mod play_history_wiring_tests {
         assert_eq!(
             found, pinned,
             "the set of public enqueue entry points changed. Add the new one to \
-             SURFACE with Logs / DelegatesTo / Exempt -- an unreviewed enqueue \
+             SURFACE with Logs or Primitive -- an unreviewed enqueue \
              path is exactly how playlists went unlogged through v0.9.3 while \
              this test was green."
         );
@@ -1013,27 +973,6 @@ mod play_history_wiring_tests {
              sender, so plays through them vanish silently -- no error, no log \
              line, just an empty play_log: {missing:#?}"
         );
-    }
-
-    #[test]
-    fn delegation_targets_exist_and_log() {
-        let src = production_source();
-        for (name, expect) in SURFACE {
-            let Delegates(target) = expect else { continue };
-            let entry = SURFACE
-                .iter()
-                .find(|(n, _)| n == target)
-                .unwrap_or_else(|| panic!("{name} delegates to unknown {target}"));
-            assert_eq!(
-                entry.1, Logs,
-                "{name} delegates to {target}, which is not marked Logs -- a \
-                 delegation chain has to end somewhere that writes"
-            );
-            assert!(
-                body_of(&src, name).contains(target),
-                "{name} is marked as delegating to {target} but does not call it"
-            );
-        }
     }
 
     /// Ruling 49: every entry point a user queues through clears autoplay's
@@ -1121,10 +1060,6 @@ mod metrics_tests {
             Source::Youtube
         );
         assert_eq!(source_of(&QueryType::File(attachment())), Source::File);
-        assert_eq!(
-            source_of(&QueryType::YoutubeSearch("q".into())),
-            Source::Youtube
-        );
         assert_eq!(
             source_of(&QueryType::PlaylistLink(
                 "https://www.youtube.com/playlist?list=PL1".into()
@@ -1285,7 +1220,6 @@ mod lavalink_rescue_tests {
             QueryType::VideoLink("https://soundcloud.com/a/b".to_owned()),
             QueryType::VideoLink("https://cdn.discordapp.com/a.mp3".to_owned()),
             QueryType::Keywords("never gonna".to_owned()),
-            QueryType::YoutubeSearch("never gonna".to_owned()),
             QueryType::PlaylistLink("https://www.youtube.com/playlist?list=PL1".to_owned()),
             QueryType::None,
         ] {
