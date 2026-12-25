@@ -23,17 +23,17 @@ use crate::{
         GP_VOTESKIP_OWN, GP_VOTESKIP_PASSED, GP_VOTESKIP_PULLED, GP_VOTESKIP_ROOM,
         GP_VOTESKIP_ROOM_NEEDED, GP_VOTESKIP_SO_FAR, GP_WINDOW_CLOSED_SONGS, GRABBED_NOTICE,
         INVITE_LINK_TEXT, INVITE_TEXT, INVITE_URL, IP_DETAILS, JOINING, KICKED, LEAVING,
-        LOOP_DISABLED, LOOP_ENABLED, MUTED, NO_AUTO_ROLE, OLD_VOLUME, ONETWOFT, OWNERS_ONLY,
-        PAGINATION_COMPLETE, PASSWORD_PWNED, PASSWORD_SAFE, PAUSED, PHONE_NUMBER_INFO_ERROR,
-        PLAYLIST_CREATED, PLAY_ALL_FAILED, PLAY_FAILED_BLOCKED_DOMAIN, PLAY_LOG, PLAY_PLAYLIST,
-        PLAY_QUEUED_PENDING, PREFIXES, PREMIUM, PREMIUM_PLUG, PREMIUM_THANKS, PROGRESS_LOADING,
-        QUEUE_NOW_PLAYING, REMOVED_QUEUE_MULTIPLE, RESUMED, ROLE_CREATED, ROLE_DELETED,
-        ROLE_NOT_FOUND, SEARCHING, SEEKED, SEEK_FAIL, SHUFFLED_SUCCESS, SKIPPED, SKIPPED_ALL,
-        SKIPPED_TO, SKIP_VOTE_EMOJI, SKIP_VOTE_MISSING, SKIP_VOTE_USER, SONG_MOVED,
-        SONG_MOVED_FROM, SONG_MOVED_TO, SPOTIFY_LISTING_SHORT, STATUS_FINISHED_TITLE, STOPPED,
-        SUBCOMMAND_NOT_FOUND, TEXT_CHANNEL_CREATED, TIMEOUT, UNBANNED, UNDEAFENED, UNDEAFENED_FAIL,
-        UNMUTED, UNTIL, VERSION, VERSION_LATEST, VERSION_LATEST_HASH, VOICE_CHANNEL_CREATED,
-        VOLUME, VOTE_TOPGG_NOT_VOTED, VOTE_TOPGG_VOTED, WAYBACK_SNAPSHOT,
+        LISTING_CAPPED, LOOP_DISABLED, LOOP_ENABLED, MUTED, NO_AUTO_ROLE, OLD_VOLUME, ONETWOFT,
+        OWNERS_ONLY, PAGINATION_COMPLETE, PASSWORD_PWNED, PASSWORD_SAFE, PAUSED,
+        PHONE_NUMBER_INFO_ERROR, PLAYLIST_CREATED, PLAY_ALL_FAILED, PLAY_FAILED_BLOCKED_DOMAIN,
+        PLAY_LOG, PLAY_PLAYLIST, PLAY_QUEUED_PENDING, PREFIXES, PREMIUM, PREMIUM_PLUG,
+        PREMIUM_THANKS, PROGRESS_LOADING, QUEUE_NOW_PLAYING, REMOVED_QUEUE_MULTIPLE, RESUMED,
+        ROLE_CREATED, ROLE_DELETED, ROLE_NOT_FOUND, SEARCHING, SEEKED, SEEK_FAIL, SHUFFLED_SUCCESS,
+        SKIPPED, SKIPPED_ALL, SKIPPED_TO, SKIP_VOTE_EMOJI, SKIP_VOTE_MISSING, SKIP_VOTE_USER,
+        SONG_MOVED, SONG_MOVED_FROM, SONG_MOVED_TO, SPOTIFY_LISTING_SHORT, STATUS_FINISHED_TITLE,
+        STOPPED, SUBCOMMAND_NOT_FOUND, TEXT_CHANNEL_CREATED, TIMEOUT, UNBANNED, UNDEAFENED,
+        UNDEAFENED_FAIL, UNMUTED, UNTIL, VERSION, VERSION_LATEST, VERSION_LATEST_HASH,
+        VOICE_CHANNEL_CREATED, VOLUME, VOTE_TOPGG_NOT_VOTED, VOTE_TOPGG_VOTED, WAYBACK_SNAPSHOT,
     },
 };
 
@@ -164,6 +164,12 @@ pub enum CrackedMessage {
         declared: u32,
         /// Declared items never seen. Always non-zero.
         missing: u64,
+    },
+    /// A listing cut to the bot's `playlist_limit`: the first `kept` of
+    /// `total` songs were queued.
+    ListingCapped {
+        kept: usize,
+        total: usize,
     },
     Summon {
         room: RoomRef,
@@ -440,6 +446,9 @@ impl Display for CrackedMessage {
             } => f.write_str(&format!(
                 "⚠️ **{seen} of {declared}** — {missing} {SPOTIFY_LISTING_SHORT}"
             )),
+            Self::ListingCapped { kept, total } => {
+                f.write_str(&format!("⚠️ **{kept} of {total}** {LISTING_CAPPED}"))
+            },
             Self::PlayAllFailed => f.write_str(PLAY_ALL_FAILED),
             Self::PlayDomainBanned { domain } => {
                 f.write_str(&format!("⚠️ **{}** {}", domain, PLAY_FAILED_BLOCKED_DOMAIN))
@@ -733,6 +742,17 @@ mod test {
     use super::CrackedMessage;
     use crack_types::discord::ToRef;
     use serenity::all as serenity;
+
+    #[test]
+    fn a_capped_listing_says_how_many_of_how_many_were_queued() {
+        let line = CrackedMessage::ListingCapped {
+            kept: 300,
+            total: 1042,
+        }
+        .to_string();
+        assert!(line.contains("**300 of 1042**"), "{line}");
+        assert!(line.ends_with(crate::messages::LISTING_CAPPED), "{line}");
+    }
 
     #[test]
     fn premium_thanks_displays_the_thanks() {

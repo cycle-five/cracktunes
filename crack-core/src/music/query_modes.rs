@@ -358,5 +358,6 @@ pub async fn query_type_from_url(
     Ok(query.map(|query| ResolvedQuery {
         query,
         shortfall: resolved.shortfall,
+        cap: resolved.cap,
     }))
 }

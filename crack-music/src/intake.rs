@@ -150,6 +150,7 @@ pub async fn resolve(request: Request, limits: Limits) -> Result<ResolvedQuery, 
     let plain = |query: QueryType| ResolvedQuery {
         query: NewQueryType(query),
         shortfall: None,
+        cap: None,
     };
     match request {
         Request::Search(words) => Ok(plain(QueryType::Keywords(words))),
@@ -174,18 +175,20 @@ pub async fn resolve(request: Request, limits: Limits) -> Result<ResolvedQuery, 
             // found on YouTube exactly as the old rspotify path did. A
             // collection becomes a `KeywordList`, which the queueing path
             // already resolves concurrently.
-            let (query, shortfall) = spotify_query(&raw).await?;
+            let found = spotify_query(&raw, limits.playlist).await?;
             Ok(ResolvedQuery {
-                query: NewQueryType(query),
-                shortfall,
+                query: NewQueryType(found.query),
+                shortfall: found.shortfall,
+                cap: found.cap,
             })
         },
         Request::Lyra(raw) => {
             // Resolved to searches, like Spotify; Lyra is never fetched as audio.
-            let (query, shortfall) = lyra_query(&raw, limits.playlist).await?;
+            let found = lyra_query(&raw, limits.playlist).await?;
             Ok(ResolvedQuery {
-                query: NewQueryType(query),
-                shortfall,
+                query: NewQueryType(found.query),
+                shortfall: found.shortfall,
+                cap: found.cap,
             })
         },
         Request::Attachment(file) => Ok(plain(QueryType::File(file))),
@@ -254,7 +257,7 @@ pub async fn resolve_one(request: Request) -> CrackedResult<QueryType> {
             // Same rule as Spotify, and decided from the link alone, before
             // any request is made.
             match parse_lyra_url(&raw) {
-                Some(LyraLink::Track { .. }) => lyra_query(&raw, 1).await.map(|(query, _)| query),
+                Some(LyraLink::Track { .. }) => lyra_query(&raw, 1).await.map(|found| found.query),
                 Some(LyraLink::Listing { .. }) => Err(CrackedError::Other(LYRA_GP_ONE_SONG)),
                 None => Err(CrackedError::Other(LYRA_UNSUPPORTED_KIND)),
             }
