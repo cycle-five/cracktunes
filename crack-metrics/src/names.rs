@@ -46,6 +46,7 @@ pub const SLEEVENOTE_REQUEST_DURATION: &str = "cracktunes_sleevenote_request_dur
 pub const EXPAND_DURATION: &str = "cracktunes_expand_duration_seconds";
 pub const LOOKUP_STEP_DURATION: &str = "cracktunes_lookup_step_duration_seconds";
 pub const MATCHED_SONGS: &str = "cracktunes_matched_songs_total";
+pub const MATCH_SCORE: &str = "cracktunes_match_score";
 pub const FIRST_AUDIO: &str = "cracktunes_first_audio_seconds";
 pub const SUGGESTION_LABEL: &str = "cracktunes_suggestion_label_total";
 
@@ -57,6 +58,8 @@ pub const AUTOCOMPLETE_BUCKETS: [f64; 7] = [0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0];
 pub const SLEEVENOTE_BUCKETS: [f64; 9] = [0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0];
 pub const FIRST_AUDIO_BUCKETS: [f64; 11] =
     [0.5, 1.0, 2.0, 3.0, 5.0, 8.0, 13.0, 20.0, 30.0, 60.0, 120.0];
+/// Not seconds: a match scores from 0.5 (barely taken) to 1.
+pub const MATCH_SCORE_BUCKETS: [f64; 8] = [0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.9, 1.0];
 pub const RESOLVER_BUCKETS: [f64; 10] = [0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0];
 
 /// Every metric name above, for the docs test and the completeness test below.
@@ -96,6 +99,7 @@ pub const ALL: &[&str] = &[
     EXPAND_DURATION,
     LOOKUP_STEP_DURATION,
     MATCHED_SONGS,
+    MATCH_SCORE,
     FIRST_AUDIO,
     SUGGESTION_LABEL,
 ];

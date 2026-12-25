@@ -192,8 +192,8 @@ impl TrackEndHandler {
         // listener: only the queue's own tracks end here.
         for track in tracks {
             crack_metrics::track_ended(end_outcome(&track.ending.kind));
-            if let Some((via, fate)) = track.match_fate() {
-                crack_metrics::matched_song_ended(via, fate);
+            if let Some((how, fate)) = track.match_fate() {
+                crack_metrics::matched_song_ended(how.via, how.grade, fate);
             }
         }
         // 🪤 These five were ERROR (#512) -- leftover printf debugging, not
@@ -660,10 +660,14 @@ mod tests {
     /// Whether a searched song looks like the right one is counted as it ends.
     #[test]
     fn a_searched_songs_end_is_counted_by_its_fate() {
-        use crack_metrics::{names, testing::capture, MatchVia};
+        use crack_metrics::{names, testing::capture, MatchGrade, MatchVia};
         use crack_music::music::view::Ending;
         use serenity::all::UserId;
         let asker = UserId::new(7);
+        let pick = Some(crack_testing::Matched {
+            via: MatchVia::Rusty,
+            grade: MatchGrade::Fair,
+        });
         let ended = |matched, skipped_by| TrackEnded {
             entry: QueueEntry {
                 matched,
@@ -691,14 +695,19 @@ mod tests {
                 };
                 handler
                     .settle_ended(&[
-                        ended(Some(MatchVia::Rusty), Some(asker)),
-                        ended(Some(MatchVia::Rusty), None),
+                        ended(pick, Some(asker)),
+                        ended(pick, None),
                         ended(None, Some(asker)),
                     ])
                     .await;
             });
         });
-        let count = |fate| c.counter(names::MATCHED_SONGS, &[("via", "rusty"), ("fate", fate)]);
+        let count = |fate| {
+            c.counter(
+                names::MATCHED_SONGS,
+                &[("via", "rusty"), ("grade", "fair"), ("fate", fate)],
+            )
+        };
         assert_eq!(count("quick_skip"), Some(1));
         assert_eq!(count("kept"), Some(1));
     }

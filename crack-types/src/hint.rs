@@ -17,15 +17,15 @@ pub struct Hint {
 }
 
 impl Hint {
-    /// The text the song is searched for by: the title, then every artist.
-    ///
-    /// 🔑 The order matters: the hits this gets have been tuned against it.
+    /// The text the song is searched for by: the title, then the main artist.
+    /// The others are left out: a long credit crowds the title out, and few
+    /// uploads name them all.
     #[must_use]
     pub fn search_text(&self) -> String {
-        std::iter::once(self.title.as_str())
-            .chain(self.artists.iter().map(String::as_str))
-            .collect::<Vec<_>>()
-            .join(" ")
+        match self.artists.first() {
+            Some(artist) => format!("{} {artist}", self.title),
+            None => self.title.clone(),
+        }
     }
 
     /// The song's name for people: `Artist - Title`, as most YouTube titles
@@ -71,10 +71,10 @@ mod tests {
     }
 
     #[test]
-    fn it_is_searched_by_title_then_every_artist() {
+    fn it_is_searched_by_title_then_main_artist() {
         assert_eq!(
             hint(&["Queen", "David Bowie"]).search_text(),
-            "Under Pressure Queen David Bowie"
+            "Under Pressure Queen"
         );
         assert_eq!(hint(&[]).search_text(), "Under Pressure");
     }

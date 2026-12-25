@@ -2,7 +2,8 @@
 //! here names a songbird track type; `music::playing` is where they are read.
 
 use crack_common::failure::FailReason;
-use crack_metrics::{MatchFate, MatchVia};
+use crack_metrics::MatchFate;
+use crack_testing::Matched;
 use serenity::all::{ChannelId, UserId};
 use songbird::input::AuxMetadata;
 use std::{collections::HashSet, time::Duration};
@@ -41,9 +42,9 @@ pub struct QueueEntry {
     /// a length; a link or some words are only a label. See
     /// [`names_a_song`](Self::names_a_song).
     pub pending: bool,
-    /// The search that picked this video for a song known only by name, so it
-    /// may be the wrong one. `None`: the video itself was asked for.
-    pub matched: Option<MatchVia>,
+    /// How a search picked this video for a song known only by name, so it may
+    /// be the wrong one. `None`: the video itself was asked for.
+    pub matched: Option<Matched>,
 }
 
 impl QueueEntry {
@@ -221,8 +222,8 @@ impl TrackEnded {
     /// search picked it, or it could not play, which says nothing of whether
     /// it was the right song.
     #[must_use]
-    pub fn match_fate(&self) -> Option<(MatchVia, MatchFate)> {
-        let via = self.entry.matched?;
+    pub fn match_fate(&self) -> Option<(Matched, MatchFate)> {
+        let how = self.entry.matched?;
         if matches!(self.ending.kind, EndKind::Failed { .. }) {
             return None;
         }
@@ -238,7 +239,7 @@ impl TrackEnded {
         } else {
             MatchFate::Kept
         };
-        Some((via, fate))
+        Some((how, fate))
     }
 }
 
@@ -288,14 +289,19 @@ pub enum SeekOutcome {
 #[cfg(test)]
 mod match_fate_tests {
     use super::*;
+    use crack_metrics::{MatchGrade, MatchVia};
 
     const ASKER: UserId = UserId::new(7);
+    const PICK: Matched = Matched {
+        via: MatchVia::Rusty,
+        grade: MatchGrade::Fair,
+    };
 
     /// A searched song `ASKER` queued, skipped by them after `secs`.
     fn skipped_after(secs: u64) -> TrackEnded {
         TrackEnded {
             entry: QueueEntry {
-                matched: Some(MatchVia::Rusty),
+                matched: Some(PICK),
                 ..QueueEntry::new(Uuid::new_v4(), None, Some(Requester::User(ASKER)))
             },
             ending: Ending {
@@ -331,10 +337,7 @@ mod match_fate_tests {
     fn autoplays_song_has_no_asker_to_skip_it() {
         let mut picked = skipped_after(3);
         picked.entry.requester = Some(Requester::Auto);
-        assert_eq!(
-            picked.match_fate(),
-            Some((MatchVia::Rusty, MatchFate::Kept))
-        );
+        assert_eq!(picked.match_fate(), Some((PICK, MatchFate::Kept)));
     }
 
     #[test]

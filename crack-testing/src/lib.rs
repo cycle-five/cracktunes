@@ -1,3 +1,5 @@
+mod find;
+pub use find::{Matched, SongMatch};
 pub mod resolve;
 pub use resolve::ResolvedTrack;
 pub mod suggested;
@@ -8,10 +10,9 @@ pub use yt_playlist::{fetch_playlist, PlaylistEntry};
 //------------------------------------
 // crack_types imports
 //------------------------------------
-use crack_metrics::MatchVia;
 use crack_types::TrackResolveError;
-use crack_types::{or_ask_ytdlp, AuxMetadata, Error, QueryType, SearchResult, YoutubeDl};
 use crack_types::{parse_url, video_info_to_aux_metadata};
+use crack_types::{AuxMetadata, Error, Hint, QueryType, SearchResult, Site};
 //------------------------------------
 // External library imports
 //------------------------------------
@@ -105,13 +106,9 @@ impl Display for CrackTrackClient<'_> {
     }
 }
 
-/// The video a search picked for a song.
-#[derive(Debug, Clone)]
-pub struct SongMatch {
-    pub url: String,
-    pub metadata: AuxMetadata,
-    /// Which search found it.
-    pub via: MatchVia,
+/// yt-dlp's hits for `text`, in YouTube's order.
+async fn ytdlp_hits(text: &str) -> Result<Vec<AuxMetadata>, Error> {
+    Ok(crack_types::ytdl_search(Site::YouTube, text, find::HITS).await?)
 }
 
 impl From<SongMatch> for ResolvedTrack<'_> {
@@ -159,8 +156,8 @@ impl<'a> CrackTrackClient<'a> {
     pub async fn resolve_track(&self, query: QueryType) -> Result<ResolvedTrack<'a>, Error> {
         match query {
             QueryType::VideoLink(ref url) => self.resolve_url(url).await,
-            QueryType::Keywords(ref words) => Ok(self.find_song(words).await?.into()),
-            QueryType::Song(ref song) => Ok(self.find_song(&song.search_text()).await?.into()),
+            QueryType::Keywords(ref words) => Ok(self.find_words(words).await?.into()),
+            QueryType::Song(ref song) => Ok(self.find_song(song).await?.into()),
             _ => {
                 tracing::error!("Query type not implemented: {query:?}");
                 Err(TrackResolveError::UnknownQueryType.into())
@@ -168,59 +165,25 @@ impl<'a> CrackTrackClient<'a> {
         }
     }
 
-    /// The video for a song known only by `words`: rusty_ytdl's top hit, or
-    /// yt-dlp's when it has none. The one place a song is searched for, so a
-    /// song that cannot be found costs two searches, never more.
+    /// The video for `song`: of rusty_ytdl's hits, or yt-dlp's when none of
+    /// those will do, the one that best fits its title, artists and length.
     ///
     /// # Errors
-    /// Neither found a video: yt-dlp's reason, as the last one asked.
-    pub async fn find_song(&self, words: &str) -> Result<SongMatch, Error> {
-        let rusty = self.rusty_top_hit(words).await;
-        or_ask_ytdlp(words, rusty, || self.ytdlp_top_hit(words)).await
+    /// Neither has a hit that will do: yt-dlp's reason, if it failed.
+    pub async fn find_song(&self, song: &Hint) -> Result<SongMatch, Error> {
+        let text = song.search_text();
+        let rusty = self.search_metadata(&text, find::HITS as u64).await;
+        find::song(song, rusty, || ytdlp_hits(&text)).await
     }
 
-    /// rusty_ytdl's top hit for `words`, or `None` if it found no video.
-    async fn rusty_top_hit(&self, words: &str) -> Result<Option<SongMatch>, Error> {
-        let video = match self
-            .yt_client
-            .search_one(crack_types::search_text(words), None)
-            .await?
-        {
-            Some(SearchResult::Video(video)) => video,
-            _ => return Ok(None),
-        };
-        // The search hit already carries title, duration, thumbnail and
-        // url. Following it with a `get_info` round trip doubled the
-        // cost of every keyword resolution (i.e. of every track in a
-        // Spotify playlist) to buy metadata we already had. The stream
-        // itself is still resolved lazily at playback time.
-        Ok(Some(SongMatch {
-            metadata: crack_types::metadata::search_video_to_aux_metadata(&video),
-            url: video.url,
-            via: MatchVia::Rusty,
-        }))
-    }
-
-    /// yt-dlp's top hit for `words`, for when rusty_ytdl has none.
+    /// The video for some `words` a person typed: rusty_ytdl's first hit, or
+    /// yt-dlp's when it has none.
     ///
-    /// 🔒 `new_search`, never `YoutubeDl::new`: its `ytsearch1:` prefix keeps the
-    /// text from ever reaching yt-dlp as an option.
-    async fn ytdlp_top_hit(&self, words: &str) -> Result<SongMatch, Error> {
-        let mut ytdl = YoutubeDl::new_search(self.req_client.clone(), words.to_string());
-        let metadata = ytdl
-            .search(Some(1))
-            .await?
-            .next()
-            .ok_or(TrackResolveError::NotFound)?;
-        let url = metadata
-            .source_url
-            .clone()
-            .ok_or(TrackResolveError::NotFound)?;
-        Ok(SongMatch {
-            url,
-            metadata,
-            via: MatchVia::Ytdlp,
-        })
+    /// # Errors
+    /// Neither has a hit: yt-dlp's reason, if it failed.
+    pub async fn find_words(&self, words: &str) -> Result<SongMatch, Error> {
+        let rusty = self.search_metadata(words, find::HITS as u64).await;
+        find::words(words, rusty, || ytdlp_hits(words)).await
     }
 
     /// What rusty_ytdl knows of the video at `url`.
