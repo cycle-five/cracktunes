@@ -35,8 +35,10 @@ pub struct QueueEntry {
     pub meta: Option<AuxMetadata>,
     /// `None`: could not be read.
     pub requester: Option<Requester>,
-    /// A place held for a track still being resolved: it has no duration, and
-    /// its title is the request's label.
+    /// A place held for a track still being resolved. What it shows comes from
+    /// the request: a song its source named has a title, an artist and usually
+    /// a length; a link or some words are only a label. See
+    /// [`names_a_song`](Self::names_a_song).
     pub pending: bool,
 }
 
@@ -55,6 +57,17 @@ impl QueueEntry {
     #[must_use]
     pub fn title(&self) -> Option<&str> {
         self.meta.as_ref()?.title.as_deref()
+    }
+
+    /// Whether the title is a song's: `false` for a place still loading that is
+    /// known only by its label.
+    #[must_use]
+    pub fn names_a_song(&self) -> bool {
+        !self.pending
+            || self
+                .meta
+                .as_ref()
+                .is_some_and(|m| m.artist.is_some() || m.duration.is_some())
     }
 
     #[must_use]

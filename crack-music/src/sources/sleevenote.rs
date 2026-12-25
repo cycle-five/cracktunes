@@ -30,6 +30,7 @@ use crack_sleevenote::{
     CacheStatus, Client as Sleevenote, ClientBuilder as SleevenoteBuilder,
     Error as SleevenoteError, ProducedBy, Served, Track, BASE_URL_ENV,
 };
+use crack_types::Hint;
 use crack_types::NewAuxMetadata;
 use songbird::input::AuxMetadata;
 use std::str::FromStr;
@@ -242,10 +243,10 @@ pub struct SpotifyResolution {
 }
 
 impl SpotifyResolution {
-    /// One YouTube search query per song, in listing order.
+    /// The songs to look for, in listing order.
     #[must_use]
-    pub fn queries(&self) -> Vec<String> {
-        self.tracks.iter().map(track_query).collect()
+    pub fn hints(&self) -> Vec<Hint> {
+        self.tracks.iter().map(track_hint).collect()
     }
 
     /// Storable metadata for each song, in listing order.
@@ -309,21 +310,14 @@ pub fn track_metadata(track: &Track) -> NewAuxMetadata {
     })
 }
 
-/// The YouTube search query for one Spotify track.
-///
-/// Title first, then artists, matching what the rspotify path built -- the
-/// search results this feeds have been tuned against that ordering.
-fn track_query(track: &Track) -> String {
-    let artists = track
-        .artists
-        .iter()
-        .map(|a| a.name.as_str())
-        .collect::<Vec<_>>()
-        .join(" ");
-    if artists.is_empty() {
-        track.name.clone()
-    } else {
-        format!("{} {}", track.name, artists)
+/// One Spotify track, as the song to look for.
+fn track_hint(track: &Track) -> Hint {
+    Hint {
+        title: track.name.clone(),
+        artists: track.artists.iter().map(|a| a.name.clone()).collect(),
+        album: track.album.as_ref().map(|album| album.name.clone()),
+        duration: track.duration(),
+        cover: track.album.as_ref().and_then(|album| album.image.clone()),
     }
 }
 
@@ -703,7 +697,20 @@ mod tests {
         let track: Track = serde_json::from_str(TRACK_JSON).expect("fixture deserializes");
         // Title first, then artists -- the ordering the rspotify path used and
         // that the YouTube search results were tuned against.
-        assert_eq!(track_query(&track), "King Creole Elvis Presley");
+        assert_eq!(
+            track_hint(&track).search_text(),
+            "King Creole Elvis Presley"
+        );
+    }
+
+    #[test]
+    fn a_real_track_becomes_a_hint_with_all_it_says() {
+        let track: Track = serde_json::from_str(TRACK_JSON).expect("fixture deserializes");
+        let hint = track_hint(&track);
+        assert_eq!(hint.name(), "Elvis Presley - King Creole");
+        assert_eq!(hint.album.as_deref(), Some("60 Original Hits"));
+        assert_eq!(hint.duration, Some(Duration::from_millis(129_880)));
+        assert!(hint.cover.is_some_and(|c| c.starts_with("http")));
     }
 
     #[test]
@@ -732,7 +739,10 @@ mod tests {
         let (songs, episodes) = songs_only(album.tracks);
         assert_eq!(songs.len(), 60);
         assert_eq!(episodes, 0);
-        assert!(songs.iter().map(track_query).all(|q| !q.trim().is_empty()));
+        assert!(songs
+            .iter()
+            .map(|t| track_hint(t).search_text())
+            .all(|q| !q.trim().is_empty()));
     }
 
     #[test]
@@ -750,7 +760,10 @@ mod tests {
         // title search would return something that is not the episode.
         assert_eq!(episodes, 1);
         assert_eq!(songs.len(), 1);
-        assert_eq!(track_query(&songs[0]), "Oh Shit I'm Feeling It DjCorny");
+        assert_eq!(
+            track_hint(&songs[0]).search_text(),
+            "Oh Shit I'm Feeling It DjCorny"
+        );
         // Four items in, one song out: the counts are what keep that legible
         // instead of looking like a one-song playlist.
         assert_eq!(

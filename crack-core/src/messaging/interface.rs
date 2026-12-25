@@ -172,7 +172,7 @@ async fn create_queue_page(tracks: &[QueueEntry], page: usize) -> String {
 pub(super) struct QueueLine {
     pub(super) number: usize,
     pub(super) label: TrackLabel,
-    /// Still resolving: "loading…" stands where its length would.
+    /// Still resolving: the line ends in "loading…".
     pub(super) pending: bool,
     pub(super) requester: UserId,
 }
@@ -237,18 +237,16 @@ pub(super) fn fit_page(entries: &[QueueLine]) -> String {
 
 /// A queued track: `[**title**](url) • 4:33`. The link and the length are
 /// each left out when unknown; a length is never `00:00`. A `pending` track
-/// has no length yet and says so.
+/// says so, after its length when its source gave one.
 pub(super) fn track_text(label: &TrackLabel, pending: bool) -> String {
-    let length = if pending {
-        Some(PROGRESS_LOADING.to_owned())
-    } else {
-        duration_text(label.duration)
-    };
-    format!(
-        "{}{}",
-        label.linked(INLINE_TITLE_MAX),
-        length.map(|d| format!(" • {d}")).unwrap_or_default(),
-    )
+    let length = duration_text(label.duration);
+    let loading = pending.then(|| PROGRESS_LOADING.to_owned());
+    let mut text = label.linked(INLINE_TITLE_MAX);
+    for part in length.into_iter().chain(loading) {
+        text.push_str(" • ");
+        text.push_str(&part);
+    }
+    text
 }
 
 /// Creates a queue embed.
@@ -833,6 +831,39 @@ mod test {
         let embed = super::create_queue_embed(&tracks, 0).await;
         let wire = serde_json::to_string(&super::discord::embed(&embed)).unwrap();
         assert!(wire.contains("**Front label** • loading…"), "{wire}");
+    }
+
+    /// A song its source named shows its title, length and cover at once.
+    #[tokio::test]
+    async fn a_pending_song_shows_its_title_length_and_cover() {
+        use crack_music::music::view::{QueueEntry, Requester};
+        let song = crack_types::Hint {
+            title: "Under Pressure".into(),
+            artists: vec!["Queen".into()],
+            duration: Some(std::time::Duration::from_secs(248)),
+            cover: Some("https://i.example/cover.jpg".into()),
+            ..Default::default()
+        };
+        let pending = QueueEntry {
+            pending: true,
+            ..QueueEntry::new(
+                uuid::Uuid::new_v4(),
+                Some(song.metadata()),
+                Some(Requester::User(serenity::model::id::UserId::new(9))),
+            )
+        };
+        let tracks = vec![pending.clone(), pending];
+
+        let page = super::create_queue_page(&tracks, 0).await;
+        assert_eq!(
+            page,
+            "1. **Queen - Under Pressure** • 4:08 • loading… • <@9>\n"
+        );
+        let embed = super::create_queue_embed(&tracks, 0).await;
+        assert_eq!(
+            embed.thumbnail.as_deref(),
+            Some("https://i.example/cover.jpg")
+        );
     }
 
     /// The queue title is third-party text: escaped, not trusted as markdown.

@@ -173,9 +173,7 @@ pub async fn resolve(request: Request, limits: Limits) -> Result<ResolvedQuery, 
         Request::Spotify(raw) => {
             // Spotify is resolved to *searches*, never to audio: sleevenote
             // gives us titles and artists, and the tracks themselves are
-            // found on YouTube exactly as the old rspotify path did. A
-            // collection becomes a `KeywordList`, which the queueing path
-            // already resolves concurrently.
+            // found on YouTube.
             let found =
                 timed_expand(ExpandSource::Spotify, spotify_query(&raw, limits.playlist)).await?;
             Ok(ResolvedQuery {
@@ -265,12 +263,12 @@ pub async fn resolve_one(request: Request) -> CrackedResult<QueryType> {
             if resolution.media_type.is_collection() {
                 return Err(CrackedError::Other(SPOTIFY_GP_ONE_SONG));
             }
-            let query = resolution
-                .queries()
+            let song = resolution
+                .hints()
                 .into_iter()
                 .next()
                 .ok_or(CrackedError::Other(SPOTIFY_NOTHING_PLAYABLE))?;
-            Ok(QueryType::Keywords(query))
+            Ok(QueryType::Song(song))
         },
         Request::Lyra(raw) => {
             // Same rule as Spotify, and decided from the link alone, before

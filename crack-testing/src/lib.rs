@@ -141,15 +141,19 @@ impl<'a> CrackTrackClient<'a> {
     pub async fn resolve_track(&self, query: QueryType) -> Result<ResolvedTrack<'a>, Error> {
         match query {
             QueryType::VideoLink(ref url) => self.resolve_url(url).await,
-            QueryType::Keywords(ref keywords) => {
-                let rusty = self.rusty_search_track(keywords).await;
-                or_ask_ytdlp(keywords, rusty, || self.ytdlp_search_track(keywords)).await
-            },
+            QueryType::Keywords(ref keywords) => self.search_track(keywords).await,
+            QueryType::Song(ref song) => self.search_track(&song.search_text()).await,
             _ => {
                 tracing::error!("Query type not implemented: {query:?}");
                 Err(TrackResolveError::UnknownQueryType.into())
             },
         }
+    }
+
+    /// The top hit for `keywords`: rusty_ytdl's, or yt-dlp's when it has none.
+    async fn search_track(&self, keywords: &str) -> Result<ResolvedTrack<'a>, Error> {
+        let rusty = self.rusty_search_track(keywords).await;
+        or_ask_ytdlp(keywords, rusty, || self.ytdlp_search_track(keywords)).await
     }
 
     /// rusty_ytdl's top hit for `keywords`, or `None` if it found no video.
