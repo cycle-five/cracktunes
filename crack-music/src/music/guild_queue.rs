@@ -25,7 +25,7 @@ use crate::music::{
 use dashmap::DashMap;
 use futures::FutureExt;
 use rand::RngExt;
-use serenity::all::GuildId;
+use serenity::all::{GuildId, UserId};
 use songbird::input::AuxMetadata;
 use std::{
     any::Any,
@@ -108,6 +108,14 @@ impl Reservation {
     #[must_use]
     pub fn at(&self) -> Place {
         self.at
+    }
+
+    /// Whether the queue is playing nothing and waits for this place: its
+    /// track starts the moment it is filled.
+    #[must_use]
+    pub fn starts_now(&self) -> bool {
+        let st = self.queue.st();
+        st.playing.is_none() && st.entries.front().is_some_and(|i| i.entry.id == self.id)
     }
 
     pub(crate) fn queue(&self) -> &Arc<GuildQueue> {
@@ -199,6 +207,8 @@ impl Block {
 struct Skipped {
     block: Uuid,
     link: PlayLink,
+    /// Who skipped it; `None`: the bot.
+    by: Option<UserId>,
 }
 
 /// What a place is held for: how the audit log names it, and what the queue
@@ -862,7 +872,7 @@ impl GuildQueue {
         else {
             return false;
         };
-        item.entry = QueueEntry::new(id, new.entry.meta, new.entry.requester);
+        item.entry = QueueEntry { id, ..new.entry };
         item.link = Some(new.source.link);
         item.warm = new.source.warm;
         self.reconcile(&mut st, None);
@@ -1171,6 +1181,7 @@ impl GuildQueue {
                 Skipped {
                     block: item.block,
                     link,
+                    by: None,
                 },
             );
         }
@@ -1295,12 +1306,16 @@ impl GuildQueue {
     /// The current entry departs and, when it ends, is kept as played.
     /// `None`: nothing is playing. 🔑 A pending front is not playing, so it
     /// is left in place: a skip never takes away a place that was only held.
-    pub(crate) fn skip_current(&self) -> Option<QueueEntry> {
+    /// `by`: who skipped it, when a person did.
+    pub(crate) fn skip_current(&self, by: Option<UserId>) -> Option<QueueEntry> {
         let mut st = self.st();
         if !st.entries.front().is_some_and(Item::ready) {
             return None;
         }
         let (entry, stop) = self.take_out(&mut st, 0, true)?;
+        if let Some(skipped) = st.skipped.get_mut(&entry.id) {
+            skipped.by = by;
+        }
         self.reconcile(&mut st, stop);
         Some(entry)
     }
@@ -1586,6 +1601,7 @@ impl GuildQueue {
                 {
                     st.cold_start = None;
                 }
+                let mut skipped_by = None;
                 let entry = if st.entries.front().is_some_and(|i| i.entry.id == id) {
                     let Some(item) = st.advance() else {
                         return;
@@ -1599,6 +1615,7 @@ impl GuildQueue {
                 } else if let Some(entry) = st.departing.remove(&id) {
                     st.stopped_at.remove(&id);
                     if let Some(skipped) = st.skipped.remove(&id) {
+                        skipped_by = skipped.by;
                         if !matches!(ending.kind, EndKind::Failed { .. }) {
                             self.record_played(&mut st, skipped.block, entry.clone(), skipped.link);
                         }
@@ -1621,6 +1638,7 @@ impl GuildQueue {
                     entry,
                     ending,
                     left,
+                    skipped_by,
                 })));
             },
             PlayerEvent::Playable(id) => {
@@ -2154,7 +2172,7 @@ mod tests {
         let v = push(&q, &["a"]);
         q.settled().await;
         // The block's only item: the block must outlive the removal.
-        q.skip_current();
+        q.skip_current(None);
         q.settled().await;
         assert_eq!(played_ids(&q), vec![vec![v[0]]]);
     }
@@ -2202,7 +2220,7 @@ mod tests {
         fake.auto_end_on_stop(false);
         let v = push(&q, &["a"]);
         q.settled().await;
-        q.skip_current();
+        q.skip_current(None);
         fake.fail(v[0], "broken");
         q.settled().await;
         assert!(q.blocks().is_empty());
@@ -2411,7 +2429,7 @@ mod tests {
         let v = push(&q, &["a", "b"]);
         q.settled().await;
         fake.clear_calls();
-        assert_eq!(q.skip_current().map(|e| e.id), Some(v[0]));
+        assert_eq!(q.skip_current(None).map(|e| e.id), Some(v[0]));
         q.settled().await;
         let calls = fake.calls();
         assert_eq!(calls[0], FakeCall::Stop(v[0]));
@@ -2437,7 +2455,7 @@ mod tests {
         let (q, fake) = queue();
         let v = push(&q, &["a", "b"]);
         assert!(q.set_paused(true));
-        q.skip_current();
+        q.skip_current(None);
         q.settled().await;
         assert!(!q.paused());
         let calls = fake.calls();
@@ -2452,7 +2470,7 @@ mod tests {
         let v = push(&q, &["a", "b"]);
         q.settled().await;
         fake.clear_calls();
-        q.skip_current();
+        q.skip_current(None);
         q.settled().await;
         let calls = fake.calls();
         let play = calls
@@ -2612,7 +2630,7 @@ mod tests {
         let w = Signals::new(Watch::Keep);
         q.watch(v[0], &[SignalKind::Ended], w.clone())
             .expect("a is current");
-        assert_eq!(q.skip_current().map(|e| e.id), Some(v[0]));
+        assert_eq!(q.skip_current(None).map(|e| e.id), Some(v[0]));
         q.settled().await;
         assert!(w.heard().is_empty(), "the skip alone is not the end");
         fake.finish(v[0], SECS(2));
@@ -2752,7 +2770,7 @@ mod tests {
         let q = GuildQueue::new(G, Voices::offline().of(G), &factory);
         let v = push(&q, &["a", "b", "c"]);
         assert_eq!(ids(&q), v);
-        assert_eq!(q.skip_current().map(|e| e.id), Some(v[0]));
+        assert_eq!(q.skip_current(None).map(|e| e.id), Some(v[0]));
         assert_eq!(ids(&q), vec![v[1], v[2]]);
         assert_eq!(q.stop_all(), 2);
         assert!(q.entries().is_empty());
@@ -3066,7 +3084,7 @@ mod tests {
         let (q, fake, [a, b, c]) = worked_example();
         q.settled().await;
         fake.clear_calls();
-        assert_eq!(q.skip_current().map(|e| e.id), Some(a[0]));
+        assert_eq!(q.skip_current(None).map(|e| e.id), Some(a[0]));
         q.settled().await;
         assert_eq!(q.current().map(|e| e.id), Some(b[0]));
         // b1 was prepared, so it plays as it is; c1 is next.
@@ -3228,6 +3246,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_ended_track_says_who_skipped_it() {
+        let (q, fake) = queue();
+        let heard = Arc::new(Heard::default());
+        q.add_listener(heard.clone());
+        let v = push(&q, &["a", "b", "c"]);
+        q.settled().await;
+        q.skip_current(Some(UserId::new(7)));
+        q.settled().await;
+        q.skip_current(None);
+        q.settled().await;
+        fake.finish(v[2], SECS(9));
+        q.settled().await;
+        let heard = heard.list.lock().unwrap();
+        let by: Vec<_> = heard.iter().map(|e| (e.entry.id, e.skipped_by)).collect();
+        assert_eq!(
+            by,
+            [(v[0], Some(UserId::new(7))), (v[1], None), (v[2], None)]
+        );
+    }
+
+    /// Only the place an idle queue waits for starts as soon as it is filled.
+    #[tokio::test]
+    async fn a_place_starts_now_only_when_nothing_plays_and_it_is_first() {
+        let (q, _fake) = queue();
+        let first = q.reserve(user(1), "first".into(), Place::Back);
+        let second = q.reserve(user(1), "second".into(), Place::Back);
+        assert!(first.starts_now());
+        assert!(!second.starts_now());
+        drop(first);
+        assert!(second.starts_now(), "it is first now");
+
+        let (q, _fake) = queue();
+        push(&q, &["playing"]);
+        for at in [Place::Back, Place::Next] {
+            assert!(!q.reserve(user(1), "later".into(), at).starts_now());
+        }
+    }
+
+    /// The way a song was matched has to survive the fill, or its end cannot
+    /// be counted.
+    #[tokio::test]
+    async fn a_filled_place_keeps_what_its_track_was_matched_by() {
+        let (q, _fake) = queue();
+        let r = q.reserve(user(1), "a song".into(), Place::Back);
+        let track = crate::music::queue::new_track(
+            PlaySource::url("https://example.invalid/a"),
+            None,
+            None,
+        )
+        .matched(crack_metrics::MatchVia::Ytdlp);
+        assert!(q.fill(r.id(), track.into_new_entry()));
+        let entry = q.current().unwrap();
+        assert_eq!(entry.id, r.id());
+        assert_eq!(entry.matched, Some(crack_metrics::MatchVia::Ytdlp));
+    }
+
+    #[tokio::test]
     async fn a_next_list_is_owned_by_the_owner_given() {
         let (q, _fake) = queue();
         push(&q, &["cur", "x"]);
@@ -3255,7 +3330,7 @@ mod tests {
         assert!(q.fill(rs[0].id(), entry("a")));
         q.settled().await;
         assert_eq!(play_of(&fake.calls()), vec![rs[0].id()]);
-        assert!(q.skip_current().is_some());
+        assert!(q.skip_current(None).is_some());
         q.settled().await;
         assert_eq!(play_of(&fake.calls()), vec![rs[0].id()]);
     }
@@ -3344,7 +3419,7 @@ mod tests {
         assert!(q.fill(rs[0].id(), entry("a")));
         q.settled().await;
         assert_eq!(play_of(&fake.calls()), vec![rs[0].id()]);
-        assert!(q.skip_current().is_some());
+        assert!(q.skip_current(None).is_some());
         q.settled().await;
         assert_eq!(play_of(&fake.calls()), vec![rs[0].id()]);
         assert!(
@@ -3354,7 +3429,7 @@ mod tests {
         assert!(q.fill(rs[1].id(), entry("b")));
         q.settled().await;
         assert_eq!(play_of(&fake.calls()), vec![rs[0].id(), rs[1].id()]);
-        assert!(q.skip_current().is_some());
+        assert!(q.skip_current(None).is_some());
         q.settled().await;
         assert_eq!(
             play_of(&fake.calls()),
@@ -3379,9 +3454,9 @@ mod tests {
             assert!(play_of(&fake.calls()).is_empty(), "{mode:?}");
             assert!(q.fill(rs[0].id(), entry("a")));
             q.settled().await;
-            assert!(q.skip_current().is_some());
+            assert!(q.skip_current(None).is_some());
             q.settled().await;
-            assert!(q.skip_current().is_some());
+            assert!(q.skip_current(None).is_some());
             q.settled().await;
             let ids: Vec<_> = rs.iter().map(Reservation::id).collect();
             assert_eq!(play_of(&fake.calls()), ids, "{mode:?}");
@@ -3543,7 +3618,7 @@ mod tests {
             }
             q.settled().await;
             for _ in 0..2 {
-                assert!(q.skip_current().is_some());
+                assert!(q.skip_current(None).is_some());
                 q.settled().await;
             }
             let want: Vec<_> = rs.iter().map(Reservation::id).collect();
@@ -3582,7 +3657,7 @@ mod tests {
     async fn a_skip_into_a_failed_load_runs_dry_once() {
         let (q, fake, heard, a) = playing_one().await;
         let r = q.reserve(user(1), "x".into(), Place::Back);
-        assert!(q.skip_current().is_some());
+        assert!(q.skip_current(None).is_some());
         fake.finish(a, SECS(1));
         q.settled().await;
         assert!(q.fail(r.id()));
@@ -3597,7 +3672,7 @@ mod tests {
     async fn a_load_lost_before_the_skipped_track_ends_is_one_end() {
         let (q, fake, heard, a) = playing_one().await;
         let r = q.reserve(user(1), "x".into(), Place::Back);
-        assert!(q.skip_current().is_some());
+        assert!(q.skip_current(None).is_some());
         assert!(q.fail(r.id()));
         fake.finish(a, SECS(1));
         q.settled().await;
@@ -3656,7 +3731,7 @@ mod tests {
         fake.auto_end_on_stop(false);
         let b = push(&q, &["b"])[0];
         q.settled().await;
-        assert!(q.skip_current().is_some());
+        assert!(q.skip_current(None).is_some());
         q.settled().await;
         tokio::time::advance(DEPARTING_GRACE + SECS(1)).await;
         fake.finish(b, SECS(1));
@@ -3672,7 +3747,7 @@ mod tests {
         let (q, fake, heard, _a) = playing_one().await;
         fake.auto_end_on_stop(false);
         let r = q.reserve(user(1), "x".into(), Place::Back);
-        assert!(q.skip_current().is_some());
+        assert!(q.skip_current(None).is_some());
         q.settled().await;
         tokio::time::advance(DEPARTING_GRACE + SECS(1)).await;
         assert!(q.fail(r.id()));
@@ -3736,7 +3811,7 @@ mod tests {
     async fn a_reservation_made_after_a_skip_then_lost_runs_dry_once() {
         let (q, fake, heard, a) = playing_one().await;
         fake.auto_end_on_stop(false);
-        assert!(q.skip_current().is_some());
+        assert!(q.skip_current(None).is_some());
         let r = q.reserve(user(1), "x".into(), Place::Back);
         fake.finish(a, SECS(1));
         q.settled().await;
@@ -3751,7 +3826,7 @@ mod tests {
         let (q, fake, heard, a) = playing_one().await;
         fake.auto_end_on_stop(false);
         let r1 = q.reserve(user(1), "x".into(), Place::Back);
-        assert!(q.skip_current().is_some());
+        assert!(q.skip_current(None).is_some());
         assert!(q.fail(r1.id()));
         let r2 = q.reserve(user(1), "y".into(), Place::Back);
         fake.finish(a, SECS(1));
@@ -3787,7 +3862,7 @@ mod tests {
         let (q, fake, heard, a) = playing_one().await;
         fake.auto_end_on_stop(false);
         let r = q.reserve(user(1), "x".into(), Place::Back);
-        assert!(q.skip_current().is_some());
+        assert!(q.skip_current(None).is_some());
         q.settled().await;
         tokio::time::advance(DEPARTING_GRACE + SECS(1)).await;
         assert!(q.fail(r.id()));
@@ -3845,8 +3920,8 @@ mod tests {
     async fn two_skipped_tracks_end_the_queue_once() {
         let (q, fake, heard, a) = playing_one().await;
         let b = push(&q, &["b"])[0];
-        assert!(q.skip_current().is_some());
-        assert!(q.skip_current().is_some());
+        assert!(q.skip_current(None).is_some());
+        assert!(q.skip_current(None).is_some());
         fake.finish(a, SECS(1));
         fake.finish(b, SECS(1));
         q.settled().await;
@@ -3860,8 +3935,8 @@ mod tests {
         let (q, fake, heard, a) = playing_one().await;
         let b = push(&q, &["b"])[0];
         let r = q.reserve(user(1), "x".into(), Place::Back);
-        assert!(q.skip_current().is_some());
-        assert!(q.skip_current().is_some());
+        assert!(q.skip_current(None).is_some());
+        assert!(q.skip_current(None).is_some());
         assert!(q.fail(r.id()));
         fake.finish(a, SECS(1));
         fake.finish(b, SECS(1));
@@ -4063,7 +4138,7 @@ mod tests {
         let heard = Arc::new(Heard::default());
         q.add_listener(heard.clone());
         let r = q.reserve(user(1), "x".into(), Place::Back);
-        assert!(q.skip_current().is_none());
+        assert!(q.skip_current(None).is_none());
         q.settled().await;
         assert_eq!(ids(&q), vec![r.id()]);
         assert!(heard.ended().is_empty() && fake.calls().is_empty());
@@ -4238,7 +4313,7 @@ mod tests {
             q.settled().await;
             // Four minutes of music, then a skip into a place still loading.
             tokio::time::advance(SECS(240)).await;
-            assert!(q.skip_current().is_some());
+            assert!(q.skip_current(None).is_some());
             q.settled().await;
             tokio::time::advance(SECS(2)).await;
             assert!(q.fill(second.id(), entry("y")));

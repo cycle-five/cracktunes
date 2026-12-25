@@ -49,9 +49,20 @@ label_enum!(
     }
 );
 label_enum!(
-    /// One step of a track lookup: the first resolver, its fallback, or the
+    /// One step of a track lookup: a search for a song known by name, a video
+    /// link's details from YouTube's own API, the same from yt-dlp, or the
     /// Lavalink node.
-    LookupStep { Client => "client", Fallback => "fallback", Node => "node" }
+    LookupStep { Search => "search", Info => "info", Ytdlp => "ytdlp", Node => "node" }
+);
+label_enum!(
+    /// Which search matched a song known by name to a video.
+    MatchVia { Rusty => "rusty", Ytdlp => "ytdlp" }
+);
+label_enum!(
+    /// What became of a song that was matched by a search, a sign of whether
+    /// the match was right. `QuickSkip`: whoever asked for it skipped it within
+    /// seconds of it starting.
+    MatchFate { Kept => "kept", QuickSkip => "quick_skip" }
 );
 label_enum!(
     /// How a lookup step ended. `CutOff`: it was dropped before it returned,
@@ -192,10 +203,12 @@ mod tests {
         .chain(LookupStep::ALL.iter().map(|v| v.as_str()))
         .chain(StepOutcome::ALL.iter().map(|v| v.as_str()))
         .chain(FirstAudioSince::ALL.iter().map(|v| v.as_str()))
+        .chain(MatchVia::ALL.iter().map(|v| v.as_str()))
+        .chain(MatchFate::ALL.iter().map(|v| v.as_str()))
         .collect();
         assert_eq!(
             all.len(),
-            5 + 2 + 6 + 3 + 2 + 3 + 3 + 2 + 3 + 2 + 2 + 7 + 4 + 3 + 3 + 2
+            5 + 2 + 6 + 3 + 2 + 3 + 3 + 2 + 3 + 2 + 2 + 7 + 4 + 4 + 3 + 2 + 2 + 2
         );
         for v in all {
             assert!(lower_snake(v), "{v:?} is not lower snake ascii");

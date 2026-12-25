@@ -3,8 +3,9 @@
 
 use crate::labels::{
     CommandKind, EndOutcome, ExpandSource, FailureReason, FirstAudioSince, GatewayEvent,
-    LookupStep, ProxyOutcome, RequestOutcome, ResolveOutcome, SearchFallbackOutcome,
-    SearchFallbackReason, SleevenoteServed, Source, StepOutcome, SuggestionLabelOutcome,
+    LookupStep, MatchFate, MatchVia, ProxyOutcome, RequestOutcome, ResolveOutcome,
+    SearchFallbackOutcome, SearchFallbackReason, SleevenoteServed, Source, StepOutcome,
+    SuggestionLabelOutcome,
 };
 use crate::names;
 use metrics::{counter, gauge, histogram};
@@ -164,6 +165,12 @@ pub fn lookup_step(step: LookupStep, outcome: StepOutcome, elapsed: Duration) {
     .record(elapsed.as_secs_f64());
 }
 
+/// A song matched by a search ended without failing: which search, and whether
+/// it looks like the right song.
+pub fn matched_song_ended(via: MatchVia, fate: MatchFate) {
+    counter!(names::MATCHED_SONGS, "via" => via.as_str(), "fate" => fate.as_str()).increment(1);
+}
+
 /// A queue that was playing nothing started a track, and it became playable.
 pub fn first_audio(since: FirstAudioSince, elapsed: Duration) {
     histogram!(names::FIRST_AUDIO, "since" => since.as_str()).record(elapsed.as_secs_f64());
@@ -303,8 +310,9 @@ mod tests {
                 ResolveOutcome::Ok,
                 Duration::from_secs(1),
             );
-            lookup_step(LookupStep::Client, StepOutcome::Ok, Duration::from_secs(1));
+            lookup_step(LookupStep::Search, StepOutcome::Ok, Duration::from_secs(1));
             first_audio(FirstAudioSince::Reserve, Duration::from_secs(1));
+            matched_song_ended(MatchVia::Rusty, MatchFate::Kept);
             suggestion_label(SuggestionLabelOutcome::Stripped);
         });
         let allowed: BTreeSet<&str> = [
@@ -320,6 +328,8 @@ mod tests {
             "served_by",
             "step",
             "since",
+            "via",
+            "fate",
         ]
         .into_iter()
         .collect();

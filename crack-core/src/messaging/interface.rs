@@ -1227,8 +1227,12 @@ mod test {
             titled_track.requester,
             Some(Requester::User(UserId::new(9)))
         );
-        enqueue_input_back(&guard, file(), Some(titled("Want You Bad")), None).await;
-        enqueue_input_back(&guard, file(), None, None).await;
+        enqueue_track_back(
+            &guard,
+            new_track(file(), Some(titled("Want You Bad")), None),
+        )
+        .await;
+        enqueue_track_back(&guard, new_track(file(), None, None)).await;
 
         let entries = queue.entries();
         let _ = create_queue_embed(&entries, 0).await;

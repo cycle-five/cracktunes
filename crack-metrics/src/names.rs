@@ -45,6 +45,7 @@ pub const SLEEVENOTE_REQUESTS: &str = "cracktunes_sleevenote_requests_total";
 pub const SLEEVENOTE_REQUEST_DURATION: &str = "cracktunes_sleevenote_request_duration_seconds";
 pub const EXPAND_DURATION: &str = "cracktunes_expand_duration_seconds";
 pub const LOOKUP_STEP_DURATION: &str = "cracktunes_lookup_step_duration_seconds";
+pub const MATCHED_SONGS: &str = "cracktunes_matched_songs_total";
 pub const FIRST_AUDIO: &str = "cracktunes_first_audio_seconds";
 pub const SUGGESTION_LABEL: &str = "cracktunes_suggestion_label_total";
 
@@ -94,6 +95,7 @@ pub const ALL: &[&str] = &[
     SLEEVENOTE_REQUEST_DURATION,
     EXPAND_DURATION,
     LOOKUP_STEP_DURATION,
+    MATCHED_SONGS,
     FIRST_AUDIO,
     SUGGESTION_LABEL,
 ];

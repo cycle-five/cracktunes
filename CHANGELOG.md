@@ -23,6 +23,20 @@ checks both.
   in the queue as soon as it is queued, while the bot is still finding it. Its
   length counts towards the queue's time and the wait for later songs.
 
+- `cracktunes_matched_songs_total` counts the songs the bot found by searching,
+  and how many of them were skipped by whoever asked for them within 20 seconds,
+  a sign that it was the wrong video.
+
+### Changed
+
+- A song that can't be found is reported sooner: the bot searches for it twice
+  at most, where it used to run up to four searches.
+- A YouTube link played while nothing else is playing starts a little sooner:
+  its stream is got ready while its title is read.
+- Autoplay finds its songs the same way `/play` does. A blocked YouTube video
+  gets the same second chance through Lavalink, and `/stop` while autoplay is
+  still looking for a song no longer lets that song start afterwards.
+
 ### Fixed
 
 - `/optplay` with `mode:shuffle` or `mode:reverse` queues a playlist shuffled

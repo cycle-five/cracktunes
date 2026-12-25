@@ -121,6 +121,7 @@ mod test {
                     },
                     Lookup {
                         query: crack_types::QueryType::Keywords("q".to_owned()),
+                        starts_now: false,
                     },
                 )
                 .await;

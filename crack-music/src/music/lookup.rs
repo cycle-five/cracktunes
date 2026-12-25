@@ -4,21 +4,22 @@
 //! plain data and knows nothing of Discord: no command context, no reply. What
 //! the user must be told (the Lavalink rescue notice) is reported in
 //! [`Found::via`] and said by the caller. [`LocalBackend`] is the lookup chain
-//! the bot has always run in-process.
+//! the bot runs in-process.
 
 use crate::http_utils;
 use crate::music::{
     lavalink::{self, node::NodeApi, rescue::rescue, Route},
-    player::PlaySource,
-    queue::{build_track, TrackReadyData},
-    NewQueryType,
+    player::{PlayLink, PlaySource},
+    queue::{new_track, QueuedTrack},
+    songbird_player::warm_input,
 };
+use crate::sources::proxy_fallback::with_proxy_fallback;
 use crack_common::errors::{CrackedError, Error};
-use crack_metrics::{FailureReason, LookupStep, ResolveOutcome, Source, StepOutcome};
-use crack_testing::{CrackTrackClient, ResolvedTrack};
-use crack_types::{NewAuxMetadata, QueryType};
-use serenity::async_trait;
-use songbird::input::AuxMetadata;
+use crack_metrics::{FailureReason, LookupStep, MatchVia, ResolveOutcome, Source, StepOutcome};
+use crack_testing::{CrackTrackClient, ResolvedTrack, SongMatch};
+use crack_types::{ytdl_for_url, QueryType};
+use serenity::{all::UserId, async_trait};
+use songbird::input::{AuxMetadata, Input, YoutubeDl};
 use std::sync::Arc;
 
 /// One query to look up. Who asked is the caller's business: the backend
@@ -26,16 +27,22 @@ use std::sync::Arc;
 #[derive(Debug, Clone)]
 pub struct Lookup {
     pub query: QueryType,
+    /// Nothing is playing and this track is what the queue waits for, so the
+    /// time until it can be heard matters more than the time until its title
+    /// is known.
+    pub starts_now: bool,
 }
 
-/// Which step answered.
+/// How a track was found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Via {
-    /// `ct_client`.
-    Client,
-    /// `get_track_source_and_metadata`, after `ct_client` failed.
-    Fallback,
-    /// The Lavalink node, after both failed. The caller tells the user.
+    /// A search picked the video for a song known by name: it may be the wrong
+    /// one.
+    Search(MatchVia),
+    /// The user's own link or file.
+    Link,
+    /// The Lavalink node, after everything else failed. The caller tells the
+    /// user.
     Node,
 }
 
@@ -45,10 +52,22 @@ pub enum Via {
 #[derive(Debug)]
 pub struct Found {
     pub source: PlaySource,
-    /// `None` when the lookup produced no metadata, as `ct_client` may not:
+    /// `None` when the lookup produced no metadata:
     /// there is nothing to log, and the track still plays.
     pub metadata: Option<AuxMetadata>,
     pub via: Via,
+}
+
+impl Found {
+    /// The track to queue, asked for by `requester` (`None`: autoplay).
+    #[must_use]
+    pub fn into_track(self, requester: Option<UserId>) -> QueuedTrack {
+        let track = new_track(self.source, self.metadata, requester);
+        match self.via {
+            Via::Search(via) => track.matched(via),
+            Via::Link | Via::Node => track,
+        }
+    }
 }
 
 /// Why a lookup gave no track.
@@ -155,24 +174,6 @@ pub fn note_resolve<T, E: std::fmt::Display>(
     }
 }
 
-/// Record ONE resolve for a track that may have taken two attempts: `first` is the
-/// `ct_client` attempt and `fallback` the `ready_query` attempt, run only when the
-/// first failed. The recorded outcome, failure reason and time are the final
-/// attempt's, over `total` wall time, so a failure the fallback recovered from is
-/// never shown to a user and is not counted.
-pub fn note_resolve_attempts<A, E1: std::fmt::Display, B, E2: std::fmt::Display>(
-    source: Source,
-    first: &Result<A, E1>,
-    fallback: Option<&Result<B, E2>>,
-    total: std::time::Duration,
-) {
-    match (first, fallback) {
-        (Ok(_), _) => crack_metrics::track_resolved(source, ResolveOutcome::Ok, total),
-        (Err(_), Some(last)) => note_resolve(source, last, total),
-        (Err(e), None) => note_resolve(source, &Err::<(), _>(e), total),
-    }
-}
-
 /// Records a lookup step when dropped, so a step cut off by the lookup's time
 /// limit or a cancel is recorded too.
 struct StepTimer {
@@ -207,28 +208,24 @@ async fn timed_step<T, E>(
     result
 }
 
-/// The link a YouTube video query names, if the Lavalink node may be asked
-/// for it when both resolvers fail: a single video link on YouTube's hosts.
-/// Searches, playlists, files and other sites are not.
-#[must_use]
-pub fn lavalink_link(query: &QueryType) -> Option<&str> {
-    match query {
-        QueryType::VideoLink(url) if source_of_url(url) == Source::Youtube => Some(url),
-        _ => None,
-    }
-}
-
-/// The three steps of the local chain, behind a seam so a test touches no
-/// network.
+/// What the local chain asks the outside world, behind a seam so a test
+/// touches no network.
 #[async_trait]
 trait Steps: Send + Sync {
-    /// `ct_client`.
-    async fn client(&self, query: &QueryType) -> Result<ResolvedTrack<'static>, Error>;
-    /// `get_track_source_and_metadata`, as the user's own track.
-    async fn fallback(&self, query: &QueryType) -> Result<TrackReadyData, CrackedError>;
+    /// The video for a song known only by `words`.
+    async fn search(&self, words: &str) -> Result<SongMatch, Error>;
+    /// What YouTube's own API says of the video at `url`: quick, but it does
+    /// not say whether the video can be played.
+    async fn info(&self, url: &str) -> Result<ResolvedTrack<'static>, Error>;
+    /// What yt-dlp says of `url`, with the stream it found on the way as the
+    /// warm input.
+    async fn ytdlp(&self, url: &str) -> Result<Resolved, CrackedError>;
     /// The Lavalink node, when one is configured and connected.
     fn node(&self) -> Option<(Arc<dyn NodeApi>, Route)>;
 }
+
+/// How to play a link, and what is known about it.
+type Resolved = (PlaySource, AuxMetadata);
 
 /// The real steps.
 struct Live {
@@ -237,26 +234,24 @@ struct Live {
 
 #[async_trait]
 impl Steps for Live {
-    async fn client(&self, query: &QueryType) -> Result<ResolvedTrack<'static>, Error> {
-        self.ct_client.resolve_track(query.clone()).await
+    async fn search(&self, words: &str) -> Result<SongMatch, Error> {
+        self.ct_client.find_song(words).await
     }
 
-    async fn fallback(&self, query: &QueryType) -> Result<TrackReadyData, CrackedError> {
-        let qt = NewQueryType(query.clone());
-        let (source, metadata_vec): (PlaySource, Vec<NewAuxMetadata>) =
-            qt.get_track_source_and_metadata(None).await?;
-        let metadata = match metadata_vec.first() {
-            Some(x) => x.clone(),
-            None => {
-                return Err(CrackedError::Other("metadata.first() failed"));
-            },
-        };
-        Ok(TrackReadyData {
-            source,
-            metadata,
-            user_id: None,
-            username: None,
-        })
+    async fn info(&self, url: &str) -> Result<ResolvedTrack<'static>, Error> {
+        self.ct_client.resolve_url(url).await
+    }
+
+    async fn ytdlp(&self, url: &str) -> Result<Resolved, CrackedError> {
+        // A blocked video is refused here, while its details are read, so they
+        // are read through the proxy fallback.
+        let mut input: Input = with_proxy_fallback(
+            ytdl_for_url(http_utils::get_client_old().clone(), url)?.into(),
+            url.to_owned(),
+        );
+        let metadata = input.aux_metadata().await?;
+        let source = PlaySource::warmed(PlayLink::Url(url.to_owned()), warm_input(input));
+        Ok((source, metadata))
     }
 
     fn node(&self) -> Option<(Arc<dyn NodeApi>, Route)> {
@@ -265,7 +260,11 @@ impl Steps for Live {
     }
 }
 
-/// Today's lookup chain, in this process.
+/// The lookup chain, in this process.
+///
+/// A song known by name is searched for once. A video link is asked about in
+/// up to three places, stopping at the first that answers; one that will start
+/// at once skips the first, whose answer would only delay the stream.
 pub struct LocalBackend {
     steps: Arc<dyn Steps>,
 }
@@ -278,20 +277,59 @@ impl LocalBackend {
         }
     }
 
-    /// A queue entry for a link both resolvers failed on, from the Lavalink
-    /// node, when one is configured, connected and the route is not `off`.
-    /// `None` leaves the caller to return the original resolve error; the
-    /// node's own reason is logged (it carries no secret).
-    async fn rescue_on_lavalink(&self, lookup: &Lookup) -> Option<TrackReadyData> {
-        let url = lavalink_link(&lookup.query)?;
+    /// The video for a song known only by `words`.
+    async fn song(&self, words: &str) -> Result<Found, CrackedError> {
+        let found = timed_step(LookupStep::Search, self.steps.search(words))
+            .await
+            .map_err(CrackedError::TrackFail)?;
+        checked(&found.url)?;
+        Ok(Found {
+            source: PlaySource::url(found.url),
+            metadata: Some(found.metadata),
+            via: Via::Search(found.via),
+        })
+    }
+
+    /// The track at `url`.
+    async fn link(&self, url: &str, starts_now: bool) -> Result<Found, CrackedError> {
+        if !starts_now {
+            match timed_step(LookupStep::Info, self.steps.info(url)).await {
+                Ok(resolved) => return found_of_info(&resolved),
+                // 🪤 Say why before falling back: a step that fails on every
+                // play once left no trace.
+                Err(e) => tracing::warn!("no details for {url} from YouTube; asking yt-dlp: {e}"),
+            }
+        }
+        let refused = match timed_step(LookupStep::Ytdlp, self.steps.ytdlp(url)).await {
+            Ok((source, metadata)) => {
+                return Ok(Found {
+                    source,
+                    metadata: Some(metadata),
+                    via: Via::Link,
+                })
+            },
+            Err(e) => e,
+        };
+        // The node may still play it (a signed-in account, a residential IP).
+        // The user keeps yt-dlp's reason otherwise.
+        self.rescue_on_lavalink(url).await.ok_or(refused)
+    }
+
+    /// `url` from the Lavalink node, when it is a YouTube link and one is
+    /// configured, connected and the route is not `off`. `None` leaves the
+    /// caller to return the original error; the node's own reason is logged
+    /// (it carries no secret).
+    async fn rescue_on_lavalink(&self, url: &str) -> Option<Found> {
+        if source_of_url(url) != Source::Youtube {
+            return None;
+        }
         let (node, route) = self.steps.node()?;
-        match timed_step(
-            LookupStep::Node,
-            rescue(node.as_ref(), route, url, None, None),
-        )
-        .await
-        {
-            Ok(ready) => Some(ready),
+        match timed_step(LookupStep::Node, rescue(node.as_ref(), route, url)).await {
+            Ok((source, metadata)) => Some(Found {
+                source,
+                metadata: Some(metadata),
+                via: Via::Node,
+            }),
             Err(reason) => {
                 tracing::warn!("Lavalink could not take {url} either: {reason}");
                 None
@@ -302,72 +340,64 @@ impl LocalBackend {
 
 #[async_trait]
 impl Backend for LocalBackend {
-    /// `ct_client`, then the `ready_query` fallback, then the Lavalink node:
-    /// the same for every track, wherever in the queue it goes.
     async fn resolve(&self, lookup: Lookup) -> Result<Found, LookupError> {
-        let query_type = &lookup.query;
-        let source = source_of(query_type);
         let begin = std::time::Instant::now();
-        let attempt = timed_step(LookupStep::Client, self.steps.client(query_type)).await;
-        let fallback = match &attempt {
-            Ok(_) => None,
-            // 🪤 Say why before falling back. This once matched `e1.into()` as
-            // an `Option` -- always `Some`, since `e1` is a boxed error -- and
-            // dropped it, so a resolver failing on every play left no trace.
-            Err(e1) => {
-                tracing::warn!(
-                    "ct_client could not resolve {query_type:?}, falling back to ready_query: {e1}"
-                );
-                Some(timed_step(LookupStep::Fallback, self.steps.fallback(query_type)).await)
+        let result = match &lookup.query {
+            QueryType::Keywords(words) => self.song(words).await,
+            QueryType::Song(song) => self.song(&song.search_text()).await,
+            QueryType::VideoLink(url) => self.link(url, lookup.starts_now).await,
+            // These two arrive already found.
+            QueryType::File(file) => Ok(Found {
+                source: PlaySource::direct(file.url.to_string()),
+                metadata: Some(AuxMetadata::default()),
+                via: Via::Link,
+            }),
+            QueryType::NewYoutubeDl((ytdl, metadata)) => Ok(found_of_ytdl(ytdl, metadata)),
+            QueryType::Songs(_) | QueryType::PlaylistLink(_) | QueryType::None => {
+                Err(CrackedError::Other(NOT_ONE_TRACK))
             },
         };
-        // Both resolvers failed: the Lavalink node may still play it (a signed-in
-        // account, a residential IP). The user keeps the original error otherwise.
-        let rescued = match &fallback {
-            Some(Err(_)) => self.rescue_on_lavalink(&lookup).await,
-            _ => None,
-        };
-        if let Some(ready) = rescued {
-            crack_metrics::track_resolved(source, ResolveOutcome::Ok, begin.elapsed());
-            return Ok(found_of_ready(ready, Via::Node));
-        }
-        // One resolve per user track: the final outcome over both attempts' wall time.
-        note_resolve_attempts(source, &attempt, fallback.as_ref(), begin.elapsed());
-        match (attempt, fallback) {
-            (Ok(resolved), _) => Ok(found_of_resolved(&resolved)?),
-            (Err(_), Some(readied)) => Ok(found_of_ready(readied?, Via::Fallback)),
-            // The fallback runs exactly when the first attempt failed.
-            (Err(_), None) => Err(CrackedError::Other("no fallback after a failed resolve").into()),
-        }
+        note_resolve(source_of(&lookup.query), &result, begin.elapsed());
+        Ok(result?)
     }
 }
 
-/// A found track from a link-first resolver.
-fn found_of_ready(ready: TrackReadyData, via: Via) -> Found {
-    let TrackReadyData {
-        source, metadata, ..
-    } = ready;
-    let NewAuxMetadata(aux) = metadata;
-    Found {
-        source,
-        metadata: Some(aux),
-        via,
-    }
+/// A list, or nothing, was handed to a lookup, which finds one track.
+const NOT_ONE_TRACK: &str = "That isn't a single track";
+
+/// Check that yt-dlp may be given `url`: a track with any other link would
+/// never play.
+fn checked(url: &str) -> Result<(), CrackedError> {
+    drop(ytdl_for_url(http_utils::get_client_old().clone(), url)?);
+    Ok(())
 }
 
-/// A found track from `ct_client`.
+/// A found track from what YouTube's API said of a link.
 ///
 /// # Errors
-/// The link is not one yt-dlp may be given: the track would never play.
-fn found_of_resolved(resolved: &ResolvedTrack<'static>) -> Result<Found, CrackedError> {
-    // The queue entry is the caller's to make; building one here is the check
-    // that the track can be played.
-    drop(build_track(resolved, http_utils::get_client_old())?);
+/// The link is not one yt-dlp may be given.
+fn found_of_info(resolved: &ResolvedTrack<'static>) -> Result<Found, CrackedError> {
+    let url = resolved.get_url();
+    checked(&url)?;
     Ok(Found {
-        source: PlaySource::url(resolved.get_url()),
+        source: PlaySource::url(url),
         metadata: resolved.metadata.clone(),
-        via: Via::Client,
+        via: Via::Link,
     })
+}
+
+/// A found track from the yt-dlp source a link was already read with, which
+/// rides along so it is not read twice.
+fn found_of_ytdl(ytdl: &YoutubeDl<'static>, metadata: &AuxMetadata) -> Found {
+    let link = match &metadata.source_url {
+        Some(url) => PlayLink::Url(url.clone()),
+        None => PlayLink::Search(metadata.title.clone().unwrap_or_default()),
+    };
+    Found {
+        source: PlaySource::warmed(link, warm_input(ytdl.clone().into())),
+        metadata: Some(metadata.clone()),
+        via: Via::Link,
+    }
 }
 
 /// A backend that answers from a table, for tests of what sits above one.
@@ -503,11 +533,7 @@ mod scripted {
                 title: Some(name.clone()),
                 ..AuxMetadata::default()
             };
-            let via = if script.rescued {
-                Via::Node
-            } else {
-                Via::Client
-            };
+            let via = if script.rescued { Via::Node } else { Via::Link };
             Ok(Found {
                 source: PlaySource::url(format!("https://example.invalid/{name}")),
                 metadata: Some(metadata),
@@ -527,6 +553,7 @@ mod tests {
     use crate::music::player::PlayLink;
     use crack_metrics::{names, testing::capture};
     use serenity::all::GuildId;
+    use songbird::input::HttpRequest;
     use std::sync::Mutex;
     use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -582,24 +609,32 @@ mod tests {
         fn unsubscribe(&self, _: GuildId, _: Subscription) {}
     }
 
-    /// The three steps, scripted; each records that it was asked.
+    /// The steps, scripted. Each records what it was asked; one with no
+    /// answer left panics, so a step asked twice fails the test.
+    #[derive(Default)]
     struct Fake {
-        client: Mutex<Option<Result<ResolvedTrack<'static>, Error>>>,
-        fallback: Mutex<Option<Result<TrackReadyData, CrackedError>>>,
+        search: Mutex<Option<Result<SongMatch, Error>>>,
+        info: Mutex<Option<Result<ResolvedTrack<'static>, Error>>>,
+        ytdlp: Mutex<Option<Result<Resolved, CrackedError>>>,
         node: Option<Arc<Loader>>,
-        calls: Mutex<Vec<&'static str>>,
+        calls: Mutex<Vec<String>>,
     }
 
     impl Fake {
-        fn new(
-            client: Result<ResolvedTrack<'static>, Error>,
-            fallback: Result<TrackReadyData, CrackedError>,
+        fn searching(answer: Result<SongMatch, Error>) -> Self {
+            Self {
+                search: Mutex::new(Some(answer)),
+                ..Self::default()
+            }
+        }
+        fn linking(
+            info: Result<ResolvedTrack<'static>, Error>,
+            ytdlp: Result<Resolved, CrackedError>,
         ) -> Self {
             Self {
-                client: Mutex::new(Some(client)),
-                fallback: Mutex::new(Some(fallback)),
-                node: None,
-                calls: Mutex::default(),
+                info: Mutex::new(Some(info)),
+                ytdlp: Mutex::new(Some(ytdlp)),
+                ..Self::default()
             }
         }
         fn with_node(mut self) -> Self {
@@ -608,65 +643,92 @@ mod tests {
             }));
             self
         }
-        fn calls(&self) -> Vec<&'static str> {
+        fn asked(&self, call: String) {
+            self.calls.lock().unwrap().push(call);
+        }
+        fn calls(&self) -> Vec<String> {
             self.calls.lock().unwrap().clone()
         }
     }
 
+    fn answer<T>(slot: &Mutex<Option<T>>) -> T {
+        slot.lock().unwrap().take().expect("asked once")
+    }
+
     #[async_trait]
     impl Steps for Fake {
-        async fn client(&self, _: &QueryType) -> Result<ResolvedTrack<'static>, Error> {
-            self.calls.lock().unwrap().push("client");
-            self.client
-                .lock()
-                .unwrap()
-                .take()
-                .expect("client asked once")
+        async fn search(&self, words: &str) -> Result<SongMatch, Error> {
+            self.asked(format!("search {words}"));
+            answer(&self.search)
         }
-        async fn fallback(&self, _: &QueryType) -> Result<TrackReadyData, CrackedError> {
-            self.calls.lock().unwrap().push("fallback");
-            self.fallback
-                .lock()
-                .unwrap()
-                .take()
-                .expect("fallback asked once")
+        async fn info(&self, _: &str) -> Result<ResolvedTrack<'static>, Error> {
+            self.asked("info".to_owned());
+            answer(&self.info)
+        }
+        async fn ytdlp(&self, _: &str) -> Result<Resolved, CrackedError> {
+            self.asked("ytdlp".to_owned());
+            answer(&self.ytdlp)
         }
         fn node(&self) -> Option<(Arc<dyn NodeApi>, Route)> {
-            self.calls.lock().unwrap().push("node");
+            self.asked("node".to_owned());
             let node: Arc<dyn NodeApi> = self.node.clone()?;
             Some((node, Route::Fallback))
         }
     }
 
-    fn resolved(title: &str) -> ResolvedTrack<'static> {
-        ResolvedTrack {
-            metadata: Some(AuxMetadata {
-                title: Some(title.to_owned()),
-                source_url: Some(format!("https://www.youtube.com/watch?v={title}")),
-                ..AuxMetadata::default()
-            }),
-            ..ResolvedTrack::default()
+    fn named(title: &str) -> AuxMetadata {
+        AuxMetadata {
+            title: Some(title.to_owned()),
+            source_url: Some(url_of(title)),
+            ..AuxMetadata::default()
         }
     }
 
-    fn ready(title: &str) -> TrackReadyData {
-        TrackReadyData {
-            source: PlaySource::url(format!("https://www.youtube.com/watch?v={title}")),
-            metadata: NewAuxMetadata(AuxMetadata {
-                title: Some(title.to_owned()),
-                ..AuxMetadata::default()
-            }),
-            user_id: None,
-            username: None,
+    fn url_of(title: &str) -> String {
+        format!("https://www.youtube.com/watch?v={title}")
+    }
+
+    fn hit(title: &str) -> SongMatch {
+        SongMatch {
+            url: url_of(title),
+            metadata: named(title),
+            via: MatchVia::Ytdlp,
         }
+    }
+
+    fn details(title: &str) -> ResolvedTrack<'static> {
+        ResolvedTrack::default().with_metadata(named(title))
+    }
+
+    fn streamed(title: &str) -> Resolved {
+        let warm = warm_input(HttpRequest::new(reqwest::Client::new(), url_of(title)).into());
+        (
+            PlaySource::warmed(PlayLink::Url(url_of(title)), warm),
+            named(title),
+        )
     }
 
     fn broken() -> Error {
         "operation timed out".into()
     }
 
+    fn gated() -> CrackedError {
+        CrackedError::Other("sign in")
+    }
+
     fn lookup(query: QueryType) -> Lookup {
-        Lookup { query }
+        Lookup {
+            query,
+            starts_now: false,
+        }
+    }
+
+    fn words(words: &str) -> Lookup {
+        lookup(QueryType::Keywords(words.to_owned()))
+    }
+
+    fn video() -> Lookup {
+        lookup(QueryType::VideoLink(VIDEO.to_owned()))
     }
 
     fn over(steps: &Arc<Fake>) -> LocalBackend {
@@ -674,96 +736,187 @@ mod tests {
         LocalBackend { steps }
     }
 
-    fn link_of(found: Found) -> PlayLink {
-        found.source.link
+    fn title_of(found: &Found) -> Option<&str> {
+        found.metadata.as_ref()?.title.as_deref()
     }
 
     #[tokio::test]
-    async fn the_client_answers_first_and_nothing_else_is_asked() {
-        let fake = Arc::new(Fake::new(Ok(resolved("one")), Ok(ready("two"))));
+    async fn a_song_is_searched_for_once_and_says_which_search_found_it() {
+        let song = crack_types::Hint {
+            title: "Under Pressure".into(),
+            artists: vec!["Queen".into(), "David Bowie".into()],
+            ..crack_types::Hint::default()
+        };
+        let asked = song.search_text();
+        for query in [QueryType::Song(song), QueryType::Keywords(asked.clone())] {
+            let fake = Arc::new(Fake::searching(Ok(hit("up"))));
+            let found = over(&fake).resolve(lookup(query)).await.expect("found");
+            assert_eq!(found.via, Via::Search(MatchVia::Ytdlp));
+            assert_eq!(title_of(&found), Some("up"));
+            assert_eq!(found.source.link, PlayLink::Url(url_of("up")));
+            assert_eq!(fake.calls(), [format!("search {asked}")]);
+        }
+    }
+
+    /// The two resolvers used to search for the same words one after the
+    /// other, each with both searchers: four searches to say "not found".
+    #[tokio::test]
+    async fn a_song_that_is_not_found_is_not_searched_for_again() {
+        let fake = Arc::new(Fake::searching(Err("no results found".into())).with_node());
+        let error = over(&fake)
+            .resolve(words("nothing like it"))
+            .await
+            .expect_err("not found");
+        assert_eq!(error.to_string(), "no results found");
+        assert_eq!(fake.calls(), ["search nothing like it"]);
+    }
+
+    /// What a search answers is untrusted: only an http(s) link may reach
+    /// yt-dlp.
+    #[tokio::test]
+    async fn a_hit_that_is_not_a_link_is_refused() {
+        let fake = Arc::new(Fake::searching(Ok(SongMatch {
+            url: "--exec=true".into(),
+            ..hit("x")
+        })));
+        assert!(over(&fake).resolve(words("x")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_link_is_read_from_youtube_first() {
+        let fake = Arc::new(Fake::linking(Ok(details("one")), Ok(streamed("two"))));
+        let found = over(&fake).resolve(video()).await.expect("found");
+        assert_eq!(found.via, Via::Link);
+        assert_eq!(title_of(&found), Some("one"));
+        assert!(found.source.warm.is_none());
+        assert_eq!(fake.calls(), ["info"]);
+    }
+
+    /// The details from YouTube are of no use to a track that starts as soon
+    /// as it is found: yt-dlp has to run before it can be heard either way, and
+    /// what it finds rides along so it runs once.
+    #[tokio::test]
+    async fn a_link_that_starts_now_goes_straight_to_yt_dlp_and_keeps_its_stream() {
+        let fake = Arc::new(Fake::linking(Ok(details("one")), Ok(streamed("two"))));
         let found = over(&fake)
-            .resolve(lookup(QueryType::Keywords("one".into())))
+            .resolve(Lookup {
+                starts_now: true,
+                ..video()
+            })
             .await
             .expect("found");
-        assert_eq!(found.via, Via::Client);
-        assert_eq!(fake.calls(), ["client"]);
+        assert_eq!(title_of(&found), Some("two"));
+        assert!(found.source.warm.is_some(), "yt-dlp would run again");
+        assert_eq!(fake.calls(), ["ytdlp"]);
     }
 
     #[tokio::test]
-    async fn a_failed_client_falls_back() {
-        let fake = Arc::new(Fake::new(Err(broken()), Ok(ready("two"))));
-        let found = over(&fake)
-            .resolve(lookup(QueryType::Keywords("two".into())))
-            .await
-            .expect("found");
-        assert_eq!(found.via, Via::Fallback);
-        assert_eq!(fake.calls(), ["client", "fallback"]);
-        let metadata = found.metadata.clone().expect("metadata");
-        assert_eq!(metadata.title.as_deref(), Some("two"));
-        assert_eq!(
-            link_of(found),
-            PlayLink::Url("https://www.youtube.com/watch?v=two".to_owned())
-        );
+    async fn a_link_youtube_says_nothing_of_is_read_by_yt_dlp() {
+        let fake = Arc::new(Fake::linking(Err(broken()), Ok(streamed("two"))));
+        let found = over(&fake).resolve(video()).await.expect("found");
+        assert_eq!(found.via, Via::Link);
+        assert_eq!(title_of(&found), Some("two"));
+        assert_eq!(fake.calls(), ["info", "ytdlp"]);
     }
 
     #[tokio::test]
-    async fn both_failing_asks_the_node_for_a_youtube_video_link() {
-        let fake =
-            Arc::new(Fake::new(Err(broken()), Err(CrackedError::Other("sign in"))).with_node());
-        let found = over(&fake)
-            .resolve(lookup(QueryType::VideoLink(VIDEO.into())))
-            .await
-            .expect("the node took it");
-        assert_eq!(found.via, Via::Node);
-        let metadata = found.metadata.clone().expect("metadata");
-        assert_eq!(metadata.title.as_deref(), Some("A Gated Song"));
-        assert_eq!(link_of(found), PlayLink::Lavalink(VIDEO.to_owned()));
-        let node = fake.node.as_ref().unwrap();
-        assert_eq!(node.asked.lock().unwrap().as_slice(), [VIDEO]);
-    }
-
-    #[tokio::test]
-    async fn both_failing_on_a_search_or_playlist_never_asks_the_node() {
-        for query in [
-            QueryType::Keywords("a song".into()),
-            QueryType::PlaylistLink("https://www.youtube.com/playlist?list=PL1".into()),
-        ] {
-            let fake = Arc::new(
-                Fake::new(Err(broken()), Err(CrackedError::Other("no results"))).with_node(),
-            );
-            let error = over(&fake)
-                .resolve(lookup(query))
+    async fn the_node_is_asked_for_a_youtube_link_nothing_else_could_read() {
+        for starts_now in [false, true] {
+            let fake = Arc::new(Fake::linking(Err(broken()), Err(gated())).with_node());
+            let found = over(&fake)
+                .resolve(Lookup {
+                    starts_now,
+                    ..video()
+                })
                 .await
-                .expect_err("an error");
-            assert_eq!(
-                error.to_string(),
-                CrackedError::Other("no results").to_string()
-            );
-            assert_eq!(fake.calls(), ["client", "fallback"]);
-            assert!(fake.node.as_ref().unwrap().asked.lock().unwrap().is_empty());
+                .expect("the node took it");
+            assert_eq!(found.via, Via::Node);
+            assert_eq!(title_of(&found), Some("A Gated Song"));
+            assert_eq!(found.source.link, PlayLink::Lavalink(VIDEO.to_owned()));
+            let node = fake.node.as_ref().unwrap();
+            assert_eq!(node.asked.lock().unwrap().as_slice(), [VIDEO]);
         }
     }
 
     #[tokio::test]
-    async fn both_failing_with_no_node_returns_the_fallbacks_error() {
-        let fake = Arc::new(Fake::new(
-            Err(broken()),
-            Err(CrackedError::Other("sign in")),
-        ));
+    async fn the_node_is_never_asked_for_another_sites_link() {
+        let fake = Arc::new(Fake::linking(Err(broken()), Err(gated())).with_node());
         let error = over(&fake)
-            .resolve(lookup(QueryType::VideoLink(VIDEO.into())))
+            .resolve(lookup(QueryType::VideoLink(
+                "https://soundcloud.com/a/b".into(),
+            )))
             .await
             .expect_err("an error");
+        assert_eq!(error.to_string(), "sign in");
+        assert_eq!(fake.calls(), ["info", "ytdlp"]);
+    }
+
+    #[tokio::test]
+    async fn with_no_node_the_user_is_told_why_yt_dlp_refused() {
+        let fake = Arc::new(Fake::linking(Err(broken()), Err(gated())));
+        let error = over(&fake).resolve(video()).await.expect_err("an error");
+        assert_eq!(error.to_string(), "sign in");
+        assert_eq!(fake.calls(), ["info", "ytdlp", "node"]);
+    }
+
+    /// A list is taken apart before its songs are looked up.
+    #[tokio::test]
+    async fn a_list_is_not_one_track() {
+        for query in [
+            QueryType::PlaylistLink("https://www.youtube.com/playlist?list=PL1".into()),
+            QueryType::Songs(vec![crack_types::Hint::default()]),
+            QueryType::None,
+        ] {
+            let fake = Arc::new(Fake::default());
+            assert!(over(&fake).resolve(lookup(query)).await.is_err());
+            assert!(fake.calls().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_link_already_read_by_yt_dlp_is_not_read_again() {
+        let ytdl = ytdl_for_url(reqwest::Client::new(), "https://soundcloud.com/a/b").unwrap();
+        let metadata = AuxMetadata {
+            source_url: Some("https://soundcloud.com/a/b".into()),
+            ..named("a song")
+        };
+        let fake = Arc::new(Fake::default());
+        let found = over(&fake)
+            .resolve(lookup(QueryType::NewYoutubeDl((ytdl, metadata))))
+            .await
+            .expect("found");
         assert_eq!(
-            error.to_string(),
-            CrackedError::Other("sign in").to_string()
+            found.source.link,
+            PlayLink::Url("https://soundcloud.com/a/b".into())
         );
-        assert_eq!(fake.calls(), ["client", "fallback", "node"]);
+        assert!(found.source.warm.is_some());
+        assert_eq!(title_of(&found), Some("a song"));
+        assert!(fake.calls().is_empty());
+    }
+
+    #[test]
+    fn only_a_searched_song_is_queued_as_matched() {
+        let entry = |via| {
+            Found {
+                source: PlaySource::url(VIDEO),
+                metadata: None,
+                via,
+            }
+            .into_track(None)
+            .into_new_entry()
+            .entry
+        };
+        assert_eq!(
+            entry(Via::Search(MatchVia::Rusty)).matched,
+            Some(MatchVia::Rusty)
+        );
+        assert_eq!(entry(Via::Link).matched, None);
+        assert_eq!(entry(Via::Node).matched, None);
     }
 
     fn counted(
         fake: Fake,
-        query: QueryType,
+        lookup: Lookup,
     ) -> (Result<Found, LookupError>, crack_metrics::testing::Captured) {
         let fake = Arc::new(fake);
         let backend = over(&fake);
@@ -771,7 +924,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        capture(|| rt.block_on(backend.resolve(lookup(query))))
+        capture(|| rt.block_on(backend.resolve(lookup)))
     }
 
     #[test]
@@ -785,7 +938,7 @@ mod tests {
             rt.block_on(async {
                 // As `Resolver::run` drops a lookup at its limit.
                 let hung =
-                    timed_step::<(), CrackedError>(LookupStep::Client, std::future::pending());
+                    timed_step::<(), CrackedError>(LookupStep::Search, std::future::pending());
                 assert!(
                     tokio::time::timeout(std::time::Duration::from_secs(60), hung)
                         .await
@@ -796,7 +949,7 @@ mod tests {
         let samples = |outcome| {
             c.histogram(
                 names::LOOKUP_STEP_DURATION,
-                &[("step", "client"), ("outcome", outcome)],
+                &[("step", "search"), ("outcome", outcome)],
             )
         };
         assert_eq!(samples("cut_off"), [60.0]);
@@ -805,106 +958,48 @@ mod tests {
     }
 
     #[test]
-    fn one_resolve_is_counted_over_both_attempts() {
+    fn a_link_counts_as_one_resolve_however_many_steps_it_took() {
+        let resolves = |c: &crack_metrics::testing::Captured, outcome| {
+            c.counter(
+                names::TRACK_RESOLVES,
+                &[("source", "youtube"), ("outcome", outcome)],
+            )
+        };
+        let failures = |c: &crack_metrics::testing::Captured, reason| {
+            c.counter(
+                names::TRACK_FAILURES,
+                &[("source", "youtube"), ("reason", reason)],
+            )
+        };
+
+        let (found, c) = counted(Fake::linking(Err(broken()), Ok(streamed("two"))), video());
+        assert!(found.is_ok());
+        assert_eq!(resolves(&c, "ok"), Some(1));
+        assert_eq!(resolves(&c, "error"), None);
+        assert!(c.series().iter().all(|(n, _)| n != names::TRACK_FAILURES));
+
+        // The node's answer is an answer.
         let (found, c) = counted(
-            Fake::new(Err(broken()), Ok(ready("two"))),
-            QueryType::Keywords("two".into()),
+            Fake::linking(Err(broken()), Err(gated())).with_node(),
+            video(),
         );
         assert!(found.is_ok());
-        assert_eq!(
-            c.counter(
-                names::TRACK_RESOLVES,
-                &[("source", "youtube"), ("outcome", "ok")]
-            ),
-            Some(1)
-        );
-        assert_eq!(
-            c.counter(
-                names::TRACK_RESOLVES,
-                &[("source", "youtube"), ("outcome", "error")]
-            ),
-            None
-        );
+        assert_eq!(resolves(&c, "ok"), Some(1));
         assert!(c.series().iter().all(|(n, _)| n != names::TRACK_FAILURES));
 
+        // The last step's reason, not the first's timeout.
         let (found, c) = counted(
-            Fake::new(
+            Fake::linking(
                 Err(broken()),
-                Err(CrackedError::Other("no results found for 'x'")),
+                Err(CrackedError::Other("Sign in to confirm your age")),
             ),
-            QueryType::Keywords("x".into()),
+            video(),
         );
         assert!(found.is_err());
-        assert_eq!(
-            c.counter(
-                names::TRACK_RESOLVES,
-                &[("source", "youtube"), ("outcome", "error")]
-            ),
-            Some(1)
-        );
-        assert_eq!(
-            c.counter(
-                names::TRACK_RESOLVES,
-                &[("source", "youtube"), ("outcome", "ok")]
-            ),
-            None
-        );
-        assert_eq!(
-            c.counter(
-                names::TRACK_FAILURES,
-                &[("source", "youtube"), ("reason", "no_results")]
-            ),
-            Some(1)
-        );
-        assert_eq!(
-            c.counter(
-                names::TRACK_FAILURES,
-                &[("source", "youtube"), ("reason", "timeout")]
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn a_node_rescue_counts_one_ok_resolve_and_no_failure() {
-        let (found, c) = counted(
-            Fake::new(Err(broken()), Err(CrackedError::Other("sign in"))).with_node(),
-            QueryType::VideoLink(VIDEO.into()),
-        );
-        assert_eq!(found.ok().map(|f| f.via), Some(Via::Node));
-        assert_eq!(
-            c.counter(
-                names::TRACK_RESOLVES,
-                &[("source", "youtube"), ("outcome", "ok")]
-            ),
-            Some(1)
-        );
-        assert!(c.series().iter().all(|(n, _)| n != names::TRACK_FAILURES));
-    }
-
-    #[tokio::test]
-    async fn each_step_returns_its_link_and_metadata_and_no_requester() {
-        let fake = Arc::new(Fake::new(Ok(resolved("one")), Ok(ready("two"))));
-        let found = over(&fake)
-            .resolve(lookup(QueryType::Keywords("one".into())))
-            .await
-            .expect("found");
-        assert_eq!(found.via, Via::Client);
-        assert_eq!(
-            found.metadata.expect("metadata").title.as_deref(),
-            Some("one")
-        );
-
-        let fake = Arc::new(Fake::new(Err(broken()), Ok(ready("two"))));
-        let found = over(&fake)
-            .resolve(lookup(QueryType::Keywords("two".into())))
-            .await
-            .expect("found");
-        assert_eq!(found.via, Via::Fallback);
-        assert_eq!(
-            found.metadata.expect("metadata").title.as_deref(),
-            Some("two")
-        );
+        assert_eq!(resolves(&c, "error"), Some(1));
+        assert_eq!(resolves(&c, "ok"), None);
+        assert_eq!(failures(&c, "gated"), Some(1));
+        assert_eq!(failures(&c, "timeout"), None);
     }
 
     #[test]
@@ -939,34 +1034,12 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn a_client_track_with_no_metadata_has_none() {
-        let bare = ResolvedTrack {
-            metadata: None,
-            search_video: None,
-            ..resolved("x")
-        };
-        let bare = ResolvedTrack {
-            details: None,
-            ..bare
-        };
-        // No metadata and no details: the link is the unknown-URL stand-in,
-        // which is still an http(s) link.
-        let fake = Arc::new(Fake::new(Ok(bare), Ok(ready("two"))));
-        let found = over(&fake)
-            .resolve(lookup(QueryType::Keywords("x".into())))
-            .await
-            .expect("found");
-        assert_eq!(found.via, Via::Client);
-        assert!(found.metadata.is_none());
-    }
-
     #[tokio::test(start_paused = true)]
     async fn the_scripted_backend_answers_delays_and_records() {
         let backend = ScriptedBackend::new()
             .delay("slow", std::time::Duration::from_secs(5))
             .failing("bad");
-        let ask = |q: &str| lookup(QueryType::Keywords(q.into()));
+        let ask = words;
 
         let found = backend.resolve(ask("fast")).await.expect("found");
         assert_eq!(
@@ -988,7 +1061,7 @@ mod tests {
         let backend = ScriptedBackend::new().hanging("stuck");
         let asked = tokio::time::timeout(
             std::time::Duration::from_secs(60),
-            backend.resolve(lookup(QueryType::Keywords("stuck".into()))),
+            backend.resolve(words("stuck")),
         )
         .await;
         assert!(asked.is_err());

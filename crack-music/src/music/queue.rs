@@ -13,8 +13,9 @@ use crate::music::{
     QueueGuard,
 };
 use crack_common::errors::CrackedError;
+use crack_metrics::MatchVia;
 use crack_testing::ResolvedTrack;
-use crack_types::{ytdl_for_url, NewAuxMetadata};
+use crack_types::ytdl_for_url;
 use serenity::all::{ChannelId, UserId};
 use songbird::input::AuxMetadata;
 use std::time::Duration;
@@ -363,15 +364,6 @@ pub async fn enqueue_resolved_track_next(
         .ok_or_else(|| CrackedError::Other("the track was not queued"))
 }
 
-/// Data needed to queue a track.
-/// TODO: This is mostly become redundant with ResolvedTrack, need to clean this up.
-pub struct TrackReadyData {
-    pub source: PlaySource,
-    pub metadata: NewAuxMetadata,
-    pub user_id: Option<UserId>,
-    pub username: Option<String>,
-}
-
 /// One track to queue, with how to play it. Made by [`new_track`].
 pub struct QueuedTrack(NewEntry);
 
@@ -379,6 +371,13 @@ impl QueuedTrack {
     /// The entry readers will see, and how it is played.
     pub(crate) fn into_new_entry(self) -> NewEntry {
         self.0
+    }
+
+    /// The track was picked by a search, `via` which.
+    #[must_use]
+    pub(crate) fn matched(mut self, via: MatchVia) -> Self {
+        self.0.entry.matched = Some(via);
+        self
     }
 
     /// The id the track will have in the queue.
@@ -619,25 +618,13 @@ pub async fn enqueue_playing_back(
     PlayingTrack::of_queue_entry(queue.clone(), id)
 }
 
-/// Enqueue an already-resolved source at the back of the queue. Used by
-/// autoplay in the global track-end handler.
-///
-/// `preload` is ignored (it stays in the signature for the callers): the queue
-/// derives it from `metadata`.
-///
-/// `metadata` goes into the entry as it is built, not afterwards: see
-/// [`new_track`]. An autoplayed track has no requester.
+/// Queue one track at the back. Used by autoplay in the global track-end
+/// handler.
 ///
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild. That is what makes forgetting a `GP_BLOCKED_COMMANDS` entry a worse
 /// error message rather than a corrupted `/gp` round.
-pub async fn enqueue_input_back(
-    guard: &QueueGuard,
-    source: PlaySource,
-    metadata: Option<AuxMetadata>,
-    _preload: Option<Duration>,
-) -> QueueEntry {
-    let track = new_track(source, metadata, None);
+pub async fn enqueue_track_back(guard: &QueueGuard, track: QueuedTrack) -> QueueEntry {
     let entry = track.0.entry.clone();
     let added = push_one(guard.queue(), track.0);
     record_add(guard, &added, AddAt::Back).await;
@@ -660,7 +647,7 @@ pub async fn force_skip_top_track(guard: &QueueGuard) -> Result<QueueView, Crack
     // in between empties the queue first. Nothing left to skip is already
     // skipped; everything below is safe on an empty queue.
     let queue = guard.queue();
-    if let Some(skipped) = queue.skip_current() {
+    if let Some(skipped) = queue.skip_current(guard.actor().user()) {
         guard
             .record(Action::Skip {
                 track: Some(track_ref_of(&skipped)),
@@ -1375,11 +1362,13 @@ mod test {
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
             .unwrap();
-        let auto = enqueue_input_back(
+        let auto = enqueue_track_back(
             &guard,
-            PlaySource::url("https://example.invalid/a"),
-            Some(titled("Auto Pick")),
-            None,
+            new_track(
+                PlaySource::url("https://example.invalid/a"),
+                Some(titled("Auto Pick")),
+                None,
+            ),
         )
         .await;
         let asked = enqueue_resolved_track_next(
@@ -1454,18 +1443,18 @@ mod test {
             .await
             .unwrap();
 
-        let titled_track = enqueue_input_back(
+        let titled_track = enqueue_track_back(
             &guard,
-            PlaySource::url("https://example.invalid/a"),
-            Some(titled("Want You Bad")),
-            None,
+            new_track(
+                PlaySource::url("https://example.invalid/a"),
+                Some(titled("Want You Bad")),
+                None,
+            ),
         )
         .await;
-        let untitled_track = enqueue_input_back(
+        let untitled_track = enqueue_track_back(
             &guard,
-            PlaySource::url("https://example.invalid/b"),
-            None,
-            None,
+            new_track(PlaySource::url("https://example.invalid/b"), None, None),
         )
         .await;
 

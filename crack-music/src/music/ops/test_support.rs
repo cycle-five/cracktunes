@@ -4,7 +4,7 @@ use crate::music::{
     audit::{Action, Actor, AuditEvent, BotReason},
     guild_queue::Queues,
     player::{FakePlayer, PlaySource},
-    queue::enqueue_input_back,
+    queue::{enqueue_track_back, new_track},
     PlaybackOwner,
 };
 use crate::music::{surface::Surface, MusicData};
@@ -79,11 +79,13 @@ pub async fn queue_on(data: &MusicData, n: usize) -> Vec<uuid::Uuid> {
         .await
         .unwrap();
     for i in 0..n {
-        let h = enqueue_input_back(
+        let h = enqueue_track_back(
             &guard,
-            PlaySource::url(format!("https://example.invalid/{i}")),
-            Some(titled(&format!("t{i}"))),
-            None,
+            new_track(
+                PlaySource::url(format!("https://example.invalid/{i}")),
+                Some(titled(&format!("t{i}"))),
+                None,
+            ),
         )
         .await;
         ids.push(h.id);

@@ -1,8 +1,9 @@
 //! The `/metrics` listener: a Prometheus recorder plus a tiny axum server on its own port.
 
 use crate::labels::{
-    EndOutcome, FailureReason, GatewayEvent, ProxyOutcome, RequestOutcome, ResolveOutcome,
-    SearchFallbackOutcome, SearchFallbackReason, SleevenoteServed, Source, SuggestionLabelOutcome,
+    EndOutcome, FailureReason, GatewayEvent, MatchFate, MatchVia, ProxyOutcome, RequestOutcome,
+    ResolveOutcome, SearchFallbackOutcome, SearchFallbackReason, SleevenoteServed, Source,
+    SuggestionLabelOutcome,
 };
 use crate::names;
 use axum::{extract::State, routing::get, Router};
@@ -172,6 +173,12 @@ fn zero_counters() {
             .increment(0);
         }
     }
+    for via in MatchVia::ALL {
+        for fate in MatchFate::ALL {
+            counter!(names::MATCHED_SONGS, "via" => via.as_str(), "fate" => fate.as_str())
+                .increment(0);
+        }
+    }
     for outcome in EndOutcome::ALL {
         counter!(names::TRACKS_ENDED, "outcome" => outcome.as_str()).increment(0);
     }
@@ -325,6 +332,10 @@ fn describe_all() {
         names::FIRST_AUDIO,
         Unit::Seconds,
         "Time from a queue playing nothing to its next track becoming playable."
+    );
+    describe_counter!(
+        names::MATCHED_SONGS,
+        "Songs matched by a search that ended without failing, by search and fate."
     );
     describe_counter!(
         names::SUGGESTION_LABEL,

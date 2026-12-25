@@ -2,7 +2,7 @@
 //! queued, clear autoplay's buffer and redraw the queue messages. The
 //! primitives they call stay in `queue.rs`, which re-exports this file.
 
-use super::queue::{new_track, ListLoad, QueuedTrack};
+use super::queue::{ListLoad, QueuedTrack};
 use crate::music::from_ctx::ActorFromCtx;
 use crate::{
     errors::CrackedError,
@@ -308,6 +308,7 @@ async fn lookup_and_settle<S: ReplySink>(
     };
     let lookup = Lookup {
         query: query_type.clone(),
+        starts_now: r.starts_now(),
     };
     let notice = Noticing::new(sink);
     let queued = match data.resolver.run(job, lookup).await {
@@ -321,7 +322,7 @@ async fn lookup_and_settle<S: ReplySink>(
             if let Some(metadata) = found.metadata.clone() {
                 log(metadata, Some(ask.user), Some(ask.username.to_owned()));
             }
-            Ok(new_track(found.source, found.metadata, Some(ask.user)))
+            Ok(found.into_track(Some(ask.user)))
         },
     };
     let played = settle(data, actor, r, queued).await;
@@ -333,8 +334,7 @@ async fn lookup_and_settle<S: ReplySink>(
 
 /// Resolve `query_type` and put the track in the place `r` holds.
 ///
-/// The resolve is the slow leg (8-15s cold via `ct_client`, or the
-/// fallback resolver) and runs with no lease held: the lease is taken
+/// The resolve is the slow leg (seconds, when yt-dlp is asked) and runs with no lease held: the lease is taken
 /// again only for the fill. On an error the place is given up and the error
 /// returned.
 ///
@@ -545,7 +545,10 @@ where
                 place: Some(r.id()),
                 label: label.clone(),
             };
-            let lookup = Lookup { query };
+            let lookup = Lookup {
+                query,
+                starts_now: r.starts_now(),
+            };
             let result = data.resolver.run(job, lookup).await;
             if let Ok(found) = &result {
                 notice.saw(found.via).await;
@@ -609,7 +612,7 @@ where
                         if let Some(metadata) = found.metadata.clone() {
                             log(metadata, Some(user), Some(username.clone()));
                         }
-                        let track = new_track(found.source, found.metadata, Some(user));
+                        let track = found.into_track(Some(user));
                         match settle(data, actor.clone(), r, Ok(track)).await {
                             Ok(PlayedInto::Queued(_)) => {
                                 outcome.queued += 1;
@@ -891,7 +894,7 @@ mod play_history_wiring_tests {
             Primitive("caller: gp.rs, which keeps submissions out of history before the reveal"),
         ),
         (
-            "enqueue_input_back",
+            "enqueue_track_back",
             Primitive(
                 "caller: track_end.rs autoplay. ⚠️ KNOWN GAP: an autoplayed track \
                  is not logged. Autoplay is live again through crack-musicreco \
@@ -1043,7 +1046,7 @@ mod play_history_wiring_tests {
 mod metrics_tests {
     use super::*;
     use crack_metrics::{names, testing::capture};
-    use crack_music::music::lookup::{note_resolve, note_resolve_attempts, source_of_url};
+    use crack_music::music::lookup::{note_resolve, source_of_url};
     use crack_types::Attachment;
 
     fn attachment() -> Attachment {
@@ -1113,87 +1116,6 @@ mod metrics_tests {
         );
     }
 
-    fn attempts(
-        first: Result<u8, &str>,
-        fallback: Option<Result<u8, &str>>,
-    ) -> crack_metrics::testing::Captured {
-        let ((), c) = capture(|| {
-            note_resolve_attempts(
-                Source::Youtube,
-                &first,
-                fallback.as_ref(),
-                std::time::Duration::from_millis(300),
-            );
-        });
-        c
-    }
-
-    #[test]
-    fn a_recovered_fallback_records_one_ok_resolve_and_no_failure() {
-        let c = attempts(Err("operation timed out"), Some(Ok(1)));
-        let ok = [("source", "youtube"), ("outcome", "ok")];
-        assert_eq!(c.counter(names::TRACK_RESOLVES, &ok), Some(1));
-        assert_eq!(
-            c.counter(
-                names::TRACK_RESOLVES,
-                &[("source", "youtube"), ("outcome", "error")]
-            ),
-            None
-        );
-        assert!(c.series().iter().all(|(n, _)| n != names::TRACK_FAILURES));
-        assert_eq!(
-            c.histogram(names::TRACK_RESOLVE_DURATION, &[("source", "youtube")]),
-            vec![0.3]
-        );
-    }
-
-    #[test]
-    fn a_failed_fallback_records_one_error_with_the_fallbacks_reason() {
-        let c = attempts(
-            Err("operation timed out"),
-            Some(Err("no results found for 'x'")),
-        );
-        assert_eq!(
-            c.counter(
-                names::TRACK_RESOLVES,
-                &[("source", "youtube"), ("outcome", "error")]
-            ),
-            Some(1)
-        );
-        assert_eq!(
-            c.counter(
-                names::TRACK_FAILURES,
-                &[("source", "youtube"), ("reason", "no_results")]
-            ),
-            Some(1)
-        );
-        assert_eq!(
-            c.counter(
-                names::TRACK_FAILURES,
-                &[("source", "youtube"), ("reason", "timeout")]
-            ),
-            None
-        );
-        assert_eq!(
-            c.histogram(names::TRACK_RESOLVE_DURATION, &[("source", "youtube")])
-                .len(),
-            1
-        );
-    }
-
-    #[test]
-    fn a_first_attempt_that_works_records_one_ok_resolve() {
-        let c = attempts(Ok(1), None);
-        assert_eq!(
-            c.counter(
-                names::TRACK_RESOLVES,
-                &[("source", "youtube"), ("outcome", "ok")]
-            ),
-            Some(1)
-        );
-        assert!(c.series().iter().all(|(n, _)| n != names::TRACK_FAILURES));
-    }
-
     #[test]
     fn a_good_resolve_records_ok_and_no_failure_series() {
         let good: Result<u8, String> = Ok(1);
@@ -1214,30 +1136,6 @@ mod metrics_tests {
 #[cfg(test)]
 mod lavalink_rescue_tests {
     use super::*;
-    use crack_music::music::lookup::lavalink_link;
-
-    #[test]
-    fn only_a_youtube_video_link_goes_to_the_node() {
-        let yt = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
-        assert_eq!(
-            lavalink_link(&QueryType::VideoLink(yt.to_owned())),
-            Some(yt)
-        );
-        let short = "https://youtu.be/dQw4w9WgXcQ";
-        assert_eq!(
-            lavalink_link(&QueryType::VideoLink(short.to_owned())),
-            Some(short)
-        );
-        for other in [
-            QueryType::VideoLink("https://soundcloud.com/a/b".to_owned()),
-            QueryType::VideoLink("https://cdn.discordapp.com/a.mp3".to_owned()),
-            QueryType::Keywords("never gonna".to_owned()),
-            QueryType::PlaylistLink("https://www.youtube.com/playlist?list=PL1".to_owned()),
-            QueryType::None,
-        ] {
-            assert_eq!(lavalink_link(&other), None, "{other:?}");
-        }
-    }
 
     #[test]
     fn the_rescue_notice_carries_the_donation_link_when_one_is_set() {
@@ -1502,6 +1400,34 @@ mod backend_tests {
         .await;
         assert!(matches!(played, Ok(PlayedInto::Queued(_))), "{played:?}");
         assert_eq!(scripted.asked(), ["song"]);
+    }
+
+    /// The lookup is told when the queue is waiting for it, so a link's stream
+    /// is got ready while it is looked up.
+    #[tokio::test]
+    async fn only_a_song_the_idle_queue_waits_for_is_looked_up_to_start_now() {
+        let scripted = Arc::new(ScriptedBackend::new());
+        let data = data_over(&scripted);
+        for name in ["first", "second"] {
+            let query = QueryType::Keywords(name.into());
+            let guard = data
+                .lock_queue(GUILD, PlaybackOwner::Free, actor())
+                .await
+                .unwrap();
+            let r = hold(&guard, USER, &query, Place::Next).await;
+            drop(guard);
+            let ask = Ask {
+                guild: GUILD,
+                user: USER,
+                username: "Ada",
+            };
+            let replies = FakeReplies::default();
+            lookup_and_settle(&data, &replies, actor(), r, ask, &query, |_, _, _| {})
+                .await
+                .expect("queued");
+        }
+        let starts: Vec<bool> = scripted.lookups().iter().map(|l| l.starts_now).collect();
+        assert_eq!(starts, [true, false]);
     }
 
     #[tokio::test]
@@ -2215,6 +2141,7 @@ mod list_tests {
         };
         let lookup = |label: &str| Lookup {
             query: QueryType::Keywords(label.to_owned()),
+            starts_now: false,
         };
         let before = tokio::time::Instant::now();
         let (a, b) = tokio::join!(
