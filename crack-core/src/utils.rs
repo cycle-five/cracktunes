@@ -488,16 +488,6 @@ pub async fn create_paged_embed(
     Ok(())
 }
 
-/// Split a str into chunks
-pub fn split_string_into_chunks(string: &str, chunk_size: usize) -> Vec<String> {
-    string
-        .chars()
-        .collect::<Vec<char>>()
-        .chunks(chunk_size)
-        .map(|chunk| chunk.iter().collect())
-        .collect()
-}
-
 /// Splits a String chunks of a given size, but tries to split on a newline if possible.
 pub fn split_string_into_chunks_newline(string: &str, chunk_size: usize) -> Vec<String> {
     let mut chunks = Vec::new();
@@ -531,15 +521,6 @@ pub fn split_string_into_chunks_newline(string: &str, chunk_size: usize) -> Vec<
     }
 
     chunks
-}
-
-/// Creates a closure that returns a page of a chunked string.
-pub fn create_page_getter(string: &str, chunk_size: usize) -> impl Fn(usize) -> String {
-    let chunks = split_string_into_chunks(string, chunk_size);
-    move |page| {
-        let page = page % chunks.len();
-        chunks[page].clone()
-    }
 }
 
 /// How a paged embed is sent and rendered.

@@ -12,7 +12,7 @@ use crate::commands::voice_or_join_author;
 use crate::commands::{cmd_check_music, help};
 use crate::music::query::{query_type_from_url, ResolvedQuery};
 use crate::music::query_modes::QueryModes;
-use crate::music::queue::{list_reply_line, queue_track_back, ListOutcome, PlayTrace};
+use crate::music::queue::{list_reply_line, ListOutcome, PlayTrace};
 use crate::music::NewQueryType;
 use crate::CrackedResult;
 use crate::{
@@ -25,23 +25,20 @@ use crate::{
     messaging::messages::{PLAY_REMOVED_WHILE_LOADING, PLAY_UNKNOWN_MODE, TRACK_UNTITLED},
     messaging::placeholder::{discard_on_err, Placeholder},
     messaging::render::{render, RenderCx, Rendered},
-    messaging::transport::DiscordTransport,
     messaging::{
         message::CrackedMessage,
         messages::{PLAY_QUEUE, PLAY_TOP},
     },
     music::query::{ListOrder, ListingCap, ListingShortfall},
     poise_ext::ContextExt,
-    sources::youtube::build_query_aux_metadata,
     Context, Data, Error,
 };
 use ::serenity::all::CreateAutocompleteResponse;
-use ::serenity::all::{CommandInteraction, Message};
 use crack_model::{Card, Footer};
 use crack_music::music::guild_queue::{GuildQueue, Place};
 use crack_music::music::view::{Playback, QueueEntry, QueueView};
+use crack_types::Mode;
 use crack_types::QueryType;
-use crack_types::{search_result_to_aux_metadata, Mode, NewAuxMetadata};
 use poise::{serenity_prelude as serenity, ReplyHandle};
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -257,43 +254,6 @@ pub async fn playfile(
     play_internal(ctx, Mode::End, Some(file), None).await
 }
 
-// `enqueue_resolved_tracks` (called `handler.enqueue_input(...)` directly,
-// bypassing the guard funnel) was removed here: one of its call sites was
-// already commented out (below) and the other (the old play-next list path)
-// has since been deleted; and being `pub` it never tripped `dead_code`, so it sat as an unguarded
-// public escape hatch of exactly the class this funnel exists to close. Use
-// `enqueue_resolved_tracks_back` instead if this is ever needed again.
-
-// /// Pushes a track to the front of the queue, after readying it.
-// pub async fn queue_track_ready_front(
-//     call: &Arc<Mutex<Call>>,
-//     ready_track: TrackReadyData,
-// ) -> Result<Vec<..>, CrackedError> {
-//     let mut handler = call.lock().await;
-//     let track_handle = handler.enqueue_input(ready_track.source).await;
-//     let new_q = handler.queue().current_queue();
-//     // Zeroth index: Currently playing track
-//     // First index: Current next track
-//     // Second index onward: Tracks to be played, we get in here most likely,
-//     // but if we're in one of the first two we don't want to do anything.
-//     if new_q.len() >= 3 {
-//         //return Ok(new_q);
-//         handler.queue().modify_queue(|queue| {
-//             let back = queue.pop_back().unwrap();
-//             queue.insert(1, back);
-//         });
-//     }
-
-//     drop(handler);
-//     let mut map = track_handle.typemap().write().await;
-//     map.insert::<NewAuxMetadata>(ready_track.metadata.clone());
-//     map.insert::<RequestingUser>(RequestingUser::UserId(
-//         ready_track.user_id.unwrap_or(UserId::new(1)),
-//     ));
-//     drop(map);
-//     Ok(new_q)
-// }
-
 /// Play a youtube playlist.
 ///
 /// Switched off (not in the command list) since v0.58.1: it fetched the
@@ -334,12 +294,6 @@ pub async fn playytplaylist(
     //let _ = enqueue_resolved_tracks(call, tracks).await;
     courier::reply(ctx, CrackedMessage::PlaylistQueued).await?;
     Ok(())
-}
-
-/// The "Queuing..." progress line. The query is built from third-party
-/// metadata, so it is escaped.
-fn queuing_text(query: &str) -> String {
-    format!("Queuing... {}", escape(query))
 }
 
 /// One playlist entry as `[title](url) • `3:21``. The title is third-party
@@ -1014,35 +968,6 @@ async fn play_body(
     );
     Ok(outcome)
 }
-pub enum MessageOrInteraction {
-    Message(Message),
-    Interaction(CommandInteraction),
-}
-
-pub async fn get_user_message_if_prefix(ctx: Context<'_>) -> MessageOrInteraction {
-    match ctx {
-        Context::Prefix(ctx) => MessageOrInteraction::Message(ctx.msg.clone()),
-        Context::Application(ctx) => MessageOrInteraction::Interaction(ctx.interaction.clone()),
-    }
-}
-
-/// This function takes a [`NewQueryType`] and resolves it to zero or more tracks in [`Vec<Track>`].
-pub async fn resolve_query_to_tracks(
-    ctx: Context<'_>,
-    query_type: NewQueryType,
-) -> CrackedResult<Vec<crate::music::queue::QueuedTrack>> {
-    let client = ctx.data().ct_client.clone();
-    let NewQueryType(query_type) = query_type;
-    let tracks = client.resolve_query_to_tracks(query_type.clone()).await?;
-    //let tracks = client.resolve_track(query_type).await?;
-    let mut track_handles = Vec::new();
-    for track in tracks.iter() {
-        // Through `build_track`, not a third copy of it -- see the note there.
-        track_handles.push(crate::music::queue::build_track(track, &client.req_client)?);
-    }
-    Ok(track_handles)
-}
-
 /// This is what actually does the majority of the work of the function.
 /// It finds the track that the user wants to play and then actually
 /// does the process of queuing it. This needs to be optimized.
@@ -1110,77 +1035,6 @@ fn time_until(queue: &QueueView, playback: Option<Playback>, id: Uuid) -> Option
         wait = wait.checked_add(known(entry)?)?;
     }
     Some(wait)
-}
-
-use crate::sources::rusty_ytdl::RequestOptionsBuilder;
-use rusty_ytdl::search::YouTube;
-/// Add tracks to the queue from aux_metadata.
-pub async fn queue_aux_metadata(
-    ctx: Context<'_>,
-    aux_metadata: &[NewAuxMetadata],
-    msg: Message,
-) -> CrackedResult<()> {
-    // use crate::http_utils;
-
-    let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
-    let search_results = aux_metadata;
-
-    let client = &ctx.data().http_client;
-    ctx.data()
-        .voices
-        .of(guild_id)
-        .channel()
-        .await
-        .ok_or(CrackedError::NotConnected)?;
-
-    let req = RequestOptionsBuilder::new()
-        .set_client(client.clone())
-        .build();
-    let rusty_ytdl = YouTube::new_with_options(&req)?;
-    let transport = DiscordTransport::of(ctx.serenity_context());
-    for metadata in search_results {
-        let source_url = metadata.metadata().source_url.as_ref();
-        let metadata_final = if source_url.is_none() || source_url.unwrap().is_empty() {
-            let search_query = build_query_aux_metadata(metadata.metadata());
-            let _ = courier::edit_rendered_message(
-                &transport,
-                msg.channel_id,
-                msg.id,
-                Rendered::text(queuing_text(&search_query)),
-            )
-            .await;
-
-            let res = rusty_ytdl
-                .search_one(crack_types::search_text(&search_query), None)
-                .await?;
-            let res = res.ok_or(CrackedError::Other("No results found"))?;
-            let new_aux_metadata = search_result_to_aux_metadata(&res);
-
-            NewAuxMetadata(new_aux_metadata)
-        } else {
-            metadata.clone()
-        };
-
-        let query_type = QueryType::VideoLink(
-            metadata_final
-                .metadata()
-                .source_url
-                .as_ref()
-                .cloned()
-                .expect("source_url does not exist"),
-        );
-        let _ = queue_track_back(ctx, &query_type).await?;
-    }
-
-    crate::messaging::queue_panel::redraw(
-        &ctx.data(),
-        std::sync::Arc::new(crate::messaging::transport::DiscordTransport::of(
-            ctx.serenity_context(),
-        )),
-        guild_id,
-    )
-    .await;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1658,15 +1512,6 @@ mod tests {
         let cmd = playnext();
         assert_eq!(cmd.parameters.len(), 1);
         assert!(cmd.parameters[0].required);
-    }
-
-    #[test]
-    fn the_queuing_line_escapes_the_query() {
-        assert_eq!(
-            queuing_text("[x](https://evil.example) @everyone"),
-            r"Queuing... \[x\](https://evil.example) \@everyone"
-        );
-        assert_eq!(queuing_text("plain"), "Queuing... plain");
     }
 
     #[test]

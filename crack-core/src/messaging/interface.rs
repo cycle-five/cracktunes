@@ -1,5 +1,4 @@
 use crate::errors::CrackedError;
-use crate::http_utils::SendMessageParams;
 use crate::messaging::cards::NowPlayingCard;
 use crate::messaging::discord;
 use crate::messaging::format::{
@@ -31,10 +30,9 @@ use poise::ReplyHandle;
 use serenity::all::GuildId;
 use serenity::small_fixed_array::FixedString;
 use serenity::{
-    all::{CacheHttp, GenericChannelId, Mentionable, UserId},
+    all::{CacheHttp, GenericChannelId, UserId},
     all::{CreateMessage, Message},
 };
-use songbird::input::AuxMetadata;
 use std::time::Duration;
 
 //###########################################################################//
@@ -556,91 +554,6 @@ fn searching_card() -> Card {
     }
 }
 
-/// Send the search results to the user.
-pub async fn create_search_response<'ctx>(
-    ctx: &'ctx CrackContext<'_>,
-    guild_id: GuildId,
-    user_id: UserId,
-    query: String,
-    res: Vec<AuxMetadata>,
-) -> Result<ReplyHandle<'ctx>, CrackedError> {
-    let author = ctx
-        .author_member()
-        .await
-        .ok_or(CrackedError::AuthorNotFound)?;
-    let name = author.mention().to_string();
-
-    let now_time_str = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-    let fields = build_embed_fields(res).await;
-    let card = search_response_card(&name, &query, user_id, guild_id, &now_time_str, fields);
-
-    send_embed_response_poise(*ctx, card).await
-}
-
-/// The search results listing: the asker, the query, one field per hit.
-fn search_response_card(
-    name: &str,
-    query: &str,
-    user_id: UserId,
-    guild_id: GuildId,
-    now_time_str: &str,
-    fields: Vec<Field>,
-) -> Card {
-    Card {
-        title: Some(format!("Search results for: {}", query)),
-        author: Some(Author {
-            name: name.to_owned(),
-            url: None,
-            icon_url: None,
-        }),
-        fields,
-        footer: Some(Footer {
-            text: format!("{} * {} * {}", user_id, guild_id, now_time_str),
-            icon_url: None,
-        }),
-        ..Card::default()
-    }
-}
-
-// ---------------------- Joining Channel ---------------------------- //
-
-use crate::poise_ext::PoiseContextExt;
-/// Sends a message to the user indicating that the search failed.
-pub async fn send_joining_channel<'ctx>(
-    ctx: &'ctx CrackContext<'_>,
-    channel_id: GenericChannelId,
-) -> Result<ReplyHandle<'ctx>, Error> {
-    let msg = CrackedMessage::Summon {
-        room: channel_id.to_ref(),
-    };
-    let params = SendMessageParams::new(msg).with_channel(channel_id);
-
-    ctx.send_message(params).await.map_err(Into::into)
-}
-
-// ---------------------- Most Generic Message Function ---------------//
-
-/// One field per search hit: `[title]`, then `(link) - 3:45`. The length
-/// reads as in every music message, and is left out when unknown.
-async fn build_embed_fields(elems: Vec<AuxMetadata>) -> Vec<Field> {
-    tracing::warn!("num elems: {:?}", elems.len());
-    let mut fields = vec![];
-    for elem in elems.into_iter() {
-        let title = elem.title.unwrap_or_default();
-        let link = elem.source_url.unwrap_or_default();
-        let value = match duration_text(elem.duration) {
-            Some(length) => format!("({link}) - {length}"),
-            None => format!("({link})"),
-        };
-        fields.push(Field {
-            name: format!("[{}]", title),
-            value,
-            inline: true,
-        });
-    }
-    fields
-}
-
 #[cfg(test)]
 mod test {
     use super::{create_queue_embed, now_playing_card};
@@ -651,9 +564,9 @@ mod test {
     use crack_music::music::player::PlaySource;
     use crack_music::music::view::Requester;
     use crack_testing::ResolvedTrack;
-    use crack_types::{NewAuxMetadata, QueryType};
+    use crack_types::QueryType;
     use serenity::all::UserId;
-    use songbird::input::AuxMetadata;
+
     use std::time::Duration;
 
     use super::discord;
@@ -1048,24 +961,6 @@ mod test {
         }
     }
 
-    /// A search hit's length reads `m:ss` (it read `00:03:45`), and an
-    /// unknown one is left out (it read `00:00:00`).
-    #[tokio::test]
-    async fn a_search_hit_shows_its_length_as_m_ss_or_not_at_all() {
-        let hit = |secs: Option<u64>| songbird::input::AuxMetadata {
-            title: Some("Song".into()),
-            source_url: Some("https://youtu.be/x".into()),
-            duration: secs.map(std::time::Duration::from_secs),
-            ..Default::default()
-        };
-        let fields = super::build_embed_fields(vec![hit(Some(225)), hit(None)]).await;
-        let values: Vec<&str> = fields.iter().map(|f| f.value.as_str()).collect();
-        assert_eq!(
-            values,
-            ["(https://youtu.be/x) - 3:45", "(https://youtu.be/x)"]
-        );
-    }
-
     #[test]
     fn test_requesting_user_to_string() {
         use super::requesting_user_to_string;
@@ -1249,29 +1144,6 @@ mod test {
     }
 
     #[tokio::test]
-    async fn the_search_response_card_renders_as_before() {
-        let hit = |secs: Option<u64>| songbird::input::AuxMetadata {
-            title: Some("Song".into()),
-            source_url: Some("https://youtu.be/x".into()),
-            duration: secs.map(std::time::Duration::from_secs),
-            ..Default::default()
-        };
-        let fields = super::build_embed_fields(vec![hit(Some(225)), hit(None)]).await;
-        let card = super::search_response_card(
-            "<@3>",
-            "q",
-            serenity::all::UserId::new(3),
-            serenity::all::GuildId::new(4),
-            "2026-01-02 03:04:05",
-            fields,
-        );
-        assert_eq!(
-            wire(&discord::embed(&card)),
-            r#"{"title":"Search results for: q","type":"rich","footer":{"text":"3 * 4 * 2026-01-02 03:04:05","icon_url":null},"author":{"name":"<@3>","url":null,"icon_url":null},"fields":[{"name":"[Song]","value":"(https://youtu.be/x) - 3:45","inline":true},{"name":"[Song]","value":"(https://youtu.be/x)","inline":true}]}"#
-        );
-    }
-
-    #[tokio::test]
     async fn the_old_lyrics_card_renders_as_before() {
         assert_eq!(
             wire(&discord::embed(
@@ -1304,12 +1176,6 @@ mod test {
             ))
         };
         let file = || PlaySource::url("https://example.invalid/t");
-        let ready = || TrackReadyData {
-            source: file(),
-            metadata: NewAuxMetadata(AuxMetadata::default()),
-            user_id: None,
-            username: None,
-        };
 
         // The untitled track first: the queue embed takes its thumbnail from
         // the first track, and that read has to survive no metadata too.
@@ -1330,12 +1196,6 @@ mod test {
             titled_track.requester,
             Some(Requester::User(UserId::new(9)))
         );
-        queue_track_ready_front(&guard, ready())
-            .await
-            .expect("queued next");
-        _queue_track_ready_back(&guard, ready())
-            .await
-            .expect("queued back");
         enqueue_input_back(&guard, file(), Some(titled("Want You Bad")), None).await;
         enqueue_input_back(&guard, file(), None, None).await;
 

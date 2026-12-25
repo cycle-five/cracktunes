@@ -74,23 +74,6 @@ impl NewAuxMetadata {
             title: Some(name),
         })
     }
-
-    /// Set the source_url.
-    #[must_use]
-    pub fn with_source_url(self, source_url: String) -> Self {
-        NewAuxMetadata(AuxMetadata {
-            source_url: Some(source_url),
-            ..self.metadata().clone()
-        })
-    }
-
-    /// Get a search query from the metadata for youtube.
-    pub fn get_search_query(&self) -> String {
-        let metadata = self.metadata();
-        let title = metadata.title.clone().unwrap_or_default();
-        let artist = metadata.artist.clone().unwrap_or_default();
-        format!("{artist} - {title}")
-    }
 }
 
 /// Convert [`SpotifyTrack`] to [`NewAuxMetadata`].

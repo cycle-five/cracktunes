@@ -7,7 +7,6 @@ use super::{
     queue::{queue_keyword_list, queue_resolved_list, reserve_and_resolve, PlayTrace},
 };
 use crate::guild::operations::GuildSettingsOperations;
-use crate::messaging::interface::create_search_response;
 use crate::{
     errors::CrackedError,
     http_utils,
@@ -93,10 +92,6 @@ impl QueryModes for NewQueryType {
                 self.mode_search_keywords(ctx, keywords.clone(), search_reply, trace)
                     .await
             },
-            QueryType::YoutubeSearch(query) => {
-                self.mode_search_keywords(ctx, query.clone(), search_reply, trace)
-                    .await
-            },
             _ => send_search_failed(&ctx).await.map(|_| QueueView::default()),
         }
     }
@@ -169,16 +164,6 @@ impl QueryModes for NewQueryType {
                     .collect();
                 order.apply(&mut queries);
                 queue_keyword_list(ctx, queries, at, reply, trace).await?;
-            },
-            QueryType::YoutubeSearch(query) => {
-                let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
-                let res =
-                    YoutubeDl::new_search(http_utils::get_client_old().clone(), query.clone())
-                        .search(None)
-                        .await?
-                        .collect();
-                let user_id = ctx.author().id;
-                create_search_response(&ctx, guild_id, user_id, query.clone(), res).await?;
             },
             QueryType::None => send_no_query_provided(&ctx).await?,
         }

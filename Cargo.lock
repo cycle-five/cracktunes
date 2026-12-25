@@ -1409,7 +1409,6 @@ dependencies = [
  "clap",
  "crack-metrics",
  "crack-types",
- "futures",
  "once_cell",
  "reqwest 0.12.28",
  "rspotify",
