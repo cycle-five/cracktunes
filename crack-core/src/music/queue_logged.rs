@@ -2,7 +2,7 @@
 //! queued, clear autoplay's buffer and redraw the queue messages. The
 //! primitives they call stay in `queue.rs`, which re-exports this file.
 
-use super::queue::{build_track, new_track, ListLoad, QueuedTrack};
+use super::queue::{new_track, ListLoad, QueuedTrack};
 use crate::music::from_ctx::ActorFromCtx;
 use crate::{
     errors::CrackedError,
@@ -18,7 +18,7 @@ use crate::{
 };
 use crack_metrics::Source;
 use crack_music::music::guild_queue::{Place, Reservation};
-use crack_music::music::lookup::{source_of, For, Lookup, Via};
+use crack_music::music::lookup::{source_of, Lookup, Via};
 use crack_music::music::ops::{self, Filled};
 use crack_music::music::resolver::{Job, Kind, RunError};
 use crack_music::music::view::{QueueEntry, QueueView, Requester};
@@ -257,14 +257,6 @@ pub async fn settle(
     })
 }
 
-/// What a lookup is asked for, for a place in the queue.
-fn for_place(at: Place) -> For {
-    match at {
-        Place::Back => For::Back,
-        Place::Next => For::Front,
-    }
-}
-
 /// Who asked for a `/play`, and what for: worked out once per command.
 struct Ask<'a> {
     guild: GuildId,
@@ -292,7 +284,6 @@ async fn lookup_and_settle<S: ReplySink>(
     log: impl FnOnce(AuxMetadata, Option<UserId>, Option<String>),
 ) -> Result<PlayedInto, CrackedError> {
     let source = source_of(query_type);
-    let at = for_place(r.at());
     let job = Job {
         guild: ask.guild,
         owner: Requester::User(ask.user),
@@ -303,7 +294,6 @@ async fn lookup_and_settle<S: ReplySink>(
     };
     let lookup = Lookup {
         query: query_type.clone(),
-        at,
     };
     let notice = Noticing::new(sink);
     let queued = match data.resolver.run(job, lookup).await {
@@ -395,21 +385,6 @@ pub async fn reserve_and_resolve(
     Ok(())
 }
 
-/// Queue a track at the front of the queue, resolving it first. No reply is
-/// edited: for the callers that have none.
-///
-/// # Errors
-/// As [`reserve_and_resolve`].
-pub async fn queue_track_front(
-    ctx: CrackContext<'_>,
-    query_type: &QueryType,
-) -> Result<QueueView, CrackedError> {
-    let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
-    let r = reserve_track(ctx, query_type, Place::Next).await?;
-    finish_unshown(queue_into(ctx, query_type, r).await?)?;
-    Ok(ctx.data().queue(guild_id).view().await)
-}
-
 /// Queue a track at the back of the queue, resolving it first. No reply is
 /// edited: for the callers that have none.
 ///
@@ -460,8 +435,6 @@ struct ListJob<'a> {
     /// linear whatever the guild's setting, v0.55.0 to v0.56.2.
     mode: crack_music::music::play_order::PlayMode,
     /// Where the block goes: the back, or where a single play-next track goes.
-    /// Placement only: every lookup of a list is asked for the back, so it
-    /// keeps the node rescue a single play-next lookup does without.
     at: Place,
 }
 
@@ -582,16 +555,7 @@ where
                 place: Some(r.id()),
                 label: label.clone(),
             };
-            // 🪤 Always `For::Back`, whatever the list's place. `For::Front` is
-            // the yt-dlp path alone: it skips the client and the Lavalink
-            // node, so a play-next list asked that way lost the rescue and its
-            // notice. Where the list goes in the queue is `at`'s business; how
-            // a track is looked up is not, so this does not follow the
-            // single-track mapping in `lookup_and_settle`.
-            let lookup = Lookup {
-                query,
-                at: For::Back,
-            };
+            let lookup = Lookup { query };
             let result = data.resolver.run(job, lookup).await;
             if let Ok(found) = &result {
                 notice.saw(found.via).await;
@@ -736,70 +700,23 @@ async fn redraw_queue(ctx: CrackContext<'_>, guild_id: GuildId) {
     .await;
 }
 
-/// Queue a list of keywords to be played from the end of the queue.
+/// Queue a list of searches at `at`: the places at once, as one block owned by
+/// whoever asked, the lookups a few at a time through the bot-wide resolver.
+/// What happened is left in `trace`.
 ///
-/// Every track takes its place in the queue at once, labelled with its query;
-/// the lookups then run a few at a time and fill the places in list order. See
-/// [`load_list`]. What happened is left in `trace`.
-pub async fn queue_keyword_list_back(
+/// # Errors
+/// A game owns playback, or none of the tracks could be found.
+pub async fn queue_keyword_list(
     ctx: CrackContext<'_>,
-    queries: Vec<QueryType>,
-    reply: &poise::ReplyHandle<'_>,
-    trace: &mut PlayTrace,
-) -> Result<(), Error> {
-    let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
-    // A user queued something, so autoplay's buffered picks -- chosen from
-    // what played before -- no longer apply (Ruling 49).
-    ctx.data().autoplay_buffer.clear(guild_id);
-    keyword_list(
-        ctx,
-        guild_id,
-        queries,
-        Place::Back,
-        reply,
-        trace,
-        |metadata, user_id, username| ctx.queue_metadata_write(metadata, user_id, username),
-    )
-    .await
-}
-
-/// Queue a list of keywords to be played next: the whole list goes in right
-/// after the current track, in its own order, owned by whoever asked. Loaded
-/// as [`queue_keyword_list_back`] loads: the places at once, the lookups a few
-/// at a time. What happened is left in `trace`.
-pub async fn queue_keyword_list_next(
-    ctx: CrackContext<'_>,
-    queries: Vec<QueryType>,
-    reply: &poise::ReplyHandle<'_>,
-    trace: &mut PlayTrace,
-) -> Result<(), Error> {
-    let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
-    // A user queued something, so autoplay's buffered picks -- chosen from
-    // what played before -- no longer apply (Ruling 49).
-    ctx.data().autoplay_buffer.clear(guild_id);
-    keyword_list(
-        ctx,
-        guild_id,
-        queries,
-        Place::Next,
-        reply,
-        trace,
-        |metadata, user_id, username| ctx.queue_metadata_write(metadata, user_id, username),
-    )
-    .await
-}
-
-/// The body of [`queue_keyword_list_back`] and [`queue_keyword_list_next`];
-/// `log` writes a found track's play-log line.
-async fn keyword_list(
-    ctx: CrackContext<'_>,
-    guild_id: GuildId,
     queries: Vec<QueryType>,
     at: Place,
     reply: &poise::ReplyHandle<'_>,
     trace: &mut PlayTrace,
-    log: impl Fn(AuxMetadata, Option<UserId>, Option<String>),
 ) -> Result<(), Error> {
+    let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
+    // A user queued something, so autoplay's buffered picks -- chosen from
+    // what played before -- no longer apply (Ruling 49).
+    ctx.data().autoplay_buffer.clear(guild_id);
     let user = ctx.author().id;
     // Once per command, not per track.
     let username = ctx.author().name.to_string();
@@ -815,137 +732,27 @@ async fn keyword_list(
         mode: crate::music::effective_play_mode(&ctx.data(), guild_id).await,
         at,
     };
-    let (outcome, result) = load_list(&PoiseReplies(ctx), reply, job, log, || {
-        redraw_queue(ctx, guild_id)
-    })
+    let (outcome, result) = load_list(
+        &PoiseReplies(ctx),
+        reply,
+        job,
+        |metadata, user_id, username| ctx.queue_metadata_write(metadata, user_id, username),
+        || redraw_queue(ctx, guild_id),
+    )
     .await;
     end_list(trace, outcome, result)
 }
 
-/// Queue an already-resolved list of tracks to play next: one block right after
-/// the current track, in list order, owned by whoever asked.
-///
-/// For `/playnext` with a YouTube playlist. The playlist page already gave
-/// every entry's link, title, length and thumbnail, so no entry is looked up:
-/// the places are reserved as a list's places are, then filled at once. 🪤
-/// `/playnext` used to read the playlist with `rusty_ytdl::Playlist::get`,
-/// which fails on the pages YouTube serves today (see `crack_testing::
-/// yt_playlist`), and then sent every entry through the resolver again for a
-/// `get_info` it did not need. What happened is left in `trace`.
-pub async fn queue_resolved_list_next(
-    ctx: CrackContext<'_>,
-    tracks: Vec<ResolvedTrack<'static>>,
-    label: &str,
-    reply: &poise::ReplyHandle<'_>,
-    trace: &mut PlayTrace,
-) -> Result<(), Error> {
-    let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
-    // A user queued something, so autoplay's buffered picks -- chosen from
-    // what played before -- no longer apply (Ruling 49).
-    ctx.data().autoplay_buffer.clear(guild_id);
-    if tracks.is_empty() {
-        return Err(CrackedError::Other("Playlist resolved to no playable tracks").into());
-    }
-    let user = ctx.author().id;
-    let tracks = tracks
-        .into_iter()
-        .map(|t| t.with_user_id(user))
-        .collect::<Vec<_>>();
-    ctx.send_resolved_metadata_write_msgs(&tracks);
-    let data = ctx.data().music_data();
-    // 🪤 As in `load_list`: the lease is taken on `MusicData`, which sets no
-    // mode, so a fresh queue would otherwise play this list linear.
-    let mode = crate::music::effective_play_mode(&ctx.data(), guild_id).await;
-    let (outcome, mut result) = fill_resolved_next(
-        &data,
-        guild_id,
-        Actor::from_ctx(&ctx),
-        user,
-        mode,
-        label,
-        &tracks,
-    )
-    .await;
-    note_started(
-        std::iter::repeat_n(Source::Youtube, outcome.queued),
-        guild_id,
-    );
-    redraw_queue(ctx, guild_id).await;
-    let line = CrackedMessage::Other(list_reply_line(&outcome));
-    if let Err(e) = courier::edit_reply_on(&PoiseReplies(ctx), reply, &line, &RenderCx::now()).await
-    {
-        tracing::warn!("Failed to say the list is queued: {e:?}");
-    }
-    if result.is_ok() && outcome.queued == 0 && !outcome.missing.is_empty() {
-        result = Err(CrackedError::Other("None of the tracks could be found"));
-    }
-    end_list(trace, outcome, result)
-}
-
-/// The body of [`queue_resolved_list_next`] that needs no command context:
-/// reserve one place per track right after the current one, as one block owned
-/// by `user`, and fill each with its track. Nothing is looked up.
-///
-/// Returns what was queued, and why it stopped early if it did.
-async fn fill_resolved_next(
-    data: &MusicData,
-    guild: GuildId,
-    actor: Actor,
-    user: UserId,
-    mode: crack_music::music::play_order::PlayMode,
-    label: &str,
-    tracks: &[ResolvedTrack<'static>],
-) -> (ListOutcome, Result<(), CrackedError>) {
-    let mut outcome = ListOutcome {
-        queued: 0,
-        total: tracks.len(),
-        missing: Vec::new(),
-    };
-    let labels: Vec<String> = tracks
-        .iter()
-        .map(|t| truncate_label(&t.get_title()))
-        .collect();
-    let guard = match data
-        .lock_queue(guild, PlaybackOwner::Free, actor.clone())
-        .await
-    {
-        Ok(guard) => guard,
-        Err(e) => return (outcome, Err(e)),
-    };
-    ops::set_mode(&guard, mode);
-    let reservations = ops::reserve_many(
-        &guard,
-        Requester::User(user),
-        truncate_label(label),
-        labels.clone(),
-        Place::Next,
-    )
-    .await;
-    drop(guard);
-    let client = http_utils::get_client_old().clone();
-    for ((track, label), r) in tracks.iter().zip(labels).zip(reservations) {
-        match settle(data, actor.clone(), r, build_track(track, &client)).await {
-            Ok(PlayedInto::Queued(_)) => outcome.queued += 1,
-            Ok(PlayedInto::Removed) => {},
-            Ok(PlayedInto::GameInProgress) => {
-                return (outcome, Err(CrackedError::GameInProgress));
-            },
-            // The link could not be built into a track: its place is given up.
-            Err(_) => outcome.missing.push(label),
-        }
-    }
-    (outcome, Ok(()))
-}
-
-/// Queue an already-resolved list of tracks to the back of the queue.
+/// Queue an already-resolved list of tracks at `at`, as one block.
 ///
 /// Used for playlists, where every entry's metadata came back with the
 /// playlist fetch itself and no per-track lookup is needed. All of them go in
 /// at once, as one block. What happened is left in `trace`.
-pub async fn queue_resolved_list_back(
+pub async fn queue_resolved_list(
     ctx: CrackContext<'_>,
     tracks: Vec<ResolvedTrack<'static>>,
     label: &str,
+    at: Place,
     reply: &poise::ReplyHandle<'_>,
     trace: &mut PlayTrace,
 ) -> Result<(), Error> {
@@ -969,7 +776,7 @@ pub async fn queue_resolved_list_back(
 
     // One block for the whole playlist; it stops loading when this ends, on
     // any path out.
-    let mut load = ListLoad::new(ctx.data().queue(guild_id), truncate_label(label));
+    let mut load = ListLoad::new(ctx.data().queue(guild_id), truncate_label(label), at);
     // Hold the guard across the enqueue AND the snapshot read right after it,
     // closing the window a concurrent command's insert could otherwise land
     // in. Neither `build_track` nor the enqueue itself does I/O (tracks here
@@ -1012,8 +819,8 @@ mod play_history_wiring_tests {
     //!
     //! v0.9.3 wired the three single-track call sites and this test asserted
     //! exactly those three. It was green, and a Spotify playlist still wrote
-    //! nothing -- because the LIST paths (`queue_keyword_list_back`,
-    //! `queue_keyword_list_next`, `queue_resolved_list_back`) had no metadata
+    //! nothing -- because the LIST paths (now `queue_keyword_list`
+    //! and `queue_resolved_list`) had no metadata
     //! write at all and the test never knew to look for one.
     //!
     //! 🔑 **A source scan is only ever as good as the set it enumerates.** The
@@ -1073,12 +880,9 @@ mod play_history_wiring_tests {
     /// adding it here fails `the_enqueue_surface_is_exactly_what_we_reviewed`.
     const SURFACE: &[(&str, Expect)] = &[
         ("queue_into", Logs),
-        ("queue_track_front", Delegates("queue_into")),
         ("queue_track_back", Delegates("queue_into")),
-        ("queue_resolved_list_back", Logs),
-        ("queue_resolved_list_next", Logs),
-        ("queue_keyword_list_back", Logs),
-        ("queue_keyword_list_next", Logs),
+        ("queue_resolved_list", Logs),
+        ("queue_keyword_list", Logs),
         (
             "queue_track_ready_front",
             Primitive("no production caller: /play reserves and fills instead"),
@@ -1093,7 +897,7 @@ mod play_history_wiring_tests {
         ),
         (
             "enqueue_resolved_tracks_into",
-            Primitive("callers: queue_resolved_list_back, via ListLoad"),
+            Primitive("caller: queue_resolved_list, via ListLoad"),
         ),
         (
             "enqueue_resolved_tracks_at",
@@ -1718,7 +1522,6 @@ mod backend_tests {
         assert_eq!(entry.meta.and_then(|m| m.title).as_deref(), Some("song"));
         let asked = scripted.lookups();
         assert_eq!(asked.len(), 1, "asked once");
-        assert_eq!(asked[0].at, For::Back);
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0].metadata.title.as_deref(), Some("song"));
         assert_eq!(logs[0].user_id, Some(USER));
@@ -1727,7 +1530,7 @@ mod backend_tests {
     }
 
     #[tokio::test]
-    async fn a_place_for_the_next_track_asks_for_the_front_chain() {
+    async fn a_play_next_track_is_looked_up_as_a_play_is() {
         let scripted = Arc::new(ScriptedBackend::new());
         let data = data_over(&scripted);
         let guard = data
@@ -1752,7 +1555,7 @@ mod backend_tests {
         )
         .await;
         assert!(matches!(played, Ok(PlayedInto::Queued(_))), "{played:?}");
-        assert_eq!(scripted.lookups()[0].at, For::Front);
+        assert_eq!(scripted.asked(), ["song"]);
     }
 
     #[tokio::test]
@@ -2420,7 +2223,6 @@ mod list_tests {
         };
         let lookup = |label: &str| Lookup {
             query: QueryType::Keywords(label.to_owned()),
-            at: For::Back,
         };
         let before = tokio::time::Instant::now();
         let (a, b) = tokio::join!(
@@ -2697,19 +2499,6 @@ mod list_tests {
     }
 
     #[tokio::test]
-    async fn a_next_lists_lookups_are_asked_for_back() {
-        let script = Arc::new(Probe::new(ScriptedBackend::new()));
-        let data = over(test_music_data(), &script, 2);
-        let replies = FakeReplies::default();
-        let (outcome, result) = load_at(&data, &replies, named("n", 3), Place::Next).await;
-        assert!(result.is_ok(), "{result:?}");
-        assert_eq!(outcome.queued, 3);
-        let asked = script.inner.lookups();
-        assert_eq!(asked.len(), 3);
-        assert!(asked.iter().all(|l| l.at == For::Back), "{asked:?}");
-    }
-
-    #[tokio::test]
     async fn a_rescued_track_on_a_next_list_sends_the_notice_once() {
         let script = Arc::new(Probe::new(
             ScriptedBackend::new().rescued("n0").rescued("n2"),
@@ -2751,7 +2540,6 @@ mod list_tests {
         assert_eq!(outcome.queued, 3);
         let lookups = scripted.lookups();
         assert_eq!(lookups.len(), 3);
-        assert!(lookups.iter().all(|l| l.at == For::Back));
         for entry in data.queues.get(GUILD).entries() {
             assert_eq!(entry.requester, Some(Requester::from_stored(USER)));
         }
@@ -2870,94 +2658,5 @@ mod list_tests {
         assert_eq!(outcome.queued, 0);
         assert_eq!(outcome.missing.len(), 3);
         assert!(entries(&data).is_empty());
-    }
-}
-
-#[cfg(test)]
-mod resolved_next_tests {
-    //! `/playnext` with a playlist whose entries are already resolved.
-    use super::*;
-    use crack_music::music::lookup::ScriptedBackend;
-    use crack_music::music::ops::test_support::{test_music_data, GUILD};
-    use crack_music::music::play_order::PlayMode;
-    use crack_music::music::resolver::Resolver;
-    use std::sync::Arc;
-
-    const USER: UserId = UserId::new(9);
-
-    fn entry(id: &str) -> ResolvedTrack<'static> {
-        ResolvedTrack::default()
-            .with_query(QueryType::VideoLink(format!(
-                "https://www.youtube.com/watch?v={id}"
-            )))
-            .with_metadata(AuxMetadata {
-                title: Some(id.to_owned()),
-                source_url: Some(format!("https://www.youtube.com/watch?v={id}")),
-                ..AuxMetadata::default()
-            })
-            .with_user_id(USER)
-    }
-
-    async fn next(data: &MusicData, ids: &[&str]) -> (ListOutcome, Result<(), CrackedError>) {
-        let tracks: Vec<_> = ids.iter().map(|id| entry(id)).collect();
-        fill_resolved_next(
-            data,
-            GUILD,
-            Actor::web(USER, "test"),
-            USER,
-            PlayMode::Linear,
-            "a playlist",
-            &tracks,
-        )
-        .await
-    }
-
-    fn titles(data: &MusicData) -> Vec<String> {
-        data.queues
-            .get(GUILD)
-            .entries()
-            .into_iter()
-            .map(|e| e.meta.and_then(|m| m.title).unwrap_or_default())
-            .collect()
-    }
-
-    #[tokio::test]
-    async fn every_entry_is_queued_in_list_order_with_no_lookup() {
-        let scripted = Arc::new(ScriptedBackend::new());
-        let data = MusicData {
-            resolver: Resolver::new(4, scripted.clone()),
-            ..test_music_data()
-        };
-        let (outcome, result) = next(&data, &["one", "two", "three"]).await;
-        assert!(result.is_ok(), "{result:?}");
-        assert_eq!(outcome.queued, 3);
-        assert_eq!(outcome.total, 3);
-        assert!(outcome.missing.is_empty());
-        assert_eq!(titles(&data), ["one", "two", "three"]);
-        assert!(
-            scripted.asked().is_empty(),
-            "an entry from the playlist page must not be looked up again: {:?}",
-            scripted.asked()
-        );
-        let owners: Vec<_> = data
-            .queues
-            .get(GUILD)
-            .entries()
-            .into_iter()
-            .map(|e| e.requester)
-            .collect();
-        assert!(owners
-            .iter()
-            .all(|r| *r == Some(Requester::from_stored(USER))));
-    }
-
-    #[tokio::test]
-    async fn a_second_list_goes_in_whole_right_after_the_current_track() {
-        let data = test_music_data();
-        let _ = next(&data, &["a1", "a2"]).await;
-        let (outcome, result) = next(&data, &["b1", "b2"]).await;
-        assert!(result.is_ok(), "{result:?}");
-        assert_eq!(outcome.queued, 2);
-        assert_eq!(titles(&data), ["a1", "b1", "b2", "a2"]);
     }
 }

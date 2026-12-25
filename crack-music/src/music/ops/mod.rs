@@ -19,6 +19,7 @@ pub use playback::{
     pause, pause_on, repeat, repeat_on, resume, seek, set_mode, volume, volume_now, Paused, Repeat,
     Resumed, Sought, VolumeNow, VolumeSet, SEEK_TIMEOUT, TRACK_INFO_TIMEOUT,
 };
+pub(crate) use reserve::add_at;
 pub use reserve::{fail, fill, reserve, reserve_many, Filled};
 mod skip;
 pub(crate) use skip::skip_on;

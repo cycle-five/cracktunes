@@ -1353,6 +1353,13 @@ pub async fn gp_saved(ctx: Context<'_>) -> Result<(), Error> {
         .map(crack_types::QueryType::VideoLink)
         .collect();
     let mut trace = crate::music::queue::PlayTrace::default();
-    crate::music::queue::queue_keyword_list_back(ctx, queries, &reply, &mut trace).await?;
+    crate::music::queue::queue_keyword_list(
+        ctx,
+        queries,
+        crack_music::music::guild_queue::Place::Back,
+        &reply,
+        &mut trace,
+    )
+    .await?;
     Ok(())
 }

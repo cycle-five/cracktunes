@@ -22,6 +22,9 @@ checks both.
 
 ### Fixed
 
+- `/playnext` looks a song up exactly as `/play` does. It used to skip the
+  first way of finding a song, and the second chance a blocked YouTube link
+  gets, so a song `/play` could play might fail with `/playnext`.
 - `/playnext` with a YouTube playlist link reads the playlist the way `/play`
   does. It used an older reader that fails on the pages YouTube serves today,
   and then looked every song up again; now the songs go in right after the

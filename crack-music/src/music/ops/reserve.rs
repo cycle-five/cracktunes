@@ -16,7 +16,7 @@ use serenity::all::GuildId;
 use std::sync::Arc;
 
 /// Where an add put its tracks, as the audit log says it.
-fn add_at(at: Place) -> AddAt {
+pub(crate) fn add_at(at: Place) -> AddAt {
     match at {
         Place::Back => AddAt::Back,
         Place::Next => AddAt::Front,

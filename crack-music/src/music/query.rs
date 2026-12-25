@@ -15,13 +15,10 @@ use crack_common::{
 use crack_types::metadata::{search_result_to_aux_metadata, video_info_to_aux_metadata};
 use crack_types::{ytdl_for_url, NewAuxMetadata, QueryType, MUSIC_SEARCH_SUFFIX};
 use itertools::Itertools;
-use rusty_ytdl::search::{Playlist, SearchOptions, SearchType, YouTube};
+use rusty_ytdl::search::{SearchOptions, SearchType, YouTube};
 use rusty_ytdl::{RequestOptions, Video, VideoOptions};
 use songbird::input::{AuxMetadata, Compose as _, HttpRequest, Input as SongbirdInput, YoutubeDl};
-use std::{
-    ops::Deref,
-    process::{Output, Stdio},
-};
+use std::process::{Output, Stdio};
 use tokio::process::Command;
 
 pub const PLAYLIST_SEARCH_LIMIT: u64 = 30;
@@ -30,11 +27,10 @@ pub const PLAYLIST_SEARCH_LIMIT: u64 = 30;
 /// `playlist_limit` in cracktunes.toml overrides it (see
 /// `BotConfig::get_playlist_limit`).
 ///
-/// For end-of-queue plays (`mode_end`, `resolve_playlist_limit`) pages are
-/// read about 100 entries per request (~600 ms each), so the cap costs one
-/// request per ~100 entries rather than one lookup per track. `/playnext`
-/// (`mode_next`) still resolves every entry (`rusty_ytdl::Playlist::get`, then
-/// `resolve_track_many`), so a higher cap costs more lookups there.
+/// `/play` and `/playnext` read the playlist's own pages
+/// (`resolve_playlist_limit`), about 100 entries per request (~600 ms each),
+/// so the cap costs one request per ~100 entries rather than one lookup per
+/// track. A Spotify or Lyra listing costs a search per song.
 pub const DEFAULT_PLAYLIST_LIMIT: u64 = 300;
 
 // #[derive(Clone, Debug)]
@@ -81,59 +77,6 @@ impl From<NewQueryType> for crack_types::QueryType {
     }
 }
 
-pub struct Queries {
-    queries: Vec<QueryType>,
-}
-
-impl Queries {
-    pub fn new(queries: Vec<QueryType>) -> Self {
-        Self { queries }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.queries.is_empty()
-    }
-
-    pub fn len(&self) -> usize {
-        self.queries.len()
-    }
-
-    pub fn iter(&self) -> std::slice::Iter<'_, QueryType> {
-        self.queries.iter()
-    }
-}
-
-impl Deref for Queries {
-    type Target = Vec<QueryType>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.queries
-    }
-}
-
-impl From<Vec<String>> for Queries {
-    fn from(v: Vec<String>) -> Self {
-        let queries = v.into_iter().map(QueryType::Keywords).collect();
-        Queries::new(queries)
-    }
-}
-
-impl From<Playlist> for Queries {
-    fn from(v: Playlist) -> Self {
-        let queries = v
-            .videos
-            .into_iter()
-            .map(|x| QueryType::VideoLink(x.url))
-            .collect();
-        Queries::new(queries)
-    }
-}
-
-impl From<Queries> for Vec<QueryType> {
-    fn from(q: Queries) -> Vec<QueryType> {
-        q.queries
-    }
-}
 impl NewQueryType {
     /// Build a query string from the query type.
     pub fn build_query(&self) -> Option<String> {

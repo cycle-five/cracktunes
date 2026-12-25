@@ -21,22 +21,11 @@ use serenity::async_trait;
 use songbird::input::AuxMetadata;
 use std::sync::Arc;
 
-/// Which chain a lookup runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum For {
-    /// The back of the queue: `ct_client`, then `get_track_source_and_metadata`,
-    /// then the Lavalink node.
-    Back,
-    /// The front of the queue: `get_track_source_and_metadata` only.
-    Front,
-}
-
 /// One query to look up. Who asked is the caller's business: the backend
 /// neither receives nor echoes it.
 #[derive(Debug, Clone)]
 pub struct Lookup {
     pub query: QueryType,
-    pub at: For,
 }
 
 /// Which step answered.
@@ -44,8 +33,7 @@ pub struct Lookup {
 pub enum Via {
     /// `ct_client`.
     Client,
-    /// `get_track_source_and_metadata`, after `ct_client` failed (or alone, for
-    /// [`For::Front`]).
+    /// `get_track_source_and_metadata`, after `ct_client` failed.
     Fallback,
     /// The Lavalink node, after both failed. The caller tells the user.
     Node,
@@ -310,10 +298,13 @@ impl LocalBackend {
             },
         }
     }
+}
 
-    /// Resolve for the back of the queue: `ct_client`, then the `ready_query`
-    /// fallback, then the Lavalink node.
-    async fn resolve_back(&self, lookup: &Lookup) -> Result<Found, LookupError> {
+#[async_trait]
+impl Backend for LocalBackend {
+    /// `ct_client`, then the `ready_query` fallback, then the Lavalink node:
+    /// the same for every track, wherever in the queue it goes.
+    async fn resolve(&self, lookup: Lookup) -> Result<Found, LookupError> {
         let query_type = &lookup.query;
         let source = source_of(query_type);
         let begin = std::time::Instant::now();
@@ -333,7 +324,7 @@ impl LocalBackend {
         // Both resolvers failed: the Lavalink node may still play it (a signed-in
         // account, a residential IP). The user keeps the original error otherwise.
         let rescued = match &fallback {
-            Some(Err(_)) => self.rescue_on_lavalink(lookup).await,
+            Some(Err(_)) => self.rescue_on_lavalink(&lookup).await,
             _ => None,
         };
         if let Some(ready) = rescued {
@@ -347,24 +338,6 @@ impl LocalBackend {
             (Err(_), Some(readied)) => Ok(found_of_ready(readied?, Via::Fallback)),
             // The fallback runs exactly when the first attempt failed.
             (Err(_), None) => Err(CrackedError::Other("no fallback after a failed resolve").into()),
-        }
-    }
-
-    /// Resolve for the front of the queue: `ready_query` only.
-    async fn resolve_front(&self, lookup: &Lookup) -> Result<Found, LookupError> {
-        let begin = std::time::Instant::now();
-        let readied = timed_step(LookupStep::Fallback, self.steps.fallback(&lookup.query)).await;
-        note_resolve(source_of(&lookup.query), &readied, begin.elapsed());
-        Ok(found_of_ready(readied?, Via::Fallback))
-    }
-}
-
-#[async_trait]
-impl Backend for LocalBackend {
-    async fn resolve(&self, lookup: Lookup) -> Result<Found, LookupError> {
-        match lookup.at {
-            For::Back => self.resolve_back(&lookup).await,
-            For::Front => self.resolve_front(&lookup).await,
         }
     }
 }
@@ -406,7 +379,7 @@ pub use scripted::ScriptedBackend;
 
 #[cfg(any(test, feature = "test-support"))]
 mod scripted {
-    use super::{Backend, For, Found, Lookup, LookupError, Via};
+    use super::{Backend, Found, Lookup, LookupError, Via};
     use crate::music::player::PlaySource;
     use crack_common::errors::CrackedError;
     use crack_types::QueryType;
@@ -530,10 +503,10 @@ mod scripted {
                 title: Some(name.clone()),
                 ..AuxMetadata::default()
             };
-            let via = match (script.rescued, lookup.at) {
-                (true, _) => Via::Node,
-                (false, For::Back) => Via::Client,
-                (false, For::Front) => Via::Fallback,
+            let via = if script.rescued {
+                Via::Node
+            } else {
+                Via::Client
             };
             Ok(Found {
                 source: PlaySource::url(format!("https://example.invalid/{name}")),
@@ -692,12 +665,8 @@ mod tests {
         "operation timed out".into()
     }
 
-    fn lookup(query: QueryType, at: For) -> Lookup {
-        Lookup { query, at }
-    }
-
-    fn back(query: QueryType) -> Lookup {
-        lookup(query, For::Back)
+    fn lookup(query: QueryType) -> Lookup {
+        Lookup { query }
     }
 
     fn over(steps: &Arc<Fake>) -> LocalBackend {
@@ -713,7 +682,7 @@ mod tests {
     async fn the_client_answers_first_and_nothing_else_is_asked() {
         let fake = Arc::new(Fake::new(Ok(resolved("one")), Ok(ready("two"))));
         let found = over(&fake)
-            .resolve(back(QueryType::Keywords("one".into())))
+            .resolve(lookup(QueryType::Keywords("one".into())))
             .await
             .expect("found");
         assert_eq!(found.via, Via::Client);
@@ -724,7 +693,7 @@ mod tests {
     async fn a_failed_client_falls_back() {
         let fake = Arc::new(Fake::new(Err(broken()), Ok(ready("two"))));
         let found = over(&fake)
-            .resolve(back(QueryType::Keywords("two".into())))
+            .resolve(lookup(QueryType::Keywords("two".into())))
             .await
             .expect("found");
         assert_eq!(found.via, Via::Fallback);
@@ -742,7 +711,7 @@ mod tests {
         let fake =
             Arc::new(Fake::new(Err(broken()), Err(CrackedError::Other("sign in"))).with_node());
         let found = over(&fake)
-            .resolve(back(QueryType::VideoLink(VIDEO.into())))
+            .resolve(lookup(QueryType::VideoLink(VIDEO.into())))
             .await
             .expect("the node took it");
         assert_eq!(found.via, Via::Node);
@@ -763,7 +732,7 @@ mod tests {
                 Fake::new(Err(broken()), Err(CrackedError::Other("no results"))).with_node(),
             );
             let error = over(&fake)
-                .resolve(back(query))
+                .resolve(lookup(query))
                 .await
                 .expect_err("an error");
             assert_eq!(
@@ -782,7 +751,7 @@ mod tests {
             Err(CrackedError::Other("sign in")),
         ));
         let error = over(&fake)
-            .resolve(back(QueryType::VideoLink(VIDEO.into())))
+            .resolve(lookup(QueryType::VideoLink(VIDEO.into())))
             .await
             .expect_err("an error");
         assert_eq!(
@@ -790,33 +759,6 @@ mod tests {
             CrackedError::Other("sign in").to_string()
         );
         assert_eq!(fake.calls(), ["client", "fallback", "node"]);
-    }
-
-    #[tokio::test]
-    async fn the_front_chain_is_the_fallback_only() {
-        let fake = Arc::new(Fake::new(Ok(resolved("one")), Ok(ready("two"))));
-        let found = over(&fake)
-            .resolve(lookup(QueryType::Keywords("two".into()), For::Front))
-            .await
-            .expect("found");
-        assert_eq!(found.via, Via::Fallback);
-        assert_eq!(fake.calls(), ["fallback"]);
-    }
-
-    #[tokio::test]
-    async fn the_front_chain_failing_is_the_fallbacks_error_and_asks_no_node() {
-        let fake = Arc::new(
-            Fake::new(Ok(resolved("one")), Err(CrackedError::Other("sign in"))).with_node(),
-        );
-        let error = over(&fake)
-            .resolve(lookup(QueryType::VideoLink(VIDEO.into()), For::Front))
-            .await
-            .expect_err("an error");
-        assert_eq!(
-            error.to_string(),
-            CrackedError::Other("sign in").to_string()
-        );
-        assert_eq!(fake.calls(), ["fallback"]);
     }
 
     fn counted(
@@ -829,7 +771,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        capture(|| rt.block_on(backend.resolve(back(query))))
+        capture(|| rt.block_on(backend.resolve(lookup(query))))
     }
 
     #[test]
@@ -944,7 +886,7 @@ mod tests {
     async fn each_step_returns_its_link_and_metadata_and_no_requester() {
         let fake = Arc::new(Fake::new(Ok(resolved("one")), Ok(ready("two"))));
         let found = over(&fake)
-            .resolve(back(QueryType::Keywords("one".into())))
+            .resolve(lookup(QueryType::Keywords("one".into())))
             .await
             .expect("found");
         assert_eq!(found.via, Via::Client);
@@ -955,7 +897,7 @@ mod tests {
 
         let fake = Arc::new(Fake::new(Err(broken()), Ok(ready("two"))));
         let found = over(&fake)
-            .resolve(back(QueryType::Keywords("two".into())))
+            .resolve(lookup(QueryType::Keywords("two".into())))
             .await
             .expect("found");
         assert_eq!(found.via, Via::Fallback);
@@ -1012,7 +954,7 @@ mod tests {
         // which is still an http(s) link.
         let fake = Arc::new(Fake::new(Ok(bare), Ok(ready("two"))));
         let found = over(&fake)
-            .resolve(back(QueryType::Keywords("x".into())))
+            .resolve(lookup(QueryType::Keywords("x".into())))
             .await
             .expect("found");
         assert_eq!(found.via, Via::Client);
@@ -1024,7 +966,7 @@ mod tests {
         let backend = ScriptedBackend::new()
             .delay("slow", std::time::Duration::from_secs(5))
             .failing("bad");
-        let ask = |q: &str| lookup(QueryType::Keywords(q.into()), For::Back);
+        let ask = |q: &str| lookup(QueryType::Keywords(q.into()));
 
         let found = backend.resolve(ask("fast")).await.expect("found");
         assert_eq!(
@@ -1039,7 +981,6 @@ mod tests {
         assert_eq!(begin.elapsed(), std::time::Duration::from_secs(5));
 
         assert_eq!(backend.asked(), ["fast", "bad", "slow"]);
-        assert_eq!(backend.lookups()[2].at, For::Back);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1047,7 +988,7 @@ mod tests {
         let backend = ScriptedBackend::new().hanging("stuck");
         let asked = tokio::time::timeout(
             std::time::Duration::from_secs(60),
-            backend.resolve(lookup(QueryType::Keywords("stuck".into()), For::Back)),
+            backend.resolve(lookup(QueryType::Keywords("stuck".into()))),
         )
         .await;
         assert!(asked.is_err());

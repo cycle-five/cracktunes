@@ -1012,22 +1012,6 @@ pub async fn resolve_query_to_tracks(
     Ok(track_handles)
 }
 
-// let resolved = match ctx.data().ct_client.resolve_track(query_type.clone()).await {
-//         Ok(resolved) => resolved.with_user_id(user_id),
-//         Err(e1) => {
-//             match e1.into() {
-//                 Some(_e) => {
-//                     let ready_track = ready_query(ctx, query_type.clone()).await?;
-//                     return _queue_track_ready_back(call, ready_track).await;
-//                 },
-//                 None => {
-//                     return Err(CrackedError::TrackResolveError(
-//                         TrackResolveError::UnknownQueryType,
-//                     ));
-//                 },
-//             };
-//         },
-//     }
 /// This is what actually does the majority of the work of the function.
 /// It finds the track that the user wants to play and then actually
 /// does the process of queuing it. This needs to be optimized.
@@ -1055,14 +1039,16 @@ async fn match_mode(
         },
         Mode::DownloadMKV => query_type.mode_download(ctx, false).await.map(|_| ()),
         Mode::DownloadMP3 => query_type.mode_download(ctx, true).await.map(|_| ()),
-        Mode::End => query_type
-            .mode_end(ctx, search_msg.clone(), trace)
-            .await
-            .map(|_| ()),
-        Mode::Next => query_type
-            .mode_next(ctx, search_msg.clone(), trace)
-            .await
-            .map(|_| ()),
+        Mode::End => {
+            query_type
+                .mode_queue(ctx, Place::Back, &search_msg, trace)
+                .await
+        },
+        Mode::Next => {
+            query_type
+                .mode_queue(ctx, Place::Next, &search_msg, trace)
+                .await
+        },
         Mode::Jump => query_type.mode_jump(ctx).await.map(|_| ()),
         Mode::All | Mode::Reverse | Mode::Shuffle => query_type
             .mode_rest(ctx, search_msg, trace)
@@ -1070,76 +1056,6 @@ async fn match_mode(
             .map(|_| ()),
     }
 }
-
-// /// new match_mode function.
-// async fn match_mode_new<'ctx>(
-//     ctx: Context<'_>,
-//     call: Arc<Mutex<Call>>,
-//     mode: Mode,
-//     query_type: QueryType,
-//     search_msg: Message,
-// ) -> JoinHandle<dyn std::future::Future<Output = CrackedResult<bool>> + Send> {
-//     tracing::info!("mode: {:?}", mode);
-
-//     tokio::task::spawn(async move {
-//         //let ctx = *ctx.as_ref().to_owned();
-//         match mode {
-//             _ => query_type.mode_download(ctx, false),
-//         }
-//     })
-//     // let handle = tokio::spawn(async move {
-//     //     let ctx2 = ctx.as_ref();
-//     //     match mode {
-//     //         _ => {
-//     //             // query_type.mode_end(ctx, call, search_msg)
-//     //             let beg_time = std::time::Instant::now();
-//     //             let _ready_q = match query_type.get_track_source_and_metadata(None).await {
-//     //                 Ok(x) => x,
-//     //                 Err(e) => {
-//     //                     return Err(e);
-//     //                 },
-//     //             };
-//     //             let end_time = std::time::Instant::now();
-//     //             tracing::info!(
-//     //                 "get_track_source_and_metadata: {:?}",
-//     //                 end_time.duration_since(beg_time)
-//     //             );
-//     //             let res = match query_type.mode_end(ctx, call, search_msg.clone()).await {
-//     //                 Ok(x) if x => (),
-//     //                 Ok(_) => {
-//     //                     return Err(CrackedError::Other("No tracks in queue!"));
-//     //                 },
-//     //                 Err(e) => {
-//     //                     return Err(e);
-//     //                 },
-//     //             };
-//     //             Ok(())
-//     //         },
-//     //         // Mode::Search => query_type.mode_search(ctx1, call).await,
-//     //         //    .map(|x| !x.is_empty()),
-//     //         // Mode::DownloadMKV => query_type.mode_download(ctx, false).await,
-//     //         // Mode::DownloadMP3 => query_type.mode_download(ctx, true).await,
-//     //         // Mode::Next => query_type.mode_next(ctx, call, search_msg).await,
-//     //         // Mode::Jump => query_type.mode_jump(ctx, call).await,
-//     //         // Mode::All | Mode::Reverse | Mode::Shuffle => {
-//     //         //     query_type.mode_rest(ctx, call, search_msg).await
-//     //         // },
-//     //         // _ => unimplemented!(),
-//     //     }
-//     //});
-
-//     //handle
-// }
-
-// async fn query_type_to_metadata<'a>(
-//     ctx: Context<'_>,
-//     call: Arc<Mutex<Call>>,
-//     mode: Mode,
-//     query_type: QueryType,
-//     search_msg: &'a mut Message,
-// ) -> CrackedResult<bool> {
-//     tracing::info!("mode: {:?}", mode);
-// }
 
 /// How long until entry `id` plays: what is left of the one playing, plus the
 /// length of each entry listed before `id`. `None` when `id` is not queued, or

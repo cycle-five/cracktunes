@@ -3,11 +3,8 @@
 //! guild's settings through the command's context.
 
 use super::{
-    query::{play_all_plan, NewQueryType, PlayAll, Queries, ResolvedQuery},
-    queue::{
-        queue_keyword_list_back, queue_keyword_list_next, queue_resolved_list_back,
-        queue_resolved_list_next, queue_track_back, reserve_and_resolve, PlayTrace,
-    },
+    query::{play_all_plan, NewQueryType, PlayAll, ResolvedQuery},
+    queue::{queue_keyword_list, queue_resolved_list, reserve_and_resolve, PlayTrace},
 };
 use crate::guild::operations::GuildSettingsOperations;
 use crate::messaging::interface::create_search_response;
@@ -17,7 +14,7 @@ use crate::{
     http_utils::check_banned_domains,
     messaging::interface::{send_no_query_provided, send_search_failed},
     utils::yt_search_select,
-    Context, CrackedResult, Error,
+    Context, Error,
 };
 use ::serenity::all::{Attachment, CreateAttachment, CreateMessage};
 use crack_metrics::ExpandSource;
@@ -53,25 +50,13 @@ pub trait QueryModes {
         trace: &mut PlayTrace,
     ) -> impl std::future::Future<Output = Result<QueueView, CrackedError>>;
 
-    fn mode_next(
+    fn mode_queue(
         &self,
         ctx: Context<'_>,
-        search_reply: ReplyHandle<'_>,
+        at: Place,
+        reply: &ReplyHandle<'_>,
         trace: &mut PlayTrace,
-    ) -> impl std::future::Future<Output = Result<bool, CrackedError>>;
-
-    fn mode_end2<'ctx>(
-        &self,
-        ctx: Context<'ctx>,
-        _search_reply: ReplyHandle<'ctx>,
-    ) -> impl std::future::Future<Output = CrackedResult<bool>>;
-
-    fn mode_end<'ctx>(
-        &self,
-        ctx: Context<'ctx>,
-        search_reply: ReplyHandle<'ctx>,
-        trace: &mut PlayTrace,
-    ) -> impl std::future::Future<Output = Result<bool, CrackedError>>;
+    ) -> impl std::future::Future<Output = Result<(), CrackedError>>;
 
     fn mode_rest(
         &self,
@@ -154,26 +139,28 @@ impl QueryModes for NewQueryType {
         Ok(ctx.data().queue(guild_id).view().await)
     }
 
-    async fn mode_next(
+    /// Queue the query at `at`: the back for `/play`, right after the current
+    /// track for `/playnext`. 🔑 The place is the only difference between the
+    /// two. They used to be two functions, and drifted: a play-next song
+    /// skipped the first resolver and the Lavalink rescue, and a play-next
+    /// playlist kept a reader that had stopped working.
+    async fn mode_queue(
         &self,
         ctx: Context<'_>,
-        search_reply: ReplyHandle<'_>,
+        at: Place,
+        reply: &ReplyHandle<'_>,
         trace: &mut PlayTrace,
-    ) -> Result<bool, CrackedError> {
-        let reply = search_reply;
+    ) -> Result<(), CrackedError> {
         let NewQueryType(qt) = self;
         match qt {
             QueryType::Keywords(_)
             | QueryType::VideoLink(_)
-            | QueryType::File(_)
-            | QueryType::NewYoutubeDl(_) => {
-                tracing::info!("Mode::Next, QueryType::Keywords|VideoLink|File|NewYoutubeDl");
-                reserve_and_resolve(ctx, qt, Place::Next, &reply, trace).await?;
-            },
+            | QueryType::NewYoutubeDl(_)
+            | QueryType::File(_) => reserve_and_resolve(ctx, qt, at, reply, trace).await?,
             QueryType::PlaylistLink(url) => {
-                // Read as `/play` reads it (`mode_end`): the page reader, whose
-                // entries carry everything the queue needs, so none of them is
-                // looked up again.
+                // The playlist page already gives title / duration / url for
+                // every entry, so the tracks go straight into the queue and
+                // none is looked up again.
                 let tracks = timed_expand(
                     ExpandSource::YoutubePlaylist,
                     ctx.data()
@@ -181,55 +168,17 @@ impl QueryModes for NewQueryType {
                         .resolve_playlist_limit(url, ctx.data().bot_settings.get_playlist_limit()),
                 )
                 .await?;
-                queue_resolved_list_next(ctx, tracks, url, &reply, trace).await?;
+                queue_resolved_list(ctx, tracks, url, at, reply, trace).await?;
             },
-            QueryType::KeywordList(keywords_list) => {
-                queue_keyword_list_next(
-                    ctx,
-                    Queries::from(keywords_list.clone()).to_vec(),
-                    &reply,
-                    trace,
-                )
-                .await?;
+            QueryType::KeywordList(keywords) => {
+                let queries = keywords
+                    .iter()
+                    .map(|x| QueryType::Keywords(x.clone()))
+                    .collect();
+                queue_keyword_list(ctx, queries, at, reply, trace).await?;
             },
-            QueryType::YoutubeSearch(_) => {
-                return Err(CrackedError::Other("Not implemented yet!"));
-            },
-            QueryType::None => {
-                return Ok(false);
-            },
-        }
-        Ok(true)
-    }
-
-    async fn mode_end2<'ctx>(
-        &self,
-        ctx: Context<'ctx>,
-        _search_reply: ReplyHandle<'ctx>,
-    ) -> CrackedResult<bool> {
-        let NewQueryType(qt) = self;
-        match queue_track_back(ctx, qt).await {
-            Ok(_) => (),
-            Err(e) => {
-                tracing::error!("queue_track_back error: {:?}", e);
-                return Err(e);
-            },
-        };
-        Ok(true)
-    }
-
-    async fn mode_end<'ctx>(
-        &self,
-        ctx: Context<'ctx>,
-        search_reply: ReplyHandle<'ctx>,
-        trace: &mut PlayTrace,
-    ) -> Result<bool, CrackedError> {
-        let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
-        let NewQueryType(qt) = self;
-        match qt {
             QueryType::YoutubeSearch(query) => {
-                tracing::trace!("Mode::End, QueryType::YoutubeSearch");
-
+                let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
                 let res =
                     YoutubeDl::new_search(http_utils::get_client_old().clone(), query.clone())
                         .search(None)
@@ -237,60 +186,10 @@ impl QueryModes for NewQueryType {
                         .collect();
                 let user_id = ctx.author().id;
                 create_search_response(&ctx, guild_id, user_id, query.clone(), res).await?;
-                Ok(true)
             },
-            QueryType::Keywords(_) | QueryType::VideoLink(_) | QueryType::NewYoutubeDl(_) => {
-                let NewQueryType(qt) = self;
-                tracing::warn!("### Mode::End, QueryType::Keywords | QueryType::VideoLink");
-                if let Err(e) =
-                    reserve_and_resolve(ctx, qt, Place::Back, &search_reply, trace).await
-                {
-                    tracing::error!("reserve_and_resolve error: {:?}", e);
-                    return Err(e);
-                }
-                Ok(true)
-            },
-            QueryType::PlaylistLink(url) => {
-                tracing::trace!("Mode::End, QueryType::PlaylistLink");
-                // A playlist fetch already returns title / duration / url for
-                // every entry, so the tracks go straight into the queue. The
-                // old path threw that away and re-resolved each entry with a
-                // separate (serial) yt-dlp invocation.
-                let tracks = timed_expand(
-                    ExpandSource::YoutubePlaylist,
-                    ctx.data()
-                        .ct_client
-                        .resolve_playlist_limit(url, ctx.data().bot_settings.get_playlist_limit()),
-                )
-                .await?;
-                queue_resolved_list_back(ctx, tracks, url, &search_reply, trace).await?;
-                Ok(true)
-            },
-            QueryType::KeywordList(keywords_list) => {
-                tracing::trace!("Mode::End, QueryType::KeywordList");
-                let queries = keywords_list
-                    .iter()
-                    .map(|x| QueryType::Keywords(x.clone()))
-                    .collect::<Vec<QueryType>>();
-                // Was a serial `queue_track_back` per keyword; the batched
-                // path resolves them concurrently.
-                queue_keyword_list_back(ctx, queries, &search_reply, trace).await?;
-                Ok(true)
-            },
-            QueryType::File(file) => {
-                tracing::trace!("Mode::End, QueryType::File");
-                reserve_and_resolve(
-                    ctx,
-                    &QueryType::File(file.clone()),
-                    Place::Back,
-                    &search_reply,
-                    trace,
-                )
-                .await?;
-                Ok(true)
-            },
-            QueryType::None => send_no_query_provided(&ctx).await.map(|_| false),
+            QueryType::None => send_no_query_provided(&ctx).await?,
         }
+        Ok(())
     }
 
     async fn mode_rest(
@@ -316,7 +215,7 @@ impl QueryModes for NewQueryType {
                 Ok(true)
             },
             PlayAll::Searches(queries) => {
-                queue_keyword_list_back(ctx, queries, &search_reply, trace).await?;
+                queue_keyword_list(ctx, queries, Place::Back, &search_reply, trace).await?;
                 Ok(true)
             },
         }
