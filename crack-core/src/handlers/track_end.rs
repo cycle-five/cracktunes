@@ -24,6 +24,7 @@ use ::serenity::{
     model::id::GuildId,
 };
 use crack_metrics::EndOutcome;
+use crack_music::db::track_match::{promptly, TrackMatch};
 use crack_music::music::{
     guild_queue::Owed,
     lookup::Lookup,
@@ -194,6 +195,9 @@ impl TrackEndHandler {
             crack_metrics::track_ended(end_outcome(&track.ending.kind));
             if let Some((how, fate)) = track.match_fate() {
                 crack_metrics::matched_song_ended(how.via, how.grade, fate);
+            }
+            if let (Some(url), Some(pool)) = (track.gone(), &self.data.database_pool) {
+                promptly(TrackMatch::missed(pool, url)).await;
             }
         }
         // 🪤 These five were ERROR (#512) -- leftover printf debugging, not

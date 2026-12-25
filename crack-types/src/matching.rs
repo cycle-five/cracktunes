@@ -296,7 +296,7 @@ fn share_of(words: &[String], has: impl Fn(&str) -> bool) -> f32 {
 /// `text` as words to compare: lower case, no accents, no apostrophes, split
 /// at everything else that is not a letter or a digit. "the" and "and" are
 /// left out, as people do.
-fn words(text: &str) -> Vec<String> {
+pub(crate) fn words(text: &str) -> Vec<String> {
     let folded: String = text
         .nfkd()
         .filter(|c| !is_combining_mark(*c) && !matches!(c, '\'' | '\u{2019}' | '\u{2018}' | '`'))

@@ -26,6 +26,11 @@ checks both.
 - `cracktunes_matched_songs_total` counts the songs the bot found by searching,
   and how many of them were skipped by whoever asked for them within 20 seconds,
   a sign that it was the wrong video.
+- The bot remembers which video each song from a link was matched to, so a
+  playlist played again needs no searches. A match is looked up again after 30
+  days, and forgotten once its video has been found gone twice. It is kept in
+  the new `track_match` table, which holds no user or server.
+  `cracktunes_match_cache_total` counts how often it helps.
 - `cracktunes_match_score` records how well each song from a link fits the video
   the bot picked for it.
 

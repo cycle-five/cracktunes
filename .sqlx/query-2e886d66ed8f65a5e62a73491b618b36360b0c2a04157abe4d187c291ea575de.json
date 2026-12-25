@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO track_match\n                 (key, video_id, title, channel, duration_ms, via, score)\n             SELECT key, $2, $3, $4, $5, $6, $7 FROM UNNEST($1::text[]) AS key\n             ON CONFLICT (key) DO UPDATE SET\n                 video_id = EXCLUDED.video_id,\n                 title = EXCLUDED.title,\n                 channel = EXCLUDED.channel,\n                 duration_ms = EXCLUDED.duration_ms,\n                 via = EXCLUDED.via,\n                 score = EXCLUDED.score,\n                 misses = 0,\n                 matched_at = now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Text",
+        "Float4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2e886d66ed8f65a5e62a73491b618b36360b0c2a04157abe4d187c291ea575de"
+}

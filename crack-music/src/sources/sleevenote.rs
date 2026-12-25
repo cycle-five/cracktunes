@@ -318,6 +318,7 @@ fn track_hint(track: &Track) -> Hint {
         album: track.album.as_ref().map(|album| album.name.clone()),
         duration: track.duration(),
         cover: track.album.as_ref().and_then(|album| album.image.clone()),
+        spotify_id: Some(track.id.clone()).filter(|id| !id.is_empty()),
     }
 }
 

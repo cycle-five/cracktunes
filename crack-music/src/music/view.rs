@@ -2,7 +2,7 @@
 //! here names a songbird track type; `music::playing` is where they are read.
 
 use crack_common::failure::FailReason;
-use crack_metrics::MatchFate;
+use crack_metrics::{FailureReason, MatchFate};
 use crack_testing::Matched;
 use serenity::all::{ChannelId, UserId};
 use songbird::input::AuxMetadata;
@@ -218,6 +218,22 @@ pub struct TrackEnded {
 const QUICK_SKIP: Duration = Duration::from_secs(20);
 
 impl TrackEnded {
+    /// The link of a video that turned out to be gone (taken down, private,
+    /// blocked here), when a search or the match cache picked it. A match that
+    /// is only refused for now is still the right one: an age gate, a 403 and
+    /// a timeout all pass, or play another way.
+    #[must_use]
+    pub fn gone(&self) -> Option<&str> {
+        self.entry.matched?;
+        let EndKind::Failed { error, .. } = &self.ending.kind else {
+            return None;
+        };
+        // "503 Service Unavailable" is the server's trouble, not the video's.
+        let gone = !error.contains("http status")
+            && FailureReason::classify(error) == FailureReason::Unavailable;
+        gone.then(|| self.entry.url()).flatten()
+    }
+
     /// For a song a search picked, what its end says of the pick. `None`: no
     /// search picked it, or it could not play, which says nothing of whether
     /// it was the right song.
@@ -338,6 +354,42 @@ mod match_fate_tests {
         let mut picked = skipped_after(3);
         picked.entry.requester = Some(Requester::Auto);
         assert_eq!(picked.match_fate(), Some((PICK, MatchFate::Kept)));
+    }
+
+    #[test]
+    fn only_a_video_that_is_gone_counts_against_its_match() {
+        const URL: &str = "https://www.youtube.com/watch?v=XFkzRNyygfk";
+        let failed = |error: &str| {
+            let mut ended = skipped_after(0);
+            ended.entry.meta = Some(AuxMetadata {
+                source_url: Some(URL.to_owned()),
+                ..AuxMetadata::default()
+            });
+            ended.ending.kind = EndKind::Failed {
+                reason: FailReason::Open,
+                error: format!("runtime error while playing track: input creation [{error}]"),
+            };
+            ended
+        };
+        for error in [
+            "ERROR: [youtube] XFkzRNyygfk: Video unavailable",
+            "ERROR: [youtube] XFkzRNyygfk: Private video. Sign in if you have access",
+            "ERROR: [youtube] XFkzRNyygfk: This video has been removed by the uploader",
+        ] {
+            assert_eq!(failed(error).gone(), Some(URL), "{error}");
+        }
+        for error in [
+            "ERROR: [youtube] XFkzRNyygfk: Sign in to confirm your age",
+            "failed with http status code: 403 Forbidden",
+            "failed with http status code: 503 Service Unavailable",
+            "operation timed out",
+        ] {
+            assert_eq!(failed(error).gone(), None, "{error}");
+        }
+        let mut by_link = failed("Video unavailable");
+        by_link.entry.matched = None;
+        assert_eq!(by_link.gone(), None, "nobody matched it");
+        assert_eq!(skipped_after(3).gone(), None);
     }
 
     #[test]

@@ -47,7 +47,7 @@ async fn autoplay_probe() {
             QueryType::Keywords(query.to_string())
         };
         // As `/play` looks it up.
-        let backend = LocalBackend::new(CrackTrackClient::new());
+        let backend = LocalBackend::new(CrackTrackClient::new(), None);
         let lookup = Lookup {
             query: qt,
             starts_now: false,

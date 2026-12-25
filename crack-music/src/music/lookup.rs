@@ -13,9 +13,12 @@ use crate::music::{
     queue::{new_track, QueuedTrack},
     songbird_player::warm_input,
 };
-use crate::sources::proxy_fallback::with_proxy_fallback;
+use crate::{
+    db::track_match::{promptly, Cached, TrackMatch},
+    sources::proxy_fallback::with_proxy_fallback,
+};
 use crack_common::errors::{CrackedError, Error};
-use crack_metrics::{FailureReason, LookupStep, ResolveOutcome, Source, StepOutcome};
+use crack_metrics::{CacheOutcome, FailureReason, LookupStep, ResolveOutcome, Source, StepOutcome};
 use crack_testing::{CrackTrackClient, Matched, ResolvedTrack, SongMatch};
 use crack_types::{ytdl_for_url, Hint, QueryType};
 use serenity::{all::UserId, async_trait};
@@ -216,6 +219,11 @@ trait Steps: Send + Sync {
     async fn song(&self, song: &Hint) -> Result<SongMatch, Error>;
     /// The video for some words a person typed.
     async fn words(&self, words: &str) -> Result<SongMatch, Error>;
+    /// The match an earlier search left for a song. `None` when there is none,
+    /// no database, or no quick answer from it.
+    async fn cached(&self, song: &Hint) -> Option<Cached>;
+    /// Keep a match for next time. Failing to costs only the next search.
+    async fn remember(&self, song: &Hint, found: &SongMatch);
     /// What YouTube's own API says of the video at `url`: quick, but it does
     /// not say whether the video can be played.
     async fn info(&self, url: &str) -> Result<ResolvedTrack<'static>, Error>;
@@ -232,6 +240,8 @@ type Resolved = (PlaySource, AuxMetadata);
 /// The real steps.
 struct Live {
     ct_client: CrackTrackClient<'static>,
+    /// Where matches are kept; `None` without a database.
+    matches: Option<sqlx::PgPool>,
 }
 
 #[async_trait]
@@ -242,6 +252,23 @@ impl Steps for Live {
 
     async fn words(&self, words: &str) -> Result<SongMatch, Error> {
         self.ct_client.find_words(words).await
+    }
+
+    async fn cached(&self, song: &Hint) -> Option<Cached> {
+        let pool = self.matches.as_ref()?;
+        let cached = promptly(TrackMatch::get(pool, song)).await?;
+        crack_metrics::match_cache(match &cached {
+            Some(Cached { stale: false, .. }) => CacheOutcome::Hit,
+            Some(Cached { stale: true, .. }) => CacheOutcome::Stale,
+            None => CacheOutcome::Miss,
+        });
+        cached
+    }
+
+    async fn remember(&self, song: &Hint, found: &SongMatch) {
+        if let Some(pool) = &self.matches {
+            promptly(TrackMatch::put(pool, song, found)).await;
+        }
     }
 
     async fn info(&self, url: &str) -> Result<ResolvedTrack<'static>, Error> {
@@ -277,20 +304,43 @@ pub struct LocalBackend {
 
 impl LocalBackend {
     #[must_use]
-    pub fn new(ct_client: CrackTrackClient<'static>) -> Self {
+    pub fn new(ct_client: CrackTrackClient<'static>, matches: Option<sqlx::PgPool>) -> Self {
         Self {
-            steps: Arc::new(Live { ct_client }),
+            steps: Arc::new(Live { ct_client, matches }),
         }
     }
 
-    /// The track a search picks.
-    async fn searched(
-        &self,
-        search: impl Future<Output = Result<SongMatch, Error>>,
-    ) -> Result<Found, CrackedError> {
-        let found = timed_step(LookupStep::Search, search)
-            .await
-            .map_err(CrackedError::TrackFail)?;
+    /// The video for a song its source describes: the one it was matched to
+    /// before, or a search's. An old match is searched for again, and used
+    /// only if that search fails.
+    async fn song(&self, song: &Hint) -> Result<SongMatch, Error> {
+        let old = match self.steps.cached(song).await {
+            Some(Cached {
+                found,
+                stale: false,
+            }) => return Ok(found),
+            Some(Cached { found, stale: true }) => Some(found),
+            None => None,
+        };
+        match (
+            timed_step(LookupStep::Search, self.steps.song(song)).await,
+            old,
+        ) {
+            (Ok(found), _) => {
+                self.steps.remember(song, &found).await;
+                Ok(found)
+            },
+            (Err(e), Some(old)) => {
+                tracing::warn!("no search answer for {song:?}; using its old match: {e}");
+                Ok(old)
+            },
+            (Err(e), None) => Err(e),
+        }
+    }
+
+    /// The track a search picked.
+    fn matched(found: Result<SongMatch, Error>) -> Result<Found, CrackedError> {
+        let found = found.map_err(CrackedError::TrackFail)?;
         checked(&found.url)?;
         Ok(Found {
             source: PlaySource::url(found.url),
@@ -352,8 +402,10 @@ impl Backend for LocalBackend {
     async fn resolve(&self, lookup: Lookup) -> Result<Found, LookupError> {
         let begin = std::time::Instant::now();
         let result = match &lookup.query {
-            QueryType::Keywords(words) => self.searched(self.steps.words(words)).await,
-            QueryType::Song(song) => self.searched(self.steps.song(song)).await,
+            QueryType::Keywords(words) => {
+                Self::matched(timed_step(LookupStep::Search, self.steps.words(words)).await)
+            },
+            QueryType::Song(song) => Self::matched(self.song(song).await),
             QueryType::VideoLink(url) => self.link(url, lookup.starts_now).await,
             // These two arrive already found.
             QueryType::File(file) => Ok(Found {
@@ -625,6 +677,7 @@ mod tests {
         search: Mutex<Option<Result<SongMatch, Error>>>,
         info: Mutex<Option<Result<ResolvedTrack<'static>, Error>>>,
         ytdlp: Mutex<Option<Result<Resolved, CrackedError>>>,
+        cached: Option<Cached>,
         node: Option<Arc<Loader>>,
         calls: Mutex<Vec<String>>,
     }
@@ -645,6 +698,13 @@ mod tests {
                 ytdlp: Mutex::new(Some(ytdlp)),
                 ..Self::default()
             }
+        }
+        fn remembering(mut self, title: &str, stale: bool) -> Self {
+            self.cached = Some(Cached {
+                found: hit(title),
+                stale,
+            });
+            self
         }
         fn with_node(mut self) -> Self {
             self.node = Some(Arc::new(Loader {
@@ -673,6 +733,13 @@ mod tests {
         async fn words(&self, words: &str) -> Result<SongMatch, Error> {
             self.asked(format!("words {words}"));
             answer(&self.search)
+        }
+        async fn cached(&self, _: &Hint) -> Option<Cached> {
+            self.asked("cache".to_owned());
+            self.cached.clone()
+        }
+        async fn remember(&self, song: &Hint, found: &SongMatch) {
+            self.asked(format!("remember {} as {}", song.name(), found.url));
         }
         async fn info(&self, _: &str) -> Result<ResolvedTrack<'static>, Error> {
             self.asked("info".to_owned());
@@ -711,6 +778,7 @@ mod tests {
             url: url_of(title),
             metadata: named(title),
             how: STRONG,
+            score: Some(0.9),
         }
     }
 
@@ -758,27 +826,65 @@ mod tests {
         found.metadata.as_ref()?.title.as_deref()
     }
 
-    #[tokio::test]
-    async fn a_song_is_searched_for_once_and_says_which_search_found_it() {
-        let song = Hint {
+    fn under_pressure() -> Lookup {
+        lookup(QueryType::Song(Hint {
             title: "Under Pressure".into(),
             artists: vec!["Queen".into(), "David Bowie".into()],
             ..Hint::default()
-        };
-        for (query, asked) in [
-            (QueryType::Song(song), "song Queen - Under Pressure"),
-            (
-                QueryType::Keywords("under pressure".into()),
-                "words under pressure",
-            ),
-        ] {
-            let fake = Arc::new(Fake::searching(Ok(hit("up"))));
-            let found = over(&fake).resolve(lookup(query)).await.expect("found");
-            assert_eq!(found.via, Via::Search(STRONG));
-            assert_eq!(title_of(&found), Some("up"));
-            assert_eq!(found.source.link, PlayLink::Url(url_of("up")));
-            assert_eq!(fake.calls(), [asked]);
-        }
+        }))
+    }
+
+    #[tokio::test]
+    async fn a_song_is_searched_for_once_and_its_match_kept() {
+        let fake = Arc::new(Fake::searching(Ok(hit("up"))));
+        let found = over(&fake).resolve(under_pressure()).await.expect("found");
+        assert_eq!(found.via, Via::Search(STRONG));
+        assert_eq!(title_of(&found), Some("up"));
+        assert_eq!(found.source.link, PlayLink::Url(url_of("up")));
+        assert_eq!(
+            fake.calls(),
+            [
+                "cache".to_owned(),
+                "song Queen - Under Pressure".to_owned(),
+                format!("remember Queen - Under Pressure as {}", url_of("up")),
+            ]
+        );
+    }
+
+    /// They are not a song's name: "queen live" may mean anything tomorrow.
+    #[tokio::test]
+    async fn typed_words_are_searched_for_and_never_kept() {
+        let fake = Arc::new(Fake::searching(Ok(hit("up"))).remembering("old", false));
+        let found = over(&fake)
+            .resolve(words("under pressure"))
+            .await
+            .expect("found");
+        assert_eq!(title_of(&found), Some("up"));
+        assert_eq!(fake.calls(), ["words under pressure"]);
+    }
+
+    #[tokio::test]
+    async fn a_song_matched_before_is_not_searched_for() {
+        let fake = Arc::new(Fake::default().remembering("old", false));
+        let found = over(&fake).resolve(under_pressure()).await.expect("found");
+        assert_eq!(found.source.link, PlayLink::Url(url_of("old")));
+        assert_eq!(fake.calls(), ["cache"]);
+    }
+
+    #[tokio::test]
+    async fn an_old_match_is_searched_for_again_and_stands_in_if_that_fails() {
+        let better = Arc::new(Fake::searching(Ok(hit("new"))).remembering("old", true));
+        let found = over(&better)
+            .resolve(under_pressure())
+            .await
+            .expect("found");
+        assert_eq!(title_of(&found), Some("new"));
+        assert_eq!(better.calls().len(), 3, "the new one is kept");
+
+        let down = Arc::new(Fake::searching(Err(broken())).remembering("old", true));
+        let found = over(&down).resolve(under_pressure()).await.expect("found");
+        assert_eq!(title_of(&found), Some("old"));
+        assert_eq!(down.calls().len(), 2, "nothing new to keep");
     }
 
     /// The two resolvers used to search for the same words one after the
