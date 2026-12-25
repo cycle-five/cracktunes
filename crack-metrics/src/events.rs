@@ -3,9 +3,9 @@
 
 use crate::labels::{
     CacheOutcome, CommandKind, EndOutcome, ExpandSource, FailureReason, FirstAudioSince,
-    GatewayEvent, LookupStep, MatchFate, MatchGrade, MatchVia, ProxyOutcome, RequestOutcome,
-    ResolveOutcome, SearchFallbackOutcome, SearchFallbackReason, SleevenoteServed, Source,
-    StepOutcome, SuggestionLabelOutcome,
+    GatewayEvent, LookupKind, LookupStep, MatchFate, MatchGrade, MatchVia, ProxyOutcome,
+    RequestOutcome, ResolveOutcome, SearchFallbackOutcome, SearchFallbackReason, SleevenoteServed,
+    Source, StepOutcome, SuggestionLabelOutcome,
 };
 use crate::names;
 use metrics::{counter, gauge, histogram};
@@ -82,8 +82,8 @@ pub fn set_resolver_running(count: usize) {
 }
 
 /// A lookup left the line: how long it waited for a slot.
-pub fn resolver_waited(elapsed: Duration) {
-    histogram!(names::RESOLVER_WAIT).record(elapsed.as_secs_f64());
+pub fn resolver_waited(kind: LookupKind, elapsed: Duration) {
+    histogram!(names::RESOLVER_WAIT, "kind" => kind.as_str()).record(elapsed.as_secs_f64());
 }
 
 /// A lookup that held a slot finished: how long it held it.

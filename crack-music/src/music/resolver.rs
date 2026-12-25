@@ -4,6 +4,8 @@
 //! once, whoever asked; the rest wait, and who goes next is chosen by
 //! [`Schedule`]: servers take turns, and inside a server the people who are
 //! waiting take turns, a person's single track before their list jobs. The
+//! songs of a list that will not play for a while are [`Kind::Fill`]: they wait
+//! for everyone else's jobs, and never hold more than half the slots. The
 //! resolver keeps the last [`KEPT`] finished jobs with their timings, can
 //! cancel a server's jobs, and can be snapshotted for a view.
 //!
@@ -17,6 +19,7 @@ use crate::music::{
     view::Requester,
 };
 use crack_common::errors::CrackedError;
+use crack_metrics::LookupKind;
 use futures::FutureExt;
 use serenity::all::GuildId;
 use std::{
@@ -50,12 +53,26 @@ impl JobId {
     }
 }
 
-/// What a job is. `Single` (one track asked for by hand) goes before `List`
-/// (one track of a list load) among one person's waiting jobs.
+/// What a job is, in the order one person's waiting jobs start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Kind {
+    /// One track asked for by hand.
     Single,
+    /// A list's track that plays soon.
     List,
+    /// A list's track that plays later. It starts only when nothing of the
+    /// other two waits, in any server.
+    Fill,
+}
+
+impl Kind {
+    fn label(self) -> LookupKind {
+        match self {
+            Self::Single => LookupKind::Single,
+            Self::List => LookupKind::List,
+            Self::Fill => LookupKind::Fill,
+        }
+    }
 }
 
 /// Who asked for a lookup and what for.
@@ -156,6 +173,16 @@ struct GuildQueue {
     owners: Vec<OwnerQueue>,
 }
 
+impl OwnerQueue {
+    /// Whether this person has a job to start: any at all, or one that is not
+    /// a [`Kind::Fill`]. Their fills are last, so the first job tells.
+    fn has_job(&self, fills: bool) -> bool {
+        self.jobs
+            .first_key_value()
+            .is_some_and(|((kind, _), _)| fills || *kind != Kind::Fill)
+    }
+}
+
 impl GuildQueue {
     fn waiting(&self) -> usize {
         self.owners.iter().map(|o| o.jobs.len()).sum()
@@ -219,13 +246,21 @@ impl Schedule {
     }
 
     /// The job that starts next; the server and person it belonged to go to
-    /// the back of their turns.
-    pub fn pop(&mut self) -> Option<JobId> {
+    /// the back of their turns. A [`Kind::Fill`] only when no other job waits
+    /// anywhere, and only if `fills` allows one.
+    pub fn pop(&mut self, fills: bool) -> Option<JobId> {
+        self.pop_from(false)
+            .or_else(|| fills.then(|| self.pop_from(true)).flatten())
+    }
+
+    fn pop_from(&mut self, fills: bool) -> Option<JobId> {
         // `min_by_key` keeps the first of equal keys: arrival order.
-        let gi = (0..self.guilds.len()).min_by_key(|i| self.guilds[*i].last)?;
+        let gi = (0..self.guilds.len())
+            .filter(|i| self.guilds[*i].owners.iter().any(|o| o.has_job(fills)))
+            .min_by_key(|i| self.guilds[*i].last)?;
         let g = &mut self.guilds[gi];
         let oi = (0..g.owners.len())
-            .filter(|i| !g.owners[*i].jobs.is_empty())
+            .filter(|i| g.owners[*i].has_job(fills))
             .min_by_key(|i| g.owners[*i].last)?;
         let (_, id) = g.owners[oi].jobs.pop_first()?;
         self.tick += 1;
@@ -330,11 +365,24 @@ impl State {
     /// Hand every free slot to the next job in line.
     fn grant(&mut self, now: Instant) {
         while self.running.len() < self.limit {
-            let Some(id) = self.schedule.pop() else { break };
+            let fills = self
+                .running
+                .values()
+                .filter(|r| r.job.kind == Kind::Fill)
+                .count();
+            // Half the slots, so there is always one that a song somebody waits
+            // for can have soon.
+            let fill = fills < (self.limit / 2).max(1);
+            let Some(id) = self.schedule.pop(fill) else {
+                break;
+            };
             let Some(w) = self.waiting.remove(&id) else {
                 continue;
             };
-            crack_metrics::resolver_waited(now.saturating_duration_since(w.submitted));
+            crack_metrics::resolver_waited(
+                w.job.kind.label(),
+                now.saturating_duration_since(w.submitted),
+            );
             // A receiver that is gone belongs to a dropped `run`, whose guard
             // is waiting for this lock; it finds the job running and frees it.
             let _ = w.grant.send(());
@@ -350,6 +398,23 @@ impl State {
             );
         }
         self.publish();
+    }
+
+    /// The track of `place` plays soon now: if its job still waits as a
+    /// [`Kind::Fill`], it goes ahead as a [`Kind::List`].
+    fn hurry(&mut self, place: Uuid, now: Instant) {
+        let waiting = self
+            .waiting
+            .iter_mut()
+            .find(|(_, w)| w.job.place == Some(place) && w.job.kind == Kind::Fill);
+        let Some((&id, w)) = waiting else {
+            return;
+        };
+        w.job.kind = Kind::List;
+        let (guild, owner) = (w.job.guild, w.job.owner);
+        self.schedule.remove(id);
+        self.schedule.push(id, guild, owner, Kind::List);
+        self.grant(now);
     }
 
     fn publish(&self) {
@@ -580,6 +645,12 @@ impl Resolver {
         self.lock().cancel_guild(guild, Instant::now())
     }
 
+    /// The track of `place` plays soon now, so its lookup must not wait as the
+    /// rest of its list does. Nothing happens if it is not waiting.
+    pub fn hurry(&self, place: Uuid) {
+        self.lock().hurry(place, Instant::now());
+    }
+
     /// How many lookups may run at once.
     #[must_use]
     pub fn limit(&self) -> usize {
@@ -610,7 +681,7 @@ mod tests {
     }
 
     fn drain(s: &mut Schedule) -> Vec<JobId> {
-        std::iter::from_fn(|| s.pop()).collect()
+        std::iter::from_fn(|| s.pop(true)).collect()
     }
 
     #[test]
@@ -687,11 +758,11 @@ mod tests {
         for j in &a {
             s.push(*j, A, U1, Kind::List);
         }
-        assert_eq!(s.pop(), Some(a[0]));
+        assert_eq!(s.pop(true), Some(a[0]));
         let b1 = id();
         s.push(b1, B, U2, Kind::Single);
-        assert_eq!(s.pop(), Some(b1), "B had no turn yet");
-        assert_eq!(s.pop(), Some(a[1]));
+        assert_eq!(s.pop(true), Some(b1), "B had no turn yet");
+        assert_eq!(s.pop(true), Some(a[1]));
     }
 
     #[test]
@@ -701,12 +772,42 @@ mod tests {
         s.push(a1, A, U1, Kind::List);
         s.push(b1, B, U2, Kind::List);
         s.push(b2, B, U2, Kind::List);
-        assert_eq!(s.pop(), Some(a1));
-        assert_eq!(s.pop(), Some(b1));
+        assert_eq!(s.pop(true), Some(a1));
+        assert_eq!(s.pop(true), Some(b1));
         // A returns: it was served before B's last turn, so it goes first now,
         // and then B, not A twice.
         s.push(a2, A, U1, Kind::List);
         assert_eq!(drain(&mut s), [a2, b2]);
+    }
+
+    #[test]
+    fn a_fill_waits_for_every_other_job_anywhere() {
+        let mut s = Schedule::new();
+        let (f1, f2, single, near) = (id(), id(), id(), id());
+        s.push(f1, A, U1, Kind::Fill);
+        s.push(f2, A, U1, Kind::Fill);
+        s.push(near, A, U1, Kind::List);
+        s.push(single, B, U2, Kind::Single);
+        assert_eq!(drain(&mut s), [near, single, f1, f2]);
+        assert!(s.is_empty());
+
+        s.push(f1, A, U1, Kind::Fill);
+        assert_eq!(s.pop(false), None, "no slot for a fill");
+        assert_eq!(s.len(), 1);
+        s.push(single, B, U2, Kind::Single);
+        assert_eq!(s.pop(false), Some(single));
+        assert_eq!(s.pop(true), Some(f1));
+    }
+
+    #[test]
+    fn servers_and_people_take_turns_at_filling_too() {
+        let mut s = Schedule::new();
+        let (a1, a2, b1, c1) = (id(), id(), id(), id());
+        s.push(a1, A, U1, Kind::Fill);
+        s.push(a2, A, U1, Kind::Fill);
+        s.push(c1, A, U2, Kind::Fill);
+        s.push(b1, B, U2, Kind::Fill);
+        assert_eq!(drain(&mut s), [a1, b1, c1, a2]);
     }
 
     fn job(guild: GuildId, owner: Requester, kind: Kind, label: &str) -> Job {
@@ -778,6 +879,54 @@ mod tests {
             (v.running.len(), v.waiting.len(), v.recent.len()),
             (0, 0, 5)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fills_hold_at_most_half_the_slots() {
+        let mut scripted = ScriptedBackend::new();
+        for n in 0..6 {
+            scripted = scripted.delay(&format!("f{n}"), 10 * SEC);
+        }
+        let (r, backend) = resolver(4, scripted.delay("play", 10 * SEC));
+        let _fills: Vec<Run> = (0..6)
+            .map(|n| go(&r, A, U1, Kind::Fill, &format!("f{n}")))
+            .collect();
+        pass(SEC).await;
+        assert_eq!(backend.asked(), ["f0", "f1"]);
+        // So a play elsewhere starts at once.
+        let _play = go(&r, B, U2, Kind::Single, "play");
+        pass(SEC).await;
+        assert_eq!(backend.asked(), ["f0", "f1", "play"]);
+        // With one slot in all, a fill may still have it.
+        let (r, backend) = resolver(1, ScriptedBackend::new());
+        go(&r, A, U1, Kind::Fill, "f").await.unwrap().unwrap();
+        assert_eq!(backend.asked(), ["f"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hurried_fill_goes_ahead_of_the_others() {
+        let (r, backend) = resolver(1, ScriptedBackend::new().delay("busy", 10 * SEC));
+        let _busy = go(&r, B, U2, Kind::Single, "busy");
+        pass(SEC).await;
+        let place = Uuid::new_v4();
+        let fill = |label: &str, place| {
+            let (r, l) = (r.clone(), lookup(label));
+            let j = Job {
+                place,
+                ..job(A, U1, Kind::Fill, label)
+            };
+            tokio::spawn(async move { r.run(j, l).await })
+        };
+        let _first = fill("first", None);
+        let _wanted = fill("wanted", Some(place));
+        pass(SEC).await;
+        r.hurry(place);
+        // Asking twice, or for a place nobody looks up, changes nothing.
+        r.hurry(place);
+        r.hurry(Uuid::new_v4());
+        assert_eq!(r.snapshot().waiting.len(), 2);
+        pass(20 * SEC).await;
+        assert_eq!(backend.asked(), ["busy", "wanted", "first"]);
     }
 
     #[tokio::test(start_paused = true)]

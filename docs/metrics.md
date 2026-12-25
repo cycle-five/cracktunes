@@ -151,7 +151,7 @@ with `since="reserve"`.
 | --- | --- | --- | --- |
 | `cracktunes_resolver_waiting` | gauge | none | Lookups waiting for a resolver slot. |
 | `cracktunes_resolver_running` | gauge | none | Lookups holding a resolver slot (at most the configured limit). |
-| `cracktunes_resolver_wait_seconds` | histogram | none | Time a lookup waited for a slot. Buckets 0.1 to 300 s. |
+| `cracktunes_resolver_wait_seconds` | histogram | `kind`: `single`, `list`, `fill` | Time a lookup waited for a slot. `single`: a track asked for by hand, or autoplay's pick. `list`: a listed song among the next few to play. `fill`: the rest of a list, which starts only when nothing else waits and holds at most half the slots, so it is expected to wait. Buckets 0.1 to 300 s. |
 | `cracktunes_resolver_run_seconds` | histogram | none | Time a lookup held a slot, including one cut off by the 60 s limit or a cancel. Buckets 0.1 to 300 s. |
 
 ## Per server

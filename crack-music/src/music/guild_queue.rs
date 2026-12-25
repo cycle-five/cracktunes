@@ -860,6 +860,19 @@ impl GuildQueue {
             .any(|i| i.entry.id == id && !i.ready())
     }
 
+    /// The entries still waiting for their track, in the order they will play,
+    /// each with its place in that order (0 is the front).
+    #[must_use]
+    pub fn pending(&self) -> Vec<(usize, Uuid)> {
+        let st = self.st();
+        st.order()
+            .into_iter()
+            .enumerate()
+            .filter(|(_, at)| !st.entries[*at].ready())
+            .map(|(place, at)| (place, st.entries[at].entry.id))
+            .collect()
+    }
+
     /// Turn the pending entry `id` into `new`, keeping its id and place.
     /// `false`: there is no such pending entry (it was removed, or already
     /// filled), and nothing is added.
@@ -3282,6 +3295,41 @@ mod tests {
         for at in [Place::Back, Place::Next] {
             assert!(!q.reserve(user(1), "later".into(), at).starts_now());
         }
+    }
+
+    /// What a list load asks for first: what plays first, whatever the list
+    /// says.
+    #[tokio::test]
+    async fn pending_places_come_in_the_order_they_play() {
+        let (q, _fake) = queue();
+        push(&q, &["playing"]);
+        let theirs = q.reserve_many(
+            user(1),
+            "list".into(),
+            vec!["a".into(), "b".into(), "c".into()],
+            Place::Back,
+        );
+        let mine = q.reserve(user(2), "mine".into(), Place::Back);
+        let ids: Vec<Uuid> = theirs.iter().map(Reservation::id).collect();
+        assert_eq!(
+            q.pending(),
+            [(1, ids[0]), (2, ids[1]), (3, ids[2]), (4, mine.id())]
+        );
+        q.set_mode(PlayMode::RoundRobin);
+        let order: Vec<Uuid> = q.pending().into_iter().map(|(_, id)| id).collect();
+        assert_eq!(
+            order.iter().position(|id| *id == mine.id()).unwrap(),
+            1,
+            "round robin gives the second person the second turn: {order:?}"
+        );
+        // A filled place is not waited for.
+        let song = crate::music::queue::new_track(
+            PlaySource::url("https://example.invalid/a"),
+            None,
+            None,
+        );
+        assert!(q.fill(ids[0], song.into_new_entry()));
+        assert!(q.pending().iter().all(|(_, id)| *id != ids[0]));
     }
 
     /// The way a song was matched has to survive the fill, or its end cannot
