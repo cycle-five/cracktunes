@@ -43,12 +43,19 @@ pub const PROXY_FALLBACK_ATTEMPTS: &str = "cracktunes_proxy_fallback_attempts_to
 pub const SEARCH_FALLBACK: &str = "cracktunes_search_fallback_total";
 pub const SLEEVENOTE_REQUESTS: &str = "cracktunes_sleevenote_requests_total";
 pub const SLEEVENOTE_REQUEST_DURATION: &str = "cracktunes_sleevenote_request_duration_seconds";
+pub const EXPAND_DURATION: &str = "cracktunes_expand_duration_seconds";
+pub const LOOKUP_STEP_DURATION: &str = "cracktunes_lookup_step_duration_seconds";
+pub const FIRST_AUDIO: &str = "cracktunes_first_audio_seconds";
 pub const SUGGESTION_LABEL: &str = "cracktunes_suggestion_label_total";
 
 /// Histogram buckets, in seconds.
 pub const COMMAND_BUCKETS: [f64; 9] = [0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0, 30.0];
 pub const AUTOCOMPLETE_BUCKETS: [f64; 7] = [0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0];
-pub const SLEEVENOTE_BUCKETS: [f64; 7] = [0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0];
+/// From 0.1 s: sleevenote's direct path answers in 0.2 to 1 s, which the old
+/// first bucket (0.5 s) could not tell apart from a cache hit.
+pub const SLEEVENOTE_BUCKETS: [f64; 9] = [0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0];
+pub const FIRST_AUDIO_BUCKETS: [f64; 11] =
+    [0.5, 1.0, 2.0, 3.0, 5.0, 8.0, 13.0, 20.0, 30.0, 60.0, 120.0];
 pub const RESOLVER_BUCKETS: [f64; 10] = [0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0];
 
 /// Every metric name above, for the docs test and the completeness test below.
@@ -85,6 +92,9 @@ pub const ALL: &[&str] = &[
     SEARCH_FALLBACK,
     SLEEVENOTE_REQUESTS,
     SLEEVENOTE_REQUEST_DURATION,
+    EXPAND_DURATION,
+    LOOKUP_STEP_DURATION,
+    FIRST_AUDIO,
     SUGGESTION_LABEL,
 ];
 

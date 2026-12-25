@@ -2,7 +2,7 @@
 
 use crate::labels::{
     EndOutcome, FailureReason, GatewayEvent, ProxyOutcome, RequestOutcome, ResolveOutcome,
-    SearchFallbackOutcome, SearchFallbackReason, Source, SuggestionLabelOutcome,
+    SearchFallbackOutcome, SearchFallbackReason, SleevenoteServed, Source, SuggestionLabelOutcome,
 };
 use crate::names;
 use axum::{extract::State, routing::get, Router};
@@ -163,7 +163,14 @@ fn zero_counters() {
         counter!(names::SUGGESTION_LABEL, "outcome" => outcome.as_str()).increment(0);
     }
     for outcome in RequestOutcome::ALL {
-        counter!(names::SLEEVENOTE_REQUESTS, "outcome" => outcome.as_str()).increment(0);
+        for served in SleevenoteServed::ALL {
+            counter!(
+                names::SLEEVENOTE_REQUESTS,
+                "outcome" => outcome.as_str(),
+                "served_by" => served.as_str()
+            )
+            .increment(0);
+        }
     }
     for outcome in EndOutcome::ALL {
         counter!(names::TRACKS_ENDED, "outcome" => outcome.as_str()).increment(0);
@@ -176,7 +183,7 @@ async fn scrape(State(s): State<Scrape>) -> String {
 }
 
 fn install_recorder() -> Result<PrometheusHandle, ServeError> {
-    let histograms: [(&str, &[f64]); 6] = [
+    let histograms: [(&str, &[f64]); 9] = [
         (names::COMMAND_DURATION, &names::COMMAND_BUCKETS),
         (names::TRACK_RESOLVE_DURATION, &names::COMMAND_BUCKETS),
         (names::AUTOCOMPLETE_DURATION, &names::AUTOCOMPLETE_BUCKETS),
@@ -186,6 +193,9 @@ fn install_recorder() -> Result<PrometheusHandle, ServeError> {
             names::SLEEVENOTE_REQUEST_DURATION,
             &names::SLEEVENOTE_BUCKETS,
         ),
+        (names::EXPAND_DURATION, &names::SLEEVENOTE_BUCKETS),
+        (names::LOOKUP_STEP_DURATION, &names::COMMAND_BUCKETS),
+        (names::FIRST_AUDIO, &names::FIRST_AUDIO_BUCKETS),
     ];
     let mut builder = PrometheusBuilder::new();
     for (name, buckets) in histograms {
@@ -294,12 +304,27 @@ fn describe_all() {
     );
     describe_counter!(
         names::SLEEVENOTE_REQUESTS,
-        "Requests to sleevenote, by outcome."
+        "Requests to sleevenote, by outcome and how it was served."
     );
     describe_histogram!(
         names::SLEEVENOTE_REQUEST_DURATION,
         Unit::Seconds,
-        "Sleevenote request time."
+        "Sleevenote request time, by how it was served."
+    );
+    describe_histogram!(
+        names::EXPAND_DURATION,
+        Unit::Seconds,
+        "Time to expand a /play link into a listing, by source and outcome."
+    );
+    describe_histogram!(
+        names::LOOKUP_STEP_DURATION,
+        Unit::Seconds,
+        "Time of one track lookup step, by step and outcome."
+    );
+    describe_histogram!(
+        names::FIRST_AUDIO,
+        Unit::Seconds,
+        "Time from a queue playing nothing to its next track becoming playable."
     );
     describe_counter!(
         names::SUGGESTION_LABEL,
@@ -409,7 +434,7 @@ mod tests {
         assert_eq!(n(names::TRACKS_STARTED), 5);
         assert_eq!(n(names::SEARCH_FALLBACK), 2 * 3);
         assert_eq!(n(names::SUGGESTION_LABEL), 2);
-        assert_eq!(n(names::SLEEVENOTE_REQUESTS), 2);
+        assert_eq!(n(names::SLEEVENOTE_REQUESTS), 2 * 7);
         assert_eq!(n(names::TRACKS_ENDED), 3);
         for (name, labels) in c.series() {
             assert!(

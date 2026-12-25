@@ -14,6 +14,7 @@ use crack_common::messages::{
     LYRA_GP_ONE_SONG, LYRA_UNSUPPORTED_KIND, SPOTIFY_GP_ONE_SONG, SPOTIFY_NOTHING_PLAYABLE,
 };
 use crack_common::CrackedResult;
+use crack_metrics::{ExpandSource, ResolveOutcome};
 use crack_types::{canonical_youtube_playlist_url, is_public_http_url, ytdl_for_url, QueryType};
 use songbird::input::Compose as _;
 use url::Url;
@@ -175,7 +176,8 @@ pub async fn resolve(request: Request, limits: Limits) -> Result<ResolvedQuery, 
             // found on YouTube exactly as the old rspotify path did. A
             // collection becomes a `KeywordList`, which the queueing path
             // already resolves concurrently.
-            let found = spotify_query(&raw, limits.playlist).await?;
+            let found =
+                timed_expand(ExpandSource::Spotify, spotify_query(&raw, limits.playlist)).await?;
             Ok(ResolvedQuery {
                 query: NewQueryType(found.query),
                 shortfall: found.shortfall,
@@ -184,7 +186,7 @@ pub async fn resolve(request: Request, limits: Limits) -> Result<ResolvedQuery, 
         },
         Request::Lyra(raw) => {
             // Resolved to searches, like Spotify; Lyra is never fetched as audio.
-            let found = lyra_query(&raw, limits.playlist).await?;
+            let found = timed_expand(ExpandSource::Lyra, lyra_query(&raw, limits.playlist)).await?;
             Ok(ResolvedQuery {
                 query: NewQueryType(found.query),
                 shortfall: found.shortfall,
@@ -205,7 +207,7 @@ pub async fn resolve(request: Request, limits: Limits) -> Result<ResolvedQuery, 
             tracing::warn!("intake: {}: {}", "LINK".blue(), raw.underline().blue());
             let mut ytdl = ytdl_for_url(http_utils::get_client_old().clone(), &raw)?;
             // This can fail whenever yt-dlp cannot parse a track from the URL.
-            let metadata = match ytdl.aux_metadata().await {
+            let metadata = match timed_expand(ExpandSource::OtherUrl, ytdl.aux_metadata()).await {
                 Ok(metadata) => metadata,
                 Err(e) => {
                     tracing::error!("yt-dlp error: {}", e);
@@ -215,6 +217,23 @@ pub async fn resolve(request: Request, limits: Limits) -> Result<ResolvedQuery, 
             Ok(plain(QueryType::NewYoutubeDl((ytdl, metadata))))
         },
     }
+}
+
+/// Run one expand step and record how long it took and how it ended, under
+/// `source`: see `cracktunes_expand_duration_seconds` in docs/metrics.md.
+pub async fn timed_expand<T, E>(
+    source: ExpandSource,
+    step: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    let began = std::time::Instant::now();
+    let result = step.await;
+    let outcome = if result.is_ok() {
+        ResolveOutcome::Ok
+    } else {
+        ResolveOutcome::Error
+    };
+    crack_metrics::link_expanded(source, outcome, began.elapsed());
+    result
 }
 
 /// Resolve a request that must be exactly one song (the game's rule).
