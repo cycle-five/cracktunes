@@ -15,12 +15,12 @@ use crate::music::{
 };
 use crate::sources::proxy_fallback::with_proxy_fallback;
 use crack_common::errors::{CrackedError, Error};
-use crack_metrics::{FailureReason, LookupStep, MatchVia, ResolveOutcome, Source, StepOutcome};
-use crack_testing::{CrackTrackClient, ResolvedTrack, SongMatch};
-use crack_types::{ytdl_for_url, QueryType};
+use crack_metrics::{FailureReason, LookupStep, ResolveOutcome, Source, StepOutcome};
+use crack_testing::{CrackTrackClient, Matched, ResolvedTrack, SongMatch};
+use crack_types::{ytdl_for_url, Hint, QueryType};
 use serenity::{all::UserId, async_trait};
 use songbird::input::{AuxMetadata, Input, YoutubeDl};
-use std::sync::Arc;
+use std::{future::Future, sync::Arc};
 
 /// One query to look up. Who asked is the caller's business: the backend
 /// neither receives nor echoes it.
@@ -38,7 +38,7 @@ pub struct Lookup {
 pub enum Via {
     /// A search picked the video for a song known by name: it may be the wrong
     /// one.
-    Search(MatchVia),
+    Search(Matched),
     /// The user's own link or file.
     Link,
     /// The Lavalink node, after everything else failed. The caller tells the
@@ -64,7 +64,7 @@ impl Found {
     pub fn into_track(self, requester: Option<UserId>) -> QueuedTrack {
         let track = new_track(self.source, self.metadata, requester);
         match self.via {
-            Via::Search(via) => track.matched(via),
+            Via::Search(how) => track.matched(how),
             Via::Link | Via::Node => track,
         }
     }
@@ -192,7 +192,7 @@ impl Drop for StepTimer {
 /// `cracktunes_lookup_step_duration_seconds` in docs/metrics.md.
 async fn timed_step<T, E>(
     step: LookupStep,
-    run: impl std::future::Future<Output = Result<T, E>>,
+    run: impl Future<Output = Result<T, E>>,
 ) -> Result<T, E> {
     let mut timer = StepTimer {
         step,
@@ -212,8 +212,10 @@ async fn timed_step<T, E>(
 /// touches no network.
 #[async_trait]
 trait Steps: Send + Sync {
-    /// The video for a song known only by `words`.
-    async fn search(&self, words: &str) -> Result<SongMatch, Error>;
+    /// The video for a song its source describes.
+    async fn song(&self, song: &Hint) -> Result<SongMatch, Error>;
+    /// The video for some words a person typed.
+    async fn words(&self, words: &str) -> Result<SongMatch, Error>;
     /// What YouTube's own API says of the video at `url`: quick, but it does
     /// not say whether the video can be played.
     async fn info(&self, url: &str) -> Result<ResolvedTrack<'static>, Error>;
@@ -234,8 +236,12 @@ struct Live {
 
 #[async_trait]
 impl Steps for Live {
-    async fn search(&self, words: &str) -> Result<SongMatch, Error> {
-        self.ct_client.find_song(words).await
+    async fn song(&self, song: &Hint) -> Result<SongMatch, Error> {
+        self.ct_client.find_song(song).await
+    }
+
+    async fn words(&self, words: &str) -> Result<SongMatch, Error> {
+        self.ct_client.find_words(words).await
     }
 
     async fn info(&self, url: &str) -> Result<ResolvedTrack<'static>, Error> {
@@ -277,16 +283,19 @@ impl LocalBackend {
         }
     }
 
-    /// The video for a song known only by `words`.
-    async fn song(&self, words: &str) -> Result<Found, CrackedError> {
-        let found = timed_step(LookupStep::Search, self.steps.search(words))
+    /// The track a search picks.
+    async fn searched(
+        &self,
+        search: impl Future<Output = Result<SongMatch, Error>>,
+    ) -> Result<Found, CrackedError> {
+        let found = timed_step(LookupStep::Search, search)
             .await
             .map_err(CrackedError::TrackFail)?;
         checked(&found.url)?;
         Ok(Found {
             source: PlaySource::url(found.url),
             metadata: Some(found.metadata),
-            via: Via::Search(found.via),
+            via: Via::Search(found.how),
         })
     }
 
@@ -343,8 +352,8 @@ impl Backend for LocalBackend {
     async fn resolve(&self, lookup: Lookup) -> Result<Found, LookupError> {
         let begin = std::time::Instant::now();
         let result = match &lookup.query {
-            QueryType::Keywords(words) => self.song(words).await,
-            QueryType::Song(song) => self.song(&song.search_text()).await,
+            QueryType::Keywords(words) => self.searched(self.steps.words(words)).await,
+            QueryType::Song(song) => self.searched(self.steps.song(song)).await,
             QueryType::VideoLink(url) => self.link(url, lookup.starts_now).await,
             // These two arrive already found.
             QueryType::File(file) => Ok(Found {
@@ -551,7 +560,7 @@ mod tests {
         node::{NodeError, NodeEvent, Subscription},
     };
     use crate::music::player::PlayLink;
-    use crack_metrics::{names, testing::capture};
+    use crack_metrics::{names, testing::capture, MatchGrade, MatchVia};
     use serenity::all::GuildId;
     use songbird::input::HttpRequest;
     use std::sync::Mutex;
@@ -657,8 +666,12 @@ mod tests {
 
     #[async_trait]
     impl Steps for Fake {
-        async fn search(&self, words: &str) -> Result<SongMatch, Error> {
-            self.asked(format!("search {words}"));
+        async fn song(&self, song: &Hint) -> Result<SongMatch, Error> {
+            self.asked(format!("song {}", song.name()));
+            answer(&self.search)
+        }
+        async fn words(&self, words: &str) -> Result<SongMatch, Error> {
+            self.asked(format!("words {words}"));
             answer(&self.search)
         }
         async fn info(&self, _: &str) -> Result<ResolvedTrack<'static>, Error> {
@@ -688,11 +701,16 @@ mod tests {
         format!("https://www.youtube.com/watch?v={title}")
     }
 
+    const STRONG: Matched = Matched {
+        via: MatchVia::Ytdlp,
+        grade: MatchGrade::Strong,
+    };
+
     fn hit(title: &str) -> SongMatch {
         SongMatch {
             url: url_of(title),
             metadata: named(title),
-            via: MatchVia::Ytdlp,
+            how: STRONG,
         }
     }
 
@@ -742,19 +760,24 @@ mod tests {
 
     #[tokio::test]
     async fn a_song_is_searched_for_once_and_says_which_search_found_it() {
-        let song = crack_types::Hint {
+        let song = Hint {
             title: "Under Pressure".into(),
             artists: vec!["Queen".into(), "David Bowie".into()],
-            ..crack_types::Hint::default()
+            ..Hint::default()
         };
-        let asked = song.search_text();
-        for query in [QueryType::Song(song), QueryType::Keywords(asked.clone())] {
+        for (query, asked) in [
+            (QueryType::Song(song), "song Queen - Under Pressure"),
+            (
+                QueryType::Keywords("under pressure".into()),
+                "words under pressure",
+            ),
+        ] {
             let fake = Arc::new(Fake::searching(Ok(hit("up"))));
             let found = over(&fake).resolve(lookup(query)).await.expect("found");
-            assert_eq!(found.via, Via::Search(MatchVia::Ytdlp));
+            assert_eq!(found.via, Via::Search(STRONG));
             assert_eq!(title_of(&found), Some("up"));
             assert_eq!(found.source.link, PlayLink::Url(url_of("up")));
-            assert_eq!(fake.calls(), [format!("search {asked}")]);
+            assert_eq!(fake.calls(), [asked]);
         }
     }
 
@@ -768,7 +791,7 @@ mod tests {
             .await
             .expect_err("not found");
         assert_eq!(error.to_string(), "no results found");
-        assert_eq!(fake.calls(), ["search nothing like it"]);
+        assert_eq!(fake.calls(), ["words nothing like it"]);
     }
 
     /// What a search answers is untrusted: only an http(s) link may reach
@@ -864,7 +887,7 @@ mod tests {
     async fn a_list_is_not_one_track() {
         for query in [
             QueryType::PlaylistLink("https://www.youtube.com/playlist?list=PL1".into()),
-            QueryType::Songs(vec![crack_types::Hint::default()]),
+            QueryType::Songs(vec![Hint::default()]),
             QueryType::None,
         ] {
             let fake = Arc::new(Fake::default());
@@ -906,10 +929,7 @@ mod tests {
             .into_new_entry()
             .entry
         };
-        assert_eq!(
-            entry(Via::Search(MatchVia::Rusty)).matched,
-            Some(MatchVia::Rusty)
-        );
+        assert_eq!(entry(Via::Search(STRONG)).matched, Some(STRONG));
         assert_eq!(entry(Via::Link).matched, None);
         assert_eq!(entry(Via::Node).matched, None);
     }

@@ -3,7 +3,7 @@
 
 use crate::labels::{
     CommandKind, EndOutcome, ExpandSource, FailureReason, FirstAudioSince, GatewayEvent,
-    LookupStep, MatchFate, MatchVia, ProxyOutcome, RequestOutcome, ResolveOutcome,
+    LookupStep, MatchFate, MatchGrade, MatchVia, ProxyOutcome, RequestOutcome, ResolveOutcome,
     SearchFallbackOutcome, SearchFallbackReason, SleevenoteServed, Source, StepOutcome,
     SuggestionLabelOutcome,
 };
@@ -165,10 +165,21 @@ pub fn lookup_step(step: LookupStep, outcome: StepOutcome, elapsed: Duration) {
     .record(elapsed.as_secs_f64());
 }
 
-/// A song matched by a search ended without failing: which search, and whether
-/// it looks like the right song.
-pub fn matched_song_ended(via: MatchVia, fate: MatchFate) {
-    counter!(names::MATCHED_SONGS, "via" => via.as_str(), "fate" => fate.as_str()).increment(1);
+/// A search's hit was recognised as the song asked for, with this score.
+pub fn match_scored(via: MatchVia, score: f32) {
+    histogram!(names::MATCH_SCORE, "via" => via.as_str()).record(f64::from(score));
+}
+
+/// A song matched by a search ended without failing: which search, how sure
+/// the match was, and whether it looks like the right song.
+pub fn matched_song_ended(via: MatchVia, grade: MatchGrade, fate: MatchFate) {
+    counter!(
+        names::MATCHED_SONGS,
+        "via" => via.as_str(),
+        "grade" => grade.as_str(),
+        "fate" => fate.as_str()
+    )
+    .increment(1);
 }
 
 /// A queue that was playing nothing started a track, and it became playable.
@@ -312,7 +323,8 @@ mod tests {
             );
             lookup_step(LookupStep::Search, StepOutcome::Ok, Duration::from_secs(1));
             first_audio(FirstAudioSince::Reserve, Duration::from_secs(1));
-            matched_song_ended(MatchVia::Rusty, MatchFate::Kept);
+            matched_song_ended(MatchVia::Rusty, MatchGrade::Fair, MatchFate::Kept);
+            match_scored(MatchVia::Ytdlp, 0.9);
             suggestion_label(SuggestionLabelOutcome::Stripped);
         });
         let allowed: BTreeSet<&str> = [
@@ -330,6 +342,7 @@ mod tests {
             "since",
             "via",
             "fate",
+            "grade",
         ]
         .into_iter()
         .collect();

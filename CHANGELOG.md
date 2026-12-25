@@ -26,9 +26,17 @@ checks both.
 - `cracktunes_matched_songs_total` counts the songs the bot found by searching,
   and how many of them were skipped by whoever asked for them within 20 seconds,
   a sign that it was the wrong video.
+- `cracktunes_match_score` records how well each song from a link fits the video
+  the bot picked for it.
 
 ### Changed
 
+- Songs from Spotify, Lyra and Deezer links are matched to a video by title,
+  artist and length, where the bot used to take YouTube's first result. It
+  prefers the studio recording to a live version, a cover, karaoke or a music
+  video with a long intro, unless that version is what the link names, and it
+  never takes a video more than 15% longer or shorter than the song. What you
+  type yourself still plays YouTube's first result.
 - A song that can't be found is reported sooner: the bot searches for it twice
   at most, where it used to run up to four searches.
 - A YouTube link played while nothing else is playing starts a little sooner:

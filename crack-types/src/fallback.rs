@@ -27,7 +27,7 @@ where
     match rusty {
         Ok(Some(hit)) => Ok(hit),
         Ok(None) => {
-            tracing::warn!("rusty_ytdl found nothing for {query:?}; asking yt-dlp");
+            tracing::warn!("rusty_ytdl found nothing that will do for {query:?}; asking yt-dlp");
             counted(SearchFallbackReason::Empty, ytdlp().await)
         },
         Err(e) => {

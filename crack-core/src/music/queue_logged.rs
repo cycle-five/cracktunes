@@ -1855,11 +1855,7 @@ mod list_tests {
         assert!(during[0].names_a_song());
         assert_eq!(during[1].title(), Some("words"));
         assert!(!during[1].names_a_song(), "words are only a label");
-        // The search is the one it always was: the title, then every artist.
-        assert_eq!(
-            script.scripted().asked(),
-            ["Under Pressure Queen David Bowie", "words"]
-        );
+        assert_eq!(script.scripted().asked(), ["Under Pressure Queen", "words"]);
     }
 
     #[tokio::test(start_paused = true)]

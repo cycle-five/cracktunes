@@ -59,6 +59,12 @@ label_enum!(
     MatchVia { Rusty => "rusty", Ytdlp => "ytdlp" }
 );
 label_enum!(
+    /// How sure a match is. `Strong` and `Fair`: the hit's names and length
+    /// were recognised. `Guess`: they were not, but it came first and has the
+    /// right length. `Words`: nothing to compare it with but what was typed.
+    MatchGrade { Strong => "strong", Fair => "fair", Guess => "guess", Words => "words" }
+);
+label_enum!(
     /// What became of a song that was matched by a search, a sign of whether
     /// the match was right. `QuickSkip`: whoever asked for it skipped it within
     /// seconds of it starting.
@@ -205,10 +211,11 @@ mod tests {
         .chain(FirstAudioSince::ALL.iter().map(|v| v.as_str()))
         .chain(MatchVia::ALL.iter().map(|v| v.as_str()))
         .chain(MatchFate::ALL.iter().map(|v| v.as_str()))
+        .chain(MatchGrade::ALL.iter().map(|v| v.as_str()))
         .collect();
         assert_eq!(
             all.len(),
-            5 + 2 + 6 + 3 + 2 + 3 + 3 + 2 + 3 + 2 + 2 + 7 + 4 + 4 + 3 + 2 + 2 + 2
+            5 + 2 + 6 + 3 + 2 + 3 + 3 + 2 + 3 + 2 + 2 + 7 + 4 + 4 + 3 + 2 + 2 + 2 + 4
         );
         for v in all {
             assert!(lower_snake(v), "{v:?} is not lower snake ascii");

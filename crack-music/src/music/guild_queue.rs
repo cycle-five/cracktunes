@@ -3290,16 +3290,20 @@ mod tests {
     async fn a_filled_place_keeps_what_its_track_was_matched_by() {
         let (q, _fake) = queue();
         let r = q.reserve(user(1), "a song".into(), Place::Back);
+        let how = crack_testing::Matched {
+            via: crack_metrics::MatchVia::Ytdlp,
+            grade: crack_metrics::MatchGrade::Guess,
+        };
         let track = crate::music::queue::new_track(
             PlaySource::url("https://example.invalid/a"),
             None,
             None,
         )
-        .matched(crack_metrics::MatchVia::Ytdlp);
+        .matched(how);
         assert!(q.fill(r.id(), track.into_new_entry()));
         let entry = q.current().unwrap();
         assert_eq!(entry.id, r.id());
-        assert_eq!(entry.matched, Some(crack_metrics::MatchVia::Ytdlp));
+        assert_eq!(entry.matched, Some(how));
     }
 
     #[tokio::test]

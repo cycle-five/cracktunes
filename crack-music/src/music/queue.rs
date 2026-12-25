@@ -13,8 +13,7 @@ use crate::music::{
     QueueGuard,
 };
 use crack_common::errors::CrackedError;
-use crack_metrics::MatchVia;
-use crack_testing::ResolvedTrack;
+use crack_testing::{Matched, ResolvedTrack};
 use crack_types::ytdl_for_url;
 use serenity::all::{ChannelId, UserId};
 use songbird::input::AuxMetadata;
@@ -373,10 +372,10 @@ impl QueuedTrack {
         self.0
     }
 
-    /// The track was picked by a search, `via` which.
+    /// The track was picked by a search, and `how`.
     #[must_use]
-    pub(crate) fn matched(mut self, via: MatchVia) -> Self {
-        self.0.entry.matched = Some(via);
+    pub(crate) fn matched(mut self, how: Matched) -> Self {
+        self.0.entry.matched = Some(how);
         self
     }
 

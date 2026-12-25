@@ -5,6 +5,7 @@ pub mod discord;
 pub mod fallback;
 pub mod hint;
 pub mod http;
+pub mod matching;
 pub mod metadata;
 pub mod queue_form;
 pub use fallback::or_ask_ytdlp;
@@ -71,7 +72,7 @@ pub(crate) const DEFAULT_VALID_TOKEN: &str =
 /// Custom error type for track resolve errors.
 #[derive(ThisError, Debug)]
 pub enum TrackResolveError {
-    #[error("No track found")]
+    #[error("No results found")]
     NotFound,
     #[error("Query is empty")]
     EmptyQuery,

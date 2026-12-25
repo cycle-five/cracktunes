@@ -1,9 +1,9 @@
 //! The `/metrics` listener: a Prometheus recorder plus a tiny axum server on its own port.
 
 use crate::labels::{
-    EndOutcome, FailureReason, GatewayEvent, MatchFate, MatchVia, ProxyOutcome, RequestOutcome,
-    ResolveOutcome, SearchFallbackOutcome, SearchFallbackReason, SleevenoteServed, Source,
-    SuggestionLabelOutcome,
+    EndOutcome, FailureReason, GatewayEvent, MatchFate, MatchGrade, MatchVia, ProxyOutcome,
+    RequestOutcome, ResolveOutcome, SearchFallbackOutcome, SearchFallbackReason, SleevenoteServed,
+    Source, SuggestionLabelOutcome,
 };
 use crate::names;
 use axum::{extract::State, routing::get, Router};
@@ -174,9 +174,16 @@ fn zero_counters() {
         }
     }
     for via in MatchVia::ALL {
-        for fate in MatchFate::ALL {
-            counter!(names::MATCHED_SONGS, "via" => via.as_str(), "fate" => fate.as_str())
+        for grade in MatchGrade::ALL {
+            for fate in MatchFate::ALL {
+                counter!(
+                    names::MATCHED_SONGS,
+                    "via" => via.as_str(),
+                    "grade" => grade.as_str(),
+                    "fate" => fate.as_str()
+                )
                 .increment(0);
+            }
         }
     }
     for outcome in EndOutcome::ALL {
@@ -190,7 +197,7 @@ async fn scrape(State(s): State<Scrape>) -> String {
 }
 
 fn install_recorder() -> Result<PrometheusHandle, ServeError> {
-    let histograms: [(&str, &[f64]); 9] = [
+    let histograms: [(&str, &[f64]); 10] = [
         (names::COMMAND_DURATION, &names::COMMAND_BUCKETS),
         (names::TRACK_RESOLVE_DURATION, &names::COMMAND_BUCKETS),
         (names::AUTOCOMPLETE_DURATION, &names::AUTOCOMPLETE_BUCKETS),
@@ -203,6 +210,7 @@ fn install_recorder() -> Result<PrometheusHandle, ServeError> {
         (names::EXPAND_DURATION, &names::SLEEVENOTE_BUCKETS),
         (names::LOOKUP_STEP_DURATION, &names::COMMAND_BUCKETS),
         (names::FIRST_AUDIO, &names::FIRST_AUDIO_BUCKETS),
+        (names::MATCH_SCORE, &names::MATCH_SCORE_BUCKETS),
     ];
     let mut builder = PrometheusBuilder::new();
     for (name, buckets) in histograms {
@@ -335,7 +343,11 @@ fn describe_all() {
     );
     describe_counter!(
         names::MATCHED_SONGS,
-        "Songs matched by a search that ended without failing, by search and fate."
+        "Songs matched by a search that ended without failing, by search, grade and fate."
+    );
+    describe_histogram!(
+        names::MATCH_SCORE,
+        "How well a search's hit fits the song asked for, from 0 to 1."
     );
     describe_counter!(
         names::SUGGESTION_LABEL,

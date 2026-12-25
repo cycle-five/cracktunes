@@ -155,6 +155,14 @@ struct SearchLine {
     uploader: Option<String>,
     artist: Option<String>,
     channel: Option<String>,
+    /// Smallest first.
+    #[serde(default)]
+    thumbnails: Vec<SearchThumbnail>,
+}
+
+#[derive(serde::Deserialize)]
+struct SearchThumbnail {
+    url: Option<String>,
 }
 
 impl SearchLine {
@@ -166,7 +174,12 @@ impl SearchLine {
                 .webpage_url
                 .filter(is_web)
                 .or_else(|| self.url.filter(is_web)),
-            artist: self.artist.or(self.uploader).or(self.channel),
+            artist: self
+                .artist
+                .or(self.uploader)
+                .or_else(|| self.channel.clone()),
+            channel: self.channel,
+            thumbnail: self.thumbnails.into_iter().rev().find_map(|t| t.url),
             duration: self
                 .duration
                 .filter(|d| d.is_finite() && *d >= 0.0)
