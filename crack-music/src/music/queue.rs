@@ -5,7 +5,8 @@
 //! 🔑 The primitives edit the list and record; they never wait on the player.
 use crate::music::{
     audit::{track_ref_of, Action, AddAt},
-    guild_queue::{GuildQueue, NewBlock, NewEntry},
+    guild_queue::{GuildQueue, NewBlock, NewEntry, Place},
+    ops::add_at,
     player::PlaySource,
     playing::PlayingTrack,
     view::{QueueEntry, QueueView, Requester, SeekOutcome, TrackGone},
@@ -208,10 +209,10 @@ pub async fn enqueue_resolved_tracks_back(
     Ok(Inserted { entries })
 }
 
-/// Queue one chunk of a playlist at the back, in the playlist's block.
+/// Queue one chunk of a playlist at `at`, in the playlist's block.
 ///
-/// `block` is `None` for the first chunk, which makes the block (labelled
-/// `label`, owned by the first track's requester, `loading`); later chunks
+/// `block` is `None` for the first chunk, which makes the block at `at`
+/// (labelled `label`, owned by the first track's requester, `loading`); later chunks
 /// pass the id this returned and land after the block's last track, however
 /// much was queued in between. The block stays `loading` until
 /// [`ListLoad`] ends it.
@@ -225,6 +226,7 @@ pub async fn enqueue_resolved_tracks_into(
     label: &str,
     tracks: Vec<ResolvedTrack<'static>>,
     http_client: reqwest::Client,
+    at: Place,
 ) -> Result<(uuid::Uuid, Inserted), CrackedError> {
     let mut built = Vec::with_capacity(tracks.len());
     for resolved in &tracks {
@@ -240,10 +242,13 @@ pub async fn enqueue_resolved_tracks_into(
             let mut new = NewBlock::of(&built);
             new.label = label.to_owned();
             new.loading = true;
-            queue.push_back(new, built)
+            match at {
+                Place::Back => queue.push_back(new, built),
+                Place::Next => queue.insert_at(1, new, built),
+            }
         },
     };
-    record_add(guard, &entries, AddAt::Back).await;
+    record_add(guard, &entries, add_at(at)).await;
     Ok((block, Inserted { entries }))
 }
 
@@ -309,16 +314,18 @@ pub async fn enqueue_saved_runs(
 pub struct ListLoad {
     queue: std::sync::Arc<GuildQueue>,
     label: String,
+    at: Place,
     block: Option<uuid::Uuid>,
 }
 
 impl ListLoad {
-    /// A playlist about to load into `queue`, shown as `label`.
+    /// A playlist about to load into `queue` at `at`, shown as `label`.
     #[must_use]
-    pub fn new(queue: std::sync::Arc<GuildQueue>, label: impl Into<String>) -> Self {
+    pub fn new(queue: std::sync::Arc<GuildQueue>, label: impl Into<String>, at: Place) -> Self {
         Self {
             queue,
             label: label.into(),
+            at,
             block: None,
         }
     }
@@ -333,9 +340,15 @@ impl ListLoad {
         tracks: Vec<ResolvedTrack<'static>>,
         http_client: reqwest::Client,
     ) -> Result<Inserted, CrackedError> {
-        let (block, inserted) =
-            enqueue_resolved_tracks_into(guard, self.block, &self.label, tracks, http_client)
-                .await?;
+        let (block, inserted) = enqueue_resolved_tracks_into(
+            guard,
+            self.block,
+            &self.label,
+            tracks,
+            http_client,
+            self.at,
+        )
+        .await?;
         self.block = Some(block);
         Ok(inserted)
     }
@@ -1387,7 +1400,7 @@ mod test {
     #[tokio::test]
     async fn playlist_chunks_stay_together_when_another_track_arrives() {
         let (data, _ids, _rx) = queue_of(0).await;
-        let mut load = ListLoad::new(data.queues.get(GUILD), "my playlist");
+        let mut load = ListLoad::new(data.queues.get(GUILD), "my playlist", Place::Back);
         let http = reqwest::Client::new();
         let guard = data
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
@@ -1426,7 +1439,7 @@ mod test {
     #[tokio::test]
     async fn the_playlist_block_stops_loading_after_an_error() {
         let (data, _ids, _rx) = queue_of(0).await;
-        let mut load = ListLoad::new(data.queues.get(GUILD), "pl");
+        let mut load = ListLoad::new(data.queues.get(GUILD), "pl", Place::Back);
         let guard = data
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
@@ -1449,8 +1462,43 @@ mod test {
     #[tokio::test]
     async fn a_load_that_never_queued_leaves_no_block() {
         let (data, _ids, _rx) = queue_of(0).await;
-        drop(ListLoad::new(data.queues.get(GUILD), "pl"));
+        drop(ListLoad::new(data.queues.get(GUILD), "pl", Place::Back));
         assert!(data.queues.get(GUILD).blocks().is_empty());
+    }
+
+    /// Load `titles` at `at` as one playlist.
+    async fn load_playlist(data: &MusicData, titles: &[&str], at: Place) {
+        let mut load = ListLoad::new(data.queues.get(GUILD), "pl", at);
+        let guard = data
+            .lock_queue(GUILD, PlaybackOwner::Free, actor())
+            .await
+            .unwrap();
+        load.add(&guard, playlist_tracks(titles), reqwest::Client::new())
+            .await
+            .unwrap();
+    }
+
+    /// `/playnext` with a playlist: whole, in order, right after the current
+    /// track, and one row in the audit log however long it is.
+    #[tokio::test]
+    async fn a_play_next_playlist_goes_in_whole_after_the_current_track() {
+        let (data, _ids, mut rx) = queue_of(2).await;
+        load_playlist(&data, &["n0", "n1"], Place::Next).await;
+        assert_eq!(titles_of(&data), ["t0", "n0", "n1", "t1"]);
+        let Action::Add { tracks, at } = next(&mut rx) else {
+            panic!("expected an add");
+        };
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(at, AddAt::Front);
+        assert!(rx.try_recv().is_err(), "one row for the whole playlist");
+    }
+
+    /// Into an empty queue there is nothing to go after: the first one plays.
+    #[tokio::test]
+    async fn a_play_next_playlist_into_an_empty_queue_keeps_its_order() {
+        let (data, _ids, _rx) = queue_of(0).await;
+        load_playlist(&data, &["n0", "n1"], Place::Next).await;
+        assert_eq!(titles_of(&data), ["n0", "n1"]);
     }
 
     /// The tracks land at the offset, in the order given, and the audit log

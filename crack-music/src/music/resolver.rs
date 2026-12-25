@@ -595,7 +595,7 @@ impl Resolver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::music::lookup::{For, ScriptedBackend};
+    use crate::music::lookup::ScriptedBackend;
     use crack_types::QueryType;
     use serenity::all::UserId;
     use tokio::task::JoinHandle;
@@ -723,7 +723,6 @@ mod tests {
     fn lookup(label: &str) -> Lookup {
         Lookup {
             query: QueryType::Keywords(label.to_owned()),
-            at: For::Back,
         }
     }
 
