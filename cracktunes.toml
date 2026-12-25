@@ -5,6 +5,8 @@
 # volume = 0.1
 # Max tracks a YouTube playlist link queues (unset or 0: 300; at most 1000; env PLAYLIST_LIMIT overrides).
 # playlist_limit = 300
+# Folder of /finishlyrics song packs, one .json per pack (env FINISH_LYRICS_PACKS_DIR overrides).
+# finish_lyrics_packs_dir = "/data/finish-lyrics-packs"
 # prefix = "r!"
 # owners = [ ]
 # database_url = "postgresql://postgres:mysecretpassword@crack-postgres:5432/postgres"

@@ -39,6 +39,24 @@ checks both.
   already did. It used to queue every song, so a very long playlist could
   hold up lookups for every server for minutes.
 
+## v0.61.0 (2026-12-22)
+
+### Added
+
+- `/finishlyrics start` plays a short clip of a song in voice and stops before
+  the missing words; players guess privately, typed or multiple choice, and
+  score each round. Anyone who may use the music commands can stop it with
+  `/finishlyrics end`.
+- Its song packs are not part of the bot. It loads them, once per run, from the
+  folder named by `finish_lyrics_packs_dir` in `cracktunes.toml`, or
+  `FINISH_LYRICS_PACKS_DIR`, one `.json` file per pack; with neither set the
+  game has no packs. `docs/finish-lyrics/example-pack.json` shows the format
+  with a public-domain song.
+- While a game runs it owns playback: music commands are refused, and a
+  walk-on theme or the idle timeout waits. Its clip plays beside the empty
+  queue through `music::voice`, as a walk-on theme does. If the game's task
+  dies, playback is given back rather than left refused.
+
 ## v0.60.0 (2026-12-21)
 
 ### Added
