@@ -1,4 +1,4 @@
-mod find;
+pub mod find;
 pub use find::{Matched, SongMatch};
 pub mod resolve;
 pub use resolve::ResolvedTrack;

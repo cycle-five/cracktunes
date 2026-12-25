@@ -36,6 +36,8 @@ checks both.
 
 ### Changed
 
+- A song that YouTube's search can't find is looked for once more through the
+  Lavalink node, on YouTube Music and then YouTube, before the bot gives up.
 - Songs from Spotify, Lyra and Deezer links are matched to a video by title,
   artist and length, where the bot used to take YouTube's first result. It
   prefers the studio recording to a live version, a cover, karaoke or a music
