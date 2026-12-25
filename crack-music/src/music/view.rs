@@ -228,9 +228,20 @@ impl TrackEnded {
         let EndKind::Failed { error, .. } = &self.ending.kind else {
             return None;
         };
-        // "503 Service Unavailable" is the server's trouble, not the video's.
-        let gone = !error.contains("http status")
-            && FailureReason::classify(error) == FailureReason::Unavailable;
+        // "503 Service Unavailable" is the server's trouble, and "Video
+        // unavailable. (...) try again later" a rate limit: neither is the
+        // video's.
+        let text = error.to_ascii_lowercase();
+        let passing = [
+            "http status",
+            "http error",
+            "try again later",
+            "rate-limit",
+            "rate limit",
+        ]
+        .iter()
+        .any(|sign| text.contains(sign));
+        let gone = !passing && FailureReason::classify(error) == FailureReason::Unavailable;
         gone.then(|| self.entry.url()).flatten()
     }
 
@@ -383,6 +394,9 @@ mod match_fate_tests {
             "failed with http status code: 403 Forbidden",
             "failed with http status code: 503 Service Unavailable",
             "operation timed out",
+            "ERROR: unable to download API page: HTTP Error 503: Service Unavailable",
+            "ERROR: [youtube] XFkzRNyygfk: Video unavailable. This content isn't available, \
+             try again later. The current session has been rate-limited by YouTube",
         ] {
             assert_eq!(failed(error).gone(), None, "{error}");
         }

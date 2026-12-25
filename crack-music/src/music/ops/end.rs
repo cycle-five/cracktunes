@@ -40,13 +40,17 @@ pub async fn stop(cx: &OpCx) -> Result<Done<Stopped>, OpRefused> {
 )]
 pub(crate) async fn stop_on(g: &QueueGuard, data: &MusicData) -> Result<Done<Stopped>, OpRefused> {
     let removed = g.queue().len();
-    if removed == 0 {
+    if removed > 0 {
+        stop_queue(g).await;
+    }
+    // Then the lookups still out for this server end: the queue is already
+    // empty, so nothing they were for can start playing meanwhile. 🪤 An empty
+    // queue may still have one: autoplay's pick holds no place while it is
+    // looked up, and it would start after the `/stop`.
+    let cancelled = data.resolver.cancel_guild(g.guild_id());
+    if removed == 0 && cancelled == 0 {
         return Err(OpRefused::NothingPlaying);
     }
-    stop_queue(g).await;
-    // Then the lookups still out for this server's places end: the queue is
-    // already empty, so nothing they were for can start playing meanwhile.
-    data.resolver.cancel_guild(g.guild_id());
     Ok(Done {
         outcome: Stopped { removed },
         settle: Settle::Finished,
@@ -150,6 +154,29 @@ mod test {
         tokio::task::yield_now().await;
         assert!(!other.is_finished(), "another server's lookup runs on");
         other.abort();
+    }
+
+    /// Autoplay looks its pick up over a queue that ran out, and the pick holds
+    /// no place in it.
+    #[tokio::test(start_paused = true)]
+    async fn stopping_an_empty_queue_still_ends_a_lookup() {
+        use crate::music::resolver::{Resolver, RunError};
+        let (data, _, _) = queue_of(0).await;
+        let scripted = Arc::new(crate::music::lookup::ScriptedBackend::new().hanging("q"));
+        let data = crate::music::MusicData {
+            resolver: Resolver::new(4, scripted),
+            ..data
+        };
+        let pick = hanging_lookup(&data, GUILD);
+        tokio::task::yield_now().await;
+        let g = guard(&data).await;
+        let stopped = stop_on(&g, &data).await.unwrap();
+        assert_eq!(stopped.outcome().removed, 0);
+        assert!(matches!(pick.await.unwrap().0, Err(RunError::Cancelled)));
+        assert!(
+            matches!(stop_on(&g, &data).await, Err(OpRefused::NothingPlaying)),
+            "nothing is left to stop"
+        );
     }
 
     #[tokio::test]

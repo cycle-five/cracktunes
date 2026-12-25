@@ -401,20 +401,25 @@ impl State {
     }
 
     /// The track of `place` plays soon now: if its job still waits as a
-    /// [`Kind::Fill`], it goes ahead as a [`Kind::List`].
-    fn hurry(&mut self, place: Uuid, now: Instant) {
+    /// [`Kind::Fill`], it goes ahead as a [`Kind::List`]. `false`: there is no
+    /// job for it, waiting or running.
+    fn hurry(&mut self, place: Uuid, now: Instant) -> bool {
         let waiting = self
             .waiting
             .iter_mut()
-            .find(|(_, w)| w.job.place == Some(place) && w.job.kind == Kind::Fill);
+            .find(|(_, w)| w.job.place == Some(place));
         let Some((&id, w)) = waiting else {
-            return;
+            return self.running.values().any(|r| r.job.place == Some(place));
         };
+        if w.job.kind != Kind::Fill {
+            return true;
+        }
         w.job.kind = Kind::List;
         let (guild, owner) = (w.job.guild, w.job.owner);
         self.schedule.remove(id);
         self.schedule.push(id, guild, owner, Kind::List);
         self.grant(now);
+        true
     }
 
     fn publish(&self) {
@@ -646,9 +651,12 @@ impl Resolver {
     }
 
     /// The track of `place` plays soon now, so its lookup must not wait as the
-    /// rest of its list does. Nothing happens if it is not waiting.
-    pub fn hurry(&self, place: Uuid) {
-        self.lock().hurry(place, Instant::now());
+    /// rest of its list does. Nothing changes if it is not waiting as a fill.
+    ///
+    /// `false`: no lookup for `place` is waiting or running. One whose
+    /// [`run`](Self::run) has not been polled yet is not known here: ask again.
+    pub fn hurry(&self, place: Uuid) -> bool {
+        self.lock().hurry(place, Instant::now())
     }
 
     /// How many lookups may run at once.
@@ -920,10 +928,10 @@ mod tests {
         let _first = fill("first", None);
         let _wanted = fill("wanted", Some(place));
         pass(SEC).await;
-        r.hurry(place);
+        assert!(r.hurry(place));
         // Asking twice, or for a place nobody looks up, changes nothing.
-        r.hurry(place);
-        r.hurry(Uuid::new_v4());
+        assert!(r.hurry(place));
+        assert!(!r.hurry(Uuid::new_v4()));
         assert_eq!(r.snapshot().waiting.len(), 2);
         pass(20 * SEC).await;
         assert_eq!(backend.asked(), ["busy", "wanted", "first"]);

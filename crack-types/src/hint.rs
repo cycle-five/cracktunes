@@ -51,7 +51,15 @@ impl Hint {
             Some(d) => ((d.as_secs_f64() / 5.0).round() * 5.0).to_string(),
             None => String::new(),
         };
-        let name = |text: &str| crate::matching::words(text).join(" ");
+        let name = |text: &str| {
+            let words = crate::matching::words(text);
+            if words.is_empty() {
+                // Nothing but symbols: they are its name.
+                text.trim().to_lowercase()
+            } else {
+                words.join(" ")
+            }
+        };
         let artist = self.artists.first().map(|a| name(a)).unwrap_or_default();
         let by_name = format!("text:{}|{artist}|{length}", name(&self.title));
         self.spotify_id
@@ -113,6 +121,13 @@ mod tests {
             ..Hint::default()
         };
         assert_eq!(same.match_keys(), ["text:under pressure|queen|250"]);
+        // A title of symbols alone is still its own.
+        let symbol = |title: &str| Hint {
+            title: title.into(),
+            artists: vec!["Coldplay".into()],
+            ..Hint::default()
+        };
+        assert_ne!(symbol("🪐").match_keys(), symbol("✨").match_keys());
         // Another version is another song.
         let live = Hint {
             title: "Under Pressure - Live".into(),
