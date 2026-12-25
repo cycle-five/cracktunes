@@ -54,6 +54,11 @@ label_enum!(
     LookupStep { Client => "client", Fallback => "fallback", Node => "node" }
 );
 label_enum!(
+    /// How a lookup step ended. `CutOff`: it was dropped before it returned,
+    /// because the lookup hit its time limit, was cancelled or panicked.
+    StepOutcome { Ok => "ok", Error => "error", CutOff => "cut_off" }
+);
+label_enum!(
     /// Where a first-audio time is measured from: the place being taken in the
     /// queue, or (for a track queued already resolved) the queue asking the
     /// player to play it.
@@ -185,11 +190,12 @@ mod tests {
         .chain(SleevenoteServed::ALL.iter().map(|v| v.as_str()))
         .chain(ExpandSource::ALL.iter().map(|v| v.as_str()))
         .chain(LookupStep::ALL.iter().map(|v| v.as_str()))
+        .chain(StepOutcome::ALL.iter().map(|v| v.as_str()))
         .chain(FirstAudioSince::ALL.iter().map(|v| v.as_str()))
         .collect();
         assert_eq!(
             all.len(),
-            5 + 2 + 6 + 3 + 2 + 3 + 3 + 2 + 3 + 2 + 2 + 7 + 4 + 3 + 2
+            5 + 2 + 6 + 3 + 2 + 3 + 3 + 2 + 3 + 2 + 2 + 7 + 4 + 3 + 3 + 2
         );
         for v in all {
             assert!(lower_snake(v), "{v:?} is not lower snake ascii");

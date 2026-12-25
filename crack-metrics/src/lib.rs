@@ -23,6 +23,6 @@ pub use events::{
 pub use labels::{
     CommandKind, EndOutcome, ExpandSource, FailureReason, FirstAudioSince, GatewayEvent,
     LookupStep, ProxyOutcome, RequestOutcome, ResolveOutcome, SearchFallbackOutcome,
-    SearchFallbackReason, SleevenoteServed, Source, SuggestionLabelOutcome,
+    SearchFallbackReason, SleevenoteServed, Source, StepOutcome, SuggestionLabelOutcome,
 };
 pub use serve::{serve, spawn_if_configured, ServeError, BIND_ENV};

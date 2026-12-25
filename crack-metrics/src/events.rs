@@ -4,7 +4,7 @@
 use crate::labels::{
     CommandKind, EndOutcome, ExpandSource, FailureReason, FirstAudioSince, GatewayEvent,
     LookupStep, ProxyOutcome, RequestOutcome, ResolveOutcome, SearchFallbackOutcome,
-    SearchFallbackReason, SleevenoteServed, Source, SuggestionLabelOutcome,
+    SearchFallbackReason, SleevenoteServed, Source, StepOutcome, SuggestionLabelOutcome,
 };
 use crate::names;
 use metrics::{counter, gauge, histogram};
@@ -155,7 +155,7 @@ pub fn link_expanded(source: ExpandSource, outcome: ResolveOutcome, elapsed: Dur
 }
 
 /// One step of a track lookup ran: which, how it ended, and how long it took.
-pub fn lookup_step(step: LookupStep, outcome: ResolveOutcome, elapsed: Duration) {
+pub fn lookup_step(step: LookupStep, outcome: StepOutcome, elapsed: Duration) {
     histogram!(
         names::LOOKUP_STEP_DURATION,
         "step" => step.as_str(),
@@ -303,11 +303,7 @@ mod tests {
                 ResolveOutcome::Ok,
                 Duration::from_secs(1),
             );
-            lookup_step(
-                LookupStep::Client,
-                ResolveOutcome::Ok,
-                Duration::from_secs(1),
-            );
+            lookup_step(LookupStep::Client, StepOutcome::Ok, Duration::from_secs(1));
             first_audio(FirstAudioSince::Reserve, Duration::from_secs(1));
             suggestion_label(SuggestionLabelOutcome::Stripped);
         });
