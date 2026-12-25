@@ -42,6 +42,7 @@ use crate::messaging::render::Rendered;
 use crate::messaging::transport::DiscordTransport;
 use crate::{Context, Data, Error};
 use chrono::{DateTime, Utc};
+use crack_types::Mode;
 use poise::serenity_prelude::{AutocompleteChoice, CreateAutocompleteResponse};
 use serenity::all::{ChannelId, GenericChannelId, GuildId, Member, UserId};
 use std::borrow::Cow;
@@ -918,8 +919,8 @@ async fn paid_play(
         },
     };
     let mode = match which {
-        PaidPlay::Dedicate => None,
-        PaidPlay::Jump => Some("next".to_string()),
+        PaidPlay::Dedicate => Mode::End,
+        PaidPlay::Jump => Mode::Next,
     };
     let played = play_core(ctx, mode, None, Some(song)).await;
     let verdict = play_settlement(&played);

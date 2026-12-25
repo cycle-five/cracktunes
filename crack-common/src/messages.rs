@@ -179,8 +179,7 @@ pub const PLAYLIST_EMPTY: &str = "📃 This playlist has no songs!";
 pub const PLAYLISTS: &str = "Playlists";
 pub const PLAY_FAILED_BLOCKED_DOMAIN: &str =
     "**is either not allowed in this server or is not supported!** \n\nTo explicitely allow this domain, ask a moderator to run the `/managesources` command. [Click to see a list of supported sources.](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md)";
-pub const PLAY_ALL_FAILED: &str =
-    "⚠️ Cannot fetch playlist via keywords! Try passing this command an URL.";
+pub const PLAY_UNKNOWN_MODE: &str = "⚠️ I don't know that mode. Try `next`, `reverse`, `shuffle`, `search`, `downloadmp3` or `downloadmkv`, or leave it out.";
 pub const PLAY_PLAYLIST: &str = "📃 Added playlist to queue!";
 pub const PLAY_SEARCH: &str = "🔎 Searching...";
 pub const PLAY_QUEUE: &str = "📃 Added to queue!";
