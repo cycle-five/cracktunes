@@ -723,6 +723,7 @@ mod tests {
     fn lookup(label: &str) -> Lookup {
         Lookup {
             query: QueryType::Keywords(label.to_owned()),
+            starts_now: false,
         }
     }
 
@@ -1044,7 +1045,7 @@ mod tests {
                 Ok(Found {
                     source: crate::music::player::PlaySource::url("https://example.invalid/x"),
                     metadata: None,
-                    via: crate::music::lookup::Via::Client,
+                    via: crate::music::lookup::Via::Link,
                 })
             },
             || Err(LookupError::TimedOut),

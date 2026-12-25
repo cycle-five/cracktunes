@@ -75,11 +75,13 @@ mod test {
             .await
             .unwrap();
         for i in 0..n {
-            crate::music::queue::enqueue_input_back(
+            crate::music::queue::enqueue_track_back(
                 &guard,
-                crate::music::player::PlaySource::url(format!("https://example.invalid/{i}")),
-                None,
-                None,
+                crate::music::queue::new_track(
+                    crate::music::player::PlaySource::url(format!("https://example.invalid/{i}")),
+                    None,
+                    None,
+                ),
             )
             .await;
         }
@@ -148,6 +150,7 @@ mod test {
                     },
                     Lookup {
                         query: crack_types::QueryType::Keywords("q".to_owned()),
+                        starts_now: false,
                     },
                 )
                 .await

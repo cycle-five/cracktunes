@@ -416,6 +416,7 @@ mod tests {
                 kind,
             },
             left: crack_music::music::view::Left::Nothing,
+            skipped_by: None,
         };
         let got = failures(&[
             ended(

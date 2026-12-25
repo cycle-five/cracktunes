@@ -2,6 +2,7 @@
 //! here names a songbird track type; `music::playing` is where they are read.
 
 use crack_common::failure::FailReason;
+use crack_metrics::{MatchFate, MatchVia};
 use serenity::all::{ChannelId, UserId};
 use songbird::input::AuxMetadata;
 use std::{collections::HashSet, time::Duration};
@@ -40,6 +41,9 @@ pub struct QueueEntry {
     /// a length; a link or some words are only a label. See
     /// [`names_a_song`](Self::names_a_song).
     pub pending: bool,
+    /// The search that picked this video for a song known only by name, so it
+    /// may be the wrong one. `None`: the video itself was asked for.
+    pub matched: Option<MatchVia>,
 }
 
 impl QueueEntry {
@@ -51,6 +55,7 @@ impl QueueEntry {
             meta,
             requester,
             pending: false,
+            matched: None,
         }
     }
 
@@ -203,6 +208,38 @@ pub struct TrackEnded {
     pub ending: Ending,
     /// What the queue held when this end was recorded.
     pub left: Left,
+    /// Who skipped it, when a person did.
+    pub skipped_by: Option<UserId>,
+}
+
+/// How soon after a song starts a skip by the person who asked for it says
+/// that it was the wrong song.
+const QUICK_SKIP: Duration = Duration::from_secs(20);
+
+impl TrackEnded {
+    /// For a song a search picked, what its end says of the pick. `None`: no
+    /// search picked it, or it could not play, which says nothing of whether
+    /// it was the right song.
+    #[must_use]
+    pub fn match_fate(&self) -> Option<(MatchVia, MatchFate)> {
+        let via = self.entry.matched?;
+        if matches!(self.ending.kind, EndKind::Failed { .. }) {
+            return None;
+        }
+        let asked = match self.entry.requester {
+            Some(Requester::User(user)) => Some(user),
+            Some(Requester::Auto) | None => None,
+        };
+        let wrong = self.skipped_by.is_some()
+            && self.skipped_by == asked
+            && self.ending.play_time < QUICK_SKIP;
+        let fate = if wrong {
+            MatchFate::QuickSkip
+        } else {
+            MatchFate::Kept
+        };
+        Some((via, fate))
+    }
 }
 
 /// The moments of one track a listener can ask to hear about.
@@ -246,4 +283,71 @@ pub enum SeekOutcome {
     Done,
     Failed,
     TimedOut,
+}
+
+#[cfg(test)]
+mod match_fate_tests {
+    use super::*;
+
+    const ASKER: UserId = UserId::new(7);
+
+    /// A searched song `ASKER` queued, skipped by them after `secs`.
+    fn skipped_after(secs: u64) -> TrackEnded {
+        TrackEnded {
+            entry: QueueEntry {
+                matched: Some(MatchVia::Rusty),
+                ..QueueEntry::new(Uuid::new_v4(), None, Some(Requester::User(ASKER)))
+            },
+            ending: Ending {
+                play_time: Duration::from_secs(secs),
+                position: Duration::from_secs(secs),
+                kind: EndKind::Stopped,
+            },
+            left: Left::Nothing,
+            skipped_by: Some(ASKER),
+        }
+    }
+
+    #[test]
+    fn a_song_its_asker_skips_within_seconds_looks_like_the_wrong_one() {
+        let fate = |ended: TrackEnded| ended.match_fate().map(|(_, fate)| fate);
+        assert_eq!(fate(skipped_after(19)), Some(MatchFate::QuickSkip));
+        assert_eq!(fate(skipped_after(20)), Some(MatchFate::Kept));
+
+        let someone_else = TrackEnded {
+            skipped_by: Some(UserId::new(8)),
+            ..skipped_after(3)
+        };
+        assert_eq!(fate(someone_else), Some(MatchFate::Kept));
+        // `/stop`, or the song was three seconds long.
+        let nobody = TrackEnded {
+            skipped_by: None,
+            ..skipped_after(3)
+        };
+        assert_eq!(fate(nobody), Some(MatchFate::Kept));
+    }
+
+    #[test]
+    fn autoplays_song_has_no_asker_to_skip_it() {
+        let mut picked = skipped_after(3);
+        picked.entry.requester = Some(Requester::Auto);
+        assert_eq!(
+            picked.match_fate(),
+            Some((MatchVia::Rusty, MatchFate::Kept))
+        );
+    }
+
+    #[test]
+    fn a_song_nobody_searched_for_or_that_could_not_play_says_nothing() {
+        let mut asked_by_link = skipped_after(3);
+        asked_by_link.entry.matched = None;
+        assert_eq!(asked_by_link.match_fate(), None);
+
+        let mut failed = skipped_after(0);
+        failed.ending.kind = EndKind::Failed {
+            reason: FailReason::Format,
+            error: "no".to_owned(),
+        };
+        assert_eq!(failed.match_fate(), None);
+    }
 }
