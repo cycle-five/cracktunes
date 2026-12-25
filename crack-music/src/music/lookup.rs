@@ -8,7 +8,7 @@
 
 use crate::http_utils;
 use crate::music::{
-    lavalink::{self, node::NodeApi, rescue::rescue, Route},
+    lavalink::{self, find, node::NodeApi, rescue::rescue, Route},
     player::{PlayLink, PlaySource},
     queue::{new_track, QueuedTrack},
     songbird_player::warm_input,
@@ -44,8 +44,8 @@ pub enum Via {
     Search(Matched),
     /// The user's own link or file.
     Link,
-    /// The Lavalink node, after everything else failed. The caller tells the
-    /// user.
+    /// The user's own link, which only the Lavalink node could read. The caller
+    /// tells the user.
     Node,
 }
 
@@ -295,7 +295,8 @@ impl Steps for Live {
 
 /// The lookup chain, in this process.
 ///
-/// A song known by name is searched for once. A video link is asked about in
+/// A song known by name is searched for once, and through the Lavalink node if
+/// that finds nothing. A video link is asked about in
 /// up to three places, stopping at the first that answers; one that will start
 /// at once skips the first, whose answer would only delay the stream.
 pub struct LocalBackend {
@@ -334,8 +335,44 @@ impl LocalBackend {
                 tracing::warn!("no search answer for {song:?}; using its old match: {e}");
                 Ok(old)
             },
-            (Err(e), None) => Err(e),
+            (Err(e), None) => {
+                let found = self
+                    .on_the_node(|node| async move { find::song(node.as_ref(), song).await })
+                    .await
+                    .ok_or(e)?;
+                self.steps.remember(song, &found).await;
+                Ok(found)
+            },
         }
+    }
+
+    /// The video for some words a person typed.
+    async fn words(&self, words: &str) -> Result<SongMatch, Error> {
+        match timed_step(LookupStep::Search, self.steps.words(words)).await {
+            Ok(found) => Ok(found),
+            Err(e) => self
+                .on_the_node(|node| async move { find::words(node.as_ref(), words).await })
+                .await
+                .ok_or(e),
+        }
+    }
+
+    /// Search through the Lavalink node, when one is configured, connected and
+    /// the route is not `off`. `None` leaves the caller to return the original
+    /// error; the node's own reason is logged (it carries no secret).
+    async fn on_the_node<F, Fut>(&self, search: F) -> Option<SongMatch>
+    where
+        F: FnOnce(Arc<dyn NodeApi>) -> Fut,
+        Fut: Future<Output = Result<SongMatch, String>>,
+    {
+        let (node, route) = self.steps.node()?;
+        if route == Route::Off || !node.ready() {
+            return None;
+        }
+        timed_step(LookupStep::Node, search(node))
+            .await
+            .inspect_err(|reason| tracing::warn!("Lavalink could not find it either: {reason}"))
+            .ok()
     }
 
     /// The track a search picked.
@@ -402,9 +439,7 @@ impl Backend for LocalBackend {
     async fn resolve(&self, lookup: Lookup) -> Result<Found, LookupError> {
         let begin = std::time::Instant::now();
         let result = match &lookup.query {
-            QueryType::Keywords(words) => {
-                Self::matched(timed_step(LookupStep::Search, self.steps.words(words)).await)
-            },
+            QueryType::Keywords(words) => Self::matched(self.words(words).await),
             QueryType::Song(song) => Self::matched(self.song(song).await),
             QueryType::VideoLink(url) => self.link(url, lookup.starts_now).await,
             // These two arrive already found.
@@ -632,7 +667,7 @@ mod tests {
         }
         async fn load(&self, identifier: &str) -> Result<LoadResult, NodeError> {
             self.asked.lock().unwrap().push(identifier.to_owned());
-            Ok(LoadResult::Track(Track {
+            let track = Track {
                 encoded: "enc".into(),
                 info: TrackInfo {
                     identifier: "gated000001".into(),
@@ -646,7 +681,12 @@ mod tests {
                     source_name: "youtube".into(),
                 },
                 user_data: UserData::default(),
-            }))
+            };
+            Ok(if identifier.contains("search:") {
+                LoadResult::Search(vec![track])
+            } else {
+                LoadResult::Track(track)
+            })
         }
         async fn update(
             &self,
@@ -891,13 +931,66 @@ mod tests {
     /// other, each with both searchers: four searches to say "not found".
     #[tokio::test]
     async fn a_song_that_is_not_found_is_not_searched_for_again() {
-        let fake = Arc::new(Fake::searching(Err("no results found".into())).with_node());
+        let fake = Arc::new(Fake::searching(Err("no results found".into())));
         let error = over(&fake)
             .resolve(words("nothing like it"))
             .await
             .expect_err("not found");
         assert_eq!(error.to_string(), "no results found");
-        assert_eq!(fake.calls(), ["words nothing like it"]);
+        assert_eq!(fake.calls(), ["words nothing like it", "node"]);
+    }
+
+    /// The node's hit is an ordinary link: songbird plays it, and nobody is told
+    /// that YouTube blocked theirs.
+    #[tokio::test]
+    async fn a_song_no_search_finds_is_looked_for_through_the_node_and_kept() {
+        let fake = Arc::new(Fake::searching(Err("no results found".into())).with_node());
+        let gated = lookup(QueryType::Song(Hint {
+            title: "A Gated Song".into(),
+            artists: vec!["An Artist".into()],
+            duration: Some(std::time::Duration::from_secs(215)),
+            ..Hint::default()
+        }));
+        let found = over(&fake).resolve(gated).await.expect("the node has it");
+        assert_eq!(
+            found.via,
+            Via::Search(Matched {
+                via: MatchVia::Lavalink,
+                grade: MatchGrade::Strong,
+            })
+        );
+        assert_eq!(found.source.link, PlayLink::Url(VIDEO.to_owned()));
+        assert_eq!(
+            fake.calls().last().unwrap(),
+            &format!("remember An Artist - A Gated Song as {VIDEO}")
+        );
+        let node = fake.node.as_ref().unwrap();
+        assert_eq!(
+            node.asked.lock().unwrap().as_slice(),
+            ["ytmsearch:A Gated Song An Artist"]
+        );
+    }
+
+    #[tokio::test]
+    async fn typed_words_no_search_finds_go_to_the_node_too() {
+        let fake = Arc::new(Fake::searching(Err("no results found".into())).with_node());
+        let found = over(&fake).resolve(words("gated")).await.expect("found");
+        assert_eq!(title_of(&found), Some("A Gated Song"));
+        assert_eq!(fake.calls(), ["words gated", "node"], "words are not kept");
+    }
+
+    /// Its reason is for the log: the user is told what the search said.
+    #[tokio::test]
+    async fn a_song_the_node_lacks_too_keeps_the_searchs_error() {
+        let fake = Arc::new(Fake::searching(Err("no results found".into())).with_node());
+        let unlike = lookup(QueryType::Song(Hint {
+            title: "Something Else".into(),
+            artists: vec!["Another Artist".into()],
+            duration: Some(std::time::Duration::from_secs(400)),
+            ..Hint::default()
+        }));
+        let error = over(&fake).resolve(unlike).await.expect_err("not it");
+        assert_eq!(error.to_string(), "no results found");
     }
 
     /// What a search answers is untrusted: only an http(s) link may reach

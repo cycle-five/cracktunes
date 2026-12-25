@@ -57,7 +57,7 @@ label_enum!(
 label_enum!(
     /// What matched a song known by name to a video: a search, or the match an
     /// earlier search left in the cache.
-    MatchVia { Rusty => "rusty", Ytdlp => "ytdlp", Cache => "cache" }
+    MatchVia { Rusty => "rusty", Ytdlp => "ytdlp", Lavalink => "lavalink", Cache => "cache" }
 );
 label_enum!(
     /// How sure a match is. `Strong` and `Fair`: the hit's names and length
@@ -239,7 +239,7 @@ mod tests {
         .collect();
         assert_eq!(
             all.len(),
-            5 + 2 + 6 + 3 + 2 + 3 + 3 + 2 + 3 + 2 + 2 + 7 + 4 + 4 + 3 + 2 + 3 + 2 + 4 + 3
+            5 + 2 + 6 + 3 + 2 + 3 + 3 + 2 + 3 + 2 + 2 + 7 + 4 + 4 + 3 + 2 + 4 + 2 + 4 + 3
         );
         for v in all {
             assert!(lower_snake(v), "{v:?} is not lower snake ascii");

@@ -52,7 +52,8 @@ fn playable(hits: Vec<AuxMetadata>) -> Vec<AuxMetadata> {
 }
 
 /// The hit that is recognisably `song`.
-fn recognised(song: &Hint, hits: &[AuxMetadata], via: MatchVia) -> Option<SongMatch> {
+#[must_use]
+pub fn recognised(song: &Hint, hits: &[AuxMetadata], via: MatchVia) -> Option<SongMatch> {
     let (index, score) = best_match(song, hits)?;
     crack_metrics::match_scored(via, score);
     let grade = MatchGrade::of(Some(score));
@@ -60,10 +61,20 @@ fn recognised(song: &Hint, hits: &[AuxMetadata], via: MatchVia) -> Option<SongMa
 }
 
 /// The hit that may be `song`, when none is recognisable.
-fn guessed(song: &Hint, hits: &[AuxMetadata], via: MatchVia) -> Option<SongMatch> {
+#[must_use]
+pub fn guessed(song: &Hint, hits: &[AuxMetadata], via: MatchVia) -> Option<SongMatch> {
     let index = likely_match(song, hits)?;
     let grade = MatchGrade::of(None);
     SongMatch::of(&hits[index], Matched { via, grade }, None)
+}
+
+/// The first hit that can be played, for words there is nothing to compare
+/// with.
+#[must_use]
+pub fn first(hits: &[AuxMetadata], via: MatchVia) -> Option<SongMatch> {
+    let grade = MatchGrade::Words;
+    hits.iter()
+        .find_map(|hit| SongMatch::of(hit, Matched { via, grade }, None))
 }
 
 /// The video for `song`, from rusty_ytdl's answer or else `ytdlp`'s.
@@ -122,14 +133,9 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<Vec<AuxMetadata>, Error>>,
 {
-    let first = |hits: Vec<AuxMetadata>, via| {
-        let grade = MatchGrade::Words;
-        hits.iter()
-            .find_map(|hit| SongMatch::of(hit, Matched { via, grade }, None))
-    };
-    let rusty = rusty.map(|hits| first(hits, MatchVia::Rusty));
+    let rusty = rusty.map(|hits| first(&hits, MatchVia::Rusty));
     or_ask_ytdlp(words, rusty, || async {
-        first(ytdlp().await?, MatchVia::Ytdlp).ok_or_else(|| TrackResolveError::NotFound.into())
+        first(&ytdlp().await?, MatchVia::Ytdlp).ok_or_else(|| TrackResolveError::NotFound.into())
     })
     .await
 }
