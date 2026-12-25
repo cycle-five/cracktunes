@@ -389,6 +389,9 @@ pub const SLEEVENOTE_UNCONFIGURED_LOG: &str = "sleevenote: SLEEVENOTE_BASE_URL i
 /// Says what happened without implying the bot failed: the tracks that were
 /// recovered are queued and playing, and this is the footnote.
 pub const SPOTIFY_LISTING_SHORT: &str = "couldn't be recovered";
+/// Tail of the line `/play` adds when a listing was cut to `playlist_limit`.
+pub const LISTING_CAPPED: &str =
+    "queued: that's the most songs I take from one playlist at a time.";
 pub const SPOTIFY_INVALID_QUERY: &str =
     "⚠️ **Could not find any tracks with that link!**\nAre you sure that is a valid Spotify URL?";
 // Spotify resolution through sleevenote (`sources::sleevenote`). These stay
