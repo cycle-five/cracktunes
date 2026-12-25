@@ -3,7 +3,7 @@
 //! guild's settings through the command's context.
 
 use super::{
-    query::{play_all_plan, NewQueryType, PlayAll, ResolvedQuery},
+    query::{ListOrder, NewQueryType, ResolvedQuery},
     queue::{queue_keyword_list, queue_resolved_list, reserve_and_resolve, PlayTrace},
 };
 use crate::guild::operations::GuildSettingsOperations;
@@ -20,9 +20,9 @@ use ::serenity::all::{Attachment, CreateAttachment, CreateMessage};
 use crack_metrics::ExpandSource;
 use crack_music::intake::{classify, resolve, timed_expand, Limits};
 use crack_music::music::{guild_queue::Place, view::QueueView};
-use crack_types::{ytdl_for_url, QueryType};
+use crack_types::QueryType;
 use poise::ReplyHandle;
-use songbird::input::{Compose as _, YoutubeDl};
+use songbird::input::YoutubeDl;
 use std::path::Path;
 
 /// The ways `/play` queues a query, each tied to the invoking command's
@@ -54,21 +54,10 @@ pub trait QueryModes {
         &self,
         ctx: Context<'_>,
         at: Place,
+        order: ListOrder,
         reply: &ReplyHandle<'_>,
         trace: &mut PlayTrace,
     ) -> impl std::future::Future<Output = Result<(), CrackedError>>;
-
-    fn mode_rest(
-        &self,
-        ctx: Context<'_>,
-        search_reply: ReplyHandle<'_>,
-        trace: &mut PlayTrace,
-    ) -> impl std::future::Future<Output = Result<bool, CrackedError>>;
-
-    fn mode_jump(
-        &self,
-        _ctx: Context<'_>,
-    ) -> impl std::future::Future<Output = Result<bool, CrackedError>>;
 }
 
 impl QueryModes for NewQueryType {
@@ -140,14 +129,16 @@ impl QueryModes for NewQueryType {
     }
 
     /// Queue the query at `at`: the back for `/play`, right after the current
-    /// track for `/playnext`. 🔑 The place is the only difference between the
-    /// two. They used to be two functions, and drifted: a play-next song
-    /// skipped the first resolver and the Lavalink rescue, and a play-next
-    /// playlist kept a reader that had stopped working.
+    /// track for `/playnext`. A list goes in whole, in `order`. 🔑 The place
+    /// is the only difference between the two commands. They used to be two
+    /// functions, and drifted: a play-next song skipped the first resolver and
+    /// the Lavalink rescue, and a play-next playlist kept a reader that had
+    /// stopped working.
     async fn mode_queue(
         &self,
         ctx: Context<'_>,
         at: Place,
+        order: ListOrder,
         reply: &ReplyHandle<'_>,
         trace: &mut PlayTrace,
     ) -> Result<(), CrackedError> {
@@ -161,20 +152,22 @@ impl QueryModes for NewQueryType {
                 // The playlist page already gives title / duration / url for
                 // every entry, so the tracks go straight into the queue and
                 // none is looked up again.
-                let tracks = timed_expand(
+                let mut tracks = timed_expand(
                     ExpandSource::YoutubePlaylist,
                     ctx.data()
                         .ct_client
                         .resolve_playlist_limit(url, ctx.data().bot_settings.get_playlist_limit()),
                 )
                 .await?;
+                order.apply(&mut tracks);
                 queue_resolved_list(ctx, tracks, url, at, reply, trace).await?;
             },
             QueryType::KeywordList(keywords) => {
-                let queries = keywords
+                let mut queries: Vec<_> = keywords
                     .iter()
                     .map(|x| QueryType::Keywords(x.clone()))
                     .collect();
+                order.apply(&mut queries);
                 queue_keyword_list(ctx, queries, at, reply, trace).await?;
             },
             QueryType::YoutubeSearch(query) => {
@@ -190,39 +183,6 @@ impl QueryModes for NewQueryType {
             QueryType::None => send_no_query_provided(&ctx).await?,
         }
         Ok(())
-    }
-
-    async fn mode_rest(
-        &self,
-        ctx: Context<'_>,
-        search_reply: ReplyHandle<'_>,
-        trace: &mut PlayTrace,
-    ) -> Result<bool, CrackedError> {
-        let NewQueryType(qt) = self;
-        match play_all_plan(qt)? {
-            PlayAll::Link(url) => {
-                // FIXME
-                let mut src = ytdl_for_url(http_utils::get_client_old().clone(), url)?;
-                let metadata = src.aux_metadata().await?;
-                reserve_and_resolve(
-                    ctx,
-                    &QueryType::NewYoutubeDl((src, metadata)),
-                    Place::Back,
-                    &search_reply,
-                    trace,
-                )
-                .await?;
-                Ok(true)
-            },
-            PlayAll::Searches(queries) => {
-                queue_keyword_list(ctx, queries, Place::Back, &search_reply, trace).await?;
-                Ok(true)
-            },
-        }
-    }
-
-    async fn mode_jump(&self, _ctx: Context<'_>) -> Result<bool, CrackedError> {
-        Err(CrackedError::Other("Not implemented yet!"))
     }
 }
 

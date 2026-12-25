@@ -84,18 +84,46 @@ pub enum TrackResolveError {
     UnknownQueryType,
 }
 
-/// play Mode enum.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// What a play command does with its query. Each command names its own mode;
+/// only `/optplay` reads one from the user, with [`Mode::parse`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
+    /// Queue at the back. What `/play` does.
     End,
+    /// Queue right after the current track.
     Next,
+    /// The same as `End`: a list is always queued whole.
     All,
+    /// Queue a list at the back, last song first.
     Reverse,
+    /// Queue a list at the back in a random order.
     Shuffle,
-    Jump,
     DownloadMKV,
     DownloadMP3,
+    /// Pick from the search results.
     Search,
+}
+
+impl Mode {
+    /// The mode `word` names, ignoring case; `None` if it names none.
+    ///
+    /// 🪤 The whole word, and only a word given as the mode. The mode used to
+    /// be read off the front of the query text, so `play allentown` was
+    /// `mode:all` with the first word gone.
+    #[must_use]
+    pub fn parse(word: &str) -> Option<Self> {
+        Some(match word.trim().to_ascii_lowercase().as_str() {
+            "end" => Self::End,
+            "next" => Self::Next,
+            "all" => Self::All,
+            "reverse" => Self::Reverse,
+            "shuffle" => Self::Shuffle,
+            "downloadmkv" => Self::DownloadMKV,
+            "downloadmp3" => Self::DownloadMP3,
+            "search" => Self::Search,
+            _ => return None,
+        })
+    }
 }
 
 use serenity::all::Token;

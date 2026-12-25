@@ -9,12 +9,13 @@ use crate::{http_utils, sources::sleevenote};
 use colored::Colorize;
 use crack_common::{
     errors::{CrackedError, Error},
-    messages::{LYRA_NOTHING_PLAYABLE, PLAY_ALL_FAILED},
+    messages::LYRA_NOTHING_PLAYABLE,
     CrackedResult,
 };
 use crack_types::metadata::{search_result_to_aux_metadata, video_info_to_aux_metadata};
 use crack_types::{ytdl_for_url, NewAuxMetadata, QueryType, MUSIC_SEARCH_SUFFIX};
 use itertools::Itertools;
+use rand::seq::SliceRandom as _;
 use rusty_ytdl::search::{SearchOptions, SearchType, YouTube};
 use rusty_ytdl::{RequestOptions, Video, VideoOptions};
 use songbird::input::{AuxMetadata, Compose as _, HttpRequest, Input as SongbirdInput, YoutubeDl};
@@ -678,29 +679,22 @@ pub struct ResolvedQuery {
     pub cap: Option<ListingCap>,
 }
 
-/// What `mode:all` (and `reverse`, `shuffle`) queues from a query.
-#[derive(Debug)]
-pub enum PlayAll<'q> {
-    /// A video or playlist link, queued through yt-dlp.
-    Link(&'q str),
-    /// A list of searches, queued as one batch.
-    Searches(Vec<QueryType>),
+/// The order a list goes into the queue in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListOrder {
+    AsListed,
+    Reversed,
+    Shuffled,
 }
 
-/// 🔑 Anything but a link or a list is an error, not `Ok(false)`. The error
-/// takes `/play`'s search placeholder down and is the reply; `Ok(false)` let
-/// `/play` go on to edit the placeholder into "Now playing" or "No tracks in
-/// queue!" for a request that queued nothing, over the notice.
-pub fn play_all_plan(qt: &QueryType) -> Result<PlayAll<'_>, CrackedError> {
-    match qt {
-        QueryType::VideoLink(url) | QueryType::PlaylistLink(url) => Ok(PlayAll::Link(url)),
-        QueryType::KeywordList(keywords) => Ok(PlayAll::Searches(
-            keywords
-                .iter()
-                .map(|x| QueryType::Keywords(x.clone()))
-                .collect(),
-        )),
-        _ => Err(CrackedError::Other(PLAY_ALL_FAILED)),
+impl ListOrder {
+    /// Put `songs` in this order.
+    pub fn apply<T>(self, songs: &mut [T]) {
+        match self {
+            Self::AsListed => {},
+            Self::Reversed => songs.reverse(),
+            Self::Shuffled => songs.shuffle(&mut rand::rng()),
+        }
     }
 }
 
@@ -735,41 +729,35 @@ fn wrap_source_with_top_url(source: PlaySource, metas: &[NewAuxMetadata]) -> Pla
 }
 
 #[cfg(test)]
-mod play_all_tests {
-    use super::*;
+mod list_order_tests {
+    use super::ListOrder;
+
+    fn ordered(order: ListOrder) -> Vec<u32> {
+        let mut songs: Vec<u32> = (0..100).collect();
+        order.apply(&mut songs);
+        songs
+    }
 
     #[test]
-    fn play_all_refuses_plain_keywords_with_the_notice_as_the_error() {
-        let err = play_all_plan(&QueryType::Keywords("some song".to_owned())).unwrap_err();
+    fn a_list_keeps_its_order_unless_asked() {
+        assert_eq!(ordered(ListOrder::AsListed), (0..100).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_reversed_list_starts_with_its_last_song() {
         assert_eq!(
-            err.to_string(),
-            "⚠️ Cannot fetch playlist via keywords! Try passing this command an URL."
+            ordered(ListOrder::Reversed),
+            (0..100).rev().collect::<Vec<_>>()
         );
     }
 
     #[test]
-    fn play_all_queues_a_playlist_link_as_a_link() {
-        let url = "https://www.youtube.com/playlist?list=PL0123456789";
-        assert!(matches!(
-            play_all_plan(&QueryType::PlaylistLink(url.to_owned())),
-            Ok(PlayAll::Link(u)) if u == url
-        ));
-    }
-
-    #[test]
-    fn play_all_queues_a_keyword_list_as_searches_in_order() {
-        let list = QueryType::KeywordList(vec!["one".to_owned(), "two".to_owned()]);
-        let Ok(PlayAll::Searches(queries)) = play_all_plan(&list) else {
-            panic!("a keyword list is searches");
-        };
-        let words: Vec<_> = queries
-            .iter()
-            .map(|q| match q {
-                QueryType::Keywords(k) => k.as_str(),
-                other => panic!("not a search: {other:?}"),
-            })
-            .collect();
-        assert_eq!(words, ["one", "two"]);
+    fn a_shuffled_list_has_the_same_songs_in_another_order() {
+        let mut songs = ordered(ListOrder::Shuffled);
+        // One chance in 100! of a false failure.
+        assert_ne!(songs, (0..100).collect::<Vec<_>>());
+        songs.sort_unstable();
+        assert_eq!(songs, (0..100).collect::<Vec<_>>());
     }
 }
 

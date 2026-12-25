@@ -22,6 +22,11 @@ checks both.
 
 ### Fixed
 
+- `/optplay` with `mode:shuffle` or `mode:reverse` queues a playlist shuffled
+  or last song first. Both used to queue it in its own order. A mode the bot
+  doesn't know is refused, and `jump`, which never worked, is gone.
+- Playing by mentioning the bot no longer takes the first word of a song for a
+  mode: "allentown billy joel" was searched for as "billy joel".
 - `/playnext` looks a song up exactly as `/play` does. It used to skip the
   first way of finding a song, and the second chance a blocked YouTube link
   gets, so a song `/play` could play might fail with `/playnext`.

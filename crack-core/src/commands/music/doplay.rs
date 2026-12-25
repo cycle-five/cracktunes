@@ -12,9 +12,7 @@ use crate::commands::voice_or_join_author;
 use crate::commands::{cmd_check_music, help};
 use crate::music::query::{query_type_from_url, ResolvedQuery};
 use crate::music::query_modes::QueryModes;
-use crate::music::queue::{
-    get_mode, get_msg, list_reply_line, query_is_blank, queue_track_back, ListOutcome, PlayTrace,
-};
+use crate::music::queue::{list_reply_line, queue_track_back, ListOutcome, PlayTrace};
 use crate::music::NewQueryType;
 use crate::CrackedResult;
 use crate::{
@@ -24,7 +22,7 @@ use crate::{
     messaging::courier,
     messaging::format::{duration_text, escape, http_url, TrackLabel},
     messaging::interface::now_playing_card,
-    messaging::messages::{PLAY_REMOVED_WHILE_LOADING, TRACK_UNTITLED},
+    messaging::messages::{PLAY_REMOVED_WHILE_LOADING, PLAY_UNKNOWN_MODE, TRACK_UNTITLED},
     messaging::placeholder::{discard_on_err, Placeholder},
     messaging::render::{render, RenderCx, Rendered},
     messaging::transport::DiscordTransport,
@@ -32,7 +30,7 @@ use crate::{
         message::CrackedMessage,
         messages::{PLAY_QUEUE, PLAY_TOP},
     },
-    music::query::{ListingCap, ListingShortfall},
+    music::query::{ListOrder, ListingCap, ListingShortfall},
     poise_ext::ContextExt,
     sources::youtube::build_query_aux_metadata,
     Context, Data, Error,
@@ -92,7 +90,7 @@ pub async fn playnext(
     // Required since v0.52.1. It was optional only while this command also
     // took a file (dropped in v0.3.2); an empty `/playnext` did nothing but
     // resume a paused track, which `/resume` does.
-    play_internal(ctx, Some("next".to_string()), None, Some(query_or_url)).await
+    play_internal(ctx, Mode::Next, None, Some(query_or_url)).await
 }
 
 /// Search interactively for a song
@@ -110,7 +108,7 @@ pub async fn search(
     #[description = "search query."]
     query: String,
 ) -> Result<(), Error> {
-    play_internal(ctx, Some("search".to_string()), None, Some(query)).await
+    play_internal(ctx, Mode::Search, None, Some(query)).await
 }
 
 use crack_testing::{query_from_label, suggestion2};
@@ -160,7 +158,7 @@ pub async fn play(
     let query = query_from_label(&query);
     // Split off the first part of the query for
     let query = query.split("~").next().unwrap_or_default().to_string();
-    play_internal(ctx, None, None, Some(query)).await
+    play_internal(ctx, Mode::End, None, Some(query)).await
 }
 
 /// Play a song with more options
@@ -184,7 +182,58 @@ pub async fn optplay(
     if help {
         return help::wrapper(ctx).await;
     }
-    play_internal(ctx, mode, file, query_or_url).await
+    let (mode, query) = optplay_request(mode, query_or_url, ctx.is_prefix())?;
+    play_internal(ctx, mode, file, query).await
+}
+
+/// What an `/optplay` asks for: its mode and its query.
+///
+/// A slash command names its options, so an unknown mode is refused. A prefix
+/// command only has words in a row: a first word that is no mode is the start
+/// of the query (`optplay allentown`).
+///
+/// # Errors
+/// The mode option of a slash command names no mode.
+fn optplay_request(
+    mode: Option<String>,
+    query: Option<String>,
+    is_prefix: bool,
+) -> Result<(Mode, Option<String>), CrackedError> {
+    let Some(word) = mode.filter(|m| !m.trim().is_empty()) else {
+        return Ok((Mode::End, query));
+    };
+    match Mode::parse(&word) {
+        Some(mode) => Ok((mode, query)),
+        None if is_prefix => {
+            let words = match query {
+                Some(rest) => format!("{word} {rest}"),
+                None => word,
+            };
+            Ok((Mode::End, Some(words)))
+        },
+        None => Err(CrackedError::Other(PLAY_UNKNOWN_MODE)),
+    }
+}
+
+/// The query as it is looked up, or `None` when there is none: absent, or
+/// only blanks. An option name typed into the text is dropped.
+fn query_text(query: Option<String>) -> Option<String> {
+    let text = query?.replace("query_or_url:", "").trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+/// The order `mode` queues a list in.
+fn list_order(mode: Mode) -> ListOrder {
+    match mode {
+        Mode::Reverse => ListOrder::Reversed,
+        Mode::Shuffle => ListOrder::Shuffled,
+        Mode::End
+        | Mode::Next
+        | Mode::All
+        | Mode::Search
+        | Mode::DownloadMKV
+        | Mode::DownloadMP3 => ListOrder::AsListed,
+    }
 }
 
 /// Play a local file.
@@ -205,7 +254,7 @@ pub async fn playfile(
     if help {
         return help::wrapper(ctx).await;
     }
-    play_internal(ctx, None, Some(file), None).await
+    play_internal(ctx, Mode::End, Some(file), None).await
 }
 
 // `enqueue_resolved_tracks` (called `handler.enqueue_input(...)` directly,
@@ -326,7 +375,6 @@ use crate::commands::resume_internal;
 use crate::messaging::interface as msg_int;
 use crate::music::perms::TextPerms;
 use crate::poise_ext::PoiseContextExt;
-use crack_types::to_fixed;
 
 /// The note appended to a play reply when the bot cannot fully use the text
 /// channel. `None` means say nothing — either everything is granted, or the
@@ -765,7 +813,7 @@ pub fn play_settlement(r: &Result<PlayOutcome, PlayError>) -> Settlement {
 /// Does the actual playing of the song, all the other commands use this.
 pub async fn play_internal(
     ctx: Context<'_>,
-    mode: Option<String>,
+    mode: Mode,
     file: Option<serenity::Attachment>,
     query_or_url: Option<String>,
 ) -> Result<(), Error> {
@@ -780,7 +828,7 @@ pub async fn play_internal(
 //#[tracing::instrument(skip(ctx))]
 pub async fn play_core(
     ctx: Context<'_>,
-    mode: Option<String>,
+    mode: Mode,
     file: Option<serenity::Attachment>,
     query_or_url: Option<String>,
 ) -> Result<PlayOutcome, PlayError> {
@@ -796,7 +844,7 @@ pub async fn play_core(
 
 async fn play_body(
     ctx: Context<'_>,
-    mode: Option<String>,
+    mode: Mode,
     file: Option<serenity::Attachment>,
     query_or_url: Option<String>,
     watch: &mut QueueWatch,
@@ -826,14 +874,10 @@ async fn play_body(
         ctx.defer_ephemeral().await?;
     }
 
-    // 🪤 Asked of the query itself, not of `msg`. For a prefix command
-    // `get_msg` glues the mode word onto the query, so `msg` is never empty
-    // when a mode is given: a bare prefix `playnext` came out as "next" and
-    // was searched for and played.
-    let no_query = query_is_blank(query_or_url.as_deref());
-    let msg = get_msg(mode.clone(), query_or_url, is_prefix).map(to_fixed);
+    let query = query_text(query_or_url);
 
-    if no_query && file.is_none() {
+    // The file's link when there is one, else the query.
+    let Some(url) = file.as_ref().map(|f| f.url.to_string()).or(query) else {
         if ctx.is_paused().await.unwrap_or_default() {
             resume_internal(ctx).await?;
             return Ok(PlayOutcome::NothingQueued);
@@ -841,20 +885,10 @@ async fn play_body(
         // An error, so red, as every rendered error is.
         courier::reply(ctx, CrackedMessage::from(CrackedError::NoQuery)).await?;
         return Ok(PlayOutcome::NothingQueued);
-    }
+    };
 
     let _after_msg_parse = std::time::Instant::now();
 
-    let mode = mode.map(to_fixed);
-    let (mode, msg) = get_mode(is_prefix, msg.clone(), mode);
-
-    let _after_get_mode = std::time::Instant::now();
-
-    // TODO: Maybe put into it's own function?
-    let url = match file.clone() {
-        Some(file) => file.url.clone(),
-        None => msg.clone(),
-    };
     let url = url.as_str();
 
     tracing::warn!(target: "PLAY", "url: {}", url);
@@ -958,7 +992,6 @@ async fn play_body(
     tracing::warn!(
         r#"
         after_msg_parse: {:?}
-        after_get_mode: {:?} (+{:?})
         after_call: {:?} (+{:?})
         after_query_type: {:?} (+{:?})
         after_move_on: {:?} (+{:?})
@@ -966,10 +999,8 @@ async fn play_body(
         after_embed: {:?} (+{:?})
         after_edit_embed: {:?} (+{:?})"#,
         _after_msg_parse.duration_since(_start),
-        _after_get_mode.duration_since(_start),
-        _after_get_mode.duration_since(_after_msg_parse),
         _after_call.duration_since(_start),
-        _after_call.duration_since(_after_get_mode),
+        _after_call.duration_since(_after_msg_parse),
         _after_query_type.duration_since(_start),
         _after_query_type.duration_since(_after_call),
         _after_move_on.duration_since(_start),
@@ -1039,21 +1070,16 @@ async fn match_mode(
         },
         Mode::DownloadMKV => query_type.mode_download(ctx, false).await.map(|_| ()),
         Mode::DownloadMP3 => query_type.mode_download(ctx, true).await.map(|_| ()),
-        Mode::End => {
-            query_type
-                .mode_queue(ctx, Place::Back, &search_msg, trace)
-                .await
-        },
         Mode::Next => {
             query_type
-                .mode_queue(ctx, Place::Next, &search_msg, trace)
+                .mode_queue(ctx, Place::Next, list_order(mode), &search_msg, trace)
                 .await
         },
-        Mode::Jump => query_type.mode_jump(ctx).await.map(|_| ()),
-        Mode::All | Mode::Reverse | Mode::Shuffle => query_type
-            .mode_rest(ctx, search_msg, trace)
-            .await
-            .map(|_| ()),
+        Mode::End | Mode::All | Mode::Reverse | Mode::Shuffle => {
+            query_type
+                .mode_queue(ctx, Place::Back, list_order(mode), &search_msg, trace)
+                .await
+        },
     }
 }
 
@@ -1867,5 +1893,87 @@ mod pins {
                 .unwrap(),
             r#"{"type":"rich","description":"No tracks in queue!","footer":{"text":"No tracks in queue!","icon_url":null}}"#
         );
+    }
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::{list_order, optplay_request, query_text};
+    use crate::errors::CrackedError;
+    use crate::messaging::messages::PLAY_UNKNOWN_MODE;
+    use crate::music::query::ListOrder;
+    use crack_types::Mode;
+
+    fn some(s: &str) -> Option<String> {
+        Some(s.to_owned())
+    }
+
+    /// 🪤 A song may start with a word that is a mode, or begins like one.
+    #[test]
+    fn a_query_is_never_read_for_a_mode() {
+        for song in [
+            "all star smash mouth",
+            "allentown billy joel",
+            "next episode dr dre",
+            "searching for a heart",
+        ] {
+            assert_eq!(query_text(some(song)), some(song));
+        }
+    }
+
+    #[test]
+    fn a_blank_query_is_no_query() {
+        for blank in ["", "   ", "query_or_url:"] {
+            assert_eq!(query_text(some(blank)), None);
+        }
+        assert_eq!(query_text(None), None);
+        assert_eq!(query_text(some("query_or_url: a song ")), some("a song"));
+    }
+
+    #[test]
+    fn optplay_takes_its_mode_from_the_mode_option() {
+        for is_prefix in [true, false] {
+            for (word, mode) in [
+                ("next", Mode::Next),
+                ("Shuffle", Mode::Shuffle),
+                ("reverse", Mode::Reverse),
+                ("downloadmp3", Mode::DownloadMP3),
+            ] {
+                let got = optplay_request(some(word), some("a song"), is_prefix).unwrap();
+                assert_eq!(got, (mode, some("a song")));
+            }
+            for none in [None, some(" ")] {
+                let got = optplay_request(none, some("a song"), is_prefix).unwrap();
+                assert_eq!(got, (Mode::End, some("a song")));
+            }
+        }
+    }
+
+    #[test]
+    fn a_prefix_optplay_with_no_mode_keeps_its_first_word() {
+        let got = optplay_request(some("allentown"), some("billy joel"), true).unwrap();
+        assert_eq!(got, (Mode::End, some("allentown billy joel")));
+        let got = optplay_request(some("allentown"), None, true).unwrap();
+        assert_eq!(got, (Mode::End, some("allentown")));
+    }
+
+    #[test]
+    fn a_slash_optplay_refuses_an_unknown_mode() {
+        for word in ["jump", "shufle"] {
+            let refused = optplay_request(some(word), some("a song"), false);
+            assert!(
+                matches!(refused, Err(CrackedError::Other(PLAY_UNKNOWN_MODE))),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_reverse_and_shuffle_change_a_lists_order() {
+        assert_eq!(list_order(Mode::Reverse), ListOrder::Reversed);
+        assert_eq!(list_order(Mode::Shuffle), ListOrder::Shuffled);
+        for mode in [Mode::End, Mode::Next, Mode::All] {
+            assert_eq!(list_order(mode), ListOrder::AsListed);
+        }
     }
 }
