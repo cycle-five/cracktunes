@@ -39,6 +39,18 @@ keep a single entry. The button is available while the song plays. After the
 game, `/gp saved` queues your list in full in your voice channel; the list
 follows your account across servers.
 
+Finish the Lyrics (`/finishlyrics start`) plays a song in voice and cuts it
+off at a lyric cue; players then have the pack's answer window to privately
+finish the line they heard, typed or with `mode:multiple-choice`. It needs an
+idle music queue, `yt-dlp` and `ffmpeg` on PATH, and song packs: one `.json`
+file per pack in the folder named by `finish_lyrics_packs_dir` in
+`cracktunes.toml` or `FINISH_LYRICS_PACKS_DIR` in the environment. No packs
+ship with the bot, because lyrics are copyrighted; mount your own folder in at
+deploy time. `docs/finish-lyrics/example-pack.json` shows the format with a
+public-domain song, and `crack-core/src/commands/music/finish_lyrics/packs.rs`
+describes it. Anyone who may use the music commands can stop a game with
+`/finishlyrics end`.
+
 Autoplay (`/autoplay`) is off by default and lasts until the bot restarts. It
 picks the next track from the one that just ended: YouTube's own Mix for that
 video first (listed through yt-dlp, which playback already needs), then

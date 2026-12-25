@@ -1,0 +1,61 @@
+{
+  "id": "example",
+  "name": "Example: Take Me Out to the Ball Game",
+  "note": "The format of a Finish the Lyrics pack, from a public-domain song (Jack Norworth and Albert Von Tilzer, 1908). The bot does not load this file. Before playing it, point youtube_url at a public-domain recording, such as Edward Meeker's of 1908, and set each card's clip times against it: clip_start_ms is where the clip starts and clip_cutoff_ms is where it stops, just before the missing words.",
+  "rounds_per_game": 3,
+  "answer_window_seconds": 20,
+  "cards": [
+    {
+      "id": "with-the-crowd",
+      "artist": "Jack Norworth and Albert Von Tilzer",
+      "song": "Take Me Out to the Ball Game",
+      "year": 1908,
+      "youtube_url": "https://www.youtube.com/watch?v=REPLACE_ME",
+      "clip_start_ms": 0,
+      "clip_cutoff_ms": 4000,
+      "accepted_answers": [
+        "Take me out with the crowd",
+        "Take me out with the crowds"
+      ],
+      "distractors": [
+        "Take me out to the fair",
+        "Bring me home with the band",
+        "Meet me down by the gate"
+      ]
+    },
+    {
+      "id": "never-get-back",
+      "artist": "Jack Norworth and Albert Von Tilzer",
+      "song": "Take Me Out to the Ball Game",
+      "year": 1908,
+      "youtube_url": "https://www.youtube.com/watch?v=REPLACE_ME",
+      "clip_start_ms": 6000,
+      "clip_cutoff_ms": 10000,
+      "accepted_answers": [
+        "I don't care if I never get back"
+      ],
+      "distractors": [
+        "I'll be home when the sun goes down",
+        "We'll stay till the very last out",
+        "I'll be cheering until I'm hoarse"
+      ]
+    },
+    {
+      "id": "old-ball-game",
+      "artist": "Jack Norworth and Albert Von Tilzer",
+      "song": "Take Me Out to the Ball Game",
+      "year": 1908,
+      "youtube_url": "https://www.youtube.com/watch?v=REPLACE_ME",
+      "clip_start_ms": 18000,
+      "clip_cutoff_ms": 22000,
+      "accepted_answers": [
+        "At the old ball game"
+      ],
+      "distractors": [
+        "On the green summer field",
+        "In the bright afternoon",
+        "When the ninth inning ends"
+      ]
+    }
+  ]
+}
