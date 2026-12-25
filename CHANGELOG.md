@@ -19,6 +19,9 @@ checks both.
   Sleevenote requests are labelled by how sleevenote served them (cache,
   direct path, browser or API), and their timings start at 0.1 s.
   See docs/metrics.md.
+- A song from a Spotify or Lyra link shows its artist, title, length and cover
+  in the queue as soon as it is queued, while the bot is still finding it. Its
+  length counts towards the queue's time and the wait for later songs.
 
 ### Fixed
 

@@ -3,6 +3,7 @@
 // ------------------------------------------------------------------
 pub mod discord;
 pub mod fallback;
+pub mod hint;
 pub mod http;
 pub mod metadata;
 pub mod queue_form;
@@ -52,6 +53,7 @@ pub type Error = Box<dyn StdError + Send + Sync>;
 // ------------------------------------------------------------------
 // Public Re-exports
 // ------------------------------------------------------------------
+pub use hint::Hint;
 pub use serenity::all::Attachment;
 pub use serenity::all::GuildId;
 pub use serenity::all::UserId;
@@ -279,20 +281,35 @@ impl SpotifyTrackTrait for SpotifyTrack {
 //           -> File           -> ResolvedTrack
 //           -> NewYoutubeDl   -> ResolvedTrack        X
 //           -> PlaylistLink   -> Vec<ResolvedTrack>
-//           -> KeywordList    -> Vec<ResolvedTrack>
+//           -> Song           -> ResolvedTrack
+//           -> Songs          -> Vec<ResolvedTrack>
 // The `NewYoutubeDl` variant is ~560 bytes against ~250 for the next largest.
 // Boxing it is worth doing, but it touches every construction and match site
 // across three crates, so it belongs in its own change rather than here.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum QueryType {
+    /// Words to search for, as someone typed them.
     Keywords(String),
-    KeywordList(Vec<String>),
+    /// One song named by its source, to search for.
+    Song(Hint),
+    /// A listing of songs, each to search for.
+    Songs(Vec<Hint>),
     VideoLink(String),
     PlaylistLink(String),
     File(Attachment),
     NewYoutubeDl((YoutubeDl<'static>, AuxMetadata)),
     None,
+}
+
+/// Every song's search text, as one text.
+#[must_use]
+pub fn all_search_text(songs: &[Hint]) -> String {
+    songs
+        .iter()
+        .map(Hint::search_text)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 impl QueryType {
@@ -307,7 +324,8 @@ impl QueryType {
     pub fn build_query_base(&self) -> Option<String> {
         match self {
             QueryType::Keywords(keywords) => Some(keywords.clone()),
-            QueryType::KeywordList(keywords_list) => Some(keywords_list.join(" ")),
+            QueryType::Song(song) => Some(song.search_text()),
+            QueryType::Songs(songs) => Some(all_search_text(songs)),
             QueryType::VideoLink(url) => Some(url.clone()),
             QueryType::PlaylistLink(url) => Some(url.to_string()),
             QueryType::File(file) => Some(file.url.to_string()),

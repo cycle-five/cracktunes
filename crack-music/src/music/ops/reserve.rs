@@ -6,7 +6,7 @@
 //! caller's guard, [`fill`] takes its own.
 use crate::music::{
     audit::{track_ref_of, Action, Actor, AddAt},
-    guild_queue::{Place, Reservation},
+    guild_queue::{Held, Place, Reservation},
     queue::QueuedTrack,
     view::{QueueEntry, Requester},
     MusicData, PlaybackOwner, QueueGuard,
@@ -39,15 +39,11 @@ pub enum Filled {
     GameInProgress,
 }
 
-/// Hold a place for `owner`'s request, labelled `label` until the track is
+/// Hold a place for `owner`'s request, shown as `held` until the track is
 /// known. Records a `Reserve`.
-pub async fn reserve(
-    guard: &QueueGuard,
-    owner: Requester,
-    label: String,
-    at: Place,
-) -> Reservation {
-    let reservation = guard.queue().reserve(owner, label.clone(), at);
+pub async fn reserve(guard: &QueueGuard, owner: Requester, held: Held, at: Place) -> Reservation {
+    let label = held.label.clone();
+    let reservation = guard.queue().reserve(owner, held, at);
     guard
         .record(Action::Reserve {
             label,
@@ -57,17 +53,18 @@ pub async fn reserve(
     reservation
 }
 
-/// Hold a place for each of `labels` in one new block labelled `label`,
+/// Hold a place for each of `held` in one new block labelled `label`,
 /// owned by `owner`, at the back or next (`at`). Records one `Reserve` per place, as
 /// [`reserve`] does for one.
 pub async fn reserve_many(
     guard: &QueueGuard,
     owner: Requester,
     label: String,
-    labels: Vec<String>,
+    held: Vec<Held>,
     at: Place,
 ) -> Vec<Reservation> {
-    let reservations = guard.queue().reserve_many(owner, label, labels.clone(), at);
+    let labels: Vec<String> = held.iter().map(|h| h.label.clone()).collect();
+    let reservations = guard.queue().reserve_many(owner, label, held, at);
     for label in labels {
         guard
             .record(Action::Reserve {

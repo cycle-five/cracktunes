@@ -116,9 +116,10 @@ pub trait Backend: Send + Sync {
 #[must_use]
 pub fn source_of(query: &QueryType) -> Source {
     match query {
-        QueryType::Keywords(_) | QueryType::KeywordList(_) | QueryType::PlaylistLink(_) => {
-            Source::Youtube
-        },
+        QueryType::Keywords(_)
+        | QueryType::Song(_)
+        | QueryType::Songs(_)
+        | QueryType::PlaylistLink(_) => Source::Youtube,
         QueryType::VideoLink(url) => source_of_url(url),
         QueryType::NewYoutubeDl((_, metadata)) => metadata
             .source_url
@@ -411,7 +412,8 @@ mod scripted {
             QueryType::VideoLink(text)
             | QueryType::PlaylistLink(text)
             | QueryType::Keywords(text) => text.clone(),
-            QueryType::KeywordList(list) => format!("{} tracks", list.len()),
+            QueryType::Song(song) => song.search_text(),
+            QueryType::Songs(songs) => format!("{} tracks", songs.len()),
             QueryType::File(file) => file.filename.to_string(),
             QueryType::NewYoutubeDl((_, metadata)) => metadata
                 .title

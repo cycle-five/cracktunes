@@ -92,6 +92,10 @@ impl QueryModes for NewQueryType {
                 self.mode_search_keywords(ctx, keywords.clone(), search_reply, trace)
                     .await
             },
+            QueryType::Song(song) => {
+                self.mode_search_keywords(ctx, song.search_text(), search_reply, trace)
+                    .await
+            },
             _ => send_search_failed(&ctx).await.map(|_| QueueView::default()),
         }
     }
@@ -140,6 +144,7 @@ impl QueryModes for NewQueryType {
         let NewQueryType(qt) = self;
         match qt {
             QueryType::Keywords(_)
+            | QueryType::Song(_)
             | QueryType::VideoLink(_)
             | QueryType::NewYoutubeDl(_)
             | QueryType::File(_) => reserve_and_resolve(ctx, qt, at, reply, trace).await?,
@@ -157,11 +162,8 @@ impl QueryModes for NewQueryType {
                 order.apply(&mut tracks);
                 queue_resolved_list(ctx, tracks, url, at, reply, trace).await?;
             },
-            QueryType::KeywordList(keywords) => {
-                let mut queries: Vec<_> = keywords
-                    .iter()
-                    .map(|x| QueryType::Keywords(x.clone()))
-                    .collect();
+            QueryType::Songs(songs) => {
+                let mut queries: Vec<_> = songs.iter().cloned().map(QueryType::Song).collect();
                 order.apply(&mut queries);
                 queue_keyword_list(ctx, queries, at, reply, trace).await?;
             },

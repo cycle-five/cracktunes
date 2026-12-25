@@ -201,6 +201,34 @@ struct Skipped {
     link: PlayLink,
 }
 
+/// What a place is held for: how the audit log names it, and what the queue
+/// shows until the track is known.
+#[derive(Debug, Clone)]
+pub struct Held {
+    pub label: String,
+    pub meta: AuxMetadata,
+}
+
+/// A place known only by its label, such as a link or some words: the label is
+/// its title, and nothing else about it is known.
+impl From<String> for Held {
+    fn from(label: String) -> Self {
+        Self {
+            meta: AuxMetadata {
+                title: Some(label.clone()),
+                ..AuxMetadata::default()
+            },
+            label,
+        }
+    }
+}
+
+impl From<&str> for Held {
+    fn from(label: &str) -> Self {
+        Self::from(label.to_owned())
+    }
+}
+
 struct Item {
     entry: QueueEntry,
     /// The block this track belongs to.
@@ -219,13 +247,9 @@ impl Item {
         self.link.is_some()
     }
 
-    /// A place held in `block` for a track still being resolved, titled
-    /// `title`.
-    fn pending(title: String, block: Uuid, owner: Requester) -> Self {
-        let meta = AuxMetadata {
-            title: Some(title),
-            ..AuxMetadata::default()
-        };
+    /// A place held in `block` for a track still being resolved, shown as
+    /// `meta`.
+    fn pending(meta: AuxMetadata, block: Uuid, owner: Requester) -> Self {
         Self {
             entry: QueueEntry {
                 pending: true,
@@ -737,7 +761,7 @@ impl GuildQueue {
     }
 
     /// Hold a place for a track still being resolved: a new block of its own
-    /// owned by `owner`, labelled `label`, with one pending entry at the
+    /// owned by `owner`, labelled as `held` is, with one pending entry at the
     /// back or in the `Next` slot. The block is not `loading` (the spec's
     /// draft said it was): a one-track block has nothing more to load, and a
     /// loading flag would keep the block alive after the entry is removed or
@@ -746,7 +770,7 @@ impl GuildQueue {
     pub(crate) fn reserve(
         self: &Arc<Self>,
         owner: Requester,
-        label: String,
+        held: Held,
         at: Place,
     ) -> Reservation {
         let mut st = self.st();
@@ -756,10 +780,10 @@ impl GuildQueue {
         };
         let slot = st.slot(index, owner);
         let block = Uuid::new_v4();
-        let item = Item::pending(label.clone(), block, owner);
+        let item = Item::pending(held.meta, block, owner);
         let id = item.entry.id;
         st.blocks
-            .push(Block::new(block, owner, label, false, false));
+            .push(Block::new(block, owner, held.label, false, false));
         st.entries.insert(slot, item);
         st.sync_turns();
         self.reconcile(&mut st, None);
@@ -774,19 +798,19 @@ impl GuildQueue {
 
     /// Hold a place for every track of a list still being resolved: one new
     /// block labelled `label` owned by `owner`, with one pending entry per
-    /// element of `labels` (titled with it), together and in order: at the
+    /// element of `held` (shown as it says), together and in order: at the
     /// back, or where [`reserve`](Self::reserve) puts a `Next` place. Every
     /// reservation is at `at`, in the same block; each gives its place up
-    /// when dropped without a fill. `labels` empty: nothing is reserved and
+    /// when dropped without a fill. `held` empty: nothing is reserved and
     /// no block is made.
     pub(crate) fn reserve_many(
         self: &Arc<Self>,
         owner: Requester,
         label: String,
-        labels: Vec<String>,
+        held: Vec<Held>,
         at: Place,
     ) -> Vec<Reservation> {
-        if labels.is_empty() {
+        if held.is_empty() {
             return Vec::new();
         }
         let mut st = self.st();
@@ -797,9 +821,9 @@ impl GuildQueue {
         let slot = st.slot(index, owner);
         let block = Uuid::new_v4();
         st.blocks.push(Block::new(block, owner, label, false, true));
-        let mut ids = Vec::with_capacity(labels.len());
-        for (offset, title) in labels.into_iter().enumerate() {
-            let item = Item::pending(title, block, owner);
+        let mut ids = Vec::with_capacity(held.len());
+        for (offset, held) in held.into_iter().enumerate() {
+            let item = Item::pending(held.meta, block, owner);
             ids.push(item.entry.id);
             st.entries.insert(slot + offset, item);
         }

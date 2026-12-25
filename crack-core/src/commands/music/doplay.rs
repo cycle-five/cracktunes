@@ -447,10 +447,7 @@ pub async fn build_play_message(
         },
         Some(_) => now_playing(front, playback().await),
         None if queue.len() > 1
-            && matches!(
-                query_type,
-                QueryType::PlaylistLink(_) | QueryType::KeywordList(_)
-            ) =>
+            && matches!(query_type, QueryType::PlaylistLink(_) | QueryType::Songs(_)) =>
         {
             CrackedMessage::PlaylistQueued
         },
@@ -1015,18 +1012,20 @@ async fn match_mode(
 /// than none.
 ///
 /// 🔑 `queue.entries` is in play order, so "before" is what plays before, in
-/// either mode. 🪤 A pending entry has no length yet and counts as zero, so
-/// while places are held ahead of it the estimate is the least it can be.
+/// either mode. 🪤 A pending entry counts as the length its source gave, or as
+/// zero when it gave none, so while such places are held ahead of it the
+/// estimate is the least it can be.
 fn time_until(queue: &QueueView, playback: Option<Playback>, id: Uuid) -> Option<Duration> {
     let at = queue.entries.iter().position(|e| e.id == id)?;
     if at == 0 {
         return Some(Duration::ZERO);
     }
     let known = |e: &QueueEntry| {
+        let length = e.duration().filter(|d| d.as_secs() > 0);
         if e.pending {
-            return Some(Duration::ZERO);
+            return Some(length.unwrap_or_default());
         }
-        e.duration().filter(|d| d.as_secs() > 0)
+        length
     };
     // `None`: a driver that does not answer reads as "just started".
     let elapsed = playback.map_or(Duration::ZERO, |p| p.position);
@@ -1355,6 +1354,17 @@ mod time_until_play_tests {
         // A pending front is the same: nothing of it is left to wait for.
         let queue = view(vec![pending(1), entry(2, Some(30)), entry(3, Some(10))]);
         assert_eq!(time_until(&queue, None, id(3)), s(30));
+    }
+
+    /// A loading song whose source gave its length is waited for like any other.
+    #[test]
+    fn time_until_counts_a_pending_songs_length_when_it_is_known() {
+        let mut loading = pending(2);
+        if let Some(meta) = loading.meta.as_mut() {
+            meta.duration = s(200);
+        }
+        let queue = view(vec![entry(1, Some(100)), loading, entry(3, Some(10))]);
+        assert_eq!(time_until(&queue, None, id(3)), s(300));
     }
 
     #[test]

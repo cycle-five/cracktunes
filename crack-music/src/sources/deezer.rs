@@ -6,8 +6,10 @@
 //! fetched.
 
 use crate::sources::lyra::{get_text, FetchFailure, ListingKind};
+use crack_types::Hint;
 use serde::Deserialize;
 use std::future::Future;
+use std::time::Duration;
 
 /// Tracks asked for per request.
 pub const PAGE_SIZE: u32 = 100;
@@ -32,6 +34,23 @@ pub struct DeezerTrack {
     pub title: String,
     /// Who made it.
     pub artist: DeezerArtist,
+    /// Its length in seconds.
+    #[serde(default)]
+    pub duration: Option<u64>,
+    /// The album it is on. Deezer leaves it out when the listing is that album.
+    #[serde(default)]
+    pub album: Option<DeezerAlbum>,
+}
+
+/// The album a track is on.
+#[derive(Debug, Deserialize)]
+pub struct DeezerAlbum {
+    /// The album's title.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Its cover art, 250 pixels wide.
+    #[serde(default)]
+    pub cover_medium: Option<String>,
 }
 
 /// A track's artist.
@@ -134,11 +153,11 @@ where
 ///
 /// # Errors
 /// Any page failing fails the listing.
-pub async fn listing_queries(
+pub async fn listing_hints(
     kind: ListingKind,
     id: u64,
     limit: u64,
-) -> Result<Vec<String>, DeezerFailure> {
+) -> Result<Vec<Hint>, DeezerFailure> {
     let tracks = collect_pages(limit, |index| async move {
         let raw = get_text(&tracks_url(kind, id, index), PAGE_MAX_BYTES)
             .await
@@ -146,19 +165,32 @@ pub async fn listing_queries(
         parse_tracks_page(&raw)
     })
     .await?;
-    Ok(tracks.iter().filter_map(track_query).collect())
+    Ok(tracks.iter().filter_map(track_hint).collect())
 }
 
-/// `"{title} {artist}"`, both trimmed. The title alone when the artist is
+/// The song a track names, title and artist trimmed. No artist when it is
 /// blank, and nothing when the title is: there is nothing to search for.
-fn track_query(track: &DeezerTrack) -> Option<String> {
+fn track_hint(track: &DeezerTrack) -> Option<Hint> {
     let title = track.title.trim();
     let artist = track.artist.name.trim();
-    match (title.is_empty(), artist.is_empty()) {
-        (true, _) => None,
-        (false, true) => Some(title.to_string()),
-        (false, false) => Some(format!("{title} {artist}")),
+    if title.is_empty() {
+        return None;
     }
+    let album = track.album.as_ref();
+    Some(Hint {
+        title: title.to_owned(),
+        artists: (!artist.is_empty())
+            .then(|| artist.to_owned())
+            .into_iter()
+            .collect(),
+        album: album.and_then(|a| a.title.clone()),
+        // Deezer says 0 for a length it does not know.
+        duration: track
+            .duration
+            .filter(|secs| *secs > 0)
+            .map(Duration::from_secs),
+        cover: album.and_then(|a| a.cover_medium.clone()),
+    })
 }
 
 #[cfg(test)]
@@ -177,6 +209,8 @@ mod tests {
                 .map(|i| DeezerTrack {
                     title: format!("t{i}"),
                     artist: DeezerArtist { name: "a".into() },
+                    duration: None,
+                    album: None,
                 })
                 .collect(),
             total,
@@ -189,20 +223,41 @@ mod tests {
             artist: DeezerArtist {
                 name: artist.into(),
             },
+            duration: None,
+            album: None,
         }
     }
 
     #[test]
     fn a_track_becomes_title_then_artist_without_stray_spaces() {
+        let text = |t: &DeezerTrack| track_hint(t).map(|song| song.search_text());
         assert_eq!(
-            track_query(&track("  Peace of Mind ", " Boston ")).as_deref(),
+            text(&track("  Peace of Mind ", " Boston ")).as_deref(),
             Some("Peace of Mind Boston")
         );
         assert_eq!(
-            track_query(&track("Peace of Mind", "  ")).as_deref(),
+            text(&track("Peace of Mind", "  ")).as_deref(),
             Some("Peace of Mind")
         );
-        assert_eq!(track_query(&track("   ", "Boston")), None);
+        assert_eq!(text(&track("   ", "Boston")), None);
+    }
+
+    /// A playlist's track, 2026-12-25, trimmed to the fields read. An album's
+    /// tracks come without `album`.
+    #[test]
+    fn a_track_keeps_its_length_album_and_cover() {
+        let raw = r#"{"data":[{"title":"Hey Jude","duration":429,"artist":{"name":"The Beatles"},
+            "album":{"title":"1","cover_medium":"https://cdn-images.dzcdn.net/images/cover/c/250x250.jpg"}},
+            {"title":"Untimed","duration":0,"artist":{"name":"x"}}],"total":2}"#;
+        let page = parse_tracks_page(raw).unwrap();
+        let song = track_hint(&page.data[0]).unwrap();
+        assert_eq!(song.duration, Some(Duration::from_secs(429)));
+        assert_eq!(song.album.as_deref(), Some("1"));
+        assert_eq!(
+            song.cover.as_deref(),
+            Some("https://cdn-images.dzcdn.net/images/cover/c/250x250.jpg")
+        );
+        assert_eq!(track_hint(&page.data[1]).unwrap().duration, None);
     }
 
     #[test]

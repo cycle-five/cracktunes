@@ -17,7 +17,7 @@ use crate::{
     Context as CrackContext, Error,
 };
 use crack_metrics::Source;
-use crack_music::music::guild_queue::{Place, Reservation};
+use crack_music::music::guild_queue::{Held, Place, Reservation};
 use crack_music::music::lookup::{source_of, Lookup, Via};
 use crack_music::music::ops::{self, Filled};
 use crack_music::music::resolver::{Job, Kind, RunError};
@@ -106,7 +106,8 @@ pub fn label_of(query: &QueryType) -> String {
         QueryType::VideoLink(text) | QueryType::PlaylistLink(text) | QueryType::Keywords(text) => {
             text.clone()
         },
-        QueryType::KeywordList(list) => format!("{} tracks", list.len()),
+        QueryType::Song(song) => song.name(),
+        QueryType::Songs(songs) => format!("{} tracks", songs.len()),
         QueryType::File(file) => file.filename.to_string(),
         QueryType::NewYoutubeDl((_, metadata)) => metadata
             .title
@@ -116,6 +117,20 @@ pub fn label_of(query: &QueryType) -> String {
         QueryType::None => "track".to_owned(),
     };
     truncate_label(&raw)
+}
+
+/// The place to hold for `query` while its track resolves: a song shows what
+/// its source said of it, anything else only its label.
+#[must_use]
+pub fn held_of(query: &QueryType) -> Held {
+    let label = label_of(query);
+    match query {
+        QueryType::Song(song) => Held {
+            label,
+            meta: song.metadata(),
+        },
+        _ => label.into(),
+    }
 }
 
 /// What a `/play` learned while its track resolved, for the reply and the
@@ -224,7 +239,7 @@ async fn hold(
     query_type: &QueryType,
     at: Place,
 ) -> Reservation {
-    ops::reserve(guard, Requester::User(user), label_of(query_type), at).await
+    ops::reserve(guard, Requester::User(user), held_of(query_type), at).await
 }
 
 /// Put what a resolve produced into the place `r` holds, or give the place up
@@ -481,7 +496,7 @@ where
         &guard,
         owner,
         truncate_label(&format!("{total} tracks")),
-        labels.clone(),
+        queries.iter().map(held_of).collect(),
         at,
     )
     .await;
@@ -1053,10 +1068,7 @@ mod metrics_tests {
         );
         // What a Spotify link becomes: searched and played on YouTube.
         assert_eq!(
-            source_of(&QueryType::KeywordList(vec![
-                "a - b".into(),
-                "c - d".into()
-            ])),
+            source_of(&QueryType::Songs(vec![crack_types::Hint::default()])),
             Source::Youtube
         );
         assert_eq!(source_of(&QueryType::File(attachment())), Source::File);
@@ -1875,6 +1887,52 @@ mod list_tests {
                 handle: 7,
                 text: "Queued 3 tracks.".to_string(),
             }]
+        );
+    }
+
+    /// While a song its source named is looked up, its place shows all the
+    /// source said; a search by words shows the words and nothing else.
+    #[tokio::test]
+    async fn a_named_songs_place_shows_what_its_source_said_until_it_is_found() {
+        let base = test_music_data();
+        let seen = Arc::new(Mutex::new(None));
+        let queue = base.queues.get(GUILD);
+        let script = Arc::new(Probe::new(ScriptedBackend::new()).on_lookup(Box::new({
+            let seen = seen.clone();
+            move |_| {
+                seen.lock().unwrap().get_or_insert_with(|| queue.entries());
+                Box::pin(async {})
+            }
+        })));
+        let data = over(base, &script, 4);
+        let song = crack_types::Hint {
+            title: "Under Pressure".into(),
+            artists: vec!["Queen".into(), "David Bowie".into()],
+            album: Some("Hot Space".into()),
+            duration: Some(Duration::from_secs(248)),
+            cover: Some("https://i.example/cover.jpg".into()),
+        };
+        let queries = vec![QueryType::Song(song), QueryType::Keywords("words".into())];
+        let (outcome, result) = load_at(&data, &FakeReplies::default(), queries, Place::Back).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(outcome.queued, 2);
+
+        let during = seen.lock().unwrap().take().expect("the resolver ran");
+        assert!(during.iter().all(|e| e.pending));
+        let meta = during[0].meta.as_ref().unwrap();
+        assert_eq!(meta.title.as_deref(), Some("Queen - Under Pressure"));
+        assert_eq!(meta.duration, Some(Duration::from_secs(248)));
+        assert_eq!(
+            meta.thumbnail.as_deref(),
+            Some("https://i.example/cover.jpg")
+        );
+        assert!(during[0].names_a_song());
+        assert_eq!(during[1].title(), Some("words"));
+        assert!(!during[1].names_a_song(), "words are only a label");
+        // The search is the one it always was: the title, then every artist.
+        assert_eq!(
+            script.scripted().asked(),
+            ["Under Pressure Queen David Bowie", "words"]
         );
     }
 

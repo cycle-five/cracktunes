@@ -13,7 +13,9 @@ use crack_common::{
     CrackedResult,
 };
 use crack_types::metadata::{search_result_to_aux_metadata, video_info_to_aux_metadata};
-use crack_types::{ytdl_for_url, NewAuxMetadata, QueryType, MUSIC_SEARCH_SUFFIX};
+use crack_types::{
+    all_search_text, ytdl_for_url, Hint, NewAuxMetadata, QueryType, MUSIC_SEARCH_SUFFIX,
+};
 use itertools::Itertools;
 use rand::seq::SliceRandom as _;
 use rusty_ytdl::search::{SearchOptions, SearchType, YouTube};
@@ -50,9 +52,8 @@ impl From<NewQueryType> for crack_types::QueryType {
         let NewQueryType(qt) = q;
         match qt {
             QueryType::Keywords(keywords) => crack_types::QueryType::Keywords(keywords),
-            QueryType::KeywordList(keywords_list) => {
-                crack_types::QueryType::KeywordList(keywords_list)
-            },
+            QueryType::Song(song) => crack_types::QueryType::Song(song),
+            QueryType::Songs(songs) => crack_types::QueryType::Songs(songs),
             QueryType::VideoLink(url) => crack_types::QueryType::VideoLink(url),
             QueryType::PlaylistLink(url) => crack_types::QueryType::PlaylistLink(url),
             QueryType::File(file) => crack_types::QueryType::File(file),
@@ -75,7 +76,8 @@ impl NewQueryType {
         let NewQueryType(qt) = self;
         match qt {
             QueryType::Keywords(keywords) => Some(keywords.clone()),
-            QueryType::KeywordList(keywords_list) => Some(keywords_list.join(" ")),
+            QueryType::Song(song) => Some(song.search_text()),
+            QueryType::Songs(songs) => Some(all_search_text(songs)),
             QueryType::VideoLink(url) => Some(url.clone()),
             QueryType::PlaylistLink(url) => Some(url.to_string()),
             QueryType::File(file) => Some(file.url.to_string()),
@@ -162,11 +164,15 @@ impl NewQueryType {
                 let status = output.status.success();
                 Ok((status, file_name))
             },
-            QueryType::KeywordList(keywords_list) => {
-                tracing::warn!("In KeywordList");
+            QueryType::Song(song) => {
+                let words = NewQueryType(QueryType::Keywords(song.search_text()));
+                Box::pin(words.get_download_status_and_filename(mp3)).await
+            },
+            QueryType::Songs(songs) => {
+                tracing::warn!("In Songs");
                 let mut ytdl = YoutubeDl::new_search(
                     http_utils::get_client_old().clone(),
-                    keywords_list.join(" "),
+                    all_search_text(songs),
                 );
                 tracing::warn!("ytdl: {:?}", ytdl);
                 let metadata = ytdl.aux_metadata().await?;
@@ -241,11 +247,15 @@ impl NewQueryType {
                     .map(NewAuxMetadata::from)
                     .collect_vec())
             },
-            QueryType::KeywordList(keywords_list) => {
-                let mut metadatas = Vec::with_capacity(keywords_list.len());
-                for keyword in keywords_list {
+            QueryType::Song(song) => {
+                let words = NewQueryType(QueryType::Keywords(song.search_text()));
+                Box::pin(words.get_track_metadata(ytclient, reqclient)).await
+            },
+            QueryType::Songs(songs) => {
+                let mut metadatas = Vec::with_capacity(songs.len());
+                for song in songs {
                     let res = ytclient
-                        .search_one(crack_types::search_text(keyword), None)
+                        .search_one(crack_types::search_text(&song.search_text()), None)
                         .await?
                         .unwrap();
                     let my_metadata = search_result_to_aux_metadata(&res);
@@ -351,9 +361,13 @@ impl NewQueryType {
                     metadata,
                 ))
             },
-            QueryType::KeywordList(keywords_list) => {
-                tracing::warn!("In KeywordList");
-                let mut ytdl = YoutubeDl::new_search(client_old.clone(), keywords_list.join(" "));
+            QueryType::Song(song) => {
+                let words = NewQueryType(QueryType::Keywords(song.search_text()));
+                Box::pin(words.get_track_source_and_metadata(Some(client))).await
+            },
+            QueryType::Songs(songs) => {
+                tracing::warn!("In Songs");
+                let mut ytdl = YoutubeDl::new_search(client_old.clone(), all_search_text(songs));
                 tracing::warn!("ytdl: {:?}", ytdl);
                 let metdata = match ytdl.aux_metadata().await {
                     Ok(metadata) => metadata,
@@ -364,7 +378,7 @@ impl NewQueryType {
                 };
                 let metadata = vec![NewAuxMetadata(metdata)];
                 Ok((
-                    warmed_source(ytdl.into(), &metadata, &keywords_list.join(" ")),
+                    warmed_source(ytdl.into(), &metadata, &all_search_text(songs)),
                     metadata,
                 ))
             },
@@ -427,13 +441,7 @@ async fn download_file_ytdlp(url: &str, mp3: bool) -> Result<(Output, AuxMetadat
     Ok((output, metadata))
 }
 
-/// Resolve a Spotify link into the keyword searches that will play it.
-///
-/// One song becomes [`QueryType::Keywords`] and several become a
-/// [`QueryType::KeywordList`], which the queueing path already resolves
-/// concurrently. The distinction is not cosmetic: the reply is built from the
-/// query type, so a single track sent as a one-element list would be announced
-/// as "added playlist to queue" instead of showing the track that was queued.
+/// Resolve a Spotify link into the songs to look for on YouTube.
 ///
 /// The counts are logged rather than dropped: a playlist that resolved 3 of 40
 /// items is not the same event as one that simply has 3 songs.
@@ -457,8 +465,8 @@ pub async fn spotify_query(url: &str, limit: u64) -> Result<SpotifyQuery, Cracke
         resolution.episodes_skipped,
     );
     let shortfall = ListingShortfall::of(&resolution);
-    let mut queries = resolution.queries();
-    let cap = ListingCap::apply(&mut queries, limit);
+    let mut songs = resolution.hints();
+    let cap = ListingCap::apply(&mut songs, limit);
     if let Some(cap) = cap {
         tracing::info!(
             "{}: listing cut to the first {} of {} songs (playlist_limit)",
@@ -467,18 +475,23 @@ pub async fn spotify_query(url: &str, limit: u64) -> Result<SpotifyQuery, Cracke
             cap.total,
         );
     }
-    let query = if queries.len() == 1 {
-        // `swap_remove` over `into_iter().next()` so the `Vec` is not rebuilt
-        // for the common case of a single-track link.
-        QueryType::Keywords(queries.swap_remove(0))
-    } else {
-        QueryType::KeywordList(queries)
-    };
+    let query = songs_query(songs);
     Ok(SpotifyQuery {
         query,
         shortfall,
         cap,
     })
+}
+
+/// The query for a listing's songs. One song is [`QueryType::Song`], not a
+/// list of one: the reply is built from the query type, and a single track
+/// must not be announced as a playlist.
+fn songs_query(mut songs: Vec<Hint>) -> QueryType {
+    if songs.len() == 1 {
+        QueryType::Song(songs.swap_remove(0))
+    } else {
+        QueryType::Songs(songs)
+    }
 }
 
 /// What [`spotify_query`] made of a link: the query, and what is worth saying
@@ -536,17 +549,16 @@ pub async fn lyra_query(url: &str, limit: u64) -> Result<SpotifyQuery, CrackedEr
         cap: None,
     };
     match resolve_lyra(url, limit).await? {
-        LyraResolution::Song(query) => {
+        LyraResolution::Song(song) => {
             tracing::info!("{}: song", "lyra".blue());
-            Ok(plain(QueryType::Keywords(query)))
+            Ok(plain(QueryType::Song(song)))
         },
-        LyraResolution::Listing(mut queries) => {
-            tracing::info!("{}: listing of {} song(s)", "lyra".blue(), queries.len());
-            match queries.len() {
-                0 => Err(CrackedError::Other(LYRA_NOTHING_PLAYABLE)),
-                1 => Ok(plain(QueryType::Keywords(queries.swap_remove(0)))),
-                _ => Ok(plain(QueryType::KeywordList(queries))),
+        LyraResolution::Listing(songs) => {
+            tracing::info!("{}: listing of {} song(s)", "lyra".blue(), songs.len());
+            if songs.is_empty() {
+                return Err(CrackedError::Other(LYRA_NOTHING_PLAYABLE));
             }
+            Ok(plain(songs_query(songs)))
         },
         LyraResolution::Spotify(spotify) => {
             tracing::info!("{}: listing from Spotify", "lyra".blue());
