@@ -50,8 +50,8 @@ checks both.
   lookups at a time. It searches for at most eight songs a second in all.
 - `cracktunes_resolver_wait_seconds` has a `kind` label, so the wait of a
   single `/play` can be told from that of a playlist's later songs.
-- A song that can't be found is reported sooner: the bot searches for it twice
-  at most, where it used to run up to four searches.
+- The bot no longer runs the same YouTube searches twice over for a song it
+  can't find.
 - A YouTube link played while nothing else is playing starts a little sooner:
   its stream is got ready while its title is read.
 - Autoplay finds its songs the same way `/play` does. A blocked YouTube video

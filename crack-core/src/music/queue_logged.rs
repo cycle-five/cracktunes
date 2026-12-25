@@ -590,14 +590,17 @@ where
                 if !live(id) {
                     continue;
                 }
-                if let Some((query, label, r)) = waiting.remove(&id) {
+                let asked = if let Some((query, label, r)) = waiting.remove(&id) {
                     let kind = if soon { Kind::List } else { Kind::Fill };
                     results.push(start(query, label, r, kind));
-                } else if soon && ids.contains(&id) && !near.contains(&id) {
-                    // Asked for when it was further back.
-                    data.resolver.hurry(id);
-                }
-                if soon && ids.contains(&id) {
+                    true
+                } else {
+                    // Asked for already, perhaps when it was further back. A
+                    // lookup not yet polled is not with the resolver, so it is
+                    // hurried on a later round.
+                    soon && ids.contains(&id) && !near.contains(&id) && data.resolver.hurry(id)
+                };
+                if soon && asked {
                     near.insert(id);
                 }
             }
@@ -2625,6 +2628,50 @@ mod list_tests {
         let ((_, result), asked) = tokio::join!(load(&data, &replies, 3), skip);
         result.unwrap();
         assert_eq!(asked, ["q0", "q1", "q2"], "while q0 still runs");
+    }
+
+    /// Two lookups end together and the second one fails, so the next place
+    /// comes up between its lookup being made and being handed over.
+    #[tokio::test(start_paused = true)]
+    async fn a_song_that_comes_up_before_its_lookup_is_handed_over_is_hurried_too() {
+        let sec = Duration::from_secs;
+        let mut scripted = ScriptedBackend::new()
+            .delay("q0", sec(1))
+            .delay("q1", sec(1))
+            .failing("q1");
+        for n in 2..6 {
+            scripted = scripted.delay(&format!("q{n}"), sec(5));
+        }
+        let script = Arc::new(Probe::new(scripted.delay("theirs", sec(5))));
+        let data = over(test_music_data(), &script, 4);
+        let replies = FakeReplies::default();
+        // Another server wants every slot that comes free, so a fill waits.
+        let others = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let theirs = |_| {
+                let job = Job {
+                    guild: GuildId::new(77),
+                    owner: Requester::User(USER),
+                    kind: Kind::Single,
+                    block: None,
+                    place: None,
+                    label: "theirs".to_owned(),
+                };
+                let lookup = Lookup {
+                    query: QueryType::Keywords("theirs".to_owned()),
+                    starts_now: false,
+                };
+                data.resolver.run(job, lookup)
+            };
+            futures::future::join_all((0..8).map(theirs)).await;
+        };
+        let ((_, result), ()) = tokio::join!(load(&data, &replies, 6), others);
+        result.unwrap();
+        let of = |label: &str| {
+            let kinds = kinds(&data);
+            kinds.iter().find(|(l, _)| l == label).map(|(_, k)| *k)
+        };
+        assert_eq!(of("q4"), Some(Kind::List), "one place from the front");
     }
 
     /// The gate itself: a place removed before its turn is not looked up, while

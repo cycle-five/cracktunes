@@ -10,25 +10,34 @@ use std::{collections::HashSet, time::Duration};
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization as _};
 
 /// What each sign is worth. They add up to 1, a hit with nothing against it.
-const TITLE: f32 = 0.30;
-/// The rest of the song's title: what is in brackets or after a dash.
-const DETAIL: f32 = 0.05;
+const TITLE: f32 = 0.20;
+/// The rest of the song's title, in brackets or after a dash. For a movement, a
+/// part or a piece of a film's music it is all that tells the song apart.
+const DETAIL: f32 = 0.15;
 const ARTIST: f32 = 0.25;
 const LENGTH: f32 = 0.25;
-/// Uploaded by the artist, or by YouTube for them ("- Topic").
+/// Uploaded by the artist, or by YouTube for them ("- Topic"). Worth this much
+/// only of a hit that says the whole title: the artist's other songs are on the
+/// same channel.
 const OFFICIAL: f32 = 0.10;
 /// YouTube's own order.
 const RANK: f32 = 0.05;
 
-/// Another version of the song: live, karaoke, a cover.
+/// Another version of the song: live, karaoke, a cover. Also a hit that leaves
+/// out most of the title's detail and says something else in its place.
 const OTHER_VERSION: f32 = 0.30;
 /// The version asked for (live, acoustic, a remix) is not named by the hit.
 const MISSING_VERSION: f32 = 0.20;
+/// The hit calls itself a version, and the song does not: a re-recording.
+const RERECORDED: f32 = 0.15;
 /// The right audio with words over it: worth taking when nothing else is.
 const LYRICS: f32 = 0.05;
 
 /// The least a hit may score and still be taken.
 const ENOUGH: f32 = 0.5;
+
+/// How many hits down an unrecognised one may still be guessed at.
+const GUESSES: usize = 3;
 
 /// Words that name another version of a song when its own title has none of
 /// them. Compared as [`words`] leaves them.
@@ -65,11 +74,87 @@ const VERSIONS: &[&str] = &[
     "unplugged",
 ];
 
+/// What may stand before "version" in a hit's title and mean the same recording.
+const SAME_VERSION: &[&str] = &["album", "full", "official", "original", "single", "studio"];
+
+/// Words that say what an upload is, not which song.
+const UPLOAD_WORDS: &[&str] = &[
+    "audio",
+    "clip",
+    "hd",
+    "hq",
+    "lyric",
+    "lyrics",
+    "mv",
+    "music",
+    "official",
+    "officiel",
+    "oficial",
+    "song",
+    "video",
+    "visualizer",
+    "visualiser",
+];
+
+/// Words that number a part, each with what it is short for.
+const PART_WORDS: &[(&str, &str)] = &[
+    ("act", "act"),
+    ("chapter", "chapter"),
+    ("mvt", "movement"),
+    ("movement", "movement"),
+    ("no", "no"),
+    ("number", "no"),
+    ("part", "part"),
+    ("pt", "part"),
+    ("vol", "volume"),
+    ("volume", "volume"),
+];
+
+/// The names of movements that are only their tempo, shared by thousands.
+const TEMPO_WORDS: &[&str] = &[
+    "adagio",
+    "allegretto",
+    "allegro",
+    "andante",
+    "andantino",
+    "assai",
+    "brio",
+    "cantabile",
+    "con",
+    "finale",
+    "fuoco",
+    "grave",
+    "larghetto",
+    "largo",
+    "lento",
+    "ma",
+    "maestoso",
+    "menuetto",
+    "minuet",
+    "moderato",
+    "molto",
+    "mosso",
+    "moto",
+    "non",
+    "poco",
+    "prestissimo",
+    "presto",
+    "rondo",
+    "scherzo",
+    "sostenuto",
+    "spirito",
+    "tanto",
+    "troppo",
+    "vivace",
+];
+
 /// The best of `hits` for `song` and its score, from 0 to 1. `None`: none of
 /// them looks like it.
 ///
 /// A hit of the wrong length (more than 15% off, or 3 s if that is more) is
-/// never taken, and neither is one that names neither the title nor the artist.
+/// never taken, and neither is one that lacks most of the title or the artist,
+/// or says it is another part ("Pt. 1" for "Part 3"). A name in another script
+/// cannot be compared, but one of the two has to be recognised.
 #[must_use]
 pub fn best_match(song: &Hint, hits: &[AuxMetadata]) -> Option<(usize, f32)> {
     let wanted = Wanted::of(song);
@@ -81,20 +166,24 @@ pub fn best_match(song: &Hint, hits: &[AuxMetadata]) -> Option<(usize, f32)> {
         .reduce(|best, next| if next.1 > best.1 { next } else { best })
 }
 
-/// The hit to take when [`best_match`] recognises none: YouTube's first, if it
-/// is as long as `song` is (or nobody knows how long that is).
+/// The hit to take when [`best_match`] recognises none: the first of YouTube's
+/// top few that is as long as `song` is (or its very first, if nobody knows how
+/// long that is), and does not say that it is another part or version.
 ///
 /// Names cannot always be compared: a title may be a translation, an artist an
-/// orchestra. A first hit of the right length is better than no song.
+/// orchestra. A top hit of the right length is better than no song.
 #[must_use]
 pub fn likely_match(song: &Hint, hits: &[AuxMetadata]) -> Option<usize> {
-    let first = hits.first()?;
-    let agrees = match (song.duration, known_length(first)) {
-        (None, _) => true,
-        (Some(want), Some(got)) => want.abs_diff(got) <= tolerance(want),
-        (Some(_), None) => false,
+    let wanted = Wanted::of(song);
+    let Some(want) = song.duration else {
+        return (!hits.is_empty()).then_some(0);
     };
-    agrees.then_some(0)
+    hits.iter().take(GUESSES).position(|hit| {
+        let named = Name::of(hit.title.as_deref().unwrap_or_default());
+        known_length(hit).is_some_and(|got| want.abs_diff(got) <= tolerance(want))
+            && !wanted.is_another_part(&named)
+            && !wanted.is_another_version(&named)
+    })
 }
 
 /// How far off a length may be and still count as the same recording.
@@ -108,6 +197,7 @@ fn known_length(hit: &AuxMetadata) -> Option<Duration> {
 }
 
 /// How well one name is found in another.
+#[derive(Clone, Copy)]
 enum Found {
     /// From 0 to 1.
     Share(f32),
@@ -116,10 +206,10 @@ enum Found {
 }
 
 impl Found {
-    /// What this is worth of `whole`; `None` when most of the name is missing.
+    /// What this is worth of `whole`; `None` unless most of the name is there.
     fn worth(self, whole: f32) -> Option<f32> {
         match self {
-            Self::Share(share) if share < 0.5 => None,
+            Self::Share(share) if share <= 0.5 => None,
             Self::Share(share) => Some(whole * share),
             Self::CannotTell => Some(whole / 2.0),
         }
@@ -130,6 +220,8 @@ impl Found {
 struct Wanted<'a> {
     song: &'a Hint,
     title: Name,
+    /// The piece's own name in a title like `Suite bergamasque: Clair de lune`.
+    piece: Option<Name>,
     detail: Vec<String>,
     artists: Vec<Name>,
     /// Every word of the song's title, artists and album: a version word among
@@ -137,6 +229,8 @@ struct Wanted<'a> {
     own_words: HashSet<String>,
     /// The version words of its title.
     versions: Vec<String>,
+    /// The numbers its title gives its parts.
+    parts: Vec<(String, u32)>,
 }
 
 impl<'a> Wanted<'a> {
@@ -145,21 +239,35 @@ impl<'a> Wanted<'a> {
         let own_words = std::iter::once(&song.title)
             .chain(&song.artists)
             .chain(&song.album)
-            .flat_map(|text| words(text))
+            .flat_map(|text| compared(text))
             .collect();
+        // A band is often credited by its leader alone.
+        let leaders = song.artists.iter().filter_map(|artist| {
+            let (leader, _) = artist.split_once(" & ").or(artist.split_once(" and "))?;
+            (words(leader).len() > 1).then(|| Name::of(leader))
+        });
+        let all_words = compared(&song.title);
         Self {
             song,
             title: Name::of(&title),
-            detail: words(&detail)
+            piece: piece_of(&title),
+            detail: compared(&detail)
                 .into_iter()
-                .filter(|w| !is_release_note(w))
+                .filter(|w| !is_release_note(w) && !is_small_word(w))
                 .collect(),
-            artists: song.artists.iter().map(|a| Name::of(a)).collect(),
+            artists: song
+                .artists
+                .iter()
+                .map(|a| Name::of(a))
+                .chain(leaders)
+                .collect(),
             own_words,
-            versions: words(&song.title)
-                .into_iter()
+            versions: all_words
+                .iter()
                 .filter(|w| VERSIONS.contains(&w.as_str()))
+                .cloned()
                 .collect(),
+            parts: parts(&all_words),
         }
     }
 
@@ -169,32 +277,46 @@ impl<'a> Wanted<'a> {
         let length = self.length(hit)?;
 
         let named = Name::of(title);
+        if self.is_another_part(&named) {
+            return None;
+        }
         let credits = Name::of(&format!("{title} {}", channel.unwrap_or_default()));
+        let found = self.title_in(&named);
+        let artist = self.artist_in(&credits);
+        // Half marks for each is no evidence at all.
+        let recognised = matches!(found, Found::Share(_)) || matches!(artist, Found::Share(_));
+        if !recognised {
+            return None;
+        }
         let mut score = length
-            + self.title.found_in(&named).worth(TITLE)?
-            + self.artist_in(&credits)?
+            + found.worth(TITLE)?
+            + artist.worth(ARTIST)?
             + RANK * (1.0 - rank as f32 / hits as f32);
 
-        let said: HashSet<&str> = named.words.iter().map(String::as_str).collect();
-        score += DETAIL * share_of(&self.detail, |w| said.contains(w));
+        let detail = share_of(&self.detail, |w| named.has(w));
+        score += DETAIL * detail;
         if channel.is_some_and(|c| self.is_the_artists(c)) {
-            score += OFFICIAL;
+            let title = match found {
+                Found::Share(share) => share,
+                Found::CannotTell => 1.0,
+            };
+            score += OFFICIAL * title * detail;
         }
-        let another = VERSIONS
-            .iter()
-            .any(|v| said.contains(v) && !self.own_words.contains(*v));
         // A karaoke channel may leave the word out of its titles.
-        let sing_along =
-            credits.words.iter().any(|w| w == "karaoke") && !self.own_words.contains("karaoke");
-        if another || sing_along {
+        let sing_along = credits.has("karaoke") && !self.own_words.contains("karaoke");
+        let another = detail <= 0.5 && self.says_something_else(&named, channel);
+        if self.is_another_version(&named) || sing_along || another {
             score -= OTHER_VERSION;
         }
-        if self.versions.iter().any(|v| !said.contains(v.as_str())) {
+        if self.versions.iter().any(|v| !named.has(v)) {
             score -= MISSING_VERSION;
+        }
+        if self.is_rerecorded(&named) {
+            score -= RERECORDED;
         }
         if ["lyrics", "lyric"]
             .iter()
-            .any(|l| said.contains(l) && !self.own_words.contains(*l))
+            .any(|l| named.has(l) && !self.own_words.contains(*l))
         {
             score -= LYRICS;
         }
@@ -220,15 +342,33 @@ impl<'a> Wanted<'a> {
         }
     }
 
-    /// The best any one of the artists does.
-    fn artist_in(&self, credits: &Name) -> Option<f32> {
-        if self.artists.is_empty() {
-            return Some(ARTIST / 2.0);
+    /// The song's title in a hit's, or at least the piece's own name.
+    fn title_in(&self, named: &Name) -> Found {
+        let whole = self.title.found_in(named);
+        if matches!(whole, Found::Share(share) if share <= 0.5) {
+            let piece = self.piece.as_ref().map(|piece| piece.found_in(named));
+            if let Some(Found::Share(share)) = piece {
+                if share >= 1.0 {
+                    return Found::Share(0.9);
+                }
+            }
         }
-        self.artists
-            .iter()
-            .filter_map(|artist| artist.found_in(credits).worth(ARTIST))
-            .reduce(f32::max)
+        whole
+    }
+
+    /// The best any one of the artists does. With none to look for, or none in
+    /// the same script, nothing can be said.
+    fn artist_in(&self, credits: &Name) -> Found {
+        let mut best = None;
+        for artist in &self.artists {
+            match (artist.found_in(credits), best) {
+                (Found::Share(share), None) => best = Some(share),
+                (Found::Share(share), Some(old)) if share > old => best = Some(share),
+                (Found::CannotTell, _) if self.artists.len() == 1 => return Found::CannotTell,
+                _ => {},
+            }
+        }
+        best.map_or(Found::CannotTell, Found::Share)
     }
 
     /// Whether `channel` is one of the artists' own, or YouTube's for them.
@@ -243,6 +383,52 @@ impl<'a> Wanted<'a> {
         let name = name.strip_suffix("vevo").unwrap_or(&name);
         !name.is_empty() && self.artists.iter().any(|a| a.joined == name)
     }
+
+    /// The hit numbers itself as another part: `Variatio 5` for `Variatio 14`.
+    fn is_another_part(&self, named: &Name) -> bool {
+        let theirs = parts(&named.words);
+        self.parts.iter().any(|(word, _)| {
+            let of = |parts: &[(String, u32)]| -> HashSet<u32> {
+                parts
+                    .iter()
+                    .filter(|(w, _)| w == word)
+                    .map(|(_, n)| *n)
+                    .collect()
+            };
+            let theirs = of(&theirs);
+            !theirs.is_empty() && theirs.is_disjoint(&of(&self.parts))
+        })
+    }
+
+    /// The hit calls itself live, a cover and so on, and the song does not.
+    fn is_another_version(&self, named: &Name) -> bool {
+        VERSIONS
+            .iter()
+            .any(|v| named.has(v) && !self.own_words.contains(*v))
+    }
+
+    /// The hit is `(2022 Version)` or `(Taylor's Version)` of a song that says
+    /// nothing of the kind. An album version is the song itself.
+    fn is_rerecorded(&self, named: &Name) -> bool {
+        !self.own_words.contains("version")
+            && named
+                .words
+                .windows(2)
+                .any(|pair| pair[1] == "version" && !SAME_VERSION.contains(&pair[0].as_str()))
+    }
+
+    /// The hit's title has words that are neither the song's nor what any
+    /// upload says of itself.
+    fn says_something_else(&self, named: &Name, channel: Option<&str>) -> bool {
+        let uploader: HashSet<String> = compared(channel.unwrap_or_default()).into_iter().collect();
+        named.words.iter().any(|w| {
+            !self.own_words.contains(w)
+                && !uploader.contains(w)
+                && !UPLOAD_WORDS.contains(&w.as_str())
+                && !is_release_note(w)
+                && !is_small_word(w)
+        })
+    }
 }
 
 /// A name in the form names are compared in.
@@ -251,37 +437,62 @@ struct Name {
     /// The words run together: `MichaelJacksonVEVO` is Michael Jackson's, and
     /// Japanese has no spaces.
     joined: String,
+    /// As it was written, for a name with no letters or digits in it.
+    raw: String,
     /// It has letters outside a to z.
     foreign: bool,
 }
 
 impl Name {
     fn of(text: &str) -> Self {
-        let words = words(text);
+        let words = compared(text);
         let joined = words.concat();
         let foreign = joined.chars().any(|c| c.is_alphabetic() && !c.is_ascii());
         Self {
             words,
             joined,
+            raw: text.trim().to_lowercase(),
             foreign,
         }
+    }
+
+    fn has(&self, word: &str) -> bool {
+        self.words.iter().any(|w| w == word)
     }
 
     /// How much of this name `other` has.
     fn found_in(&self, other: &Self) -> Found {
         if self.words.is_empty() {
-            return Found::CannotTell;
+            let there = !self.raw.is_empty() && other.raw.contains(&self.raw);
+            return Found::Share(if there { 1.0 } else { 0.0 });
         }
-        let share = share_of(&self.words, |w| other.words.iter().any(|o| o == w));
-        // Two or three letters run together turn up inside other words.
+        // Two or three letters run together turn up inside other words, so a
+        // short name has to be whole words: `SOS`, or `S.O.S.`.
         let long = self.joined.chars().count() >= 4 || self.foreign;
-        if long && other.joined.contains(&self.joined) {
-            Found::Share(1.0)
-        } else if share < 0.5 && self.foreign != other.foreign {
+        if (long && other.joined.contains(&self.joined)) || other.spells(&self.joined) {
+            return Found::Share(1.0);
+        }
+        let share = share_of(&self.words, |w| other.has(w));
+        if share <= 0.5 && self.foreign != other.foreign {
             Found::CannotTell
         } else {
             Found::Share(share)
         }
+    }
+
+    /// Whether some words of this name, run together, are exactly `joined`.
+    fn spells(&self, joined: &str) -> bool {
+        (0..self.words.len()).any(|from| {
+            let mut rest = joined;
+            for word in &self.words[from..] {
+                match rest.strip_prefix(word.as_str()) {
+                    Some("") => return true,
+                    Some(left) => rest = left,
+                    None => return false,
+                }
+            }
+            false
+        })
     }
 }
 
@@ -293,17 +504,80 @@ fn share_of(words: &[String], has: impl Fn(&str) -> bool) -> f32 {
     words.iter().filter(|w| has(w)).count() as f32 / words.len() as f32
 }
 
-/// `text` as words to compare: lower case, no accents, no apostrophes, split
-/// at everything else that is not a letter or a digit. "the" and "and" are
-/// left out, as people do.
+/// What follows the last colon of a title, if it is a name of its own:
+/// `Clair de lune`, but not `Allegro con brio`.
+fn piece_of(title: &str) -> Option<Name> {
+    let (_, tail) = title.rsplit_once(':')?;
+    let mut piece = Name::of(tail);
+    if piece.words.first().is_some_and(|w| number(w).is_some()) {
+        piece.words.remove(0);
+        piece.joined = piece.words.concat();
+    }
+    let telling = |w: &String| !TEMPO_WORDS.contains(&w.as_str()) && !is_small_word(w);
+    piece.words.iter().any(telling).then_some(piece)
+}
+
+/// [`words`], with numbered parts written one way: `part 3` for `Pt. III`.
+fn compared(text: &str) -> Vec<String> {
+    let mut words = words(text);
+    for at in 1..words.len() {
+        let part = PART_WORDS.iter().find(|(short, _)| *short == words[at - 1]);
+        if let (Some((_, long)), Some(n)) = (part, number(&words[at])) {
+            words[at - 1] = (*long).to_owned();
+            words[at] = n.to_string();
+        }
+    }
+    words
+}
+
+/// The numbered parts among [`compared`] words: `variatio 14`, `part 3`. A year
+/// numbers nothing.
+fn parts(words: &[String]) -> Vec<(String, u32)> {
+    words
+        .windows(2)
+        .filter(|pair| !pair[0].contains(|c: char| c.is_ascii_digit()))
+        .filter_map(|pair| Some((pair[0].clone(), pair[1].parse().ok()?)))
+        .filter(|(_, n)| *n < 1000)
+        .collect()
+}
+
+/// A number as titles write it: digits, or Roman up to twenty.
+fn number(word: &str) -> Option<u32> {
+    const ROMAN: &[&str] = &[
+        "i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x", "xi", "xii", "xiii", "xiv",
+        "xv", "xvi", "xvii", "xviii", "xix", "xx",
+    ];
+    word.parse().ok().or_else(|| {
+        let at = ROMAN.iter().position(|r| *r == word)?;
+        u32::try_from(at + 1).ok()
+    })
+}
+
+fn is_small_word(word: &str) -> bool {
+    matches!(word, "a" | "at" | "by" | "in" | "of" | "on" | "s" | "to")
+}
+
+/// `text` as words to compare: lower case, no accents on Latin letters, no
+/// apostrophes, split at everything else that is not a letter or a digit. "the"
+/// and "and" are left out, as people do.
+///
+/// In other scripts a mark makes another letter (`ガ` and `カ`), so it stays.
 pub(crate) fn words(text: &str) -> Vec<String> {
+    let mut latin = false;
     let folded: String = text
         .nfkd()
-        .filter(|c| !is_combining_mark(*c) && !matches!(c, '\'' | '\u{2019}' | '\u{2018}' | '`'))
+        .filter(|c| {
+            if is_combining_mark(*c) {
+                return !latin;
+            }
+            latin = c.is_ascii_alphabetic();
+            !matches!(c, '\'' | '\u{2019}' | '\u{2018}' | '`')
+        })
         .flat_map(char::to_lowercase)
+        .nfc()
         .collect();
     folded
-        .split(|c: char| !c.is_alphanumeric())
+        .split(|c: char| !c.is_alphanumeric() && !is_combining_mark(c))
         .filter(|w| !matches!(*w, "" | "the" | "and"))
         .map(str::to_owned)
         .collect()
@@ -342,15 +616,22 @@ fn split_title(title: &str) -> (String, String) {
 /// A word of a title's detail that YouTube's title has no reason to repeat.
 fn is_release_note(word: &str) -> bool {
     const NOTES: &[&str] = &[
+        "album",
+        "anniversary",
         "bonus",
+        "deluxe",
         "digital",
         "edit",
+        "edition",
+        "explicit",
         "feat",
         "featuring",
         "from",
         "ft",
+        "mix",
         "mono",
         "original",
+        "radio",
         "remaster",
         "remastered",
         "single",
@@ -678,6 +959,174 @@ mod tests {
         assert_eq!(pick(&acoustic, &of), Some(1));
     }
 
+    /// Songs told apart only by what follows the dash or the bracket.
+    #[test]
+    fn the_part_asked_for_beats_another_part_on_the_artists_channel() {
+        let winter = "The Four Seasons - Winter in F Minor, RV. 297: I. Allegro non molto";
+        assert_eq!(
+            pick(
+                &song(winter, "Janine Jansen", 200),
+                &[
+                    (
+                        205,
+                        "Janine Jansen",
+                        "The Four Seasons - Spring in E Major: I. Allegro"
+                    ),
+                    (
+                        201,
+                        "Classics",
+                        "Janine Jansen: Vivaldi Four Seasons, Winter, I. Allegro non molto"
+                    ),
+                ],
+            ),
+            Some(1)
+        );
+        let wall = "Another Brick in the Wall (Part 3)";
+        assert_eq!(
+            pick(
+                &song(wall, "Pink Floyd", 75),
+                &[
+                    (78, "Pink Floyd", "Another Brick in the Wall, Pt. 1"),
+                    (
+                        75,
+                        "A Fan",
+                        "Pink Floyd - Another Brick In The Wall Part III"
+                    ),
+                ],
+            ),
+            Some(1)
+        );
+        let cantina = song("Star Wars - Cantina Band", "John Williams", 167);
+        let throne = (165, "John Williams", "Star Wars - The Throne Room");
+        let band = (168, "A Fan", "John Williams - Star Wars Cantina Band");
+        assert_eq!(pick(&cantina, &[throne, band]), Some(1));
+        assert_eq!(pick(&cantina, &[throne]), None, "another piece altogether");
+        assert_eq!(
+            pick(
+                &song("Love Story", "Taylor Swift", 236),
+                &[
+                    (
+                        237,
+                        "Taylor Swift",
+                        "Taylor Swift - Love Story (Taylor’s Version)"
+                    ),
+                    (236, "A Fan", "Taylor Swift - Love Story"),
+                ],
+            ),
+            Some(1)
+        );
+        let goldberg = "Goldberg Variations, BWV 988: Variatio 14 a 2 Clav.";
+        let fifth = (
+            60,
+            "Glenn Gould",
+            "Goldberg Variations, BWV 988: Variatio 5 a 1 ovvero 2 Clav.",
+        );
+        assert_eq!(pick(&song(goldberg, "Glenn Gould", 60), &[fifth]), None);
+    }
+
+    /// What a source adds to a title need not be in YouTube's.
+    #[test]
+    fn a_plain_title_is_still_the_song() {
+        for (title, artist, secs, hit) in [
+            (
+                "My Heart Will Go On - Love Theme from \"Titanic\"",
+                "Céline Dion",
+                280,
+                (
+                    281,
+                    "CelineDionVEVO",
+                    "Céline Dion - My Heart Will Go On (Official HD Video)",
+                ),
+            ),
+            (
+                "Bohemian Rhapsody - Remastered 2011",
+                "Queen",
+                354,
+                (355, "Queen Official", "Bohemian Rhapsody"),
+            ),
+            (
+                "One More Time - Radio Edit",
+                "Daft Punk",
+                235,
+                (
+                    236,
+                    "Daft Punk",
+                    "Daft Punk - One More Time (Official Video)",
+                ),
+            ),
+            (
+                "Red Right Hand",
+                "Nick Cave & The Bad Seeds",
+                370,
+                (371, "A Fan", "Nick Cave - Red Right Hand"),
+            ),
+        ] {
+            assert_eq!(pick(&song(title, artist, secs), &[hit]), Some(0), "{title}");
+        }
+    }
+
+    #[test]
+    fn something_must_say_that_a_hit_is_the_song() {
+        for (title, artist, hit) in [
+            (
+                "群青日和",
+                "東京事変",
+                (200, "Lofi Girl", "chill beats to study to"),
+            ),
+            (
+                "Harbour Lights",
+                "Small Band",
+                (200, "Кухня", "Как приготовить борщ"),
+            ),
+            (
+                "Love Me",
+                "Kid Cudi",
+                (200, "Kid Rock", "Kid Rock - Love Story"),
+            ),
+            (
+                "Love Story",
+                "Taylor Swift",
+                (200, "Taylor Swift", "Love You More"),
+            ),
+            ("🪐", "Coldplay", (200, "Coldplay", "Coldplay - Yellow")),
+        ] {
+            assert_eq!(pick(&song(title, artist, 200), &[hit]), None, "{title}");
+        }
+        let planet = song("🪐", "Coldplay", 53);
+        assert_eq!(pick(&planet, &[(53, "Coldplay", "Coldplay - 🪐")]), Some(0));
+    }
+
+    #[test]
+    fn a_piece_is_known_by_its_own_name_and_initials_by_their_letters() {
+        let clair = song(
+            "Suite bergamasque, L. 75: III. Clair de lune",
+            "Claude Debussy",
+            290,
+        );
+        let of = [
+            (310, "Rousseau", "Debussy - Clair de Lune"),
+            (294, "Classics", "Clair de Lune - Claude Debussy"),
+        ];
+        assert_eq!(pick(&clair, &of), Some(1));
+        for (want, title) in [("S.O.S.", "SOS"), ("SOS", "S.O.S.")] {
+            let of = [(230, "Somebody", "ABBA - Fernando"), (203, "ABBA", title)];
+            assert_eq!(pick(&song(want, "ABBA", 203), &of), Some(1), "{want}");
+        }
+        // A tempo is no name.
+        let fifth = song("Symphony No. 5 in C Minor: I. Allegro con brio", "WDR", 440);
+        let of = [(441, "WDR", "Symphony No. 3 in E-flat: I. Allegro con brio")];
+        assert_eq!(pick(&fifth, &of), None);
+    }
+
+    /// `ガラス` (glass) is not `カラス` (crow).
+    #[test]
+    fn only_latin_accents_are_dropped() {
+        assert_eq!(words("Édith ÇA ñ"), ["edith", "ca", "n"]);
+        assert_ne!(words("ガラス"), words("カラス"));
+        assert_ne!(words("दिल"), words("दाल"));
+        assert_eq!(words("ガラス"), ["ガラス"], "one word, in one form");
+    }
+
     #[test]
     fn scores_run_from_nothing_to_one() {
         let queen = song("Bohemian Rhapsody", "Queen", 355);
@@ -690,7 +1139,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unrecognised_first_hit_is_taken_only_if_its_length_agrees() {
+    fn an_unrecognised_hit_is_taken_only_if_its_length_agrees() {
         let song = song("Symphony No. 5: I", "Berliner Philharmoniker", 440);
         let of = |secs| hits(&[(secs, "Classics", "Beethoven 5th, first movement")]);
         assert_eq!(best_match(&song, &of(441)), None);
@@ -698,6 +1147,12 @@ mod tests {
         assert_eq!(likely_match(&song, &of(480)), None);
         assert_eq!(likely_match(&song, &of(0)), None, "a live stream");
         assert_eq!(likely_match(&song, &[]), None);
+        // The first hits are as likely as the first one, but not in any version.
+        let with = |second| hits(&[(700, "a", "a"), second, (440, "c", "c")]);
+        assert_eq!(likely_match(&song, &with((441, "b", "b"))), Some(1));
+        assert_eq!(likely_match(&song, &with((441, "b", "b (live)"))), Some(2));
+        let late = hits(&[(1, "", "a"), (1, "", "b"), (1, "", "c"), (440, "", "d")]);
+        assert_eq!(likely_match(&song, &late), None, "too far down to guess at");
         let unknown = Hint {
             duration: None,
             ..song

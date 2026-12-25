@@ -316,7 +316,8 @@ fn track_hint(track: &Track) -> Hint {
         title: track.name.clone(),
         artists: track.artists.iter().map(|a| a.name.clone()).collect(),
         album: track.album.as_ref().map(|album| album.name.clone()),
-        duration: track.duration(),
+        // A length of zero is one nobody knows: no video is that short.
+        duration: track.duration().filter(|length| !length.is_zero()),
         cover: track.album.as_ref().and_then(|album| album.image.clone()),
         spotify_id: Some(track.id.clone()).filter(|id| !id.is_empty()),
     }

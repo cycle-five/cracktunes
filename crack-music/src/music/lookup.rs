@@ -335,6 +335,8 @@ impl LocalBackend {
             timed_step(LookupStep::Search, self.steps.song(song)).await,
             old,
         ) {
+            // It was recognised once, and today's search has only a guess.
+            (Ok(found), Some(old)) if found.score.is_none() && old.score.is_some() => Ok(old),
             (Ok(found), _) => {
                 self.steps.remember(song, &found).await;
                 Ok(found)
@@ -933,6 +935,18 @@ mod tests {
         let found = over(&down).resolve(under_pressure()).await.expect("found");
         assert_eq!(title_of(&found), Some("old"));
         assert_eq!(down.calls().len(), 2, "nothing new to keep");
+    }
+
+    #[tokio::test]
+    async fn a_guess_does_not_replace_an_old_match_that_was_recognised() {
+        let guess = SongMatch {
+            score: None,
+            ..hit("guess")
+        };
+        let fake = Arc::new(Fake::searching(Ok(guess)).remembering("old", true));
+        let found = over(&fake).resolve(under_pressure()).await.expect("found");
+        assert_eq!(title_of(&found), Some("old"));
+        assert_eq!(fake.calls().len(), 2, "the guess is not kept");
     }
 
     /// The two resolvers used to search for the same words one after the

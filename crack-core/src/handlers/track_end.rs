@@ -490,7 +490,7 @@ impl TrackEndHandler {
 }
 
 /// Look autoplay's pick up and queue it. `None`: `/stop` or `/leave` ended the
-/// lookup, so nothing is wanted any more.
+/// lookup, or autoplay is off by now, so nothing is wanted any more.
 ///
 /// The lookup goes through the bot-wide resolver like any other, in the bot's
 /// own name. It runs with no lease held (it can take seconds, and `lease.rs`
@@ -530,6 +530,11 @@ async fn queue_autoplay_pick(
             crate::music::audit::Actor::bot(crate::music::audit::BotReason::Autoplay),
         )
         .await?;
+    // `/stop` turns autoplay off first, and may have come before the lookup
+    // did: while the pick itself was being chosen.
+    if !data.get_autoplay(guild_id).await {
+        return Ok(None);
+    }
     Ok(Some(
         enqueue_track_back(&guard, found.into_track(None)).await,
     ))
@@ -619,6 +624,7 @@ mod tests {
         let backend = Arc::new(ScriptedBackend::new());
         let data = data_over(&backend);
         let guild_id = GuildId::new(1);
+        data.set_autoplay(guild_id, true).await;
 
         let track = queue_autoplay_pick(
             &data,
@@ -647,11 +653,13 @@ mod tests {
         let backend = Arc::new(ScriptedBackend::new().hanging("pick"));
         let data = data_over(&backend);
         let guild_id = GuildId::new(1);
+        data.set_autoplay(guild_id, true).await;
         let stop = async {
             while data.resolver.snapshot().running.is_empty() {
                 tokio::task::yield_now().await;
             }
-            data.resolver.cancel_guild(guild_id);
+            // As `/stop` does, over a queue that ran out: see `ops::stop`.
+            assert_eq!(data.resolver.cancel_guild(guild_id), 1);
         };
         let (picked, ()) = tokio::join!(
             queue_autoplay_pick(&data, guild_id, QueryType::Keywords("pick".to_owned())),
@@ -714,6 +722,19 @@ mod tests {
         };
         assert_eq!(count("quick_skip"), Some(1));
         assert_eq!(count("kept"), Some(1));
+    }
+
+    /// `/stop` while the pick was still being chosen: there was no lookup to end.
+    #[tokio::test]
+    async fn a_pick_is_not_queued_once_autoplay_is_off() {
+        let backend = Arc::new(ScriptedBackend::new());
+        let data = data_over(&backend);
+        let guild_id = GuildId::new(1);
+        data.set_autoplay(guild_id, false).await;
+        let picked =
+            queue_autoplay_pick(&data, guild_id, QueryType::Keywords("pick".to_owned())).await;
+        assert!(picked.expect("not an error").is_none());
+        assert!(data.queue(guild_id).is_empty());
     }
 
     #[tokio::test]
