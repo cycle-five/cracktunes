@@ -14,6 +14,8 @@ pub struct Hint {
     pub duration: Option<Duration>,
     /// The cover art's URL.
     pub cover: Option<String>,
+    /// Its Spotify track id, when Spotify named it.
+    pub spotify_id: Option<String>,
 }
 
 impl Hint {
@@ -37,6 +39,26 @@ impl Hint {
             Some(artist) => format!("{artist} - {}", self.title),
             None => self.title.clone(),
         }
+    }
+
+    /// The names this song's match is kept under, the most telling first: its
+    /// Spotify id, then its title, main artist and length. The length is
+    /// rounded to 5 s, as two sources may differ by a second; a song that falls
+    /// on either side of a step is only searched for once more.
+    #[must_use]
+    pub fn match_keys(&self) -> Vec<String> {
+        let length = match self.duration {
+            Some(d) => ((d.as_secs_f64() / 5.0).round() * 5.0).to_string(),
+            None => String::new(),
+        };
+        let name = |text: &str| crate::matching::words(text).join(" ");
+        let artist = self.artists.first().map(|a| name(a)).unwrap_or_default();
+        let by_name = format!("text:{}|{artist}|{length}", name(&self.title));
+        self.spotify_id
+            .iter()
+            .map(|id| format!("spotify:{id}"))
+            .chain([by_name])
+            .collect()
     }
 
     /// What a queue row shows while the song is looked up. No `source_url`:
@@ -67,7 +89,44 @@ mod tests {
             album: Some("Hot Space".into()),
             duration: Some(Duration::from_secs(248)),
             cover: Some("https://i.example/cover.jpg".into()),
+            spotify_id: None,
         }
+    }
+
+    #[test]
+    fn it_is_kept_under_its_spotify_id_and_its_name() {
+        let mut song = hint(&["Queen", "David Bowie"]);
+        assert_eq!(song.match_keys(), ["text:under pressure|queen|250"]);
+        song.spotify_id = Some("2fuCquhmrzHpu5xcA1ci9x".into());
+        assert_eq!(
+            song.match_keys(),
+            [
+                "spotify:2fuCquhmrzHpu5xcA1ci9x",
+                "text:under pressure|queen|250"
+            ]
+        );
+        // As another source writes the same song.
+        let same = Hint {
+            title: "UNDER PRESSURE ".into(),
+            artists: vec!["queen".into()],
+            duration: Some(Duration::from_millis(249_400)),
+            ..Hint::default()
+        };
+        assert_eq!(same.match_keys(), ["text:under pressure|queen|250"]);
+        // Another version is another song.
+        let live = Hint {
+            title: "Under Pressure - Live".into(),
+            ..same
+        };
+        assert_eq!(live.match_keys(), ["text:under pressure live|queen|250"]);
+        assert_eq!(
+            Hint {
+                title: "Under Pressure".into(),
+                ..Hint::default()
+            }
+            .match_keys(),
+            ["text:under pressure||"]
+        );
     }
 
     #[test]

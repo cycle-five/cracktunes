@@ -2,10 +2,10 @@
 //! failure never reaches a command. With no recorder installed they do nothing.
 
 use crate::labels::{
-    CommandKind, EndOutcome, ExpandSource, FailureReason, FirstAudioSince, GatewayEvent,
-    LookupStep, MatchFate, MatchGrade, MatchVia, ProxyOutcome, RequestOutcome, ResolveOutcome,
-    SearchFallbackOutcome, SearchFallbackReason, SleevenoteServed, Source, StepOutcome,
-    SuggestionLabelOutcome,
+    CacheOutcome, CommandKind, EndOutcome, ExpandSource, FailureReason, FirstAudioSince,
+    GatewayEvent, LookupStep, MatchFate, MatchGrade, MatchVia, ProxyOutcome, RequestOutcome,
+    ResolveOutcome, SearchFallbackOutcome, SearchFallbackReason, SleevenoteServed, Source,
+    StepOutcome, SuggestionLabelOutcome,
 };
 use crate::names;
 use metrics::{counter, gauge, histogram};
@@ -163,6 +163,11 @@ pub fn lookup_step(step: LookupStep, outcome: StepOutcome, elapsed: Duration) {
         "outcome" => outcome.as_str()
     )
     .record(elapsed.as_secs_f64());
+}
+
+/// The match cache was asked for a song.
+pub fn match_cache(outcome: CacheOutcome) {
+    counter!(names::MATCH_CACHE, "outcome" => outcome.as_str()).increment(1);
 }
 
 /// A search's hit was recognised as the song asked for, with this score.
@@ -325,6 +330,7 @@ mod tests {
             first_audio(FirstAudioSince::Reserve, Duration::from_secs(1));
             matched_song_ended(MatchVia::Rusty, MatchGrade::Fair, MatchFate::Kept);
             match_scored(MatchVia::Ytdlp, 0.9);
+            match_cache(CacheOutcome::Hit);
             suggestion_label(SuggestionLabelOutcome::Stripped);
         });
         let allowed: BTreeSet<&str> = [

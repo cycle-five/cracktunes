@@ -190,6 +190,7 @@ fn track_hint(track: &DeezerTrack) -> Option<Hint> {
             .filter(|secs| *secs > 0)
             .map(Duration::from_secs),
         cover: album.and_then(|a| a.cover_medium.clone()),
+        spotify_id: None,
     })
 }
 

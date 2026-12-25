@@ -1,9 +1,9 @@
 //! The `/metrics` listener: a Prometheus recorder plus a tiny axum server on its own port.
 
 use crate::labels::{
-    EndOutcome, FailureReason, GatewayEvent, MatchFate, MatchGrade, MatchVia, ProxyOutcome,
-    RequestOutcome, ResolveOutcome, SearchFallbackOutcome, SearchFallbackReason, SleevenoteServed,
-    Source, SuggestionLabelOutcome,
+    CacheOutcome, EndOutcome, FailureReason, GatewayEvent, MatchFate, MatchGrade, MatchVia,
+    ProxyOutcome, RequestOutcome, ResolveOutcome, SearchFallbackOutcome, SearchFallbackReason,
+    SleevenoteServed, Source, SuggestionLabelOutcome,
 };
 use crate::names;
 use axum::{extract::State, routing::get, Router};
@@ -172,6 +172,9 @@ fn zero_counters() {
             )
             .increment(0);
         }
+    }
+    for outcome in CacheOutcome::ALL {
+        counter!(names::MATCH_CACHE, "outcome" => outcome.as_str()).increment(0);
     }
     for via in MatchVia::ALL {
         for grade in MatchGrade::ALL {
@@ -344,6 +347,10 @@ fn describe_all() {
     describe_counter!(
         names::MATCHED_SONGS,
         "Songs matched by a search that ended without failing, by search, grade and fate."
+    );
+    describe_counter!(
+        names::MATCH_CACHE,
+        "Songs asked of the match cache, by what it had."
     );
     describe_histogram!(
         names::MATCH_SCORE,

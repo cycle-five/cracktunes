@@ -55,14 +55,20 @@ label_enum!(
     LookupStep { Search => "search", Info => "info", Ytdlp => "ytdlp", Node => "node" }
 );
 label_enum!(
-    /// Which search matched a song known by name to a video.
-    MatchVia { Rusty => "rusty", Ytdlp => "ytdlp" }
+    /// What matched a song known by name to a video: a search, or the match an
+    /// earlier search left in the cache.
+    MatchVia { Rusty => "rusty", Ytdlp => "ytdlp", Cache => "cache" }
 );
 label_enum!(
     /// How sure a match is. `Strong` and `Fair`: the hit's names and length
     /// were recognised. `Guess`: they were not, but it came first and has the
     /// right length. `Words`: nothing to compare it with but what was typed.
     MatchGrade { Strong => "strong", Fair => "fair", Guess => "guess", Words => "words" }
+);
+label_enum!(
+    /// What the match cache had for a song. `Stale`: a match old enough to be
+    /// searched for again.
+    CacheOutcome { Hit => "hit", Miss => "miss", Stale => "stale" }
 );
 label_enum!(
     /// What became of a song that was matched by a search, a sign of whether
@@ -103,6 +109,23 @@ impl Source {
             Self::File
         } else {
             Self::Other
+        }
+    }
+}
+
+impl MatchGrade {
+    /// From this score on a match has the right names and nearly the right
+    /// length, and is no other version.
+    const STRONG: f32 = 0.85;
+
+    /// The grade of a match by its score; `None`: it was not recognised, only
+    /// guessed.
+    #[must_use]
+    pub fn of(score: Option<f32>) -> Self {
+        match score {
+            Some(score) if score >= Self::STRONG => Self::Strong,
+            Some(_) => Self::Fair,
+            None => Self::Guess,
         }
     }
 }
@@ -212,10 +235,11 @@ mod tests {
         .chain(MatchVia::ALL.iter().map(|v| v.as_str()))
         .chain(MatchFate::ALL.iter().map(|v| v.as_str()))
         .chain(MatchGrade::ALL.iter().map(|v| v.as_str()))
+        .chain(CacheOutcome::ALL.iter().map(|v| v.as_str()))
         .collect();
         assert_eq!(
             all.len(),
-            5 + 2 + 6 + 3 + 2 + 3 + 3 + 2 + 3 + 2 + 2 + 7 + 4 + 4 + 3 + 2 + 2 + 2 + 4
+            5 + 2 + 6 + 3 + 2 + 3 + 3 + 2 + 3 + 2 + 2 + 7 + 4 + 4 + 3 + 2 + 3 + 2 + 4 + 3
         );
         for v in all {
             assert!(lower_snake(v), "{v:?} is not lower snake ascii");

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE track_match SET misses = misses + 1 WHERE video_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3f4b980984e5377ea6bbdcd134bb5d6b4b7ffc62557ac952f3ecfcdf628c20e3"
+}

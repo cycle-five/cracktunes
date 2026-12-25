@@ -1837,6 +1837,7 @@ mod list_tests {
             album: Some("Hot Space".into()),
             duration: Some(Duration::from_secs(248)),
             cover: Some("https://i.example/cover.jpg".into()),
+            spotify_id: None,
         };
         let queries = vec![QueryType::Song(song), QueryType::Keywords("words".into())];
         let (outcome, result) = load_at(&data, &FakeReplies::default(), queries, Place::Back).await;

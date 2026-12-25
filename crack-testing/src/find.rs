@@ -12,10 +12,6 @@ use std::{fmt::Display, future::Future};
 /// so asking for ten costs no more than asking for one.
 pub(crate) const HITS: usize = 10;
 
-/// From this score on a match has the right names and nearly the right length,
-/// and is no other version: see [`best_match`].
-const STRONG: f32 = 0.85;
-
 /// How a video was picked for a song.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Matched {
@@ -31,15 +27,19 @@ pub struct SongMatch {
     pub url: String,
     pub metadata: AuxMetadata,
     pub how: Matched,
+    /// How well it fits, from 0 to 1, when it was recognised: see
+    /// [`best_match`].
+    pub score: Option<f32>,
 }
 
 impl SongMatch {
     /// `None`: the hit has no link, so there is nothing to play.
-    fn of(hit: &AuxMetadata, via: MatchVia, grade: MatchGrade) -> Option<Self> {
+    fn of(hit: &AuxMetadata, how: Matched, score: Option<f32>) -> Option<Self> {
         Some(Self {
             url: hit.source_url.clone()?,
             metadata: hit.clone(),
-            how: Matched { via, grade },
+            how,
+            score,
         })
     }
 }
@@ -55,18 +55,15 @@ fn playable(hits: Vec<AuxMetadata>) -> Vec<AuxMetadata> {
 fn recognised(song: &Hint, hits: &[AuxMetadata], via: MatchVia) -> Option<SongMatch> {
     let (index, score) = best_match(song, hits)?;
     crack_metrics::match_scored(via, score);
-    let grade = if score >= STRONG {
-        MatchGrade::Strong
-    } else {
-        MatchGrade::Fair
-    };
-    SongMatch::of(&hits[index], via, grade)
+    let grade = MatchGrade::of(Some(score));
+    SongMatch::of(&hits[index], Matched { via, grade }, Some(score))
 }
 
 /// The hit that may be `song`, when none is recognisable.
 fn guessed(song: &Hint, hits: &[AuxMetadata], via: MatchVia) -> Option<SongMatch> {
     let index = likely_match(song, hits)?;
-    SongMatch::of(&hits[index], via, MatchGrade::Guess)
+    let grade = MatchGrade::of(None);
+    SongMatch::of(&hits[index], Matched { via, grade }, None)
 }
 
 /// The video for `song`, from rusty_ytdl's answer or else `ytdlp`'s.
@@ -126,8 +123,9 @@ where
     Fut: Future<Output = Result<Vec<AuxMetadata>, Error>>,
 {
     let first = |hits: Vec<AuxMetadata>, via| {
+        let grade = MatchGrade::Words;
         hits.iter()
-            .find_map(|hit| SongMatch::of(hit, via, MatchGrade::Words))
+            .find_map(|hit| SongMatch::of(hit, Matched { via, grade }, None))
     };
     let rusty = rusty.map(|hits| first(hits, MatchVia::Rusty));
     or_ask_ytdlp(words, rusty, || async {
