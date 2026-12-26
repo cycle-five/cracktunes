@@ -395,7 +395,6 @@ pub fn full_track_artist_str(track: &FullTrack) -> String {
         .join(", ")
 }
 
-// use humantime::format_duration;
 /// Converts a duration into a human readable timestamp
 #[must_use]
 pub fn get_human_readable_timestamp(duration: Option<Duration>) -> String {

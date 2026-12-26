@@ -10,6 +10,18 @@ checks both.
 
 ## Unreleased
 
+## v0.62.1 (2026-12-26)
+
+### Fixed
+
+- `/version` names the commit the bot was built from, and links to it. It said
+  "Unknown" in every build.
+
+### Changed
+
+- Dependency updates, among them zstd 0.13.6, which fixes several memory-safety
+  advisories. Dependencies nothing used are gone.
+
 ## v0.62.0 (2026-12-26)
 
 ### Added

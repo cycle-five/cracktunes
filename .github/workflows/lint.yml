@@ -9,8 +9,15 @@ permissions:
 
 # 🪤 CMake 4 on ubuntu-26.04 refuses audiopus_sys's old
 # cmake_minimum_required; see build.yml.
+#
+# 🔑 CARGO_BUILD_WARNINGS covers what `-D warnings` can't: Cargo's own lints
+# (unused dependencies, unused [workspace] entries), which since Rust 1.100 are
+# plain warnings that clippy's flags never see. Only here, not in
+# .cargo/config.toml or as `[workspace.lints.cargo]` levels: the image build's
+# cargo-chef stubs out every crate, so there all dependencies look unused.
 env:
   CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+  CARGO_BUILD_WARNINGS: deny
 
 jobs:
   lint:

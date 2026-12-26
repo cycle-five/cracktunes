@@ -76,7 +76,10 @@ RUN cargo chef cook -p cracktunes --profile=dist ${CARGO_FEATURES:+--features $C
 # Copy all the files
 COPY . .
 
-RUN cargo build -p cracktunes --profile=dist ${CARGO_FEATURES:+--features $CARGO_FEATURES}
+# The commit, for `/version`: `.git` is not in the build context. Declared this
+# late so a new commit doesn't invalidate the cooked dependencies above.
+ARG GIT_SHA=""
+RUN GIT_SHA="$GIT_SHA" cargo build -p cracktunes --profile=dist ${CARGO_FEATURES:+--features $CARGO_FEATURES}
 
 # STAGE2: create a slim image with the compiled binary
 FROM alpine:3.22 AS runner

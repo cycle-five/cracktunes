@@ -83,6 +83,11 @@ async fn main_async(event_log_async: EventLogAsync) -> Result<(), Error> {
     // propagated, for the same reason as the dashboard's.
     crack_metrics::spawn_if_configured(env!("CARGO_PKG_VERSION"));
 
+    // Set by build.rs, and absent when the build had no commit to name.
+    if let Some(hash) = option_env!("CRACKTUNES_GIT_SHA") {
+        crack_core::commands::utility::version::set_build_hash(hash);
+    }
+
     let guild_settings_map = data_arc.guild_settings_map.read().await.clone();
 
     for (guild_id, guild_settings) in guild_settings_map.iter() {
