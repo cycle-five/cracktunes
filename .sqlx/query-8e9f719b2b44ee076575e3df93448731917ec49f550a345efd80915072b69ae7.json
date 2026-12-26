@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT DISTINCT ON (user_id) user_id, hour AS \"hour!\", times AS \"times!\"\n           FROM (SELECT user_id, extract(hour FROM created_at)::int AS hour, count(*) AS times\n                 FROM play_log\n                 WHERE guild_id = $1 AND user_id = ANY($2)\n                 GROUP BY 1, 2) t\n           ORDER BY user_id, times DESC, hour",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "user_id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "hour!",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 2,
+        "name": "times!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8Array"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "8e9f719b2b44ee076575e3df93448731917ec49f550a345efd80915072b69ae7"
+}

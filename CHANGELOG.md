@@ -10,6 +10,34 @@ checks both.
 
 ## Unreleased
 
+### Added
+
+- **Guess the Statistic**, a third mode of Aux Anonymous
+  (`/aa start mode:Guess the Statistic`). Each round shows a fact from the
+  server's queue history, such as who has queued the most songs, whose most
+  queued artist it is or who skips the most, and players guess which person in
+  the voice channel it is about. There are no songs to send, and music keeps
+  playing. It needs at least three people in the channel with queue history on
+  the server.
+- The mode is **off** on every server until someone with Manage Server runs
+  `/aa statistic allow:true`, because its answers show who queued what, which
+  the bot otherwise keeps out of channels. `/aa statistic allow:false` turns it
+  off again and ends a running game. It needs a database.
+
+### Changed
+
+- The party game `/gp` is now **Aux Anonymous**, and its command is `/aa`
+  (#718): `/aa start`, `/aa submit` and so on. Its cards, its help and the
+  dashboard use the new name, and the mode "Classic GP" is now "Classic".
+- `/auxanonymous` is the same command under its full name, so the game can be
+  found by name in Discord's command list. `/gp` still works too. `/help` lists
+  only `/aa`.
+- A server that limited `/gp` to some roles or channels under Server Settings →
+  Integrations has to set the same limits on `/aa` and `/auxanonymous`: Discord
+  treats them as new commands.
+- A new list of saved songs is a playlist named "Aux Anonymous saved". A list
+  you already have keeps its name, "GP saved", and its songs.
+
 ## v0.62.1 (2026-12-26)
 
 ### Fixed

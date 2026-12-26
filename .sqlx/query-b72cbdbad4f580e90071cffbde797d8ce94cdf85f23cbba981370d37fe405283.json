@@ -1,0 +1,47 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT actor_user_id AS \"user_id!\",\n                  count(*) FILTER (WHERE action = 'skip') AS \"skips!\",\n                  count(*) FILTER (WHERE action = 'shuffle') AS \"shuffles!\",\n                  count(*) FILTER (WHERE action = 'clear' AND command !~ '(^| )skip$')\n                      AS \"clears!\",\n                  count(*) FILTER (WHERE action = 'pause') AS \"pauses!\"\n           FROM queue_audit\n           WHERE guild_id = $1 AND actor_user_id = ANY($2)\n             AND split_part(command, ' ', 1) NOT IN ('aa', 'auxanonymous', 'gp')\n           GROUP BY actor_user_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "user_id!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "skips!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "shuffles!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "clears!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "pauses!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8Array"
+      ]
+    },
+    "nullable": [
+      true,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "b72cbdbad4f580e90071cffbde797d8ce94cdf85f23cbba981370d37fe405283"
+}

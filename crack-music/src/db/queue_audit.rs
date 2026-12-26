@@ -130,7 +130,7 @@ pub async fn audit_page(
                  AND ($5::timestamptz IS NULL OR at >= $5)
                  AND id > $6
                  AND NOT ($8::timestamptz IS NOT NULL
-                          AND (command = 'gp' OR command LIKE 'gp %')
+                          AND split_part(command, ' ', 1) IN ('aa', 'auxanonymous', 'gp')
                           AND at >= $8)
                ORDER BY id ASC
                LIMIT $7"#,
@@ -177,7 +177,7 @@ pub async fn audit_page(
              AND ($5::timestamptz IS NULL OR at >= $5)
              AND ($6::bigint      IS NULL OR id < $6)
              AND NOT ($8::timestamptz IS NOT NULL
-                      AND (command = 'gp' OR command LIKE 'gp %')
+                      AND split_part(command, ' ', 1) IN ('aa', 'auxanonymous', 'gp')
                       AND at >= $8)
            ORDER BY id DESC
            LIMIT $7"#,
@@ -495,10 +495,14 @@ mod test {
         let rows = [
             ("gp", start - secs(60)), // before the game: kept
             ("play", start + secs(1)),
-            ("gp", start),                // hidden
-            ("gp skip", start + secs(2)), // hidden
-            ("gpx", start + secs(3)),     // not a gp command: kept
-            ("gp", start + secs(4)),      // hidden
+            ("gp", start),                          // hidden
+            ("gp skip", start + secs(2)),           // hidden
+            ("gpx", start + secs(3)),               // not a gp command: kept
+            ("gp", start + secs(4)),                // hidden
+            ("aa", start + secs(4)),                // hidden
+            ("auxanonymous skip", start + secs(4)), // hidden
+            ("aa skip", start + secs(4)),           // hidden
+            ("aardvark", start + secs(4)),          // kept
             ("skip", start + secs(5)),
         ];
         for (i, (command, at)) in rows.into_iter().enumerate() {
@@ -521,7 +525,7 @@ mod test {
             .filter(|r| !hidden_by_game(&r.row, Some(start)))
             .map(|r| r.id)
             .collect();
-        assert_eq!((unhidden.len(), want.len()), (7, 4), "three rows to hide");
+        assert_eq!((unhidden.len(), want.len()), (11, 5), "six rows to hide");
 
         let newest = audit_page(&pool, g, &all, AuditCursor::Newest, 50, Some(start))
             .await
@@ -549,6 +553,6 @@ mod test {
         )
         .await
         .unwrap();
-        assert_eq!(ids(&next), want[2..]);
+        assert_eq!(ids(&next), want[2..4]);
     }
 }

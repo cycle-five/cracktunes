@@ -1796,7 +1796,7 @@ impl GpData {
             .ok_or(CrackedError::NoGameInProgress)?;
         let game: &mut GpGame = &mut entry;
         if game.wrong_prompt.is_some() {
-            return Err(CrackedError::Other("Likes are available in Classic GP."));
+            return Err(CrackedError::Other("Likes are available in Classic mode."));
         }
         if game.phase != GpPhase::Playing {
             return Err(CrackedError::GameNotPlaying);
@@ -1837,7 +1837,7 @@ impl GpData {
         let game: &mut GpGame = &mut entry;
         if game.wrong_prompt.is_some() {
             return Err(CrackedError::Other(
-                "Player skip votes are available in Classic GP.",
+                "Player skip votes are available in Classic mode.",
             ));
         }
         if game.phase != GpPhase::Playing {
@@ -1901,7 +1901,7 @@ impl GpData {
         let game: &mut GpGame = &mut entry;
         if game.wrong_prompt.is_some() {
             return Err(CrackedError::Other(
-                "Full-song votes are available in Classic GP.",
+                "Full-song votes are available in Classic mode.",
             ));
         }
         if game.phase != GpPhase::Playing {

@@ -1,4 +1,6 @@
-//! "What's your song?" party game (`/gp`).
+//! Aux Anonymous, the party game (`/aa`). It began as Guilty Pleasure (`/gp`),
+//! which is why the code, the tables and the stored audit rows say `gp`; the old
+//! command still works.
 //!
 //! Each round the bot posts a prompt from [`gp_prompts`](super::gp_prompts) and opens a timed
 //! window for everyone in the voice channel to secretly submit a song. The
@@ -11,18 +13,20 @@
 mod commands;
 mod data_impl;
 mod playback;
+mod statistic;
 mod wrong_prompt;
 
-pub use commands::{gp, GpCategoryChoice, GpRevealChoice};
+pub use commands::{gp, gp_full_name, gp_old_name, GpCategoryChoice, GpRevealChoice};
 pub use crack_gp::gp::{
     gp_post, now, GpCard, GpClip, GpData, GpGame, GpPhase, GpPlayed, GpReveal, GpSubmitOutcome,
     GpTrackStart, GpWindowOpened, GP_BLOCKED_COMMANDS, GP_CUSTOM_ID_PREFIX, GP_DEAD_LINK,
-    GP_MIN_PLAYED, GP_PARK_GRACE_SECS, GP_RESUME_WINDOW_SECS,
+    GP_MIN_PLAYED, GP_PARK_GRACE_SECS, GP_RESUME_WINDOW_SECS, STAT_CUSTOM_ID_PREFIX,
 };
 pub use playback::{
     gp_advance_track, gp_after_close, gp_open_round, gp_play_track, gp_spawn_window_timer_secs,
     handle_gp_component, GpPlayback,
 };
+pub(crate) use statistic::handle_stat_component;
 pub use wrong_prompt::{gp_resume_wrong_prompt, gp_resume_wrong_prompt_submission};
 
 #[cfg(test)]

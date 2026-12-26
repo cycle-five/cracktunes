@@ -220,7 +220,7 @@ pub fn history_page(guild_name: &str, guild_id: &CommunityRef, page: &HistoryPag
 <h1>History · {name}</h1>\
 <p class=\"links\"><a href=\"/g/{guild_id}\">← Queue</a></p>\
 <p id=\"badge\" hidden>Reconnecting…</p><p id=\"note\" hidden></p>\
-<p id=\"gp-note\" hidden>Entries from the running /gp game are hidden until it ends.</p>\
+<p id=\"gp-note\" hidden>Entries from the running Aux Anonymous game are hidden until it ends.</p>\
 <div id=\"filters\">\
 <label>Action <select id=\"f-action\"><option value=\"\">all</option>{actions}</select></label>\
 <label>Source <select id=\"f-source\"><option value=\"\">all</option>\
