@@ -42,7 +42,6 @@ pub struct EconomyRegistry {
     /// Held by a [`ThemeGuard`], which lets go when dropped.
     theme_playing: Arc<DashSet<GuildId>>,
     /// Where the CrackCoin token stands.
-    #[cfg(feature = "crack-coin")]
     pub coin: crate::coin::registry::CoinRegistry,
 }
 

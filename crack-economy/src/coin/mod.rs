@@ -63,6 +63,13 @@ pub fn start(data: EconomyData) {
     if !data.economy.coin.start_once() {
         return;
     }
+    // First, so that a bot with neither a key nor a database, a normal way to
+    // self-host, doesn't warn about a feature nobody asked it for.
+    if let Err(off @ CoinOff::NotConfigured(_)) = CoinConfig::from_env() {
+        tracing::info!("{}", off_line(&off));
+        data.economy.coin.set(CoinState::Off(off));
+        return;
+    }
     let Some(pool) = data.database_pool.clone() else {
         let off = CoinOff::NoDatabase;
         data.economy.coin.set(CoinState::Off(off.clone()));

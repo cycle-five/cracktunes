@@ -239,7 +239,7 @@ fn mod_log_settings_off() -> ModLogSettingsView {
 fn economy_settings_off() -> EconomySettingsView {
     EconomySettingsView::from_settings(
         &crack_core::economy::settings::EconomySettings::off(NOT_A_GUILD),
-        crack_core::COIN_BUILD,
+        crack_core::coin::config::is_configured(),
     )
 }
 
@@ -603,7 +603,8 @@ impl Backend for LiveBackend {
         };
         use crack_core::economy::preflight::bot_perms;
         let stored = self.deps.data.economy.settings(g);
-        let mut view = EconomySettingsView::from_settings(&stored, crack_core::COIN_BUILD);
+        let mut view =
+            EconomySettingsView::from_settings(&stored, crack_core::coin::config::is_configured());
         // Without the guild in the cache the view keeps its fallbacks: the
         // stored channels by id, and a report that can't tell.
         let Some(guild) = self.deps.cache.guild(g) else {
@@ -806,6 +807,9 @@ mod test {
 
         let economy = economy_settings_off();
         assert!(!economy.enabled);
-        assert_eq!(economy.coin_build, crack_core::COIN_BUILD);
+        assert_eq!(
+            economy.coin_configured,
+            crack_core::coin::config::is_configured()
+        );
     }
 }

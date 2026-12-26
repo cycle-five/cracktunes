@@ -59,6 +59,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ${{ matrix.cache-key }}
+          # Only master's cache can be read by other branches, and the repository
+          # gets 10 GB in all: caches saved by PRs evicted the image's layers.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       # 🪤 This was `if: ${{ matrix.rust-version }} == 'nightly'`, which does
       # not do what it reads as: the expression is substituted, the trailing
@@ -271,18 +274,7 @@ jobs:
       # the exact rot this extraction was done to stop.
       - name: Check the optional module seam
         if: success() || failure()
-        run: cargo check -p crack-core --features crack-bf,crack-osint,crack-coin --locked
-
-      # The gated glue (`crate::coin`) compiles only with its feature, so the
-      # featureless clippy above never lints it.
-      - name: Clippy the crack-coin glue
-        if: success() || failure()
-        run: cargo clippy -p crack-core --features crack-coin --all-targets --locked -- -D warnings
-
-      # crack-economy's own CrackCoin glue (`coin`) is gated the same way.
-      - name: Clippy the crack-economy crack-coin glue
-        if: success() || failure()
-        run: cargo clippy -p crack-economy --features crack-coin --all-targets --locked -- -D warnings
+        run: cargo check -p crack-core --features crack-bf,crack-osint --locked
 
   # 🔑 The mutants tooling is Python: scripts/mutants_check.py (the check),
   # scripts/check_waivers.py (every waiver carries a reason) and

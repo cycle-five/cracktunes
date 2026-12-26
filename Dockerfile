@@ -24,16 +24,11 @@ RUN apk add --no-cache \
   git \
   jq
 
-# 🔑 BEFORE `COPY . .`, deliberately. sqlx-cli takes minutes to build and never
-# changes with our source, so keeping it above the copy means the layer caches
-# across every source change and only rebuilds when this base image moves.
+# 🔑 BEFORE `COPY . .`, deliberately: it takes over a minute to build and never
+# changes with our source, so this layer caches across every source change.
 #
-# Pinned to ~0.8 to match the sqlx 0.8.2 that writes the _sqlx_migrations
-# ledger; a mismatched CLI can disagree with the library about that table.
-RUN cargo install sqlx-cli --version '~0.8' --no-default-features --features rustls,postgres
-
-# Pinned exactly, for the same reason as any build tool: a new release can change
-# the recipe format, and with it what counts as a cache hit.
+# Pinned exactly: a new release can change the recipe format, and with it what
+# counts as a cache hit.
 RUN cargo install cargo-chef --version '=0.1.79' --locked
 
 # Default directory
@@ -73,16 +68,10 @@ COPY --from=planner /app/recipe.json recipe.json
 # them. This is also where rust-toolchain.toml (carried in the recipe) installs
 # the current stable, so the toolchain is cached along with the dependencies.
 #
-# 🔑 CARGO_FEATURES is empty for the lean image. The `-coin` image passes
-# `crack-coin`. The cook and the build below MUST carry the identical flag: a
-# different feature set is a different build to cargo, and the cooked layer
-# would be silently discarded.
-#
 # 🪤 CARGO_BUILD_WARNINGS=allow for this step alone. The stubs are empty (and
 # compile as v0.0.1, so a release bump keeps this layer cached), which makes
 # every dependency of crack-cli look unused. The real build below still warns.
-ARG CARGO_FEATURES=""
-RUN CARGO_BUILD_WARNINGS=allow cargo chef cook -p cracktunes --profile=dist ${CARGO_FEATURES:+--features $CARGO_FEATURES} --recipe-path recipe.json
+RUN CARGO_BUILD_WARNINGS=allow cargo chef cook -p cracktunes --profile=dist --recipe-path recipe.json
 
 # Copy all the files
 COPY . .
@@ -90,7 +79,12 @@ COPY . .
 # The commit, for `/version`: `.git` is not in the build context. Declared this
 # late so a new commit doesn't invalidate the cooked dependencies above.
 ARG GIT_SHA=""
-RUN GIT_SHA="$GIT_SHA" cargo build -p cracktunes --profile=dist ${CARGO_FEATURES:+--features $CARGO_FEATURES}
+# 🔑 Keep the binary and drop `target` in the same layer. The layer is exported to
+# the cache, where nothing can ever reuse it (the next commit changes its
+# input), and with `target` in it that was 1 GB uploaded by every build.
+RUN GIT_SHA="$GIT_SHA" cargo build -p cracktunes --profile=dist \
+  && mv target/dist/cracktunes /cracktunes \
+  && rm -rf target
 
 # STAGE2: create a slim image with the compiled binary
 FROM alpine:3.22 AS runner
@@ -135,21 +129,29 @@ RUN curl -sSL --fail --output /usr/local/bin/yt-dlp "https://github.com/yt-dlp/y
   && chmod +x /usr/local/bin/yt-dlp \
   && test "$(/usr/local/bin/yt-dlp --version)" = "${YT_DLP_VERSION}"
 # Copy the binary from the builder stage
-COPY --from=builder /app/target/dist/cracktunes /app/app
-# Copy the start script from the builder stage
-COPY --from=builder /app/scripts/start.sh /app/start.sh
+COPY --from=builder /cracktunes /app/app
+COPY scripts/start.sh /app/start.sh
 
 CMD ["/app/start.sh"]
 
 # STAGE3: the migration runner, used as a one-shot before the bot starts.
 #
+# sqlx-cli has a stage of its own. Only this image needs it, so the bot's build
+# doesn't wait for it, and this image doesn't wait for the bot to compile.
+#
+# Pinned to ~0.8 to match the sqlx 0.8.2 that writes the _sqlx_migrations
+# ledger; a mismatched CLI can disagree with the library about that table.
+FROM rust:1.98.0-alpine3.22 AS sqlx-cli
+RUN apk add --no-cache build-base musl-dev cmake
+RUN cargo install sqlx-cli --version '~0.8' --no-default-features --features rustls,postgres
+
 # 🪤 This stage is LAST, which makes it the default build target. The bot image
 # must therefore be built with an explicit `--target runner`; the Docker
 # workflow does this. Building with no target gets you this image, which is
 # emphatically not the bot.
 FROM alpine:3.22 AS migrate
-COPY --from=builder /usr/local/cargo/bin/sqlx /usr/local/bin/sqlx
-COPY --from=builder /app/migrations /migrations
+COPY --from=sqlx-cli /usr/local/cargo/bin/sqlx /usr/local/bin/sqlx
+COPY migrations /migrations
 # Needs DATABASE_URL in the environment and nothing else.
 #
 # No ca-certificates here. Harmless today -- compose points this at a
