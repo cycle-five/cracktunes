@@ -99,6 +99,7 @@ jobs:
           # unspecified target builds the last stage -- which would publish the
           # migration runner as the bot.
           target: runner
+          build-args: GIT_SHA=${{ github.sha }}
           # push: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/') }}
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
@@ -161,7 +162,9 @@ jobs:
         with:
           context: .
           target: runner
-          build-args: CARGO_FEATURES=crack-coin
+          build-args: |
+            CARGO_FEATURES=crack-coin
+            GIT_SHA=${{ github.sha }}
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta-coin.outputs.tags }}
           labels: ${{ steps.meta-coin.outputs.labels }}

@@ -56,7 +56,6 @@ async-trait = "0.1"
 anyhow = "1.0"
 bytes = "1.7"
 colored = "3.1"
-const-random = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 rand = "0.10"
 uuid = "1"

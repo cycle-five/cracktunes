@@ -50,6 +50,24 @@ updates:
           - "version-update:semver-minor"
           - "version-update:semver-major"
 
+      # 🪤 These move together, and not before metrics-process does. It is what
+      # reports process CPU, memory and file handles, and its newest release
+      # (2.4.3) is still on metrics 0.24. Bumping one of the three doesn't
+      # compile. Bumping all three DOES, and then metrics-process writes to a
+      # second copy of `metrics` that nothing exports. Drop these three entries
+      # when metrics-process releases for 0.25.
+      - dependency-name: "metrics"
+        versions: [">=0.25"]
+      - dependency-name: "metrics-exporter-prometheus"
+        versions: [">=0.19"]
+      - dependency-name: "metrics-util"
+        versions: [">=0.21"]
+      # Only other crates use it, each pinned to its own generation, and only on
+      # Windows. A major bump replaces nothing and adds one more copy.
+      - dependency-name: "windows-sys"
+        update-types:
+          - "version-update:semver-major"
+
   # 🔑 Action versions. Without this entry nothing ever proposed moving them, so
   # every workflow was still on Node 20 majors in September 2026, three months
   # after GitHub began forcing them onto Node 24 and days before Node 20 left the
