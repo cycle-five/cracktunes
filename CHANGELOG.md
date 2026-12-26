@@ -10,6 +10,8 @@ checks both.
 
 ## Unreleased
 
+## v0.62.0 (2026-12-26)
+
 ### Added
 
 - Metrics for each stage of `/play`: how long a link takes to expand
@@ -22,7 +24,6 @@ checks both.
 - A song from a Spotify or Lyra link shows its artist, title, length and cover
   in the queue as soon as it is queued, while the bot is still finding it. Its
   length counts towards the queue's time and the wait for later songs.
-
 - `cracktunes_matched_songs_total` counts the songs the bot found by searching,
   and how many of them were skipped by whoever asked for them within 20 seconds,
   a sign that it was the wrong video.
@@ -80,6 +81,13 @@ checks both.
 ### Internal
 
 - About 1,100 lines of play code that nothing used any more are gone.
+
+### Notes
+
+- To go back to an older version after this one has started, change only the bot
+  image and keep the v0.62.0 migrate image. An older migrate image stops on the
+  new `track_match` migration, which it doesn't know, and the bot waits for it.
+  An older bot runs fine with the new table.
 
 ## v0.61.0 (2026-12-22)
 
