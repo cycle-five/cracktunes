@@ -25,6 +25,7 @@ use crack_common::format::{clip, escape};
 use crack_common::messages::{
     LYRA_LISTING_UNREADABLE, LYRA_LOOKUP_FAILED, LYRA_NOTHING_PLAYABLE, LYRA_UNSUPPORTED_KIND,
 };
+use crack_types::Hint;
 use scraper::{Html, Selector};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -310,10 +311,10 @@ pub(crate) async fn fetch_preview(
 /// What a Lyra link comes to.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum LyraResolution {
-    /// One song, as a search.
-    Song(String),
-    /// The songs of an album or playlist, as searches.
-    Listing(Vec<String>),
+    /// One song.
+    Song(Hint),
+    /// The songs of an album or playlist.
+    Listing(Vec<Hint>),
     /// A listing Lyra imported from Spotify: the `open.spotify.com` URL to
     /// resolve in its place.
     Spotify(String),
@@ -325,15 +326,16 @@ const NAME_MAX: usize = 100;
 /// The longest listing detail ("15 tracks") shown in a reply, in characters.
 const DETAIL_MAX: usize = 40;
 
-/// `"{title} {description}"` for a song preview, the title alone when there
-/// is no description, and `None` for anything that is not a song.
-pub(crate) fn song_query(preview: &Preview) -> Option<String> {
+/// The song a preview names: its title, by the artist in its description when
+/// there is one. `None` for anything that is not a song.
+pub(crate) fn song_hint(preview: &Preview) -> Option<Hint> {
     if preview.kind != PreviewKind::Song || preview.title.trim().is_empty() {
         return None;
     }
-    Some(match preview.description.as_deref() {
-        Some(artist) => format!("{} {artist}", preview.title),
-        None => preview.title.clone(),
+    Some(Hint {
+        title: preview.title.clone(),
+        artists: preview.description.iter().cloned().collect(),
+        ..Hint::default()
     })
 }
 
@@ -377,8 +379,8 @@ pub async fn resolve_lyra(url: &str, limit: u64) -> Result<LyraResolution, Crack
                     return Err(lookup_failed());
                 },
             };
-            match preview.as_ref().and_then(song_query) {
-                Some(query) => Ok(LyraResolution::Song(query)),
+            match preview.as_ref().and_then(song_hint) {
+                Some(song) => Ok(LyraResolution::Song(song)),
                 None => {
                     tracing::warn!("lyra: {url}: {request} is not a readable song: {preview:?}");
                     Err(lookup_failed())
@@ -389,8 +391,8 @@ pub async fn resolve_lyra(url: &str, limit: u64) -> Result<LyraResolution, Crack
             kind,
             origin: Some(Origin::Deezer(id)),
             ..
-        } => match deezer::listing_queries(kind, id, limit).await {
-            Ok(queries) => Ok(LyraResolution::Listing(queries)),
+        } => match deezer::listing_hints(kind, id, limit).await {
+            Ok(songs) => Ok(LyraResolution::Listing(songs)),
             Err(DeezerFailure::Api { code: 800, .. }) => {
                 Err(CrackedError::Other(LYRA_NOTHING_PLAYABLE))
             },
@@ -423,7 +425,7 @@ pub async fn resolve_lyra(url: &str, limit: u64) -> Result<LyraResolution, Crack
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_lyra_url, parse_preview, preview_url, resolve_lyra, song_query, spotify_url,
+        parse_lyra_url, parse_preview, preview_url, resolve_lyra, song_hint, spotify_url,
         unreadable_listing, ListingKind, LyraLink, LyraResolution, Origin, Preview, PreviewKind,
         USER_AGENT,
     };
@@ -660,8 +662,9 @@ mod tests {
 
     #[test]
     fn a_song_preview_becomes_title_then_artist() {
+        let text = |p: &Preview| song_hint(p).map(|song| song.search_text());
         assert_eq!(
-            song_query(&preview(
+            text(&preview(
                 "More Than a Feeling",
                 Some("Boston"),
                 PreviewKind::Song
@@ -670,18 +673,18 @@ mod tests {
             Some("More Than a Feeling Boston")
         );
         assert_eq!(
-            song_query(&preview("--version", None, PreviewKind::Song)).as_deref(),
+            text(&preview("--version", None, PreviewKind::Song)).as_deref(),
             Some("--version")
         );
         assert_eq!(
-            song_query(&preview(
+            song_hint(&preview(
                 "Men Among The Ruins",
                 Some("15 tracks"),
                 PreviewKind::Playlist
             )),
             None
         );
-        assert_eq!(song_query(&preview("X", None, PreviewKind::Other)), None);
+        assert_eq!(song_hint(&preview("X", None, PreviewKind::Other)), None);
     }
 
     #[test]

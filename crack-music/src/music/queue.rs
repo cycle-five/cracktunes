@@ -5,21 +5,18 @@
 //! 🔑 The primitives edit the list and record; they never wait on the player.
 use crate::music::{
     audit::{track_ref_of, Action, AddAt},
-    guild_queue::{GuildQueue, NewBlock, NewEntry},
+    guild_queue::{GuildQueue, NewBlock, NewEntry, Place},
+    ops::add_at,
     player::PlaySource,
     playing::PlayingTrack,
     view::{QueueEntry, QueueView, Requester, SeekOutcome, TrackGone},
     QueueGuard,
 };
 use crack_common::errors::CrackedError;
-use crack_testing::ResolvedTrack;
-use crack_types::{ytdl_for_url, Mode, NewAuxMetadata};
-use serenity::{
-    all::{ChannelId, UserId},
-    small_fixed_array::FixedString,
-};
+use crack_testing::{Matched, ResolvedTrack};
+use crack_types::ytdl_for_url;
+use serenity::all::{ChannelId, UserId};
 use songbird::input::AuxMetadata;
-use std::str::FromStr;
 use std::time::Duration;
 
 pub use crate::music::songbird_player::{play_clip_beside_queue, play_theme_beside_queue};
@@ -40,29 +37,6 @@ async fn record_add(guard: &QueueGuard, added: &[QueueEntry], at: AddAt) {
             at,
         })
         .await;
-}
-
-/// Takes a resolved track and queues it to the back of the queue.
-/// Returns a snapshot of the new queue.
-///
-/// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
-/// guild. That is what makes forgetting a `GP_BLOCKED_COMMANDS` entry a worse
-/// error message rather than a corrupted `/gp` round.
-/// # Errors
-/// Returns a [`CrackedError`] if the track cannot be queued: its link is not
-/// one yt-dlp may be given.
-pub async fn queue_resolved_track_back(
-    guard: &QueueGuard,
-    track_resolved: ResolvedTrack<'static>,
-    http_client: reqwest::Client,
-) -> Result<QueueView, CrackedError> {
-    // Through `build_track`, not a second copy of it: fixing the source there
-    // fixes every path.
-    let track = build_track(&track_resolved, &http_client)?;
-    let queue = guard.queue();
-    let added = push_one(queue, track.0);
-    record_add(guard, &added, AddAt::Back).await;
-    Ok(view_in(guard.voice().channel().await, queue.entries()))
 }
 
 /// Queue one entry at the back, as a block of its own.
@@ -208,10 +182,10 @@ pub async fn enqueue_resolved_tracks_back(
     Ok(Inserted { entries })
 }
 
-/// Queue one chunk of a playlist at the back, in the playlist's block.
+/// Queue one chunk of a playlist at `at`, in the playlist's block.
 ///
-/// `block` is `None` for the first chunk, which makes the block (labelled
-/// `label`, owned by the first track's requester, `loading`); later chunks
+/// `block` is `None` for the first chunk, which makes the block at `at`
+/// (labelled `label`, owned by the first track's requester, `loading`); later chunks
 /// pass the id this returned and land after the block's last track, however
 /// much was queued in between. The block stays `loading` until
 /// [`ListLoad`] ends it.
@@ -225,6 +199,7 @@ pub async fn enqueue_resolved_tracks_into(
     label: &str,
     tracks: Vec<ResolvedTrack<'static>>,
     http_client: reqwest::Client,
+    at: Place,
 ) -> Result<(uuid::Uuid, Inserted), CrackedError> {
     let mut built = Vec::with_capacity(tracks.len());
     for resolved in &tracks {
@@ -240,10 +215,13 @@ pub async fn enqueue_resolved_tracks_into(
             let mut new = NewBlock::of(&built);
             new.label = label.to_owned();
             new.loading = true;
-            queue.push_back(new, built)
+            match at {
+                Place::Back => queue.push_back(new, built),
+                Place::Next => queue.insert_at(1, new, built),
+            }
         },
     };
-    record_add(guard, &entries, AddAt::Back).await;
+    record_add(guard, &entries, add_at(at)).await;
     Ok((block, Inserted { entries }))
 }
 
@@ -309,16 +287,18 @@ pub async fn enqueue_saved_runs(
 pub struct ListLoad {
     queue: std::sync::Arc<GuildQueue>,
     label: String,
+    at: Place,
     block: Option<uuid::Uuid>,
 }
 
 impl ListLoad {
-    /// A playlist about to load into `queue`, shown as `label`.
+    /// A playlist about to load into `queue` at `at`, shown as `label`.
     #[must_use]
-    pub fn new(queue: std::sync::Arc<GuildQueue>, label: impl Into<String>) -> Self {
+    pub fn new(queue: std::sync::Arc<GuildQueue>, label: impl Into<String>, at: Place) -> Self {
         Self {
             queue,
             label: label.into(),
+            at,
             block: None,
         }
     }
@@ -333,9 +313,15 @@ impl ListLoad {
         tracks: Vec<ResolvedTrack<'static>>,
         http_client: reqwest::Client,
     ) -> Result<Inserted, CrackedError> {
-        let (block, inserted) =
-            enqueue_resolved_tracks_into(guard, self.block, &self.label, tracks, http_client)
-                .await?;
+        let (block, inserted) = enqueue_resolved_tracks_into(
+            guard,
+            self.block,
+            &self.label,
+            tracks,
+            http_client,
+            self.at,
+        )
+        .await?;
         self.block = Some(block);
         Ok(inserted)
     }
@@ -347,32 +333,6 @@ impl Drop for ListLoad {
             self.queue.finish_block(block);
         }
     }
-}
-
-/// Queue a batch of resolved tracks so the first lands at `offset` in the
-/// queue and the rest follow it: the i-th lands at `(i + offset).min(len)`.
-/// The playing track stays first. The audit row is [`AddAt::Index`]`(offset)`.
-///
-/// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
-/// guild.
-pub async fn enqueue_resolved_tracks_at(
-    guard: &QueueGuard,
-    tracks: Vec<ResolvedTrack<'static>>,
-    http_client: reqwest::Client,
-    offset: usize,
-) -> Inserted {
-    let queue = guard.queue();
-    let mut built = Vec::with_capacity(tracks.len());
-    for resolved in &tracks {
-        match build_track(resolved, &http_client) {
-            Ok(track) => built.push(track.0),
-            Err(e) => tracing::warn!("Failed to build track {}: {e}", resolved.get_url()),
-        }
-    }
-    // One block for the whole call, its tracks consecutive from `offset`.
-    let entries = queue.insert_at(offset, NewBlock::of(&built), built).1;
-    record_add(guard, &entries, AddAt::Index(offset)).await;
-    Inserted { entries }
 }
 
 /// Queue one resolved track to play next: behind the playing track, ahead of
@@ -403,15 +363,6 @@ pub async fn enqueue_resolved_track_next(
         .ok_or_else(|| CrackedError::Other("the track was not queued"))
 }
 
-/// Data needed to queue a track.
-/// TODO: This is mostly become redundant with ResolvedTrack, need to clean this up.
-pub struct TrackReadyData {
-    pub source: PlaySource,
-    pub metadata: NewAuxMetadata,
-    pub user_id: Option<UserId>,
-    pub username: Option<String>,
-}
-
 /// One track to queue, with how to play it. Made by [`new_track`].
 pub struct QueuedTrack(NewEntry);
 
@@ -419,6 +370,13 @@ impl QueuedTrack {
     /// The entry readers will see, and how it is played.
     pub(crate) fn into_new_entry(self) -> NewEntry {
         self.0
+    }
+
+    /// The track was picked by a search, and `how`.
+    #[must_use]
+    pub(crate) fn matched(mut self, how: Matched) -> Self {
+        self.0.entry.matched = Some(how);
+        self
     }
 
     /// The id the track will have in the queue.
@@ -447,66 +405,6 @@ pub fn new_track(
         ),
         source,
     })
-}
-
-/// Pushes a track to the front of the queue (next up), after readying it.
-///
-/// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
-/// guild. That is what makes forgetting a `GP_BLOCKED_COMMANDS` entry a worse
-/// error message rather than a corrupted `/gp` round.
-pub async fn queue_track_ready_front(
-    guard: &QueueGuard,
-    ready_track: TrackReadyData,
-) -> Result<QueueView, CrackedError> {
-    let TrackReadyData {
-        source,
-        metadata,
-        user_id,
-        ..
-    } = ready_track;
-    let track = new_track(source, Some(metadata.into()), user_id);
-    let queue = guard.queue();
-    // Zeroth index: the playing track. First index: the next track. With
-    // three or more entries once added, the new one goes to index 1; otherwise
-    // it is already there or last.
-    let added = if queue.len() >= 2 {
-        insert_one_next(queue, track.0)
-    } else {
-        push_one(queue, track.0)
-    };
-    record_add(guard, &added, AddAt::Front).await;
-    // The snapshot from before the move, as this has always returned: the new
-    // track last.
-    let mut entries = queue.entries();
-    if let Some(new) = added.first() {
-        if let Some(at) = entries.iter().position(|e| e.id == new.id) {
-            let moved = entries.remove(at);
-            entries.push(moved);
-        }
-    }
-    Ok(view_in(guard.voice().channel().await, entries))
-}
-
-/// Pushes a track to the back of the queue, after readying it.
-///
-/// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
-/// guild. That is what makes forgetting a `GP_BLOCKED_COMMANDS` entry a worse
-/// error message rather than a corrupted `/gp` round.
-pub async fn _queue_track_ready_back(
-    guard: &QueueGuard,
-    ready_track: TrackReadyData,
-) -> Result<QueueView, CrackedError> {
-    let TrackReadyData {
-        source,
-        metadata,
-        user_id,
-        ..
-    } = ready_track;
-    let track = new_track(source, Some(metadata.into()), user_id);
-    let queue = guard.queue();
-    let added = push_one(queue, track.0);
-    record_add(guard, &added, AddAt::Back).await;
-    Ok(view_in(guard.voice().channel().await, queue.entries()))
 }
 
 /// Drop everything from `from` onward, stopping each track. Used by `/clear`.
@@ -719,25 +617,13 @@ pub async fn enqueue_playing_back(
     PlayingTrack::of_queue_entry(queue.clone(), id)
 }
 
-/// Enqueue an already-resolved source at the back of the queue. Used by
-/// autoplay in the global track-end handler.
-///
-/// `preload` is ignored (it stays in the signature for the callers): the queue
-/// derives it from `metadata`.
-///
-/// `metadata` goes into the entry as it is built, not afterwards: see
-/// [`new_track`]. An autoplayed track has no requester.
+/// Queue one track at the back. Used by autoplay in the global track-end
+/// handler.
 ///
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild. That is what makes forgetting a `GP_BLOCKED_COMMANDS` entry a worse
 /// error message rather than a corrupted `/gp` round.
-pub async fn enqueue_input_back(
-    guard: &QueueGuard,
-    source: PlaySource,
-    metadata: Option<AuxMetadata>,
-    _preload: Option<Duration>,
-) -> QueueEntry {
-    let track = new_track(source, metadata, None);
+pub async fn enqueue_track_back(guard: &QueueGuard, track: QueuedTrack) -> QueueEntry {
     let entry = track.0.entry.clone();
     let added = push_one(guard.queue(), track.0);
     record_add(guard, &added, AddAt::Back).await;
@@ -760,7 +646,7 @@ pub async fn force_skip_top_track(guard: &QueueGuard) -> Result<QueueView, Crack
     // in between empties the queue first. Nothing left to skip is already
     // skipped; everything below is safe on an empty queue.
     let queue = guard.queue();
-    if let Some(skipped) = queue.skip_current() {
+    if let Some(skipped) = queue.skip_current(guard.actor().user()) {
         guard
             .record(Action::Skip {
                 track: Some(track_ref_of(&skipped)),
@@ -787,116 +673,9 @@ pub fn set_current_volume(queue: &crate::music::guild_queue::GuildQueue, volume:
     queue.set_volume(volume);
 }
 
-/// Get the play mode and the message from the parameters to the play command.
-// TODO: There is a lot of cruft in this from the older version of this. Clean it up.
-#[tracing::instrument]
-pub fn get_mode(
-    is_prefix: bool,
-    msg: Option<FixedString>,
-    mode: Option<FixedString>,
-) -> (Mode, FixedString) {
-    let opt_mode = mode.clone();
-    if is_prefix {
-        let asdf2 = msg
-            .clone()
-            .map(|s| s.replace("query_or_url:", ""))
-            .unwrap_or_default();
-        let asdf = asdf2.split_whitespace().next().unwrap_or_default();
-        let mode = if asdf.starts_with("next") {
-            Mode::Next
-        } else if asdf.starts_with("all") {
-            Mode::All
-        } else if asdf.starts_with("shuffle") {
-            Mode::Shuffle
-        } else if asdf.starts_with("reverse") {
-            Mode::Reverse
-        } else if asdf.starts_with("jump") {
-            Mode::Jump
-        } else if asdf.starts_with("downloadmkv") {
-            Mode::DownloadMKV
-        } else if asdf.starts_with("downloadmp3") {
-            Mode::DownloadMP3
-        } else if asdf.starts_with("search") {
-            Mode::Search
-        } else {
-            Mode::End
-        };
-        if mode != Mode::End {
-            let s = msg.clone().unwrap_or_default();
-            let s2 = s.splitn(2, char::is_whitespace).last().unwrap();
-            (mode, FixedString::from_str(s2).expect("wtf?"))
-        } else {
-            (
-                Mode::End,
-                FixedString::from_str(&msg.unwrap_or_default()).expect("wtf?"),
-            )
-        }
-    } else {
-        let mode = match opt_mode
-            .clone()
-            .map(|s| s.replace("query_or_url:", ""))
-            .unwrap_or_default()
-            .as_str()
-        {
-            "next" => Mode::Next,
-            "all" => Mode::All,
-            "reverse" => Mode::Reverse,
-            "shuffle" => Mode::Shuffle,
-            "jump" => Mode::Jump,
-            "downloadmkv" => Mode::DownloadMKV,
-            "downloadmp3" => Mode::DownloadMP3,
-            "search" => Mode::Search,
-            _ => Mode::End,
-        };
-        (
-            mode,
-            FixedString::from_str(&msg.unwrap_or_default()).expect("wtf?"),
-        )
-    }
-}
-
-/// Whether a play command was given no query: none at all, or only blanks.
-///
-/// Ask this, not whether [`get_msg`] returned `None`: for a prefix command
-/// `get_msg` includes the mode word, so its answer is not empty when the
-/// query is.
-#[must_use]
-pub fn query_is_blank(query_or_url: Option<&str>) -> bool {
-    query_or_url.is_none_or(|q| q.replace("query_or_url:", "").trim().is_empty())
-}
-
-/// Parses the msg variable from the parameters to the play command.
-/// Due to the way that the way the poise library works with auto filling them
-/// based on types, it could be kind of mangled if the prefix version of the
-/// command is used.
-// TODO: Old and crufty. Clean up.
-#[tracing::instrument]
-pub fn get_msg(
-    mode: Option<String>,
-    query_or_url: Option<String>,
-    is_prefix: bool,
-) -> Option<String> {
-    let step1 = query_or_url.clone().map(|s| s.replace("query_or_url:", ""));
-    if is_prefix {
-        match (mode
-            .clone()
-            .map(|s| s.replace("query_or_url:", ""))
-            .unwrap_or_default()
-            + " "
-            + &step1.unwrap_or("".to_string()))
-            .trim()
-        {
-            "" => None,
-            x => Some(x.to_string()),
-        }
-    } else {
-        step1
-    }
-}
-
 #[cfg(test)]
 mod test {
-    use crack_types::{to_fixed, QueryType};
+    use crack_types::QueryType;
 
     use super::*;
     use crate::music::audit::Actor;
@@ -1131,68 +910,6 @@ mod test {
         assert!(queue.paused());
     }
 
-    /// `queue_track_ready_front`: three or more once added, the new track goes
-    /// to index 1, and the view returned is the one from before the move.
-    #[tokio::test]
-    async fn a_track_ready_front_goes_next_and_returns_the_view_from_before() {
-        let (data, ids, _rx) = queue_of(3).await;
-        let guard = data
-            .lock_queue(GUILD, PlaybackOwner::Free, actor())
-            .await
-            .unwrap();
-        let view = queue_track_ready_front(
-            &guard,
-            TrackReadyData {
-                source: PlaySource::url("https://example.invalid/front"),
-                metadata: NewAuxMetadata(titled("front")),
-                user_id: None,
-                username: None,
-            },
-        )
-        .await
-        .unwrap();
-        let now = order(&data).await;
-        assert_eq!(
-            (now.len(), now[0], now[2], now[3]),
-            (4, ids[0], ids[1], ids[2])
-        );
-        assert_eq!(view.entries.last().map(|e| e.id), Some(now[1]));
-        assert_eq!(
-            view.entries
-                .iter()
-                .take(3)
-                .map(|e| e.id)
-                .collect::<Vec<_>>(),
-            ids
-        );
-    }
-
-    /// The i-th track lands at `(i + offset).min(len)`.
-    #[tokio::test]
-    async fn tracks_enqueued_at_a_far_offset_land_last_in_order() {
-        let (data, ids, _rx) = queue_of(2).await;
-        let guard = data
-            .lock_queue(GUILD, PlaybackOwner::Free, actor())
-            .await
-            .unwrap();
-        let tracks = (0..2)
-            .map(|i| {
-                ResolvedTrack::new(QueryType::VideoLink("https://example.invalid/x".to_owned()))
-                    .with_metadata(titled(&format!("n{i}")))
-            })
-            .collect::<Vec<_>>();
-        enqueue_resolved_tracks_at(&guard, tracks, reqwest::Client::new(), 9).await;
-        let titles = data
-            .queues
-            .get(GUILD)
-            .entries()
-            .iter()
-            .map(|e| e.title().map(str::to_owned))
-            .collect::<Vec<_>>();
-        assert_eq!(titles, ["t0", "t1", "n0", "n1"].map(|t| Some(t.to_owned())));
-        assert_eq!(order(&data).await[..2], ids[..]);
-    }
-
     /// The `/play` track a request refused at build time is not queued, and
     /// the others are.
     #[tokio::test]
@@ -1387,7 +1104,7 @@ mod test {
     #[tokio::test]
     async fn playlist_chunks_stay_together_when_another_track_arrives() {
         let (data, _ids, _rx) = queue_of(0).await;
-        let mut load = ListLoad::new(data.queues.get(GUILD), "my playlist");
+        let mut load = ListLoad::new(data.queues.get(GUILD), "my playlist", Place::Back);
         let http = reqwest::Client::new();
         let guard = data
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
@@ -1426,7 +1143,7 @@ mod test {
     #[tokio::test]
     async fn the_playlist_block_stops_loading_after_an_error() {
         let (data, _ids, _rx) = queue_of(0).await;
-        let mut load = ListLoad::new(data.queues.get(GUILD), "pl");
+        let mut load = ListLoad::new(data.queues.get(GUILD), "pl", Place::Back);
         let guard = data
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
@@ -1449,57 +1166,43 @@ mod test {
     #[tokio::test]
     async fn a_load_that_never_queued_leaves_no_block() {
         let (data, _ids, _rx) = queue_of(0).await;
-        drop(ListLoad::new(data.queues.get(GUILD), "pl"));
+        drop(ListLoad::new(data.queues.get(GUILD), "pl", Place::Back));
         assert!(data.queues.get(GUILD).blocks().is_empty());
     }
 
-    /// The tracks land at the offset, in the order given, and the audit log
-    /// gets one `Add` naming the index.
-    #[tokio::test]
-    async fn enqueueing_at_an_offset_inserts_in_order_and_records_one_add() {
-        let (data, _ids, mut rx) = queue_of(3).await;
+    /// Load `titles` at `at` as one playlist.
+    async fn load_playlist(data: &MusicData, titles: &[&str], at: Place) {
+        let mut load = ListLoad::new(data.queues.get(GUILD), "pl", at);
         let guard = data
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
             .unwrap();
-        let tracks = (0..2)
-            .map(|i| {
-                ResolvedTrack::new(QueryType::VideoLink(
-                    "http://127.0.0.1:9/unreachable".to_owned(),
-                ))
-                .with_metadata(titled(&format!("n{i}")))
-            })
-            .collect::<Vec<_>>();
-        let inserted = enqueue_resolved_tracks_at(&guard, tracks, reqwest::Client::new(), 1).await;
-        assert_eq!(inserted.entries.len(), 2);
-        let titles = data
-            .queues
-            .get(GUILD)
-            .entries()
-            .iter()
-            .map(|e| e.title().map(str::to_owned))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            titles,
-            ["t0", "n0", "n1", "t1", "t2"].map(|t| Some(t.to_owned()))
-        );
-        assert_eq!(
-            next(&mut rx),
-            Action::Add {
-                tracks: vec![
-                    TrackRef {
-                        title: Some("n0".into()),
-                        url: None
-                    },
-                    TrackRef {
-                        title: Some("n1".into()),
-                        url: None
-                    }
-                ],
-                at: AddAt::Index(1)
-            }
-        );
-        assert!(rx.try_recv().is_err(), "one record, not two");
+        load.add(&guard, playlist_tracks(titles), reqwest::Client::new())
+            .await
+            .unwrap();
+    }
+
+    /// `/playnext` with a playlist: whole, in order, right after the current
+    /// track, and one row in the audit log however long it is.
+    #[tokio::test]
+    async fn a_play_next_playlist_goes_in_whole_after_the_current_track() {
+        let (data, _ids, mut rx) = queue_of(2).await;
+        load_playlist(&data, &["n0", "n1"], Place::Next).await;
+        assert_eq!(titles_of(&data), ["t0", "n0", "n1", "t1"]);
+        let Action::Add { tracks, at } = next(&mut rx) else {
+            panic!("expected an add");
+        };
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(at, AddAt::Front);
+        assert!(rx.try_recv().is_err(), "one row for the whole playlist");
+    }
+
+    /// Into an empty queue there is nothing to go after: the first one plays.
+    #[tokio::test]
+    async fn a_play_next_playlist_into_an_empty_queue_keeps_its_order() {
+        let (data, _ids, _rx) = queue_of(0).await;
+        load_playlist(&data, &["n0", "n1"], Place::Next).await;
+        assert_eq!(titles_of(&data), ["n0", "n1"]);
     }
 
     #[tokio::test]
@@ -1658,21 +1361,21 @@ mod test {
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
             .unwrap();
-        let auto = enqueue_input_back(
+        let auto = enqueue_track_back(
             &guard,
-            PlaySource::url("https://example.invalid/a"),
-            Some(titled("Auto Pick")),
-            None,
+            new_track(
+                PlaySource::url("https://example.invalid/a"),
+                Some(titled("Auto Pick")),
+                None,
+            ),
         )
         .await;
-        let asked = queue_track_ready_front(
+        let asked = enqueue_resolved_track_next(
             &guard,
-            TrackReadyData {
-                source: PlaySource::url("https://example.invalid/b"),
-                metadata: NewAuxMetadata(titled("Asked For")),
-                user_id: Some(UserId::new(7)),
-                username: None,
-            },
+            ResolvedTrack::new(QueryType::VideoLink("https://example.invalid/b".to_owned()))
+                .with_metadata(titled("Asked For"))
+                .with_user_id(UserId::new(7)),
+            reqwest::Client::new(),
         )
         .await
         .unwrap();
@@ -1684,7 +1387,6 @@ mod test {
         let by_id = |id| s.iter().find(|t| t.id == id).expect("summarized");
         assert_eq!(by_id(auto.id).title.as_deref(), Some("Auto Pick"));
         assert!(matches!(by_id(auto.id).requester, Some(Requester::Auto)));
-        let asked = asked.entries.last().unwrap();
         assert_eq!(by_id(asked.id).title.as_deref(), Some("Asked For"));
         assert!(matches!(
             by_id(asked.id).requester,
@@ -1713,18 +1415,18 @@ mod test {
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
             .unwrap();
-        let ready = TrackReadyData {
-            source: PlaySource::url("https://example.invalid/next"),
-            metadata: NewAuxMetadata(titled("Hit That")),
-            user_id: Some(UserId::new(7)),
-            username: None,
-        };
+        let track = enqueue_resolved_track_next(
+            &guard,
+            ResolvedTrack::new(QueryType::VideoLink(
+                "https://example.invalid/next".to_owned(),
+            ))
+            .with_metadata(titled("Hit That"))
+            .with_user_id(UserId::new(7)),
+            reqwest::Client::new(),
+        )
+        .await
+        .expect("queued");
 
-        let queue = queue_track_ready_front(&guard, ready)
-            .await
-            .expect("queued");
-
-        let track = queue.entries.last().expect("the queued track");
         assert_eq!(track.title(), Some("Hit That"));
         assert_eq!(track.requester_id(), Some(UserId::new(7)));
     }
@@ -1740,152 +1442,23 @@ mod test {
             .await
             .unwrap();
 
-        let titled_track = enqueue_input_back(
+        let titled_track = enqueue_track_back(
             &guard,
-            PlaySource::url("https://example.invalid/a"),
-            Some(titled("Want You Bad")),
-            None,
+            new_track(
+                PlaySource::url("https://example.invalid/a"),
+                Some(titled("Want You Bad")),
+                None,
+            ),
         )
         .await;
-        let untitled_track = enqueue_input_back(
+        let untitled_track = enqueue_track_back(
             &guard,
-            PlaySource::url("https://example.invalid/b"),
-            None,
-            None,
+            new_track(PlaySource::url("https://example.invalid/b"), None, None),
         )
         .await;
 
         assert_eq!(titled_track.title(), Some("Want You Bad"));
         assert_eq!(titled_track.requester_id(), Some(UserId::new(1)));
         assert!(untitled_track.meta.is_none());
-    }
-
-    #[test]
-    fn test_get_mode() {
-        let is_prefix = true;
-        let x = to_fixed("asdf");
-        let msg = Some(x.clone());
-        let mode = Some(to_fixed(""));
-
-        assert_eq!(get_mode(is_prefix, msg, mode), (Mode::End, x.clone()));
-
-        let x = to_fixed("");
-        let is_prefix = true;
-        let msg = None;
-        let mode = Some(x.clone());
-
-        assert_eq!(get_mode(is_prefix, msg, mode), (Mode::End, x.clone()));
-
-        let is_prefix = true;
-        let msg = None;
-        let mode = None;
-
-        assert_eq!(get_mode(is_prefix, msg, mode), (Mode::End, x.clone()));
-
-        let is_prefix = false;
-        let msg = Some(x.clone());
-        let mode = Some(to_fixed("next"));
-
-        assert_eq!(get_mode(is_prefix, msg, mode), (Mode::Next, x.clone()));
-
-        let is_prefix = false;
-        let msg = None;
-        let mode = Some(to_fixed("downloadmkv"));
-
-        assert_eq!(
-            get_mode(is_prefix, msg, mode),
-            (Mode::DownloadMKV, x.clone())
-        );
-
-        let is_prefix = false;
-        let msg = None;
-        let mode = Some(to_fixed("downloadmp3"));
-
-        assert_eq!(
-            get_mode(is_prefix, msg, mode),
-            (Mode::DownloadMP3, x.clone())
-        );
-
-        let is_prefix = false;
-        let msg = None;
-        let mode = None;
-
-        assert_eq!(get_mode(is_prefix, msg, mode), (Mode::End, x));
-    }
-
-    #[test]
-    fn a_query_is_blank_when_absent_or_only_spaces() {
-        assert!(query_is_blank(None));
-        assert!(query_is_blank(Some("")));
-        assert!(query_is_blank(Some("   ")));
-        assert!(query_is_blank(Some("query_or_url:")));
-        assert!(!query_is_blank(Some("next")));
-        assert!(!query_is_blank(Some(" a song ")));
-    }
-
-    /// The trap `query_is_blank` exists for: a prefix command with a mode and
-    /// no query still gets a message, the mode word alone.
-    #[test]
-    fn a_prefix_mode_with_no_query_still_yields_a_message() {
-        let msg = get_msg(Some("next".to_string()), None, true);
-        assert_eq!(msg, Some("next".to_string()));
-        assert!(query_is_blank(None));
-    }
-
-    #[test]
-    fn test_get_msg() {
-        let mode = Some("".to_string());
-        let query_or_url = Some("".to_string());
-        let is_prefix = true;
-        let res = get_msg(mode, query_or_url, is_prefix);
-        assert_eq!(res, None);
-
-        let mode = None;
-        let query_or_url = Some("".to_string());
-        let is_prefix = true;
-        let res = get_msg(mode, query_or_url, is_prefix);
-        assert_eq!(res, None);
-
-        let mode = None;
-        let query_or_url = None;
-        let is_prefix = true;
-        let res = get_msg(mode, query_or_url, is_prefix);
-        assert_eq!(res, None);
-
-        let mode = Some("".to_string());
-        let query_or_url = Some("".to_string());
-        let is_prefix = false;
-        let res = get_msg(mode, query_or_url, is_prefix);
-        assert_eq!(res, Some("".to_string()));
-
-        let mode = None;
-        let query_or_url = Some("".to_string());
-        let is_prefix = false;
-        let res = get_msg(mode, query_or_url, is_prefix);
-        assert_eq!(res, Some("".to_string()));
-
-        let mode = None;
-        let query_or_url = None;
-        let is_prefix = false;
-        let res = get_msg(mode, query_or_url, is_prefix);
-        assert_eq!(res, None);
-
-        let mode = Some("".to_string());
-        let query_or_url = None;
-        let is_prefix = true;
-        let res = get_msg(mode, query_or_url, is_prefix);
-        assert_eq!(res, None);
-
-        let mode = Some("".to_string());
-        let query_or_url = None;
-        let is_prefix = false;
-        let res = get_msg(mode, query_or_url, is_prefix);
-        assert_eq!(res, None);
-
-        let mode: Option<String> = None;
-        let query_or_url = Some("asdf asdf asdf asd f".to_string());
-        let is_prefix = true;
-        let res = get_msg(mode, query_or_url, is_prefix);
-        assert_eq!(res, Some("asdf asdf asdf asd f".to_string()));
     }
 }

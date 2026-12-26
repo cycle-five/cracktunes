@@ -1,3 +1,5 @@
+pub mod find;
+pub use find::{Matched, SongMatch};
 pub mod resolve;
 pub use resolve::ResolvedTrack;
 pub mod suggested;
@@ -9,14 +11,12 @@ pub use yt_playlist::{fetch_playlist, PlaylistEntry};
 // crack_types imports
 //------------------------------------
 use crack_types::TrackResolveError;
-use crack_types::{or_ask_ytdlp, Error, QueryType, SearchResult, YoutubeDl};
 use crack_types::{parse_url, video_info_to_aux_metadata};
+use crack_types::{AuxMetadata, Error, Hint, QueryType, SearchResult, Site};
 //------------------------------------
 // External library imports
 //------------------------------------
 use clap::{Parser, Subcommand};
-use futures::stream::FuturesUnordered;
-use futures::StreamExt;
 use once_cell::sync::Lazy;
 use rusty_ytdl::{search, search::YouTube};
 use rusty_ytdl::{RequestOptions, VideoOptions};
@@ -26,22 +26,12 @@ use std::borrow::Cow;
 // Standard library imports
 //------------------------------------
 use std::fmt::{self, Display};
-use std::future::Future;
-use std::pin::Pin;
 
 //------------------------------------
 // Constants
 //------------------------------------
 pub const CREATING: &str = "Creating";
 pub const DEFAULT_PLAYLIST_LIMIT: u64 = 50;
-/// How many track resolutions may be in flight at once.
-///
-/// Resolving a track is a network round trip (a YouTube search and/or an
-/// innertube `get_info`), so doing this one-at-a-time makes playlist load time
-/// scale linearly with playlist length. Overlapping the requests turns that
-/// into roughly `ceil(n / RESOLVE_CONCURRENCY)` round trips instead. Kept
-/// modest so we don't look like a scraper and trip YouTube's rate limiting.
-pub const RESOLVE_CONCURRENCY: usize = 8;
 pub const NEW_FAILED: &str = "New failed";
 pub const REQ_CLIENT_STR: &str = "Reqwest client";
 pub const UNKNOWN_TITLE: &str = "Unknown title";
@@ -116,6 +106,19 @@ impl Display for CrackTrackClient<'_> {
     }
 }
 
+/// yt-dlp's hits for `text`, in YouTube's order.
+async fn ytdlp_hits(text: &str) -> Result<Vec<AuxMetadata>, Error> {
+    Ok(crack_types::ytdl_search(Site::YouTube, text, find::HITS).await?)
+}
+
+impl From<SongMatch> for ResolvedTrack<'_> {
+    fn from(found: SongMatch) -> Self {
+        ResolvedTrack::default()
+            .with_query(QueryType::VideoLink(found.url))
+            .with_metadata(found.metadata)
+    }
+}
+
 impl<'a> CrackTrackClient<'a> {
     /// Create a new [CrackTrackClient].
     pub fn new() -> Self {
@@ -149,88 +152,12 @@ impl<'a> CrackTrackClient<'a> {
         }
     }
 
-    pub async fn resolve_query_to_tracks(
-        &self,
-        query: QueryType,
-    ) -> Result<Vec<ResolvedTrack<'a>>, Error> {
-        match query {
-            QueryType::VideoLink(_) | QueryType::Keywords(_) => {
-                self.resolve_track_many(vec![query]).await
-            },
-            QueryType::PlaylistLink(_) => {
-                self.resolve_playlist(&query.build_query().unwrap_or_default())
-                    .await
-            },
-            QueryType::KeywordList(keywords_list) => {
-                let queries = keywords_list
-                    .iter()
-                    .map(|x| QueryType::Keywords(x.clone()))
-                    .collect::<Vec<QueryType>>();
-                self.resolve_track_many(queries).await
-            },
-            QueryType::NewYoutubeDl((_ytdl, opts)) => {
-                let req_options = RequestOptions {
-                    client: Some(self.req_client.clone()),
-                    ..Default::default()
-                };
-                let video_options = VideoOptions {
-                    request_options: req_options.clone(),
-                    ..Default::default()
-                };
-                let video = rusty_ytdl::Video::new_with_options(
-                    opts.clone().source_url.unwrap_or_default(),
-                    video_options,
-                )?;
-                let info = video.get_info().await?;
-
-                Ok(vec![ResolvedTrack::default()
-                    .with_details(info.video_details)
-                    .with_metadata(opts)
-                    .with_video(video)])
-            },
-            _ => {
-                tracing::error!("Query type not implemented: {query:?}");
-                Err(TrackResolveError::UnknownQueryType.into())
-            },
-        }
-    }
-
-    /// Resolve many queries at once.
-    ///
-    /// Resolutions run [`RESOLVE_CONCURRENCY`] at a time. `buffered` (rather
-    /// than `buffer_unordered`) is deliberate: playlist order is user-visible,
-    /// so results must come back in the order they went in.
-    ///
-    /// A single unresolvable track (deleted, private, region-locked) is logged
-    /// and skipped rather than failing the whole batch -- previously one bad
-    /// entry aborted an entire playlist load.
-    pub async fn resolve_track_many(
-        &self,
-        queries: Vec<QueryType>,
-    ) -> Result<Vec<ResolvedTrack<'a>>, Error> {
-        self.resolve_track_many_observed(queries, |_, _, _| ())
-            .await
-    }
-
-    /// [`Self::resolve_track_many`], telling `observe` about every lookup: the
-    /// query, its own result and how long it took. `observe` runs once per
-    /// query, in completion order, before a failure is skipped.
-    pub async fn resolve_track_many_observed(
-        &self,
-        queries: Vec<QueryType>,
-        observe: impl Fn(&QueryType, &Result<ResolvedTrack<'a>, Error>, std::time::Duration),
-    ) -> Result<Vec<ResolvedTrack<'a>>, Error> {
-        Ok(resolve_all(queries, |q| self.resolve_track(q), observe).await)
-    }
-
     /// Resolve a track from a query. This does not start or ready the track for playback.
     pub async fn resolve_track(&self, query: QueryType) -> Result<ResolvedTrack<'a>, Error> {
         match query {
             QueryType::VideoLink(ref url) => self.resolve_url(url).await,
-            QueryType::Keywords(ref keywords) => {
-                let rusty = self.rusty_search_track(keywords).await;
-                or_ask_ytdlp(keywords, rusty, || self.ytdlp_search_track(keywords)).await
-            },
+            QueryType::Keywords(ref words) => Ok(self.find_words(words).await?.into()),
+            QueryType::Song(ref song) => Ok(self.find_song(song).await?.into()),
             _ => {
                 tracing::error!("Query type not implemented: {query:?}");
                 Err(TrackResolveError::UnknownQueryType.into())
@@ -238,52 +165,32 @@ impl<'a> CrackTrackClient<'a> {
         }
     }
 
-    /// rusty_ytdl's top hit for `keywords`, or `None` if it found no video.
-    async fn rusty_search_track(&self, keywords: &str) -> Result<Option<ResolvedTrack<'a>>, Error> {
-        let video = match self
-            .yt_client
-            .search_one(crack_types::search_text(keywords), None)
-            .await?
-        {
-            Some(SearchResult::Video(video)) => video,
-            _ => return Ok(None),
-        };
-        // The search hit already carries title, duration, thumbnail and
-        // url. Following it with a `get_info` round trip doubled the
-        // cost of every keyword resolution (i.e. of every track in a
-        // Spotify playlist) to buy metadata we already had. The stream
-        // itself is still resolved lazily at playback time.
-        let metadata = crack_types::metadata::search_video_to_aux_metadata(&video);
-        Ok(Some(
-            ResolvedTrack::default()
-                .with_query(QueryType::VideoLink(video.url.clone()))
-                .with_metadata(metadata)
-                .with_search_video(video),
-        ))
-    }
-
-    /// yt-dlp's top hit for `keywords`, for when rusty_ytdl has none.
+    /// The video for `song`: of rusty_ytdl's hits, or yt-dlp's when none of
+    /// those will do, the one that best fits its title, artists and length.
     ///
-    /// 🔒 `new_search`, never `YoutubeDl::new`: its `ytsearch1:` prefix keeps the
-    /// text from ever reaching yt-dlp as an option.
-    async fn ytdlp_search_track(&self, keywords: &str) -> Result<ResolvedTrack<'a>, Error> {
-        let mut ytdl = YoutubeDl::new_search(self.req_client.clone(), keywords.to_string());
-        let metadata = ytdl
-            .search(Some(1))
-            .await?
-            .next()
-            .ok_or(TrackResolveError::NotFound)?;
-        let url = metadata
-            .source_url
-            .clone()
-            .ok_or(TrackResolveError::NotFound)?;
-        Ok(ResolvedTrack::default()
-            .with_query(QueryType::VideoLink(url))
-            .with_metadata(metadata))
+    /// # Errors
+    /// Neither has a hit that will do: yt-dlp's reason, if it failed.
+    pub async fn find_song(&self, song: &Hint) -> Result<SongMatch, Error> {
+        let text = song.search_text();
+        let rusty = self.search_metadata(&text, find::HITS as u64).await;
+        find::song(song, rusty, || ytdlp_hits(&text)).await
     }
 
-    /// Resolve a URL and return a single track.
-    async fn resolve_url(&self, url: &str) -> Result<ResolvedTrack<'a>, Error> {
+    /// The video for some `words` a person typed: rusty_ytdl's first hit, or
+    /// yt-dlp's when it has none.
+    ///
+    /// # Errors
+    /// Neither has a hit: yt-dlp's reason, if it failed.
+    pub async fn find_words(&self, words: &str) -> Result<SongMatch, Error> {
+        let rusty = self.search_metadata(words, find::HITS as u64).await;
+        find::words(words, rusty, || ytdlp_hits(words)).await
+    }
+
+    /// What rusty_ytdl knows of the video at `url`.
+    ///
+    /// # Errors
+    /// It is not a YouTube video link, or YouTube would not say.
+    pub async fn resolve_url(&self, url: &str) -> Result<ResolvedTrack<'a>, Error> {
         let request_options = RequestOptions {
             client: Some(self.req_client.clone()),
             ..Default::default()
@@ -361,39 +268,6 @@ impl<'a> CrackTrackClient<'a> {
                 _ => continue,
             };
             queue.push(video.into());
-        }
-        Ok(queue)
-    }
-
-    /// Resolve a search query and return a queue of tracks.
-    pub async fn resolve_search_faster(
-        &self,
-        query: &str,
-    ) -> Result<Vec<ResolvedTrack<'a>>, Error> {
-        let search_options = rusty_ytdl::search::SearchOptions {
-            limit: 5,
-            ..Default::default()
-        };
-        let search_results = self
-            .yt_client
-            .search(crack_types::search_text(query), Some(&search_options))
-            .await?;
-        let mut queue = Vec::new();
-        let mut tasks =
-            FuturesUnordered::<Pin<Box<dyn Future<Output = Result<ResolvedTrack, Error>>>>>::new();
-        for result in search_results {
-            let video = match result {
-                SearchResult::Video(video) => video,
-                _ => continue,
-            };
-            let video_url = video.url.clone();
-            let query = QueryType::VideoLink(video_url);
-            let track = self.resolve_track(query);
-            tasks.push(Box::pin(track));
-        }
-        while let Some(res) = tasks.next().await {
-            let track = res?;
-            queue.push(track);
         }
         Ok(queue)
     }
@@ -635,44 +509,6 @@ pub async fn run() -> Result<(), Error> {
     Ok(())
 }
 
-/// The one concurrent resolve loop behind [`CrackTrackClient::resolve_track_many`]
-/// and its observed variant. `resolve` is the single-query lookup.
-async fn resolve_all<'a, F, Fut>(
-    queries: Vec<QueryType>,
-    resolve: F,
-    observe: impl Fn(&QueryType, &Result<ResolvedTrack<'a>, Error>, std::time::Duration),
-) -> Vec<ResolvedTrack<'a>>
-where
-    F: Fn(QueryType) -> Fut,
-    Fut: Future<Output = Result<ResolvedTrack<'a>, Error>>,
-{
-    let total = queries.len();
-    let observe = &observe;
-    let resolve = &resolve;
-    let resolved: Vec<Option<ResolvedTrack<'a>>> = futures::stream::iter(queries)
-        .map(|query| async move {
-            let begin = std::time::Instant::now();
-            let result = resolve(query.clone()).await;
-            observe(&query, &result, begin.elapsed());
-            match result {
-                Ok(track) => Some(track),
-                Err(e) => {
-                    tracing::warn!("Skipping unresolvable track {query:?}: {e}");
-                    None
-                },
-            }
-        })
-        .buffered(RESOLVE_CONCURRENCY)
-        .collect()
-        .await;
-
-    let queue: Vec<ResolvedTrack<'a>> = resolved.into_iter().flatten().collect();
-    if queue.len() < total {
-        tracing::warn!("Resolved {}/{total} tracks", queue.len());
-    }
-    queue
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -710,54 +546,5 @@ mod tests {
                 other => panic!("unexpected query type: {other:?}"),
             }
         }
-    }
-
-    #[tokio::test]
-    async fn the_resolve_loop_observes_each_query_and_keeps_order() {
-        use std::sync::Mutex;
-        let queries: Vec<QueryType> = ["a", "bad", "c", "worse", "e"]
-            .iter()
-            .map(|k| QueryType::Keywords((*k).to_string()))
-            .collect();
-        let seen: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
-        let kept = resolve_all(
-            queries,
-            |q| async move {
-                match q {
-                    QueryType::Keywords(k) if k.contains("bad") || k.contains("worse") => {
-                        Err(Error::from(format!("no results for {k}")))
-                    },
-                    other => Ok(ResolvedTrack::new(other)),
-                }
-            },
-            |q, result, _elapsed| {
-                let QueryType::Keywords(k) = q else {
-                    panic!("unexpected query {q:?}")
-                };
-                seen.lock().unwrap().push((k.clone(), result.is_ok()));
-            },
-        )
-        .await;
-
-        let mut seen = seen.into_inner().unwrap();
-        seen.sort();
-        assert_eq!(
-            seen,
-            vec![
-                ("a".to_string(), true),
-                ("bad".to_string(), false),
-                ("c".to_string(), true),
-                ("e".to_string(), true),
-                ("worse".to_string(), false),
-            ]
-        );
-        let order: Vec<String> = kept
-            .iter()
-            .map(|t| match &t.query {
-                QueryType::Keywords(k) => k.clone(),
-                other => panic!("unexpected {other:?}"),
-            })
-            .collect();
-        assert_eq!(order, vec!["a", "c", "e"]);
     }
 }

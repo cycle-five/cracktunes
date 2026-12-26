@@ -12,8 +12,8 @@ use crate::{
         transport::Transport,
     },
     music::autoplay,
-    music::query::NewQueryType,
-    music::queue::{enqueue_input_back, pause_queue, preload_from_metadata, set_current_volume},
+    music::queue::{enqueue_track_back, pause_queue, set_current_volume},
+    music::queue_logged::label_of,
     music::PlaybackOwner,
     Data, //, Error,
 };
@@ -24,13 +24,14 @@ use ::serenity::{
     model::id::GuildId,
 };
 use crack_metrics::EndOutcome;
+use crack_music::db::track_match::{promptly, TrackMatch};
 use crack_music::music::{
     guild_queue::Owed,
-    player::PlaySource,
+    lookup::Lookup,
     playing::QueueListener,
-    view::{EndKind, Left, QueueEntry, TrackEnded},
+    resolver::{Job, Kind, RunError},
+    view::{EndKind, Left, QueueEntry, Requester, TrackEnded},
 };
-use crack_types::NewAuxMetadata;
 use crack_types::QueryType;
 use std::sync::Arc;
 
@@ -192,6 +193,12 @@ impl TrackEndHandler {
         // listener: only the queue's own tracks end here.
         for track in tracks {
             crack_metrics::track_ended(end_outcome(&track.ending.kind));
+            if let Some((how, fate)) = track.match_fate() {
+                crack_metrics::matched_song_ended(how.via, how.grade, fate);
+            }
+            if let (Some(url), Some(pool)) = (track.gone(), &self.data.database_pool) {
+                promptly(TrackMatch::missed(pool, url)).await;
+            }
         }
         // 🪤 These five were ERROR (#512) -- leftover printf debugging, not
         // failures. The rest of this function already uses `trace!` for its
@@ -389,12 +396,13 @@ impl TrackEndHandler {
         );
         let query = autoplay::to_query(&next);
 
-        match queue_query(&self.data, self.guild_id, query).await {
-            Ok(_) => {
+        match queue_autoplay_pick(&self.data, self.guild_id, query).await {
+            Ok(Some(_)) => {
                 self.show_now_playing().await;
             },
-            // A game claimed playback during the lookup: autoplay stays on.
-            Err(CrackedError::GameInProgress) => {},
+            // Stopped, or a game claimed playback, during the lookup: nothing
+            // failed, so autoplay's setting is left as it is.
+            Ok(None) | Err(CrackedError::GameInProgress) => {},
             Err(e) => {
                 self.data.set_autoplay(self.guild_id, false).await;
                 tracing::warn!("autoplay disabled for {}: {}", self.guild_id, e);
@@ -481,49 +489,40 @@ impl TrackEndHandler {
     }
 }
 
-/// Queues a query and returns the track handle.
+/// Look autoplay's pick up and queue it. `None`: `/stop` or `/leave` ended the
+/// lookup, or autoplay is off by now, so nothing is wanted any more.
 ///
-/// Resolves first, *then* acquires the [`QueueGuard`], the same shape as
-/// [`queue_track_back`](crate::music::queue::queue_track_back): resolution is
-/// the slow leg (8-15s cold) and `lease.rs` forbids holding exclusion across
-/// one, so the guard cannot be supplied by the caller.
+/// The lookup goes through the bot-wide resolver like any other, in the bot's
+/// own name. It runs with no lease held (it can take seconds, and `lease.rs`
+/// forbids holding exclusion across that); the lease is taken for the queueing.
 ///
 /// [`PlaybackOwner::Free`] is what it locks as. Its only caller is the autoplay
 /// tail of [`TrackEndHandler::tracks_ended`], which has already returned early for any
 /// guild a game owns, so nothing holds the lease by then -- and locking as
 /// `Game` would be refused for every ordinary guild.
-pub async fn queue_query(
+async fn queue_autoplay_pick(
     data: &Data,
     guild_id: GuildId,
     query: QueryType,
-) -> Result<QueueEntry, CrackedError> {
-    // This is a singleton that holds a reqwest client for the music player.
-    let client = crate::http_utils::get_client();
-    // This call, this is what does all the work
-    // let mut input = query.get_query_source(client.clone());
-    // let metadata = input.aux_metadata().await.ok()?;
-    // let track = call.as_ref().lock().await.enqueue_input(input).await;
-    // add_metadata_to_track(&track, metadata).await;
-    let qt = NewQueryType(query);
-    let (source, metadata_vec): (PlaySource, Vec<NewAuxMetadata>) = qt
-        .get_track_source_and_metadata(Some(client.clone()))
-        .await?;
-    enqueue_resolved_autoplay(data, guild_id, source, metadata_vec).await
-}
-
-/// The half of [`queue_query`] after resolution: queue the pick with its track
-/// data. Split off so it can be tested without the network.
-async fn enqueue_resolved_autoplay(
-    data: &Data,
-    guild_id: GuildId,
-    source: PlaySource,
-    metadata_vec: Vec<NewAuxMetadata>,
-) -> Result<QueueEntry, CrackedError> {
-    let metadata = metadata_vec.into_iter().next().map(|meta| meta.0);
-    // Supplied rather than derived: `enqueue_input` would read it back off the
-    // input, which for a lazy source means spawning yt-dlp under the guard.
-    // Resolution above already produced the duration.
-    let preload = preload_from_metadata(metadata.as_ref());
+) -> Result<Option<QueueEntry>, CrackedError> {
+    let job = Job {
+        guild: guild_id,
+        owner: Requester::Auto,
+        kind: Kind::Single,
+        block: None,
+        place: None,
+        label: label_of(&query),
+    };
+    let lookup = Lookup {
+        query,
+        // The queue ran out: this is what everyone is waiting for.
+        starts_now: true,
+    };
+    let found = match data.resolver.run(job, lookup).await {
+        Ok(found) => found,
+        Err(RunError::Cancelled) => return Ok(None),
+        Err(RunError::Lookup(e)) => return Err(e.into()),
+    };
     let guard = data
         .lock_queue(
             guild_id,
@@ -531,8 +530,14 @@ async fn enqueue_resolved_autoplay(
             crate::music::audit::Actor::bot(crate::music::audit::BotReason::Autoplay),
         )
         .await?;
-    // The metadata goes into the track as it is built: see `new_track`.
-    Ok(enqueue_input_back(&guard, source, metadata, preload).await)
+    // `/stop` turns autoplay off first, and may have come before the lookup
+    // did: while the pick itself was being chosen.
+    if !data.get_autoplay(guild_id).await {
+        return Ok(None);
+    }
+    Ok(Some(
+        enqueue_track_back(&guard, found.into_track(None)).await,
+    ))
 }
 
 impl TrackEndHandler {
@@ -576,6 +581,7 @@ fn autoplay_off_notice(has_recommender: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crack_music::music::lookup::ScriptedBackend;
 
     #[test]
     fn end_outcome_from_end_kind() {
@@ -602,27 +608,146 @@ mod tests {
         );
     }
 
+    /// Data whose lookups `backend` answers, one at a time.
+    fn data_over(backend: &Arc<ScriptedBackend>) -> Data {
+        let backend: Arc<dyn crack_music::music::lookup::Backend> = backend.clone();
+        Data(Arc::new(crate::DataInner {
+            resolver: crack_music::music::resolver::Resolver::new(1, backend),
+            ..Default::default()
+        }))
+    }
+
     /// Autoplay's pick goes into the queue carrying what it resolved to, so
     /// `/queue`, `/nowplaying` and the next refill can read it.
     #[tokio::test]
-    async fn an_autoplay_pick_is_queued_with_the_metadata_it_resolved_to() {
-        let data = Data(Arc::new(crate::DataInner::default()));
+    async fn an_autoplay_pick_is_looked_up_like_a_play_and_queued_with_what_it_found() {
+        let backend = Arc::new(ScriptedBackend::new());
+        let data = data_over(&backend);
         let guild_id = GuildId::new(1);
-        let resolved = vec![NewAuxMetadata(songbird::input::AuxMetadata {
-            title: Some("Want You Bad".to_owned()),
-            ..Default::default()
-        })];
+        data.set_autoplay(guild_id, true).await;
 
-        let track = enqueue_resolved_autoplay(
+        let track = queue_autoplay_pick(
             &data,
             guild_id,
-            PlaySource::url("https://example.invalid/pick"),
-            resolved,
+            QueryType::Keywords("Want You Bad".to_owned()),
         )
         .await
+        .expect("no error")
         .expect("queued");
 
         assert_eq!(track.title(), Some("Want You Bad"));
+        assert_eq!(track.requester, Some(Requester::Auto));
+        assert_eq!(data.queue(guild_id).current().map(|e| e.id), Some(track.id));
+        let asked = backend.lookups();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].starts_now, "nothing is playing while it looks");
+        let jobs = data.resolver.snapshot().recent;
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].job.owner, Requester::Auto);
+    }
+
+    /// `/stop` while autoplay is still looking its pick up: nothing starts
+    /// playing after it.
+    #[tokio::test]
+    async fn a_stopped_autoplay_lookup_queues_nothing_and_is_no_failure() {
+        let backend = Arc::new(ScriptedBackend::new().hanging("pick"));
+        let data = data_over(&backend);
+        let guild_id = GuildId::new(1);
+        data.set_autoplay(guild_id, true).await;
+        let stop = async {
+            while data.resolver.snapshot().running.is_empty() {
+                tokio::task::yield_now().await;
+            }
+            // As `/stop` does, over a queue that ran out: see `ops::stop`.
+            assert_eq!(data.resolver.cancel_guild(guild_id), 1);
+        };
+        let (picked, ()) = tokio::join!(
+            queue_autoplay_pick(&data, guild_id, QueryType::Keywords("pick".to_owned())),
+            stop,
+        );
+        assert!(picked.expect("not an error").is_none());
+        assert!(data.queue(guild_id).is_empty());
+    }
+
+    /// Whether a searched song looks like the right one is counted as it ends.
+    #[test]
+    fn a_searched_songs_end_is_counted_by_its_fate() {
+        use crack_metrics::{names, testing::capture, MatchGrade, MatchVia};
+        use crack_music::music::view::Ending;
+        use serenity::all::UserId;
+        let asker = UserId::new(7);
+        let pick = Some(crack_testing::Matched {
+            via: MatchVia::Rusty,
+            grade: MatchGrade::Fair,
+        });
+        let ended = |matched, skipped_by| TrackEnded {
+            entry: QueueEntry {
+                matched,
+                ..QueueEntry::new(uuid::Uuid::new_v4(), None, Some(Requester::User(asker)))
+            },
+            ending: Ending {
+                play_time: std::time::Duration::from_secs(4),
+                position: std::time::Duration::from_secs(4),
+                kind: EndKind::Stopped,
+            },
+            left: Left::Nothing,
+            skipped_by,
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ((), c) = capture(|| {
+            rt.block_on(async {
+                let handler = TrackEndHandler {
+                    guild_id: GuildId::new(1),
+                    data: Arc::new(Data(Arc::new(crate::DataInner::default()))),
+                    cache: Arc::new(Cache::default()),
+                    http: Arc::new(Http::new(crack_types::get_valid_token())),
+                };
+                handler
+                    .settle_ended(&[
+                        ended(pick, Some(asker)),
+                        ended(pick, None),
+                        ended(None, Some(asker)),
+                    ])
+                    .await;
+            });
+        });
+        let count = |fate| {
+            c.counter(
+                names::MATCHED_SONGS,
+                &[("via", "rusty"), ("grade", "fair"), ("fate", fate)],
+            )
+        };
+        assert_eq!(count("quick_skip"), Some(1));
+        assert_eq!(count("kept"), Some(1));
+    }
+
+    /// `/stop` while the pick was still being chosen: there was no lookup to end.
+    #[tokio::test]
+    async fn a_pick_is_not_queued_once_autoplay_is_off() {
+        let backend = Arc::new(ScriptedBackend::new());
+        let data = data_over(&backend);
+        let guild_id = GuildId::new(1);
+        data.set_autoplay(guild_id, false).await;
+        let picked =
+            queue_autoplay_pick(&data, guild_id, QueryType::Keywords("pick".to_owned())).await;
+        assert!(picked.expect("not an error").is_none());
+        assert!(data.queue(guild_id).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_autoplay_pick_that_is_not_found_is_an_error() {
+        let backend = Arc::new(ScriptedBackend::new().failing("pick"));
+        let data = data_over(&backend);
+        let picked = queue_autoplay_pick(
+            &data,
+            GuildId::new(1),
+            QueryType::Keywords("pick".to_owned()),
+        )
+        .await;
+        assert!(picked.is_err());
     }
 
     /// A track that ends in the queue reaches the handler by way of the

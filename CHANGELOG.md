@@ -10,6 +10,85 @@ checks both.
 
 ## Unreleased
 
+## v0.62.0 (2026-12-26)
+
+### Added
+
+- Metrics for each stage of `/play`: how long a link takes to expand
+  (`cracktunes_expand_duration_seconds`), each step of a track lookup
+  (`cracktunes_lookup_step_duration_seconds`), and the time from an idle
+  queue to its next track becoming playable (`cracktunes_first_audio_seconds`).
+  Sleevenote requests are labelled by how sleevenote served them (cache,
+  direct path, browser or API), and their timings start at 0.1 s.
+  See docs/metrics.md.
+- A song from a Spotify or Lyra link shows its artist, title, length and cover
+  in the queue as soon as it is queued, while the bot is still finding it. Its
+  length counts towards the queue's time and the wait for later songs.
+- `cracktunes_matched_songs_total` counts the songs the bot found by searching,
+  and how many of them were skipped by whoever asked for them within 20 seconds,
+  a sign that it was the wrong video.
+- The bot remembers which video each song from a link was matched to, so a
+  playlist played again needs no searches. A match is looked up again after 30
+  days, and forgotten once its video has been found gone twice. It is kept in
+  the new `track_match` table, which holds no user or server.
+  `cracktunes_match_cache_total` counts how often it helps.
+- `cracktunes_match_score` records how well each song from a link fits the video
+  the bot picked for it.
+
+### Changed
+
+- A song that YouTube's search can't find is looked for once more through the
+  Lavalink node, on YouTube Music and then YouTube, before the bot gives up.
+- Songs from Spotify, Lyra and Deezer links are matched to a video by title,
+  artist and length, where the bot used to take YouTube's first result. It
+  prefers the studio recording to a live version, a cover, karaoke or a music
+  video with a long intro, unless that version is what the link names, and it
+  never takes a video more than 15% longer or shorter than the song. What you
+  type yourself still plays YouTube's first result.
+- A long playlist no longer holds up other servers. The bot finds the songs
+  that play next first, in the order they will play, shuffled or not, and the
+  rest only while nobody is waiting for a song, with at most half of its
+  lookups at a time. It searches for at most eight songs a second in all.
+- `cracktunes_resolver_wait_seconds` has a `kind` label, so the wait of a
+  single `/play` can be told from that of a playlist's later songs.
+- The bot no longer runs the same YouTube searches twice over for a song it
+  can't find.
+- A YouTube link played while nothing else is playing starts a little sooner:
+  its stream is got ready while its title is read.
+- Autoplay finds its songs the same way `/play` does. A blocked YouTube video
+  gets the same second chance through Lavalink, and `/stop` while autoplay is
+  still looking for a song no longer lets that song start afterwards.
+
+### Fixed
+
+- `/optplay` with `mode:shuffle` or `mode:reverse` queues a playlist shuffled
+  or last song first. Both used to queue it in its own order. A mode the bot
+  doesn't know is refused, and `jump`, which never worked, is gone.
+- Playing by mentioning the bot no longer takes the first word of a song for a
+  mode: "allentown billy joel" was searched for as "billy joel".
+- `/playnext` looks a song up exactly as `/play` does. It used to skip the
+  first way of finding a song, and the second chance a blocked YouTube link
+  gets, so a song `/play` could play might fail with `/playnext`.
+- `/playnext` with a YouTube playlist link reads the playlist the way `/play`
+  does. It used an older reader that fails on the pages YouTube serves today,
+  and then looked every song up again; now the songs go in right after the
+  current track at once, in playlist order.
+- A Spotify or Lyra playlist longer than the bot's playlist limit (300 by
+  default) queues its first 300 songs and says so, as YouTube playlists
+  already did. It used to queue every song, so a very long playlist could
+  hold up lookups for every server for minutes.
+
+### Internal
+
+- About 1,100 lines of play code that nothing used any more are gone.
+
+### Notes
+
+- To go back to an older version after this one has started, change only the bot
+  image and keep the v0.62.0 migrate image. An older migrate image stops on the
+  new `track_match` migration, which it doesn't know, and the bot waits for it.
+  An older bot runs fine with the new table.
+
 ## v0.61.0 (2026-12-22)
 
 ### Added

@@ -16,6 +16,7 @@
 //! | `LAVALINK_SECURE` | `true` for `https`/`wss` |
 //! | `LAVALINK_ROUTE` | `fallback` (default), `all` or `off`; see [`Route`] |
 
+pub mod find;
 pub mod model;
 pub mod node;
 pub mod player;

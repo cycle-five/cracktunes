@@ -179,11 +179,6 @@ impl ResolvedTrack<'_> {
         self.user_id
     }
 
-    /// Get the video object if it exists.
-    pub fn get_video(&self) -> Option<rusty_ytdl::Video<'_>> {
-        self.video.clone()
-    }
-
     /// Get the autocomplete suggestion string for the track.
     pub fn suggest_string(&self) -> String {
         let title = self.get_title();

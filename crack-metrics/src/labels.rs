@@ -32,6 +32,66 @@ label_enum!(SearchFallbackReason { Empty => "empty", Error => "error" });
 label_enum!(SearchFallbackOutcome { Found => "found", Empty => "empty", Error => "error" });
 label_enum!(RequestOutcome { Ok => "ok", Error => "error" });
 label_enum!(SuggestionLabelOutcome { Remembered => "remembered", Stripped => "stripped" });
+label_enum!(
+    /// How sleevenote served a request: from its cache, or produced on a miss
+    /// by which path. `Unknown` for a failed request or an older service that
+    /// sent no header.
+    SleevenoteServed {
+        Fresh => "fresh", Stale => "stale", Negative => "negative",
+        Api => "api", Direct => "direct", Browser => "browser", Unknown => "unknown"
+    }
+);
+label_enum!(
+    /// What a `/play` link was expanded from before any track was looked up.
+    ExpandSource {
+        Spotify => "spotify", Lyra => "lyra", YoutubePlaylist => "youtube_playlist",
+        OtherUrl => "other_url"
+    }
+);
+label_enum!(
+    /// One step of a track lookup: a search for a song known by name, a video
+    /// link's details from YouTube's own API, the same from yt-dlp, or the
+    /// Lavalink node.
+    LookupStep { Search => "search", Info => "info", Ytdlp => "ytdlp", Node => "node" }
+);
+label_enum!(
+    /// What matched a song known by name to a video: a search, or the match an
+    /// earlier search left in the cache.
+    MatchVia { Rusty => "rusty", Ytdlp => "ytdlp", Lavalink => "lavalink", Cache => "cache" }
+);
+label_enum!(
+    /// How sure a match is. `Strong` and `Fair`: the hit's names and length
+    /// were recognised. `Guess`: they were not, but it came first and has the
+    /// right length. `Words`: nothing to compare it with but what was typed.
+    MatchGrade { Strong => "strong", Fair => "fair", Guess => "guess", Words => "words" }
+);
+label_enum!(
+    /// What the match cache had for a song. `Stale`: a match old enough to be
+    /// searched for again.
+    CacheOutcome { Hit => "hit", Miss => "miss", Stale => "stale" }
+);
+label_enum!(
+    /// What became of a song that was matched by a search, a sign of whether
+    /// the match was right. `QuickSkip`: whoever asked for it skipped it within
+    /// seconds of it starting.
+    MatchFate { Kept => "kept", QuickSkip => "quick_skip" }
+);
+label_enum!(
+    /// What a lookup waiting for a slot is for: a track asked for by hand, a
+    /// listed song that plays soon, or the rest of a list.
+    LookupKind { Single => "single", List => "list", Fill => "fill" }
+);
+label_enum!(
+    /// How a lookup step ended. `CutOff`: it was dropped before it returned,
+    /// because the lookup hit its time limit, was cancelled or panicked.
+    StepOutcome { Ok => "ok", Error => "error", CutOff => "cut_off" }
+);
+label_enum!(
+    /// Where a first-audio time is measured from: the place being taken in the
+    /// queue, or (for a track queued already resolved) the queue asking the
+    /// player to play it.
+    FirstAudioSince { Reserve => "reserve", Play => "play" }
+);
 
 impl Source {
     /// The source a URL host belongs to. `None` (a keyword search) is YouTube.
@@ -54,6 +114,23 @@ impl Source {
             Self::File
         } else {
             Self::Other
+        }
+    }
+}
+
+impl MatchGrade {
+    /// From this score on a match has the right names and nearly the right
+    /// length, and is no other version.
+    const STRONG: f32 = 0.85;
+
+    /// The grade of a match by its score; `None`: it was not recognised, only
+    /// guessed.
+    #[must_use]
+    pub fn of(score: Option<f32>) -> Self {
+        match score {
+            Some(score) if score >= Self::STRONG => Self::Strong,
+            Some(_) => Self::Fair,
+            None => Self::Guess,
         }
     }
 }
@@ -155,8 +232,21 @@ mod tests {
             ]
             .map(SuggestionLabelOutcome::as_str),
         )
+        .chain(SleevenoteServed::ALL.iter().map(|v| v.as_str()))
+        .chain(ExpandSource::ALL.iter().map(|v| v.as_str()))
+        .chain(LookupStep::ALL.iter().map(|v| v.as_str()))
+        .chain(StepOutcome::ALL.iter().map(|v| v.as_str()))
+        .chain(FirstAudioSince::ALL.iter().map(|v| v.as_str()))
+        .chain(MatchVia::ALL.iter().map(|v| v.as_str()))
+        .chain(MatchFate::ALL.iter().map(|v| v.as_str()))
+        .chain(MatchGrade::ALL.iter().map(|v| v.as_str()))
+        .chain(CacheOutcome::ALL.iter().map(|v| v.as_str()))
+        .chain(LookupKind::ALL.iter().map(|v| v.as_str()))
         .collect();
-        assert_eq!(all.len(), 5 + 2 + 6 + 3 + 2 + 3 + 3 + 2 + 3 + 2 + 2);
+        assert_eq!(
+            all.len(),
+            5 + 2 + 6 + 3 + 2 + 3 + 3 + 2 + 3 + 2 + 2 + 7 + 4 + 4 + 3 + 2 + 4 + 2 + 4 + 3 + 3
+        );
         for v in all {
             assert!(lower_snake(v), "{v:?} is not lower snake ascii");
         }

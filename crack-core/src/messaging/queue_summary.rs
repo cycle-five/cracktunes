@@ -45,22 +45,13 @@ pub struct QueueSummary {
     pub of: usize,
     pub total: Duration,
     pub remaining: Duration,
-    /// Some counted track is loading or has no length: the times are a floor.
+    /// Some counted track has no known length: the times are a floor.
     pub at_least: bool,
 }
 
 /// A block still in the queue: it holds the current track or tracks to come.
 fn in_queue(block: &BlockView) -> bool {
     !block.remaining.is_empty()
-}
-
-/// The length of a track that has one: loading tracks have none yet.
-fn known_length(entry: &QueueEntry) -> Option<Duration> {
-    if entry.pending {
-        None
-    } else {
-        entry.duration()
-    }
 }
 
 /// The summary of a queue. `entries` is in play order, `[0]` the current
@@ -88,15 +79,19 @@ pub fn summarize(
     let mut total: Duration = live.iter().map(|b| b.played_time).sum();
     let mut at_least = live.iter().any(|b| b.played_unknown > 0);
     for entry in entries {
-        match known_length(entry) {
+        match entry.duration() {
             Some(d) => total += d,
             None => at_least = true,
         }
     }
-    let mut remaining = known_length(current)
+    let mut remaining = current
+        .duration()
         .unwrap_or_default()
         .saturating_sub(position);
-    remaining += upcoming.iter().filter_map(known_length).sum::<Duration>();
+    remaining += upcoming
+        .iter()
+        .filter_map(QueueEntry::duration)
+        .sum::<Duration>();
 
     // One turn per person, in the order of their first upcoming track.
     let mut turns: Vec<Turn> = Vec::new();
@@ -118,7 +113,9 @@ pub fn summarize(
             owner,
             place: played + holds_current + 1,
             of: played + holds_current + left,
-            next_title: (!entry.pending).then(|| entry.title().unwrap_or_default().to_owned()),
+            next_title: entry
+                .names_a_song()
+                .then(|| entry.title().unwrap_or_default().to_owned()),
         });
     }
 
@@ -433,6 +430,21 @@ mod tests {
     }
 
     #[test]
+    fn a_loading_song_with_a_known_length_counts_and_is_named() {
+        let a1 = entry("a1", who(A), Some(100));
+        let b1 = QueueEntry {
+            pending: true,
+            ..entry("b1", who(B), Some(50))
+        };
+        let blocks = [block(who(A), 0, &[&a1]), block(who(B), 0, &[&b1])];
+        let s = summarize(&[a1, b1], &blocks, Duration::ZERO).unwrap();
+        assert!(!s.at_least);
+        // In both or in neither: a time left longer than the total is absurd.
+        assert_eq!((s.total, s.remaining), (secs(150), secs(150)));
+        assert_eq!(s.turns[0].next_title.as_deref(), Some("b1"));
+    }
+
+    #[test]
     fn a_track_with_no_duration_makes_the_times_at_least() {
         let a1 = entry("a1", who(A), None);
         let blocks = [block(who(A), 0, &[&a1])];
@@ -512,18 +524,6 @@ mod tests {
         assert_eq!((s.turns[0].place, s.turns[0].of), (2, 3));
         assert_eq!(s.turns[0].next_title.as_deref(), Some("b1"));
         assert_eq!((s.turns[1].place, s.turns[1].of), (1, 1));
-    }
-
-    #[test]
-    fn a_loading_track_is_left_out_of_total_and_remaining_alike() {
-        let a1 = entry("a1", who(A), Some(100));
-        let mut b1 = pending(who(B));
-        b1.meta = entry("b1", who(B), Some(50)).meta;
-        let blocks = [block(who(A), 0, &[&a1]), block(who(B), 0, &[&b1])];
-        let s = summarize(&[a1, b1], &blocks, Duration::ZERO).unwrap();
-        assert_eq!(s.total, secs(100));
-        assert_eq!(s.remaining, secs(100));
-        assert!(s.at_least);
     }
 
     /// The contract the summary relies on, on a real queue: the current track

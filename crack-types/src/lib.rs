@@ -3,7 +3,9 @@
 // ------------------------------------------------------------------
 pub mod discord;
 pub mod fallback;
+pub mod hint;
 pub mod http;
+pub mod matching;
 pub mod metadata;
 pub mod queue_form;
 pub use fallback::or_ask_ytdlp;
@@ -43,11 +45,8 @@ use tokio::sync::{Mutex, RwLock};
 // Public types we use to simplify return and parameter types.
 // ------------------------------------------------------------------
 
-pub type ArcTRwLock<T> = Arc<RwLock<T>>;
 pub type ArcTMutex<T> = Arc<Mutex<T>>;
-pub type ArcRwMap<K, V> = Arc<RwLock<HashMap<K, V>>>;
 pub type ArcTRwMap<K, V> = Arc<RwLock<HashMap<K, V>>>;
-pub type ArcMutDMap<K, V> = Arc<Mutex<HashMap<K, V>>>;
 pub type Error = Box<dyn StdError + Send + Sync>;
 // pub type CrackedResult<T> = Result<T, crack_core::CrackedError>;
 // pub type CrackedHowResult<T> = anyhow::Result<T, crack_core::CrackedError>;
@@ -55,6 +54,7 @@ pub type Error = Box<dyn StdError + Send + Sync>;
 // ------------------------------------------------------------------
 // Public Re-exports
 // ------------------------------------------------------------------
+pub use hint::Hint;
 pub use serenity::all::Attachment;
 pub use serenity::all::GuildId;
 pub use serenity::all::UserId;
@@ -72,7 +72,7 @@ pub(crate) const DEFAULT_VALID_TOKEN: &str =
 /// Custom error type for track resolve errors.
 #[derive(ThisError, Debug)]
 pub enum TrackResolveError {
-    #[error("No track found")]
+    #[error("No results found")]
     NotFound,
     #[error("Query is empty")]
     EmptyQuery,
@@ -84,18 +84,46 @@ pub enum TrackResolveError {
     UnknownQueryType,
 }
 
-/// play Mode enum.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// What a play command does with its query. Each command names its own mode;
+/// only `/optplay` reads one from the user, with [`Mode::parse`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
+    /// Queue at the back. What `/play` does.
     End,
+    /// Queue right after the current track.
     Next,
+    /// The same as `End`: a list is always queued whole.
     All,
+    /// Queue a list at the back, last song first.
     Reverse,
+    /// Queue a list at the back in a random order.
     Shuffle,
-    Jump,
     DownloadMKV,
     DownloadMP3,
+    /// Pick from the search results.
     Search,
+}
+
+impl Mode {
+    /// The mode `word` names, ignoring case; `None` if it names none.
+    ///
+    /// 🪤 The whole word, and only a word given as the mode. The mode used to
+    /// be read off the front of the query text, so `play allentown` was
+    /// `mode:all` with the first word gone.
+    #[must_use]
+    pub fn parse(word: &str) -> Option<Self> {
+        Some(match word.trim().to_ascii_lowercase().as_str() {
+            "end" => Self::End,
+            "next" => Self::Next,
+            "all" => Self::All,
+            "reverse" => Self::Reverse,
+            "shuffle" => Self::Shuffle,
+            "downloadmkv" => Self::DownloadMKV,
+            "downloadmp3" => Self::DownloadMP3,
+            "search" => Self::Search,
+            _ => return None,
+        })
+    }
 }
 
 use serenity::all::Token;
@@ -254,22 +282,35 @@ impl SpotifyTrackTrait for SpotifyTrack {
 //           -> File           -> ResolvedTrack
 //           -> NewYoutubeDl   -> ResolvedTrack        X
 //           -> PlaylistLink   -> Vec<ResolvedTrack>
-//           -> KeywordList    -> Vec<ResolvedTrack>
-//           -> YoutubeSearch  -> Vec<ResolvedTrack>
+//           -> Song           -> ResolvedTrack
+//           -> Songs          -> Vec<ResolvedTrack>
 // The `NewYoutubeDl` variant is ~560 bytes against ~250 for the next largest.
 // Boxing it is worth doing, but it touches every construction and match site
 // across three crates, so it belongs in its own change rather than here.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum QueryType {
+    /// Words to search for, as someone typed them.
     Keywords(String),
-    KeywordList(Vec<String>),
+    /// One song named by its source, to search for.
+    Song(Hint),
+    /// A listing of songs, each to search for.
+    Songs(Vec<Hint>),
     VideoLink(String),
     PlaylistLink(String),
     File(Attachment),
     NewYoutubeDl((YoutubeDl<'static>, AuxMetadata)),
-    YoutubeSearch(String),
     None,
+}
+
+/// Every song's search text, as one text.
+#[must_use]
+pub fn all_search_text(songs: &[Hint]) -> String {
+    songs
+        .iter()
+        .map(Hint::search_text)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 impl QueryType {
@@ -284,12 +325,12 @@ impl QueryType {
     pub fn build_query_base(&self) -> Option<String> {
         match self {
             QueryType::Keywords(keywords) => Some(keywords.clone()),
-            QueryType::KeywordList(keywords_list) => Some(keywords_list.join(" ")),
+            QueryType::Song(song) => Some(song.search_text()),
+            QueryType::Songs(songs) => Some(all_search_text(songs)),
             QueryType::VideoLink(url) => Some(url.clone()),
             QueryType::PlaylistLink(url) => Some(url.to_string()),
             QueryType::File(file) => Some(file.url.to_string()),
             QueryType::NewYoutubeDl((_src, metadata)) => metadata.source_url.clone(),
-            QueryType::YoutubeSearch(query) => Some(query.clone()),
             QueryType::None => None,
         }
     }

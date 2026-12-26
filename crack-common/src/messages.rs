@@ -179,8 +179,7 @@ pub const PLAYLIST_EMPTY: &str = "📃 This playlist has no songs!";
 pub const PLAYLISTS: &str = "Playlists";
 pub const PLAY_FAILED_BLOCKED_DOMAIN: &str =
     "**is either not allowed in this server or is not supported!** \n\nTo explicitely allow this domain, ask a moderator to run the `/managesources` command. [Click to see a list of supported sources.](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md)";
-pub const PLAY_ALL_FAILED: &str =
-    "⚠️ Cannot fetch playlist via keywords! Try passing this command an URL.";
+pub const PLAY_UNKNOWN_MODE: &str = "⚠️ I don't know that mode. Try `next`, `reverse`, `shuffle`, `search`, `downloadmp3` or `downloadmkv`, or leave it out.";
 pub const PLAY_PLAYLIST: &str = "📃 Added playlist to queue!";
 pub const PLAY_SEARCH: &str = "🔎 Searching...";
 pub const PLAY_QUEUE: &str = "📃 Added to queue!";
@@ -389,6 +388,9 @@ pub const SLEEVENOTE_UNCONFIGURED_LOG: &str = "sleevenote: SLEEVENOTE_BASE_URL i
 /// Says what happened without implying the bot failed: the tracks that were
 /// recovered are queued and playing, and this is the footnote.
 pub const SPOTIFY_LISTING_SHORT: &str = "couldn't be recovered";
+/// Tail of the line `/play` adds when a listing was cut to `playlist_limit`.
+pub const LISTING_CAPPED: &str =
+    "queued: that's the most songs I take from one playlist at a time.";
 pub const SPOTIFY_INVALID_QUERY: &str =
     "⚠️ **Could not find any tracks with that link!**\nAre you sure that is a valid Spotify URL?";
 // Spotify resolution through sleevenote (`sources::sleevenote`). These stay

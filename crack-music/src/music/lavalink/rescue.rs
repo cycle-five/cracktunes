@@ -7,12 +7,7 @@
 //! starts it on the node at once and songbird is never tried.
 
 use super::{node::NodeApi, Route};
-use crate::music::{
-    player::{PlayLink, PlaySource},
-    queue::TrackReadyData,
-};
-use crack_types::NewAuxMetadata;
-use serenity::all::UserId;
+use crate::music::player::{PlayLink, PlaySource};
 use songbird::input::AuxMetadata;
 use std::time::Duration;
 
@@ -26,9 +21,7 @@ pub async fn rescue(
     node: &dyn NodeApi,
     route: Route,
     url: &str,
-    user_id: Option<UserId>,
-    username: Option<String>,
-) -> Result<TrackReadyData, String> {
+) -> Result<(PlaySource, AuxMetadata), String> {
     if route == Route::Off {
         return Err("the Lavalink route is off".to_owned());
     }
@@ -58,15 +51,11 @@ pub async fn rescue(
         video = %info.identifier,
         "could not resolve the link; queued it to play on Lavalink"
     );
-    Ok(TrackReadyData {
-        source: PlaySource {
-            link: PlayLink::Lavalink(source_url),
-            warm: None,
-        },
-        metadata: NewAuxMetadata(metadata),
-        user_id,
-        username,
-    })
+    let source = PlaySource {
+        link: PlayLink::Lavalink(source_url),
+        warm: None,
+    };
+    Ok((source, metadata))
 }
 
 #[cfg(test)]
@@ -151,13 +140,10 @@ mod tests {
     #[tokio::test]
     async fn a_loaded_track_becomes_an_entry_that_plays_on_lavalink() {
         let node = Loader::new(true, Ok(loaded()));
-        let ready = rescue(&node, Route::Fallback, URL, Some(UserId::new(7)), None)
-            .await
-            .expect("rescued");
+        let (source, meta) = rescue(&node, Route::Fallback, URL).await.expect("rescued");
         assert_eq!(node.asked.lock().unwrap().as_slice(), [URL]);
-        assert_eq!(ready.source.link, PlayLink::Lavalink(URL.to_owned()));
-        assert!(ready.source.warm.is_none());
-        let NewAuxMetadata(meta) = ready.metadata;
+        assert_eq!(source.link, PlayLink::Lavalink(URL.to_owned()));
+        assert!(source.warm.is_none());
         assert_eq!(meta.title.as_deref(), Some("A Gated Song"));
         assert_eq!(meta.artist.as_deref(), Some("An Artist"));
         assert_eq!(meta.duration, Some(Duration::from_secs(215)));
@@ -166,18 +152,15 @@ mod tests {
             Some("https://i.ytimg.com/vi/gated000001/hq.jpg")
         );
         assert_eq!(meta.source_url.as_deref(), Some(URL));
-        assert_eq!(ready.user_id, Some(UserId::new(7)));
     }
 
     #[tokio::test]
     async fn a_node_that_cannot_take_it_is_an_error_without_a_load() {
         let off = Loader::new(true, Ok(loaded()));
-        assert!(rescue(&off, Route::Off, URL, None, None).await.is_err());
+        assert!(rescue(&off, Route::Off, URL).await.is_err());
         assert!(off.asked.lock().unwrap().is_empty());
         let down = Loader::new(false, Ok(loaded()));
-        assert!(rescue(&down, Route::Fallback, URL, None, None)
-            .await
-            .is_err());
+        assert!(rescue(&down, Route::Fallback, URL).await.is_err());
         assert!(down.asked.lock().unwrap().is_empty());
     }
 
@@ -191,19 +174,14 @@ mod tests {
                 cause: None,
             })),
         );
-        let error = rescue(&gated, Route::Fallback, URL, None, None)
+        let error = rescue(&gated, Route::Fallback, URL)
             .await
-            .err()
-            .expect("an error");
+            .expect_err("an error");
         assert!(error.contains("requires login"), "{error}");
         let empty = Loader::new(true, Ok(LoadResult::Empty(Empty {})));
-        assert!(rescue(&empty, Route::Fallback, URL, None, None)
-            .await
-            .is_err());
+        assert!(rescue(&empty, Route::Fallback, URL).await.is_err());
         let refused = Loader::new(true, Err(NodeError::NotReady));
-        assert!(rescue(&refused, Route::Fallback, URL, None, None)
-            .await
-            .is_err());
+        assert!(rescue(&refused, Route::Fallback, URL).await.is_err());
     }
 
     #[tokio::test]
@@ -213,9 +191,7 @@ mod tests {
         };
         track.info.is_stream = true;
         let node = Loader::new(true, Ok(LoadResult::Track(track)));
-        let ready = rescue(&node, Route::All, URL, None, None)
-            .await
-            .expect("rescued");
-        assert_eq!(ready.metadata.0.duration, None);
+        let (_, meta) = rescue(&node, Route::All, URL).await.expect("rescued");
+        assert_eq!(meta.duration, None);
     }
 }
