@@ -21,7 +21,8 @@ RUN apk add --no-cache \
   build-base \
   musl-dev \
   cmake \
-  git
+  git \
+  jq
 
 # 🔑 BEFORE `COPY . .`, deliberately. sqlx-cli takes minutes to build and never
 # changes with our source, so keeping it above the copy means the layer caches
@@ -33,7 +34,7 @@ RUN cargo install sqlx-cli --version '~0.8' --no-default-features --features rus
 
 # Pinned exactly, for the same reason as any build tool: a new release can change
 # the recipe format, and with it what counts as a cache hit.
-RUN cargo install cargo-chef --version '=0.1.78' --locked
+RUN cargo install cargo-chef --version '=0.1.79' --locked
 
 # Default directory
 WORKDIR /app
@@ -45,7 +46,13 @@ COPY . .
 # cargo invocation here would first download the current stable. This stage
 # reruns on every commit, and `prepare` only reads metadata, so any toolchain
 # will do. The compile in `builder` still uses rust-toolchain.toml.
-RUN RUSTUP_TOOLCHAIN="$RUST_VERSION" cargo chef prepare --recipe-path recipe.json
+#
+# cargo-chef writes `edition` and `crate-type` into every target of its stub
+# manifests. Both only repeat the default, and Cargo warns about each: 42 lines
+# a build. The jq drops them from the target tables; `[package]` keeps its edition.
+RUN RUSTUP_TOOLCHAIN="$RUST_VERSION" cargo chef prepare --recipe-path recipe.full.json \
+  && jq -c '.skeleton.manifests[].contents |= gsub("(?<head>(^|\n)\\[(lib|\\[(bin|test|example|bench)\\])\\]\n)(?<body>([^\\[\n][^\n]*\n)*)"; .head + (.body | gsub("(?<l>(edition|crate-type) = [^\n]*\n)"; "")))' \
+    recipe.full.json > recipe.json
 
 FROM chef AS builder
 # 🪤 BEFORE the cook, and this file alone. `cargo chef cook` is a cargo
@@ -70,8 +77,12 @@ COPY --from=planner /app/recipe.json recipe.json
 # `crack-coin`. The cook and the build below MUST carry the identical flag: a
 # different feature set is a different build to cargo, and the cooked layer
 # would be silently discarded.
+#
+# 🪤 CARGO_BUILD_WARNINGS=allow for this step alone. The stubs are empty (and
+# compile as v0.0.1, so a release bump keeps this layer cached), which makes
+# every dependency of crack-cli look unused. The real build below still warns.
 ARG CARGO_FEATURES=""
-RUN cargo chef cook -p cracktunes --profile=dist ${CARGO_FEATURES:+--features $CARGO_FEATURES} --recipe-path recipe.json
+RUN CARGO_BUILD_WARNINGS=allow cargo chef cook -p cracktunes --profile=dist ${CARGO_FEATURES:+--features $CARGO_FEATURES} --recipe-path recipe.json
 
 # Copy all the files
 COPY . .
