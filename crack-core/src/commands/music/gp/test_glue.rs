@@ -3,8 +3,8 @@
 //! the `Data`-shaped helpers the delivery tests share. The game's own rules are
 //! tested in `test.rs`, which has no `Data`.
 use super::commands::{
-    defer_if_slow, gp, gp_category_suggestions, gp_start, refuse_gp, GpCategoryChoice,
-    GpCategorySelection, GpModeChoice, GpRevealChoice, GP_SUBMIT_DEFER_AFTER,
+    defer_if_slow, gp, gp_category_suggestions, gp_lobby_mode, gp_start, refuse_gp,
+    GpCategoryChoice, GpCategorySelection, GpModeChoice, GpRevealChoice, GP_SUBMIT_DEFER_AFTER,
 };
 use super::playback::{gp_played, gp_played_at_end};
 use super::*;
@@ -268,6 +268,7 @@ fn command_registration() {
             "close",
             "end",
             "help",
+            "join",
             "saved",
             "skip",
             "start",
@@ -308,6 +309,9 @@ fn command_registration() {
         // the song gone.
         if sub.name == "voteskip" || sub.name == "votefull" {
             assert!(sub.ephemeral, "{} replies must be ephemeral", sub.name);
+        }
+        if sub.name == "join" {
+            assert!(sub.ephemeral, "the lobby's card already shows who is in");
         }
         if sub.name == "statistic" {
             assert_eq!(
@@ -523,7 +527,7 @@ fn the_gp_choices_keep_their_names() {
 fn gp_start_keeps_its_description() {
     assert_eq!(
         gp_start().description.as_deref(),
-        Some("Start a game in your voice channel: pick a category, rounds, and the submission timer.")
+        Some("Set up a game in your voice channel: pick the mode, change its settings, start.")
     );
 }
 
@@ -579,4 +583,38 @@ async fn a_slow_submit_is_deferred_inside_discords_deadline() {
     assert!(GP_SUBMIT_DEFER_AFTER < Duration::from_secs(3));
     // One search, not two: the whole thing took the search's five seconds.
     assert_eq!(start.elapsed(), Duration::from_secs(5));
+}
+
+/// `/aa start` alone asks for the mode; an option that settles it skips that.
+#[test]
+fn the_lobby_opens_on_the_mode_the_options_settle() {
+    use crack_gp::gp::LobbyMode;
+    let theme = GpCategorySelection::WrongPrompt(WrongPromptTheme::ALL[0]);
+    let car = GpCategorySelection::Classic(GpCategory::Car);
+    let any = GpCategorySelection::Random;
+    for (mode, category, expected) in [
+        (None, None, None),
+        (None, Some(any), None),
+        (None, Some(theme), Some(LobbyMode::WrongPrompt)),
+        (None, Some(car), Some(LobbyMode::Classic)),
+        (
+            Some(GpModeChoice::WrongPrompt),
+            Some(any),
+            Some(LobbyMode::WrongPrompt),
+        ),
+        (
+            Some(GpModeChoice::Statistic),
+            None,
+            Some(LobbyMode::Statistic),
+        ),
+    ] {
+        assert_eq!(gp_lobby_mode(mode, category).unwrap(), expected);
+    }
+    for (mode, category) in [
+        (GpModeChoice::Classic, theme),
+        (GpModeChoice::WrongPrompt, car),
+        (GpModeChoice::Statistic, any),
+    ] {
+        assert!(gp_lobby_mode(Some(mode), Some(category)).is_err());
+    }
 }

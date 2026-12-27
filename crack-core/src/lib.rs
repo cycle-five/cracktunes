@@ -410,6 +410,8 @@ pub struct DataInner {
     /// Guess the Statistic games, one per guild. They never own playback, so they
     /// are not in `gp_games`. See `commands::music::gp`.
     pub(crate) gp_stat_games: Arc<dashmap::DashMap<GuildId, crack_gp::gp::StatGame>>,
+    /// Aux Anonymous games being set up, one per guild.
+    pub(crate) gp_lobbies: Arc<dashmap::DashMap<GuildId, crack_gp::gp::GpLobby>>,
     /// Active Finish the Lyrics games, shared by the command and interaction handlers.
     pub(crate) finish_lyrics_games:
         Arc<dashmap::DashMap<GuildId, commands::music::finish_lyrics::LyricsGame>>,
@@ -680,6 +682,7 @@ impl Default for DataInner {
             guild_cnt_map: Default::default(),
             gp_games: Default::default(),
             gp_stat_games: Default::default(),
+            gp_lobbies: Default::default(),
             finish_lyrics_games: Default::default(),
             gp_persist: None,
             audit_tx: None,

@@ -12,6 +12,7 @@
 
 mod commands;
 mod data_impl;
+mod lobby;
 mod playback;
 mod statistic;
 mod wrong_prompt;

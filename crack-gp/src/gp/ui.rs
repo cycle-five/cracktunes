@@ -1,26 +1,25 @@
+use super::lobby::GpLobby;
 use super::state::{
     GpClip, GpPhase, GpReveal, GpRoundResult, GpStatus, GpTrackResult, GpTrackStart,
     GpWindowClosed, GpWindowOpened, GpWindowWarning, GP_CUSTOM_ID_PREFIX, GP_MAX_PLAYERS,
-    GP_PICK_CANCEL_ID, GP_PICK_MENU_ID, GP_PICK_START_ID,
 };
 use super::statistic::StatCard;
-use crate::gp_prompts::{GpCategory, WrongPromptTheme};
+use crate::gp_prompts::GpCategory;
 use ::serenity::all::{GenericChannelId, GuildId, UserId};
 use crack_common::format::duration_to_string;
 use crack_common::messages::{
     GP_FOOLED_EVERYONE, GP_FULL_SONG, GP_FULL_SONG_NOTE, GP_GUESSED_RIGHT, GP_HELP_TEXT,
     GP_HELP_TITLE, GP_HOW_TO, GP_HOW_TO_TITLE, GP_LIKES, GP_LIKE_HINT, GP_LIKE_LABEL,
-    GP_NOBODY_GUESSED, GP_NOBODY_YET, GP_PICK_CANCEL, GP_PICK_PLACEHOLDER, GP_PICK_START,
-    GP_PICK_TITLE, GP_PROMPT_CLOSES_EARLY, GP_PROMPT_CLOSES_TITLE, GP_PROMPT_HOW_TO,
-    GP_PROMPT_HOW_TO_TITLE, GP_QUEUE_CLEARED, GP_RESULTS_GUESSED_BY, GP_RESULTS_GUESSED_COUNT,
-    GP_RESULTS_NOBODY_SCORED, GP_RESULTS_THIS_ROUND, GP_RESULTS_TITLE, GP_REVEAL, GP_REVEAL_HELD,
-    GP_ROUND_HINT, GP_ROUND_TITLE, GP_RULES_TEXT, GP_SCOREBOARD, GP_SELECT_PLACEHOLDER,
-    GP_SONG_TITLE, GP_STARTED, GP_STARTED_CLIP, GP_STARTED_CLIP_FROM, GP_STARTED_NO_RESULTS,
-    GP_STARTED_REVEAL_SONG, GP_STARTED_ROUNDS, GP_STARTED_TIMER, GP_STATUS_CLOSES,
-    GP_STATUS_GUESSED, GP_STATUS_LIKES, GP_STATUS_PLAYING, GP_STATUS_PROMPT, GP_STATUS_SCORES,
-    GP_STATUS_SUBMITTED, GP_STATUS_SUBMITTING, GP_TITLE, GP_TRACK_FAILED, GP_TRACK_FAILED_NOTE,
-    GP_WINDOW_CLOSED, GP_WINDOW_CLOSED_SONGS, GP_WINDOW_EMPTY, GP_WINDOW_WARNING,
-    GP_WINDOW_WARNING_IN,
+    GP_NOBODY_GUESSED, GP_NOBODY_YET, GP_PROMPT_CLOSES_EARLY, GP_PROMPT_CLOSES_TITLE,
+    GP_PROMPT_HOW_TO, GP_PROMPT_HOW_TO_TITLE, GP_QUEUE_CLEARED, GP_RESULTS_GUESSED_BY,
+    GP_RESULTS_GUESSED_COUNT, GP_RESULTS_NOBODY_SCORED, GP_RESULTS_THIS_ROUND, GP_RESULTS_TITLE,
+    GP_REVEAL, GP_REVEAL_HELD, GP_ROUND_HINT, GP_ROUND_TITLE, GP_RULES_TEXT, GP_SCOREBOARD,
+    GP_SELECT_PLACEHOLDER, GP_SONG_TITLE, GP_STARTED, GP_STARTED_CLIP, GP_STARTED_CLIP_FROM,
+    GP_STARTED_NO_RESULTS, GP_STARTED_REVEAL_SONG, GP_STARTED_ROUNDS, GP_STARTED_TIMER,
+    GP_STATUS_CLOSES, GP_STATUS_GUESSED, GP_STATUS_LIKES, GP_STATUS_PLAYING, GP_STATUS_PROMPT,
+    GP_STATUS_SCORES, GP_STATUS_SUBMITTED, GP_STATUS_SUBMITTING, GP_TITLE, GP_TRACK_FAILED,
+    GP_TRACK_FAILED_NOTE, GP_WINDOW_CLOSED, GP_WINDOW_CLOSED_SONGS, GP_WINDOW_EMPTY,
+    GP_WINDOW_WARNING, GP_WINDOW_WARNING_IN,
 };
 use crack_common::{
     courier,
@@ -49,17 +48,10 @@ pub enum GpCard {
     /// `/gp help`: every mode, their scoring, and the commands.
     Help,
     Status(GpStatusView),
-    /// The category picker; its menu and Start/Cancel only while `open`.
-    Picker {
-        text: String,
-        picked: Vec<GpCategory>,
-        open: bool,
-    },
-    WrongPromptPicker {
-        text: String,
-        picked: Vec<WrongPromptTheme>,
-        open: bool,
-    },
+    /// A game being set up, with its menus and buttons.
+    Lobby(Box<GpLobby>),
+    /// What the lobby's message becomes when no game came of it.
+    LobbyClosed(&'static str),
     Prompt(GpPromptView),
     PromptClosed(GpClosedView),
     /// The song message and its guess/👍 controls.
@@ -506,7 +498,7 @@ impl WrongPromptCard {
                     Some(id) => wrong_prompt_card(
                         title,
                         format!(
-                            "Open your prompt and keep it private. Pick a song with **/aa submit**.\n\nSubmissions close <t:{closes_at}:R>."
+                            "Open your prompt and keep it private. Pick a song with **/aa submit**.\n\nSubmissions close <t:{closes_at}:R>. Send nothing by then and you're out until you **/aa join** again."
                         ),
                         colour::FOOYOO,
                     )
@@ -772,8 +764,8 @@ impl std::fmt::Display for GpCard {
             Self::Rules => "rules",
             Self::Help => "help",
             Self::Status(_) => "status",
-            Self::Picker { .. } => "picker",
-            Self::WrongPromptPicker { .. } => "Wrong Prompt theme picker",
+            Self::Lobby(_) => "lobby",
+            Self::LobbyClosed(_) => "lobby closed",
             Self::Prompt(_) => "prompt",
             Self::PromptClosed(_) => "prompt closed",
             Self::Song { .. } => "song",
@@ -793,26 +785,13 @@ pub fn render_card(card: &GpCard, _cx: &RenderCx) -> Rendered {
         GpCard::Rules => Rendered::card(gp_rules_embed()),
         GpCard::Help => Rendered::card(gp_help_embed()),
         GpCard::Status(status) => Rendered::card(gp_status_embed(status)),
-        GpCard::Picker { text, picked, open } => {
-            let out = Rendered::card(gp_pick_embed(text));
-            if *open {
-                out.with_rows(gp_pick_components(picked))
-            } else {
-                out
-            }
-        },
-        GpCard::WrongPromptPicker { text, picked, open } => {
-            let out = wrong_prompt_card(
-                "Pick Wrong Prompt themes".into(),
-                text.clone(),
-                colour::FOOYOO,
-            );
-            if *open {
-                out.with_rows(wrong_prompt_pick_components(picked))
-            } else {
-                out
-            }
-        },
+        GpCard::Lobby(lobby) => lobby.render(),
+        GpCard::LobbyClosed(text) => Rendered::card(Card {
+            title: Some(GP_TITLE.to_string()),
+            description: Some((*text).to_owned()),
+            colour: Some(colour::DARKER_GREY),
+            ..Card::default()
+        }),
         GpCard::Prompt(w) => Rendered::card(gp_prompt_embed(w)),
         GpCard::PromptClosed(c) => Rendered::card(gp_prompt_closed_embed(c)),
         GpCard::Song(song) => Rendered::card(gp_track_embed(song)).with_rows(gp_components(
@@ -1010,77 +989,6 @@ pub fn gp_components(
     rows
 }
 
-/// `/gp start`'s category picker: a menu of every category with `picked`
-/// ticked, then Start -- greyed out until something is -- and Cancel.
-pub fn gp_pick_components(picked: &[GpCategory]) -> Vec<Row> {
-    let options = GpCategory::CATEGORIES
-        .iter()
-        .filter_map(|c| {
-            Some(SelectOption {
-                label: c.display().to_string(),
-                value: c.key()?.to_string(),
-                default: picked.contains(c),
-            })
-        })
-        .collect();
-    gp_pick_rows(GP_PICK_PLACEHOLDER, options)
-}
-
-fn wrong_prompt_pick_components(picked: &[WrongPromptTheme]) -> Vec<Row> {
-    let options = WrongPromptTheme::ALL
-        .iter()
-        .map(|theme| SelectOption {
-            label: theme.label().to_owned(),
-            value: theme.key().to_owned(),
-            default: picked.contains(theme),
-        })
-        .collect();
-    gp_pick_rows("Themes to draw prompt pairs from", options)
-}
-
-fn gp_pick_rows(placeholder: &str, options: Vec<SelectOption>) -> Vec<Row> {
-    let start_disabled = !options.iter().any(|option| option.default);
-    let menu = Select {
-        id: GP_PICK_MENU_ID.to_string(),
-        placeholder: Some(placeholder.to_string()),
-        min: Some(1),
-        max: Some(options.len() as u8),
-        options,
-    };
-    let button = |id: &str, label: &str, style, disabled| Button {
-        id: id.to_string(),
-        label: Some(label.to_string()),
-        emoji: None,
-        style,
-        disabled,
-    };
-    vec![
-        Row::Select(menu),
-        Row::Buttons(vec![
-            button(
-                GP_PICK_START_ID,
-                GP_PICK_START,
-                ButtonStyle::Success,
-                start_disabled,
-            ),
-            button(
-                GP_PICK_CANCEL_ID,
-                GP_PICK_CANCEL,
-                ButtonStyle::Secondary,
-                false,
-            ),
-        ]),
-    ]
-}
-
-/// The categories ticked in the picker's menu, from its option values.
-pub fn gp_picked<'a>(values: impl IntoIterator<Item = &'a str>) -> Vec<GpCategory> {
-    values
-        .into_iter()
-        .filter_map(GpCategory::from_key)
-        .collect()
-}
-
 /// A user written into message text.
 pub(in crate::gp) fn mention(id: &UserRef) -> String {
     Mention::User(id.clone()).to_string()
@@ -1095,15 +1003,6 @@ pub(in crate::gp) fn field(
         name: name.into(),
         value: value.into(),
         inline,
-    }
-}
-
-pub(in crate::gp) fn gp_pick_embed(text: &str) -> Card {
-    Card {
-        title: Some(GP_PICK_TITLE.to_string()),
-        description: Some(text.to_string()),
-        colour: Some(colour::FOOYOO),
-        ..Card::default()
     }
 }
 
@@ -1148,8 +1047,10 @@ pub fn gp_help_embed() -> Card {
 pub fn gp_rules_embed() -> Card {
     Card {
         title: Some(GP_TITLE.to_string()),
-        description: Some(GP_RULES_TEXT.to_string()),
-        fields: vec![field(GP_HOW_TO_TITLE, GP_HOW_TO, false)],
+        // One text: the how-to is longer than Discord lets a field be.
+        description: Some(format!(
+            "{GP_RULES_TEXT}\n\n**{GP_HOW_TO_TITLE}**\n{GP_HOW_TO}"
+        )),
         colour: Some(colour::FOOYOO),
         ..Card::default()
     }
@@ -1202,6 +1103,27 @@ pub fn gp_warning_text(w: &GpWindowWarning) -> String {
         "{GP_WINDOW_WARNING} **{}** — {} {GP_WINDOW_WARNING_IN} <t:{}:R>",
         w.prompt, w.count, w.closes_at
     )
+}
+
+/// Tells the room who is out for sending no song. `None` when nobody is.
+pub fn gp_dropped_text(closed: &GpWindowClosed) -> Option<String> {
+    if closed.dropped.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = closed
+        .dropped
+        .iter()
+        .map(|user| mention(&user.to_ref()))
+        .collect();
+    let back = if closed.wrong_prompt {
+        "`/aa join` brings you back in for the next round."
+    } else {
+        "The next rounds won't wait for you. Send a song with `/aa submit` or run `/aa join` to come back in."
+    };
+    Some(format!(
+        "👋 Out for not sending a song: {}. {back}",
+        names.join(", ")
+    ))
 }
 
 /// The song message: prompt, title and what to do. Never the submitter.
@@ -1531,39 +1453,6 @@ mod tests {
         GP_QUEUE_CLEARED, GP_STARTED, GP_STARTED_NO_RESULTS, GP_STARTED_REVEAL_SONG,
     };
     use std::time::Duration;
-
-    #[test]
-    fn wrong_prompt_picker_shows_all_themes_and_remembers_picks() {
-        let rows = wrong_prompt_pick_components(&[]);
-        let [Row::Select(menu), Row::Buttons(buttons)] = rows.as_slice() else {
-            panic!("expected a theme menu and its Start/Cancel buttons");
-        };
-        assert_eq!(menu.id, GP_PICK_MENU_ID);
-        assert_eq!(menu.max, Some(12));
-        assert_eq!(menu.options.len(), 12);
-        assert!(buttons
-            .iter()
-            .any(|button| button.id == GP_PICK_START_ID && button.disabled));
-
-        let picked = &WrongPromptTheme::ALL[1..3];
-        let rows = wrong_prompt_pick_components(picked);
-        let [Row::Select(menu), Row::Buttons(buttons)] = rows.as_slice() else {
-            panic!("expected a theme menu and its Start/Cancel buttons");
-        };
-        let defaults: Vec<_> = menu
-            .options
-            .iter()
-            .filter(|option| option.default)
-            .map(|option| option.value.as_str())
-            .collect();
-        assert_eq!(
-            defaults,
-            picked.iter().map(|theme| theme.key()).collect::<Vec<_>>()
-        );
-        assert!(buttons
-            .iter()
-            .any(|button| button.id == GP_PICK_START_ID && !button.disabled));
-    }
 
     #[test]
     fn wrong_prompt_final_names_joint_winners() {

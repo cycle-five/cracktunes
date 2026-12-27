@@ -506,16 +506,16 @@ pub const INVITE_URL: &str = "https://discord.com/oauth2/authorize?client_id=111
 pub const GP_TITLE: &str = "🎭 Aux Anonymous";
 pub const GP_RULES_TEXT: &str = "The host picks where the prompts come from: one category, several ticked from a menu, or 🎲 Random (the default), which takes each round's prompt from a different category. Each round the bot posts a prompt and everyone in the voice channel secretly submits a song for it. The songs then play one by one: guess whose is whose, and 👍 the ones you like. Submitters are revealed at the end of each round (or, with `reveal:song`, as each song ends), and every round ends with its results: each song, whose it was, who got it, and the scores.";
 pub const GP_HOW_TO_TITLE: &str = "How to play";
-pub const GP_HOW_TO: &str = "• `/aa start [category] [rounds] [timer] [reveal]` — start in your voice channel (default 5 rounds, 3 minutes to submit; `reveal:song` names each submitter as their song ends instead of at the end of the round; `results:false` skips the round-results embed)\n• `/aa submit <song>` — your song for the current prompt; only you see the reply; submitting again replaces it\n• The window closes on the timer, as soon as everyone in the voice channel is in, or when the host runs `/aa close`\n• While a song plays: pick who submitted it from the dropdown (you can change your pick until it ends) and tap 👍 if you like it\n• `/aa skip` — host ends the current song · `/aa voteskip` — a majority ends it, or pulls it outright if it is your own (votes are anonymous) · `/aa votefull` — a majority hears it in full · `/aa status` — where things stand · `/aa end` — abort\n• You need to be in the game's voice channel, and to have submitted a song, to guess, 👍 or vote\n\n**Scoring:** +100 for a correct guess · +100 if nobody guesses you · +10 for every 👍 your song gets · +50 if the room votes to hear your song in full. Up to 25 people per round.\n\nBy default each song plays as a 45-second clip starting 30 seconds in, so a round moves; `/aa start ... clips:false` plays them whole, and `clip_start`/`clip_length` tune the clip when clips are on.";
+pub const GP_HOW_TO: &str = "• `/aa start` — open a game in your voice channel: pick the mode, change the settings (default 5 rounds, 3 minutes to submit) and press **Start**. `results:false` skips the round-results embed\n• `/aa submit <song>` — your song for the current prompt; only you see the reply; submitting again replaces it\n• The window closes on the timer, as soon as everyone still playing is in, or when the host runs `/aa close`. Send no song and the next rounds don't wait for you; `/aa submit` or `/aa join` brings you back\n• While a song plays: pick who submitted it from the dropdown (you can change your pick until it ends) and tap 👍 if you like it\n• `/aa skip` — host ends the current song · `/aa voteskip` — a majority ends it, or pulls it outright if it is your own (votes are anonymous) · `/aa votefull` — a majority hears it in full · `/aa status` — where things stand · `/aa end` — abort\n• You need to be in the game's voice channel, and to have submitted a song, to guess, 👍 or vote\n\n**Scoring:** +100 for a correct guess · +100 if nobody guesses you · +10 for every 👍 your song gets · +50 if the room votes to hear your song in full. Up to 25 people per round.\n\nBy default each song plays as a 45-second clip starting 30 seconds in, so a round moves; the clip menu can play them whole, and `/aa start clip_start:…` moves where the clip starts.";
 pub const GP_HELP_TITLE: &str = "🎭 Aux Anonymous · How to play";
-pub const GP_HELP_TEXT: &str = "Everyone in your voice channel plays. Join it, then run `/aa start` and choose a **mode**, then a category or theme.
+pub const GP_HELP_TEXT: &str = "Join a voice channel and run `/aa start`. Pick a **mode**, change its settings if you like, and press **Start**.
 
 **🎭 Classic** (the default)
-Each round the bot posts a prompt, and everyone secretly sends a song for it with `/aa submit`. The songs then play one by one. While a song plays, pick who you think sent it from the dropdown, 👍 the ones you like, and 💾 save any you want to keep (`/aa saved` queues them later). Submitters are revealed at the end of the round, or after each song with `reveal:song`.
+Each round the bot posts a prompt, and everyone secretly sends a song for it with `/aa submit`. The songs then play one by one. While a song plays, pick who you think sent it from the dropdown, 👍 the ones you like, and 💾 save any you want to keep (`/aa saved` queues them later). Submitters are revealed at the end of the round, or after each song if the host picks that. Send no song and the next rounds don't wait for you, until you send one again.
 **Scoring:** +100 for each right guess · +100 if nobody guesses your song · +10 for each 👍 · +50 if the room votes to hear your song in full.
 
 **🕵️ Wrong Prompt** (4 to 25 players)
-Each round, press **See my prompt** to read your prompt in private. Everyone gets the same prompt except one player, who gets a different but similar one, and nobody is told who. Send a song for your prompt with `/aa submit`. The songs play as anonymous numbered clips, then you get 20 seconds to discuss and 20 seconds to vote in private: which clip came from the other prompt? The end of the round shows both prompts and the votes. Keep your prompt's wording to yourself!
+Press **Join** before it starts, or run `/aa join` later to come in from the next round. Each round, press **See my prompt** to read your prompt in private. Everyone gets the same prompt except one player, who gets a different but similar one, and nobody is told who. Send a song for your prompt with `/aa submit`. The songs play as anonymous numbered clips, then you get 20 seconds to discuss and 20 seconds to vote in private: which clip came from the other prompt? The end of the round shows both prompts and the votes. Keep your prompt's wording to yourself! Send no song and you're out until you `/aa join` again.
 **Scoring:** +1 for a vote on the right clip · +2 for the player with the other prompt if they aren't caught (to catch them, their clip needs more votes than any other).
 A round is replayed with a fresh pair of prompts if too few songs could be heard, the other prompt's player sent nothing, or nobody voted.
 
@@ -524,21 +524,13 @@ Each round shows a fact from this server's queue history about one person in the
 **Scoring:** +100 for each right guess · +100 to the person it was about if they were guessed at and nobody got it.
 
 **Commands**
-• `/aa start` starts a game. Options: `mode`, `category`, `rounds`, `timer`, `clips`, `clip_start`, `clip_length`, `reveal`, `results`
+• `/aa start` sets up a game. Options, all optional: `mode`, `category`, `rounds`, `timer`, `clips`, `clip_start`, `clip_length`, `reveal`, `results`
 • `/aa submit <song>` sends your song, or replaces it. Only you see the reply.
+• `/aa join` joins a game, also after it has started.
 • Submissions close on the timer, when everyone has sent a song, or when the host runs `/aa close`.
 • `/aa skip` (host) ends the current song · `/aa voteskip` votes to end it · `/aa votefull` votes to hear it in full (Classic)
 • `/aa status` shows where things stand · `/aa end` ends the game · `/aa saved` queues the songs you saved
 • `/aa help` shows this message";
-pub const GP_PICK_TITLE: &str = "☑️ Pick the categories";
-pub const GP_PICK_TEXT: &str = "Tick the categories to draw prompts from, then press **Start**. Each round's prompt comes from a different one of them.";
-pub const GP_PICK_PLACEHOLDER: &str = "Categories to draw prompts from";
-pub const GP_PICK_START: &str = "Start";
-pub const GP_PICK_CANCEL: &str = "Cancel";
-pub const GP_PICK_CHOSEN: &str = "✅ Starting with";
-pub const GP_PICK_CANCELLED: &str = "Cancelled — no game started.";
-pub const GP_PICK_TIMED_OUT: &str = "⏳ Nobody pressed Start, so no game was started.";
-pub const GP_PICK_NOT_HOST: &str = "🙅 Only whoever ran `/aa start` can pick the categories.";
 pub const GP_STARTED: &str = "🎭 Game on!";
 pub const GP_STARTED_ROUNDS: &str = "rounds of";
 pub const GP_STARTED_TIMER: &str = "to submit each round.";
@@ -551,8 +543,7 @@ pub const GP_PROMPT_HOW_TO_TITLE: &str = "How";
 pub const GP_PROMPT_HOW_TO: &str =
     "`/aa submit <song>` — one song each, only you see the reply, submitting again replaces it.";
 pub const GP_PROMPT_CLOSES_TITLE: &str = "Submissions close";
-pub const GP_PROMPT_CLOSES_EARLY: &str =
-    "— or as soon as everyone in the voice channel has submitted.";
+pub const GP_PROMPT_CLOSES_EARLY: &str = "— or as soon as everyone still playing has submitted.";
 pub const GP_WINDOW_WARNING: &str = "⏳ 30 seconds left!";
 pub const GP_WINDOW_WARNING_IN: &str = "in so far, closing";
 pub const GP_WINDOW_CLOSED: &str = "🔒 Submissions closed —";

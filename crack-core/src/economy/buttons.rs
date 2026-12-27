@@ -496,6 +496,7 @@ mod tests {
             crate::rooms::ids::ROOM_PREFIX,
             crate::rooms::ids::ROOM_MODAL_PREFIX,
             crate::commands::music::gp::GP_CUSTOM_ID_PREFIX,
+            crack_gp::gp::LOBBY_CUSTOM_ID_PREFIX,
             crate::messaging::buttons::NP_PREFIX,
             crate::messaging::queue_panel::Q_PREFIX,
         ];

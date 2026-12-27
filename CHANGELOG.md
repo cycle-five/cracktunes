@@ -23,6 +23,13 @@ checks both.
   `/aa statistic allow:true`, because its answers show who queued what, which
   the bot otherwise keeps out of channels. `/aa statistic allow:false` turns it
   off again and ends a running game. It needs a database.
+- `/aa start` opens a **lobby**: pick the mode with a button, change its
+  settings from menus, then press **Start**. Its options still work and fill
+  the settings in.
+- Wrong Prompt is **opt-in**. Players press **Join** in the lobby, and only they
+  get a prompt, so a busy voice channel no longer pulls everyone in.
+- `/aa join` joins a game from the lobby or after it has started. In Wrong
+  Prompt you come in from the next round.
 
 ### Changed
 
@@ -37,6 +44,17 @@ checks both.
   treats them as new commands.
 - A new list of saved songs is a playlist named "Aux Anonymous saved". A list
   you already have keeps its name, "GP saved", and its songs.
+- Wrong Prompt gives 180 seconds to send a song by default, like Classic. It
+  was 90.
+- Sending no song puts you out of the game, and the room is told who is out.
+  In Wrong Prompt you get no more prompts until you `/aa join` again. In Classic
+  the next rounds don't wait for you until you send a song or run `/aa join`. If
+  it would leave Wrong Prompt with fewer than four players, the round is
+  replayed once before anyone is dropped.
+
+### Fixed
+
+- The how-to-play card of a bare `!aa` was too long for Discord to accept.
 
 ## v0.62.1 (2026-12-26)
 
