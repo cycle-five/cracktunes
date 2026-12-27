@@ -9,7 +9,7 @@ migrated database at DATABASE_URL:
     SQLX_OFFLINE=false SQLX_OFFLINE_DIR="$out" \
         cargo build -p crack-core --all-targets --features db-tests
     SQLX_OFFLINE=false SQLX_OFFLINE_DIR="$out" \
-        cargo build -p crack-economy --all-targets --features db-tests,crack-coin
+        cargo build -p crack-economy --all-targets --features db-tests
     SQLX_OFFLINE=false SQLX_OFFLINE_DIR="$out" \
         cargo build -p crack-rooms --all-targets --features db-tests
     SQLX_OFFLINE=false SQLX_OFFLINE_DIR="$out" \

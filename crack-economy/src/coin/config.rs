@@ -51,6 +51,19 @@ fn present(value: Option<&str>) -> Option<&str> {
     value.filter(|v| !v.trim().is_empty())
 }
 
+/// Whether this deployment set CrackCoin up. `/wallet` and the dashboard's
+/// switch exist only then: every build carries CrackCoin, and a self-hosted bot
+/// without a key should not offer a feature it can't run. The values may still
+/// be wrong; that is `CoinState::Off`, which `/wallet` explains.
+pub fn is_configured() -> bool {
+    let get = |var: &str| std::env::var(var).ok();
+    both_set(get(KEYPAIR_VAR).as_deref(), get(MINT_VAR).as_deref())
+}
+
+fn both_set(keypair: Option<&str>, mint: Option<&str>) -> bool {
+    present(keypair).is_some() && present(mint).is_some()
+}
+
 impl CoinConfig {
     pub fn from_values(
         keypair: Option<&str>,
@@ -115,6 +128,16 @@ mod tests {
             CoinConfig::from_values(Some(&kp), Some(""), None).err(),
             Some(CoinOff::NotConfigured("CRACK_COIN_MINT"))
         );
+    }
+
+    #[test]
+    fn configured_means_both_required_variables_are_set() {
+        assert!(both_set(Some("key"), Some("mint")));
+        assert!(!both_set(None, Some("mint")));
+        assert!(!both_set(Some("key"), None));
+        // Compose passes an unset variable through as an empty one.
+        assert!(!both_set(Some(""), Some("")));
+        assert!(!both_set(Some("key"), Some(" ")));
     }
 
     #[test]

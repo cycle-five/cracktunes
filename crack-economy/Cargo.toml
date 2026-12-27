@@ -12,11 +12,10 @@ repository = "https://github.com/cycle-five/cracktunes"
 workspace = ".."
 
 [features]
-crack-coin = ["dep:crack-coin"]
 # Tests that need a live postgres at DATABASE_URL: see docs/testing.md.
 db-tests = []
 # The features a cargo-mutants run needs, valid on any one crate: see .cargo/mutants.toml.
-mutation-testing = ["db-tests", "crack-coin"]
+mutation-testing = ["db-tests"]
 
 [dependencies]
 async-trait = "0.1"
@@ -26,7 +25,7 @@ rand = "0.10"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 uuid = "1"
-crack-coin = { git = "https://github.com/cycle-five/crack-coin", tag = "v0.1.0", optional = true }
+crack-coin = { git = "https://github.com/cycle-five/crack-coin", tag = "v0.1.0" }
 crack-common = { path = "../crack-common" }
 crack-types = { path = "../crack-types" }
 tracing = { workspace = true }

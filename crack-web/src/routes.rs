@@ -3053,7 +3053,7 @@ mod test {
                 preflight: vec![],
                 announce_findings: None,
                 log_findings: None,
-                coin_build: false,
+                coin_configured: false,
                 coin_withdrawals: false,
             };
         }

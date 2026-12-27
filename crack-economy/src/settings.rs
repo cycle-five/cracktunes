@@ -280,7 +280,7 @@ pub struct EconomyConfig {
     /// Where the economy's public log goes. Off (no lines) until set.
     pub log_channel_id: Option<ChannelId>,
     /// Whether members may turn credits into CrackCoin here. Off by default;
-    /// only a coin build ever reads it, but every build keeps it.
+    /// only a bot with CrackCoin set up reads it, but every bot keeps it.
     pub coin_withdrawals: bool,
     /// Opaque passthrough of top-level fields a later release owns. This
     /// build neither reads nor validates them; it only keeps them, so a

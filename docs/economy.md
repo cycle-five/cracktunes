@@ -578,8 +578,7 @@ than you hold. Opted-out members can't play.
 
 ## CrackCoin
 
-Optional, and only in a build made with the `crack-coin` feature (the `-coin`
-image). Members can turn credits into CrackCoin, a worthless token on Solana's
+Optional, and off until the bot has a CrackCoin key and mint. Members can turn credits into CrackCoin, a worthless token on Solana's
 devnet test network, 1 credit for 1 coin, and see it in a crypto wallet. It
 never touches real money or mainnet. Admins turn it on per server with
 "CrackCoin withdrawals" on the dashboard's economy page (the economy must be on

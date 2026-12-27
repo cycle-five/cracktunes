@@ -8,14 +8,13 @@
 # because a flag could clash with `profile` below.
 test_tool = "nextest"
 
-# The database tests and CrackCoin are behind features that are off by
-# default. Without them the code those tests cover would show every mutant as
+# The database tests are behind a feature that is off by default. Without it
+# the code those tests cover would show every mutant as
 # missed, for the wrong reason.
 #
 # 🔑 One umbrella feature, `mutation-testing`, that every crate defines: in
-# crack-core, crack-economy and cracktunes it turns on `db-tests` and
-# `crack-coin`, in crack-rooms, crack-guild, crack-music, crack-gp, crack-voting and crack-test-db `db-tests`, and
-# elsewhere nothing. cargo-mutants passes
+# the crates with database tests it turns on `db-tests`, and elsewhere
+# nothing. cargo-mutants passes
 # `--features` to EVERY cargo call, including the per-crate ones (each mutant
 # builds and tests only its own crate, below). cargo rejects a feature that no
 # selected crate has, so `db-tests` on its own would make every mutant in

@@ -36,9 +36,9 @@ The same run with the database tests, as CI does it:
 
 ```bash
 cargo nextest run --profile ci --workspace \
-  --features crack-core/db-tests,cracktunes/db-tests,crack-voting/db-tests,crack-core/crack-coin,crack-test-db/db-tests,crack-economy/db-tests,crack-economy/crack-coin,crack-rooms/db-tests,crack-guild/db-tests,crack-music/db-tests,crack-gp/db-tests
+  --features crack-core/db-tests,cracktunes/db-tests,crack-voting/db-tests,crack-test-db/db-tests,crack-economy/db-tests,crack-rooms/db-tests,crack-guild/db-tests,crack-music/db-tests,crack-gp/db-tests
 cargo test --doc --workspace \
-  --features crack-core/db-tests,cracktunes/db-tests,crack-voting/db-tests,crack-core/crack-coin,crack-test-db/db-tests,crack-economy/db-tests,crack-economy/crack-coin,crack-rooms/db-tests,crack-guild/db-tests,crack-music/db-tests,crack-gp/db-tests
+  --features crack-core/db-tests,cracktunes/db-tests,crack-voting/db-tests,crack-test-db/db-tests,crack-economy/db-tests,crack-rooms/db-tests,crack-guild/db-tests,crack-music/db-tests,crack-gp/db-tests
 ```
 
 The dev profile is tuned for rebuilds: `debug = "line-tables-only"` for the
@@ -71,9 +71,7 @@ a crate can use it once it has `crate::test_db`, because the expansion calls it:
 To run them, start a postgres and turn the feature on. The feature lives in
 each package that has such tests, so a workspace run names all nine
 (`crack-core`, `cracktunes`, `crack-voting`, `crack-test-db`, `crack-economy`,
-`crack-rooms`, `crack-guild`, `crack-music`, `crack-gp`),
-plus `crack-core/crack-coin` and `crack-economy/crack-coin` for the CrackCoin
-tests:
+`crack-rooms`, `crack-guild`, `crack-music`, `crack-gp`):
 
 ```bash
 docker run -d --rm --name crack-pg -p 127.0.0.1:5432:5432 \
@@ -81,7 +79,7 @@ docker run -d --rm --name crack-pg -p 127.0.0.1:5432:5432 \
   --tmpfs /var/lib/postgresql/data:size=4g postgres:16-alpine
 
 cargo nextest run --workspace \
-  --features crack-core/db-tests,cracktunes/db-tests,crack-voting/db-tests,crack-core/crack-coin,crack-test-db/db-tests,crack-economy/db-tests,crack-economy/crack-coin,crack-rooms/db-tests,crack-guild/db-tests,crack-music/db-tests,crack-gp/db-tests
+  --features crack-core/db-tests,cracktunes/db-tests,crack-voting/db-tests,crack-test-db/db-tests,crack-economy/db-tests,crack-rooms/db-tests,crack-guild/db-tests,crack-music/db-tests,crack-gp/db-tests
 ```
 
 `DATABASE_URL` defaults to `postgresql://postgres:mysecretpassword@localhost:5432/postgres`.
@@ -173,7 +171,7 @@ cargo install cargo-llvm-cov --version 0.9.1 --locked
 cargo install cargo-nextest --version 0.9.149 --locked
 rustup component add llvm-tools-preview
 cargo llvm-cov nextest --profile ci --workspace \
-  --features crack-core/db-tests,cracktunes/db-tests,crack-voting/db-tests,crack-core/crack-coin,crack-test-db/db-tests,crack-economy/db-tests,crack-economy/crack-coin,crack-rooms/db-tests,crack-guild/db-tests,crack-music/db-tests,crack-gp/db-tests \
+  --features crack-core/db-tests,cracktunes/db-tests,crack-voting/db-tests,crack-test-db/db-tests,crack-economy/db-tests,crack-rooms/db-tests,crack-guild/db-tests,crack-music/db-tests,crack-gp/db-tests \
   --lcov --output-path lcov.info
 ```
 
@@ -437,8 +435,8 @@ the directory you called it in.
   `gitignore = true` (so `.env` stays out of the copies). The wrapper sets
   `NEXTEST_PROFILE=mutants`, `CRACK_MUTANTS=1` and `SQLX_OFFLINE=true`.
 - **Each mutant runs its own crate's tests,** with `mutation-testing`, which
-  every member except `crack-test-macros` defines: `db-tests` and `crack-coin`
-  where a crate has them, nothing elsewhere (🪤 a new member needs it too). A
+  every member except `crack-test-macros` defines: `db-tests`
+  where a crate has it, nothing elsewhere (🪤 a new member needs it too). A
   `crack-core` mutant that only a `cracktunes` or `crack-web` test would catch
   shows as missed.
   Leave the unmutated baseline on (no `--baseline skip`): with a dead
