@@ -10,6 +10,56 @@ checks both.
 
 ## Unreleased
 
+## v0.64.0 (2026-12-28)
+
+### Added
+
+- **Guess the Statistic**, a third mode of Aux Anonymous
+  (`/aa start mode:Guess the Statistic`). Each round shows a fact from the
+  server's queue history, such as who has queued the most songs, whose most
+  queued artist it is or who skips the most, and players guess which person in
+  the voice channel it is about. There are no songs to send, and music keeps
+  playing. It needs at least three people in the channel with queue history on
+  the server.
+- The mode is **off** on every server until someone with Manage Server runs
+  `/aa statistic allow:true`, because its answers show who queued what, which
+  the bot otherwise keeps out of channels. `/aa statistic allow:false` turns it
+  off again and ends a running game. It needs a database.
+- `/aa start` opens a **lobby**: pick the mode with a button, change its
+  settings from menus, then press **Start**. Its options still work and fill
+  the settings in.
+- Wrong Prompt is **opt-in**. Players press **Join** in the lobby, and only they
+  get a prompt, so a busy voice channel no longer pulls everyone in.
+- `/aa join` joins a game from the lobby or after it has started. In Wrong
+  Prompt you come in from the next round.
+
+### Changed
+
+- The party game `/gp` is now **Aux Anonymous**, and its command is `/aa`
+  (#718): `/aa start`, `/aa submit` and so on. Its cards, its help and the
+  dashboard use the new name, and the mode "Classic GP" is now "Classic".
+- `/auxanonymous` is the same command under its full name, so the game can be
+  found by name in Discord's command list. `/gp` still works too.
+- The command metrics count each name on its own: `aa start`,
+  `auxanonymous start` and `gp start` are separate `command` values. A chart or
+  alert that filters on `gp` has to include all three.
+- A server that limited `/gp` to some roles or channels under Server Settings →
+  Integrations has to set the same limits on `/aa` and `/auxanonymous`: Discord
+  treats them as new commands.
+- A new list of saved songs is a playlist named "Aux Anonymous saved". A list
+  you already have keeps its name, "GP saved", and its songs.
+- Wrong Prompt gives 180 seconds to send a song by default, like Classic. It
+  was 90.
+- Sending no song puts you out of the game, and the room is told who is out.
+  In Wrong Prompt you get no more prompts until you `/aa join` again. In Classic
+  the next rounds don't wait for you until you send a song or run `/aa join`. If
+  fewer than four songs come in for Wrong Prompt, the round is replayed once
+  before anyone is dropped.
+
+### Fixed
+
+- The how-to-play card of a bare `!aa` was too long for Discord to accept.
+
 ## v0.63.0 (2026-12-26)
 
 ### Upgrading

@@ -3,8 +3,8 @@
 //! the `Data`-shaped helpers the delivery tests share. The game's own rules are
 //! tested in `test.rs`, which has no `Data`.
 use super::commands::{
-    defer_if_slow, gp, gp_category_suggestions, gp_start, refuse_gp, GpCategoryChoice,
-    GpCategorySelection, GpModeChoice, GpRevealChoice, GP_SUBMIT_DEFER_AFTER,
+    defer_if_slow, gp, gp_category_suggestions, gp_lobby_mode, gp_start, refuse_gp,
+    GpCategoryChoice, GpCategorySelection, GpModeChoice, GpRevealChoice, GP_SUBMIT_DEFER_AFTER,
 };
 use super::playback::{gp_played, gp_played_at_end};
 use super::*;
@@ -179,6 +179,8 @@ fn blocklist_matches_registry() {
     }
     // The game has its own `/gp voteskip`; the music one bypasses the majority.
     assert!(GP_BLOCKED_COMMANDS.contains(&"voteskip"));
+    assert!(!GP_BLOCKED_COMMANDS.contains(&"aa"));
+    assert!(!GP_BLOCKED_COMMANDS.contains(&"auxanonymous"));
     assert!(!GP_BLOCKED_COMMANDS.contains(&"gp"));
     // `resume` used to be left off deliberately, as an escape hatch for a
     // queue somebody had paused. The playback lease withdrew that: `/resume`
@@ -205,8 +207,10 @@ fn blocklist_matches_registry() {
         );
     }
     for sub in &gp().subcommands {
-        let qualified = format!("gp {}", sub.name);
-        assert!(!GP_BLOCKED_COMMANDS.contains(&qualified.as_str()));
+        for name in ["aa", "auxanonymous", "gp"] {
+            let qualified = format!("{name} {}", sub.name);
+            assert!(!GP_BLOCKED_COMMANDS.contains(&qualified.as_str()));
+        }
     }
 }
 
@@ -215,10 +219,15 @@ fn command_registration() {
     let all = crate::commands::all_commands();
     let registered = crate::commands::commands_to_register();
     for list in [&all, &registered] {
-        assert!(list.iter().any(|c| c.name == "gp"), "gp not registered");
-        // `gp` is registered on its own, not by chaining `game_commands()`:
+        for name in ["aa", "auxanonymous", "gp"] {
+            assert!(list.iter().any(|c| c.name == name), "{name} not registered");
+        }
+        // Discord takes at most 100 global slash commands.
+        let slash = list.iter().filter(|c| c.slash_action.is_some()).count();
+        assert!(slash <= 100, "{slash} slash commands");
+        // The game is registered on its own, not by chaining `game_commands()`:
         // rolldice is deliberately still unregistered, and pulling it in as
-        // a side effect of shipping `gp` is the mistake this guards against.
+        // a side effect of shipping it is the mistake this guards against.
         assert!(
             !list.iter().any(|c| c.name == "rolldice"),
             "rolldice must stay unregistered"
@@ -231,10 +240,24 @@ fn command_registration() {
         assert!(coinflips[0].parameters.iter().any(|p| p.name == "bet"));
     }
 
+    // The other names are the same game: every subcommand, nothing else.
     let cmd = gp();
+    assert_eq!(cmd.name, "aa");
+    assert!(!cmd.hide_in_help);
+    let subs = |c: &crate::Command| -> Vec<String> {
+        c.subcommands.iter().map(|s| s.name.to_string()).collect()
+    };
+    for (other, name) in [(gp_full_name(), "auxanonymous"), (gp_old_name(), "gp")] {
+        assert_eq!(other.name, name);
+        assert!(other.hide_in_help, "{name}: /help lists the game once");
+        assert!(other.guild_only, "{name}");
+        assert!(other.slash_action.is_some() && other.prefix_action.is_some());
+        assert_eq!(subs(&other), subs(&cmd), "{name}");
+    }
+
     assert_eq!(cmd.category.as_deref(), Some("Games"));
     assert!(cmd.guild_only);
-    assert!(cmd.aliases.iter().any(|a| a == "guiltypleasure"));
+    assert_eq!(*cmd.aliases, ["guiltypleasure"]);
     assert!(cmd.slash_action.is_some() && cmd.prefix_action.is_some());
 
     let mut names: Vec<&str> = cmd.subcommands.iter().map(|c| c.name.as_ref()).collect();
@@ -242,7 +265,17 @@ fn command_registration() {
     assert_eq!(
         names,
         vec![
-            "close", "end", "help", "saved", "skip", "start", "status", "submit", "votefull",
+            "close",
+            "end",
+            "help",
+            "join",
+            "saved",
+            "skip",
+            "start",
+            "statistic",
+            "status",
+            "submit",
+            "votefull",
             "voteskip"
         ]
     );
@@ -277,6 +310,16 @@ fn command_registration() {
         if sub.name == "voteskip" || sub.name == "votefull" {
             assert!(sub.ephemeral, "{} replies must be ephemeral", sub.name);
         }
+        if sub.name == "join" {
+            assert!(sub.ephemeral, "the lobby's card already shows who is in");
+        }
+        if sub.name == "statistic" {
+            assert_eq!(
+                sub.required_permissions,
+                ::serenity::all::Permissions::MANAGE_GUILD,
+                "it opens the server's history to a game"
+            );
+        }
         if sub.name == "start" {
             let params: Vec<&str> = sub.parameters.iter().map(|p| p.name.as_ref()).collect();
             assert_eq!(
@@ -297,9 +340,10 @@ fn command_registration() {
             let reveal = sub.parameters.iter().find(|p| p.name == "reveal").unwrap();
             assert_eq!(reveal.choices.len(), 2, "after each song, or at the end");
             let mode = sub.parameters.iter().find(|p| p.name == "mode").unwrap();
-            assert_eq!(mode.choices.len(), 2);
-            assert_eq!(mode.choices[0].name, "Classic GP");
+            assert_eq!(mode.choices.len(), 3);
+            assert_eq!(mode.choices[0].name, "Classic");
             assert_eq!(mode.choices[1].name, "Wrong Prompt");
+            assert_eq!(mode.choices[2].name, "Guess the Statistic");
             assert!(sub.parameters[1].choices.is_empty());
             assert!(sub.parameters[1].autocomplete_callback.is_some());
             // Nothing is required; everything has a default.
@@ -483,7 +527,7 @@ fn the_gp_choices_keep_their_names() {
 fn gp_start_keeps_its_description() {
     assert_eq!(
         gp_start().description.as_deref(),
-        Some("Start a game in your voice channel: pick a category, rounds, and the submission timer.")
+        Some("Set up a game in your voice channel: pick the mode, change its settings, start.")
     );
 }
 
@@ -539,4 +583,38 @@ async fn a_slow_submit_is_deferred_inside_discords_deadline() {
     assert!(GP_SUBMIT_DEFER_AFTER < Duration::from_secs(3));
     // One search, not two: the whole thing took the search's five seconds.
     assert_eq!(start.elapsed(), Duration::from_secs(5));
+}
+
+/// `/aa start` alone asks for the mode; an option that settles it skips that.
+#[test]
+fn the_lobby_opens_on_the_mode_the_options_settle() {
+    use crack_gp::gp::LobbyMode;
+    let theme = GpCategorySelection::WrongPrompt(WrongPromptTheme::ALL[0]);
+    let car = GpCategorySelection::Classic(GpCategory::Car);
+    let any = GpCategorySelection::Random;
+    for (mode, category, expected) in [
+        (None, None, None),
+        (None, Some(any), None),
+        (None, Some(theme), Some(LobbyMode::WrongPrompt)),
+        (None, Some(car), Some(LobbyMode::Classic)),
+        (
+            Some(GpModeChoice::WrongPrompt),
+            Some(any),
+            Some(LobbyMode::WrongPrompt),
+        ),
+        (
+            Some(GpModeChoice::Statistic),
+            None,
+            Some(LobbyMode::Statistic),
+        ),
+    ] {
+        assert_eq!(gp_lobby_mode(mode, category).unwrap(), expected);
+    }
+    for (mode, category) in [
+        (GpModeChoice::Classic, theme),
+        (GpModeChoice::WrongPrompt, car),
+        (GpModeChoice::Statistic, any),
+    ] {
+        assert!(gp_lobby_mode(Some(mode), Some(category)).is_err());
+    }
 }

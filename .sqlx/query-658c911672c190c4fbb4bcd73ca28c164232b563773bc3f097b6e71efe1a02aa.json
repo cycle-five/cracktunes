@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT name FROM playlist WHERE user_id = $1 AND name LIKE 'GP saved%'",
+  "query": "SELECT name FROM playlist WHERE user_id = $1 AND name LIKE 'Aux Anonymous saved%'",
   "describe": {
     "columns": [
       {
@@ -18,5 +18,5 @@
       false
     ]
   },
-  "hash": "4bbec3b01649ff89c8234a06f941d3d2b2dfe2a6477fa480bc86827a0747577b"
+  "hash": "658c911672c190c4fbb4bcd73ca28c164232b563773bc3f097b6e71efe1a02aa"
 }

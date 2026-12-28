@@ -156,7 +156,9 @@ async fn finishlyrics_start(
     })?;
     let guild = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
     let data = ctx.data();
-    if data.playback_owner(guild) != PlaybackOwner::Free {
+    // Guess the Statistic leaves playback free, but it is still a game.
+    if data.playback_owner(guild) != PlaybackOwner::Free || data.gp_stat_games.contains_key(&guild)
+    {
         return Err(CrackedError::GameInProgress.into());
     }
 

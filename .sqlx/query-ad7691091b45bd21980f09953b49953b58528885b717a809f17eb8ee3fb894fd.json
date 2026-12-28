@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT p.user_id,\n                  count(*) AS \"songs!\",\n                  coalesce(sum(m.duration), 0)::bigint AS \"seconds!\"\n           FROM play_log p\n           JOIN metadata m ON m.id = p.metadata_id\n           WHERE p.guild_id = $1 AND p.user_id = ANY($2)\n           GROUP BY p.user_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "user_id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "songs!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "seconds!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8Array"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "ad7691091b45bd21980f09953b49953b58528885b717a809f17eb8ee3fb894fd"
+}

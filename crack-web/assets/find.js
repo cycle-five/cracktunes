@@ -15,7 +15,7 @@
   const KEY = "crack.find.sources";
   const NAMES = { queue: "Queue", history: "History", youtube: "YouTube", soundcloud: "SoundCloud" };
   const STATUS = {
-    hidden: "Hidden while a Guilty Pleasure game is on.",
+    hidden: "Hidden while an Aux Anonymous game is on.",
     no_database: "This bot keeps no history.",
     failed: "did not answer.",
     timed_out: "took too long.",
@@ -60,7 +60,7 @@
   // Why the add buttons are off, from the live state; null when they are on.
   function addBlocked() {
     const s = dash.state();
-    if (s.view && s.view.state === "hidden") return "A Guilty Pleasure game is on — the queue is locked.";
+    if (s.view && s.view.state === "hidden") return "An Aux Anonymous game is on — the queue is locked.";
     if (s.plan !== "premium") return "Adding from the dashboard is a premium feature.";
     if (!s.can_control) return "Join the bot's voice channel to add tracks.";
     return null;
@@ -128,7 +128,7 @@
     else if (result === "expired") { dash.say("Those results expired — search again."); results.replaceChildren(); }
     else if (result === "not_allowed") dash.say("Join the bot's voice channel to add tracks.");
     else if (result === "premium_required") dash.say("Adding from the dashboard is a premium feature.");
-    else if (result === "game_in_progress") dash.say("A Guilty Pleasure game is on — the queue is locked.");
+    else if (result === "game_in_progress") dash.say("An Aux Anonymous game is on — the queue is locked.");
     else if (result === "not_playing") dash.say("The bot is not in a voice channel.");
     else if (result === "too_many") dash.say("Slow down a little.");
     else if (result === "failed") dash.say("That track could not be queued.");

@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT DISTINCT ON (p.user_id) p.user_id, m.title\n           FROM play_log p\n           JOIN metadata m ON m.id = p.metadata_id\n           WHERE p.guild_id = $1 AND p.user_id = ANY($2)\n           ORDER BY p.user_id, p.created_at, p.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "user_id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "title",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8Array"
+      ]
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "d0ff695d6db4b728272a8d4d71b44a6df869463a5733b9fe2181ab8ad7e361e2"
+}

@@ -11,7 +11,7 @@ use crate::messaging::messages::{GP_ABORTED, GP_GAME_OVER, GP_WINDOW_WARNING};
 use crate::messaging::test_support::{FakePress, FakeTransport, Op, PressOp};
 use crate::messaging::transport::TransportError;
 use crate::Data;
-use ::serenity::all::MessageId;
+use ::serenity::all::{MessageId, UserId};
 use crack_gp::gp::test_support::rng;
 use std::{sync::Arc, time::Duration};
 
@@ -105,6 +105,30 @@ async fn the_close_edits_the_prompt_in_place() {
         .unwrap();
     // Nobody submitted, so the next round opens straight away.
     assert_eq!(fake.ops(), vec![Op::Edit(TC.get(), 77), Op::Send(TC.get())]);
+}
+
+/// Whoever sent no song hears about it before the next song or prompt.
+#[tokio::test]
+async fn the_close_says_who_is_out() {
+    let data = data();
+    game_with(&data, &["first", "second", "third"]);
+    for user in [A, B, UserId::new(300)] {
+        submit(&data, user, "someone", "Song");
+    }
+    data.gp_close_window(G, A, &mut rng(), NOW).unwrap();
+    for song in 0..3 {
+        data.gp_reveal_and_advance(G, 0, song, NOW).unwrap();
+    }
+    submit(&data, A, "alice", "Song");
+    submit(&data, B, "bob", "Song");
+    let mut closed = data.gp_close_window(G, A, &mut rng(), NOW).unwrap();
+    // Nothing to play: only what the close itself says matters here.
+    closed.next = crack_gp::gp::GpNext::Finished(vec![]);
+    let fake = Arc::new(FakeTransport::default());
+    gp_after_close(playback(&data, &fake), closed)
+        .await
+        .unwrap();
+    assert!(fake.texts().last().unwrap().contains("<@300>"));
 }
 
 #[tokio::test]

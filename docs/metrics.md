@@ -105,6 +105,9 @@ pasted Spotify link is turned into searches first and counts as `youtube`.
 
 Read these with care:
 
+- The `command` label is the name the member used. Aux Anonymous has three, so
+  its usage is the sum of `aa ...`, `auxanonymous ...` and `gp ...`, for example
+  `sum(cracktunes_commands_total{command=~"(aa|auxanonymous|gp)( .*)?"})`.
 - `cracktunes_tracks_started_total` counts tracks accepted into the queue, not
   tracks that have begun to sound.
 - A pasted Spotify link is turned into searches, so its tracks count under
@@ -120,7 +123,7 @@ Read these with care:
   songbird fires the end event for each one, so a stop of N queued tracks adds N
   to `skipped`.
 - `cracktunes_tracks_ended_total` can exceed `cracktunes_tracks_started_total`:
-  ends are counted for every non-theme track, including `/gp` rounds, autoplay,
+  ends are counted for every non-theme track, including `/aa` rounds, autoplay,
   queue resume and playlist loads, while starts are counted only for tracks
   queued through `/play`-style commands.
 - A track that needed a second try (the fallback resolver) is one resolve: its
