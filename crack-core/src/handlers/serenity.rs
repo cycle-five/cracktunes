@@ -467,7 +467,6 @@ impl SerenityHandler {
             crate::economy::live_discord(&self.data, ctx.http.clone(), ctx.cache.clone()),
             ctx.cache.clone(),
         );
-        #[cfg(feature = "crack-coin")]
         crate::coin::start(self.data.economy_data());
 
         // Process-level background work, moved off `CacheReady`.

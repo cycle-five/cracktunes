@@ -59,7 +59,7 @@ fn on_off(b: bool) -> &'static str {
     }
 }
 
-/// What `/economy status` says about CrackCoin. Only a coin build makes one;
+/// What `/economy status` says about CrackCoin. Only a bot with CrackCoin set up makes one;
 /// the wording lives here so every build tests it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CoinLine {
@@ -126,11 +126,13 @@ pub fn economy_status_text(
     text
 }
 
-/// The CrackCoin line: a coin build only. The tap is read only from a ready
-/// chain, and a failed read leaves it out.
-#[cfg(feature = "crack-coin")]
+/// The CrackCoin line: only where CrackCoin is set up. The tap is read only
+/// from a ready chain, and a failed read leaves it out.
 async fn coin_line(ctx: Context<'_>, s: &EconomySettings) -> Option<CoinLine> {
-    use crate::coin::registry::CoinState;
+    use crate::coin::{config::is_configured, registry::CoinState};
+    if !is_configured() {
+        return None;
+    }
     let tap_lamports = match ctx.data().economy.coin.state() {
         CoinState::Ready(chain) => chain
             .tap_lamports()
@@ -143,12 +145,6 @@ async fn coin_line(ctx: Context<'_>, s: &EconomySettings) -> Option<CoinLine> {
         withdrawals: s.config.coin_withdrawals,
         tap_lamports,
     })
-}
-
-/// A lean build has no coin to describe.
-#[cfg(not(feature = "crack-coin"))]
-async fn coin_line(_ctx: Context<'_>, _s: &EconomySettings) -> Option<CoinLine> {
-    None
 }
 
 /// How many past actions `/economy status` lists.
@@ -459,7 +455,7 @@ pub async fn status(ctx: Context<'_>) -> Result<(), Error> {
     if !mod_gate(ctx).await? {
         return Ok(());
     }
-    // A coin build reads the tap over the network (up to the RPC timeout):
+    // With CrackCoin set up this reads the tap over the network (up to the RPC timeout):
     // past Discord's three seconds otherwise.
     ctx.defer_ephemeral().await?;
     let (stats, recent) = tokio::join!(

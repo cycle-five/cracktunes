@@ -58,7 +58,13 @@ checks both.
 
 - The how-to-play card of a bare `!aa` was too long for Discord to accept.
 
-## v0.62.1 (2026-12-26)
+## v0.63.0 (2026-12-26)
+
+### Upgrading
+
+- There is one image now. The `vX.Y.Z-coin` tags end with v0.62.0; use `vX.Y.Z`.
+  CrackCoin is in every build and stays off, with no `/wallet` command and no
+  dashboard switch, until `CRACK_COIN_KEYPAIR` and `CRACK_COIN_MINT` are set.
 
 ### Fixed
 
@@ -69,6 +75,8 @@ checks both.
 
 - Dependency updates, among them zstd 0.13.6, which fixes several memory-safety
   advisories. Dependencies nothing used are gone.
+- Release builds no longer use link-time optimisation. The binary is about 5%
+  smaller, and a release's image is compiled once instead of three times.
 
 ## v0.62.0 (2026-12-26)
 

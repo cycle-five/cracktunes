@@ -19,7 +19,7 @@ on:
   # Still branches only on push. A bare `push:` also matches tag pushes, so
   # cutting a release re-ran this whole workflow against a commit master had
   # already built and tested minutes earlier. cargo-dist's release lives in
-  # release.yml, and the tag's image in docker.yml.
+  # release.yml, and the tag's image name in docker-release.yml.
   push:
     branches: [master]
   pull_request:
@@ -58,10 +58,12 @@ jobs:
       contents: read
     uses: ./.github/workflows/mutants-warm.yml
 
+  # Doesn't wait for Build and Lint: it pushes `sha-<commit>`, which nothing runs
+  # until something names it, and waiting put their minutes in front of every
+  # deploy. `docker-master` below does the waiting.
   docker:
     name: Docker
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
-    needs: [build, lint]
     # docker.yml pushes an image, so this caller must grant packages: write --
     # a called workflow only ever gets what the calling job holds.
     permissions:
@@ -69,3 +71,25 @@ jobs:
       packages: write
     uses: ./.github/workflows/docker.yml
     secrets: inherit
+
+  # `master` moves only to a commit whose tests and lints passed.
+  docker-master:
+    name: Name the master image
+    needs: [build, lint, docker]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Repository Checkout
+        uses: actions/checkout@v7
+
+      - name: Registry Login
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Name it
+        run: scripts/image_retag.sh "$GITHUB_SHA" master

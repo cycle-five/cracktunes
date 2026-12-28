@@ -5,11 +5,12 @@ token on Solana's **devnet** test network, 1 credit for 1 coin. The token is
 worthless by design. It exists so a member can see something in a crypto
 wallet, and nothing about it is money.
 
-It is compiled in only with the `crack-coin` cargo feature, which the `-coin`
-image carries (`ghcr.io/cycle-five/cracktunes:vX.Y.Z-coin`). The plain image
-never has it. The chain code lives in
+Every build carries it, and it stays off until the bot is given a key and a mint
+(see [Settings](#settings)). Until then there is no `/wallet` command and no
+switch on the dashboard. Before v0.63.0 it was compiled only into a separate
+`vX.Y.Z-coin` image; there is one image now. The chain code lives in
 [`cycle-five/crack-coin`](https://github.com/cycle-five/crack-coin), pinned by
-tag in `crack-core/Cargo.toml` (see `docs/module-development.md`).
+tag in `crack-economy/Cargo.toml` (see `docs/module-development.md`).
 
 ## The token
 
@@ -33,19 +34,21 @@ Both addresses are public on-chain.
   linked address. One withdrawal is in flight per member.
 - `/wallet show` and `/wallet unlink` show and delete the link.
 - Admins turn it on per server: "CrackCoin withdrawals" on the dashboard's
-  economy page, on top of the economy itself. A lean build never shows it.
+  economy page, on top of the economy itself.
 
 CrackCoin pays for a member's first three token accounts itself (the rent for
 creating them). After that a member's address must already hold one.
 
 ## Settings
 
-Read only by a coin build. Music never depends on CrackCoin. At boot:
+Music never depends on CrackCoin. At boot:
 
+- With no key or no mint it is off, with one `crack-coin: off (... is not set)`
+  line in the log. That is the normal state of a bot that doesn't use it.
 - A configuration error (a missing or unparsable variable, a mainnet RPC URL, a
   mint that doesn't match) turns CrackCoin off with `crack-coin: off (reason)`.
-  There is no retry: fix the setting and restart. A coin build with no database
-  is off too: `crack-coin: off (there is no database)`.
+  There is no retry: fix the setting and restart. Without a database it is off
+  too: `crack-coin: off (there is no database)`.
 - Devnet being unreachable is not off. CrackCoin stays "starting" and logs a
   warning, `crack-coin: devnet unreachable (attempt N, retrying in Ns): ...`,
   on each attempt. The retry waits 5 s, doubling, capped at 300 s, until devnet
@@ -83,9 +86,8 @@ crack-coin set-metadata <keypair> <mint> [uri]
 crack-coin info <keypair> <mint>              # checks the mint, its metadata and the balance
 ```
 
-Each also takes `--url <rpc>`. Then set the three variables above on the
-deployment that runs the `-coin` image. A deployment must also pull the
-plain-tagged migrate image of the same version.
+Each also takes `--url <rpc>`. Then set the variables above and restart. With
+manual command registration, register the commands again so `/wallet` appears.
 
 ## Topping up the tap
 
@@ -109,9 +111,10 @@ is shown only to its owner (shortened), and nothing is posted publicly.
 The migration is additive, so rolling back is image-only for the bot. The
 migrate image is the exception: it STAYS at v0.35.0. The v0.34.0 migrate image
 stops with `VersionMissing` when it meets a migration it doesn't know. Rolling
-back the bot image is fine. A lean image, or a version below v0.35.0, has no
-resolver for a withdrawal that is still pending, and its credits would stay
-held until a coin build returns. They are not lost.
+back the bot image is fine. From v0.35.0 to v0.62.0, roll back to the `-coin`
+image: the plain one of those versions has no CrackCoin. That one, a version
+below v0.35.0, or a bot whose key was removed has no resolver for a withdrawal
+that is still pending, and its credits would stay held until CrackCoin returns. They are not lost.
 Before rolling back this must return 0:
 
 ```sql
@@ -122,7 +125,7 @@ Coins already minted stay minted.
 
 ## Devnet reset
 
-Devnet is occasionally wiped. The mint then no longer exists, so a coin build
+Devnet is occasionally wiped. The mint then no longer exists, so CrackCoin
 refuses to start on it (`crack-coin: off (the mint does not match: ...)`).
 
 1. Refill the authority: a reset wipes its devnet SOL too, and the next two

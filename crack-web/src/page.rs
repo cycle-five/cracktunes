@@ -331,9 +331,9 @@ pub fn settings_page(
             text = lines(found),
         ),
     };
-    // The switch exists only in a coin build; without it the script sends no
+    // The switch exists only where CrackCoin is set up; without it the script sends no
     // `coin_withdrawals` and the stored value stays.
-    let coin_row = if economy.coin_build {
+    let coin_row = if economy.coin_configured {
         format!(
             "<label class=\"check\"><input type=\"checkbox\" id=\"e-coin\"{on}> {text}</label>\
 <p id=\"e-coin-note\">{note}</p>",
@@ -786,7 +786,7 @@ mod test {
     }
 
     #[test]
-    fn the_coin_checkbox_renders_only_in_a_coin_build() {
+    fn the_coin_checkbox_renders_only_where_crackcoin_is_set_up() {
         let rooms = RoomSettingsView {
             enabled: false,
             hub: None,
@@ -803,15 +803,15 @@ mod test {
             findings: None,
             visibility: None,
         };
-        let page = |coin_build: bool, on: bool| {
+        let page = |coin_configured: bool, on: bool| {
             let mut s = EconomySettings::off(serenity::all::GuildId::new(5));
             s.config.coin_withdrawals = on;
-            let economy = EconomySettingsView::from_settings(&s, coin_build);
+            let economy = EconomySettingsView::from_settings(&s, coin_configured);
             settings_page("G", &guild(5), &rooms, &modlog, &economy)
         };
-        let lean = page(false, true);
-        assert!(!lean.contains("id=\"e-coin\""), "{lean}");
-        assert!(!lean.contains(DASH_ECONOMY_COIN_NOTE));
+        let without = page(false, true);
+        assert!(!without.contains("id=\"e-coin\""), "{without}");
+        assert!(!without.contains(DASH_ECONOMY_COIN_NOTE));
         let coin = page(true, false);
         assert!(
             coin.contains("<input type=\"checkbox\" id=\"e-coin\"> "),

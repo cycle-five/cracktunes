@@ -295,7 +295,7 @@
         announce_channel: el("e-announce").value || null,
         log_channel: el("e-log").value || null,
       };
-      // Only a coin build renders the switch; without it nothing is sent and
+      // Only a bot with CrackCoin set up renders the switch; without it nothing is sent and
       // the stored value stays.
       if (el("e-coin")) body.coin_withdrawals = el("e-coin").checked;
       try {

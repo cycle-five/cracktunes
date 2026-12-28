@@ -3,7 +3,6 @@
 // depth it reports; stable still solves it inside the default limit.
 #![recursion_limit = "256"]
 
-#[cfg(feature = "crack-coin")]
 pub use crack_economy::coin;
 pub mod commands;
 pub mod config;
@@ -937,12 +936,6 @@ mod lib_test {
     use super::*;
     use serde_json::json;
 
-    #[cfg(feature = "crack-coin")]
-    #[test]
-    fn coin_build_is_true_here() {
-        const { assert!(crate::COIN_BUILD) };
-    }
-
     /// Test the creation of a default EventLog
     #[tokio::test]
     async fn test_event_log_default() {
@@ -1404,7 +1397,3 @@ mod downvote_tests {
         assert_eq!(unlogged.unwrap_err(), CrackedError::NoPlayLogged);
     }
 }
-
-/// Whether this binary was built with the CrackCoin devnet token. A plain `bool`
-/// so callers need no `cfg` of their own.
-pub const COIN_BUILD: bool = cfg!(feature = "crack-coin");

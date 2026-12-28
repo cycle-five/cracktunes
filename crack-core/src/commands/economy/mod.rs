@@ -6,12 +6,14 @@ pub mod coinflip;
 pub mod credits;
 pub mod crowdfund;
 pub mod shop;
-#[cfg(feature = "crack-coin")]
 pub mod wallet;
 
-/// Every economy command.
+/// Every economy command. `/wallet` is among them only where CrackCoin is set up.
 pub fn commands() -> Vec<crate::Command> {
-    #[cfg_attr(not(feature = "crack-coin"), expect(unused_mut))]
+    commands_with(crate::coin::config::is_configured())
+}
+
+fn commands_with(coin: bool) -> Vec<crate::Command> {
     let mut v = vec![
         credits::credits(),
         coinflip::coinflip(),
@@ -20,8 +22,9 @@ pub fn commands() -> Vec<crate::Command> {
         bounty::bounty(),
         crowdfund::crowdfund(),
     ];
-    #[cfg(feature = "crack-coin")]
-    v.push(wallet::wallet());
+    if coin {
+        v.push(wallet::wallet());
+    }
     v
 }
 
@@ -29,21 +32,22 @@ pub fn commands() -> Vec<crate::Command> {
 mod tests {
     #[test]
     fn economy_commands_are_guild_only_slash_commands() {
-        let cmds = super::commands();
+        let cmds = super::commands_with(true);
         let names: Vec<_> = cmds.iter().map(|c| c.name.as_ref()).collect();
-        let mut want = vec![
+        let want = [
             "credits",
             "coinflip",
             "shop",
             "economy",
             "bounty",
             "crowdfund",
+            "wallet",
         ];
-        // /wallet exists only in a coin build.
-        if crate::COIN_BUILD {
-            want.push("wallet");
-        }
         assert_eq!(names, want);
+        // Without CrackCoin set up, the same list minus /wallet.
+        let without = super::commands_with(false);
+        let names: Vec<_> = without.iter().map(|c| c.name.as_ref()).collect();
+        assert_eq!(names, want[..6]);
         assert!(cmds
             .iter()
             .all(|c| c.guild_only && c.slash_action.is_some()));
@@ -183,10 +187,9 @@ mod tests {
         assert!(pledge.parameters[0].autocomplete_callback.is_some());
     }
 
-    #[cfg(feature = "crack-coin")]
     #[test]
     fn wallet_has_its_four_subcommands() {
-        let cmds = super::commands();
+        let cmds = super::commands_with(true);
         let wallet = cmds.iter().find(|c| c.name == "wallet").unwrap();
         assert_eq!(subs(wallet), ["link", "show", "unlink", "withdraw"]);
         assert!(wallet

@@ -168,9 +168,8 @@ pub struct EconomySettingsView {
     /// What the economy log channel lacks; `None` when no channel is set or
     /// the cache cannot say.
     pub log_findings: Option<Vec<String>>,
-    /// Whether this build can talk to the chain; the page shows the switch
-    /// only then.
-    pub coin_build: bool,
+    /// Whether this bot has CrackCoin set up; the page shows the switch only then.
+    pub coin_configured: bool,
     pub coin_withdrawals: bool,
 }
 
@@ -191,7 +190,7 @@ fn stored_option(c: Option<ChannelId>) -> Vec<ChannelOption> {
 }
 
 impl EconomySettingsView {
-    pub fn from_settings(s: &EconomySettings, coin_build: bool) -> Self {
+    pub fn from_settings(s: &EconomySettings, coin_configured: bool) -> Self {
         let c = &s.config;
         // No cache here: the pickers hold the stored channel and the report
         // says it can't tell. The live backend fills both in.
@@ -240,7 +239,7 @@ impl EconomySettingsView {
             preflight,
             announce_findings,
             log_findings,
-            coin_build,
+            coin_configured,
             coin_withdrawals: c.coin_withdrawals,
         }
     }
@@ -278,7 +277,7 @@ pub struct EconomySettingsForm {
     /// Absent means no log channel; the page always sends it.
     #[serde(default)]
     pub log_channel: Option<String>,
-    /// `None` (the page sent no switch, as in a lean build) keeps the stored
+    /// `None` (the page sent no switch, as when CrackCoin is not set up) keeps the stored
     /// value.
     #[serde(default)]
     pub coin_withdrawals: Option<bool>,
