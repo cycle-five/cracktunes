@@ -10,6 +10,8 @@ checks both.
 
 ## Unreleased
 
+## v0.64.0 (2026-12-28)
+
 ### Added
 
 - **Guess the Statistic**, a third mode of Aux Anonymous
