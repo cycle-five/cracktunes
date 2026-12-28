@@ -105,6 +105,9 @@ pasted Spotify link is turned into searches first and counts as `youtube`.
 
 Read these with care:
 
+- The `command` label is the name the member used. Aux Anonymous has three, so
+  its usage is the sum of `aa ...`, `auxanonymous ...` and `gp ...`, for example
+  `sum(cracktunes_commands_total{command=~"(aa|auxanonymous|gp)( .*)?"})`.
 - `cracktunes_tracks_started_total` counts tracks accepted into the queue, not
   tracks that have begun to sound.
 - A pasted Spotify link is turned into searches, so its tracks count under
