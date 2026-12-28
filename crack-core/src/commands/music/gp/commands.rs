@@ -23,6 +23,7 @@ use crack_gp::gp::{
     GpVoteFullOutcome, GpVoteSkipOutcome, LobbyMode, GP_DEFAULT_CLIPS, GP_DEFAULT_CLIP_LENGTH_SECS,
     GP_DEFAULT_CLIP_START_SECS, GP_MAX_CLIP_LENGTH_SECS, GP_MAX_CLIP_START_SECS, GP_MAX_ROUNDS,
     GP_MAX_TIMER_SECS, GP_MIN_CLIP_LENGTH_SECS, GP_MIN_TIMER_SECS, GP_PARK_GRACE_SECS,
+    STAT_NOT_ALLOWED,
 };
 use crack_music::intake::{classify, resolve_one};
 use poise::ChoiceParameter;
@@ -507,6 +508,12 @@ pub async fn gp_start(
             return Ok(());
         },
     };
+    // Asked before the lobby opens, so the host isn't refused only at Start.
+    let statistic_allowed = statistic::is_allowed(&data, guild_id).await;
+    if mode == Some(LobbyMode::Statistic) && !statistic_allowed {
+        courier::reply_as(ctx, GpCard::Line(STAT_NOT_ALLOWED.into()).into(), true).await?;
+        return Ok(());
+    }
     let (mut categories, mut themes) = (Vec::new(), Vec::new());
     match category {
         Some(GpCategorySelection::Classic(category)) => categories.push(category),
@@ -536,6 +543,7 @@ pub async fn gp_start(
         reveal: reveal.map(GpReveal::from).unwrap_or_default(),
         round_results: results.unwrap_or(true),
         joined: vec![host],
+        statistic_allowed,
     };
     let Some(setup) = lobby::run(ctx, guild_id, setup).await? else {
         return Ok(());

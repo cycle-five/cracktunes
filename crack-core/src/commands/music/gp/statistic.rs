@@ -22,7 +22,7 @@ use crack_gp::{
     gp::{
         gp_post, gp_rendered, now, parse_stat_id, user_refs, GpCard, StatCard, StatGame, StatGuess,
         GP_MAX_ROUNDS, GP_MAX_TIMER_SECS, GP_MIN_TIMER_SECS, GP_POINTS_FOOLED_ALL,
-        GP_REVEAL_PAUSE_SECS, STAT_DEFAULT_ROUNDS, STAT_DEFAULT_TIMER_SECS,
+        GP_REVEAL_PAUSE_SECS, STAT_DEFAULT_ROUNDS, STAT_DEFAULT_TIMER_SECS, STAT_NOT_ALLOWED,
     },
 };
 use dashmap::mapref::entry::Entry;
@@ -33,7 +33,6 @@ use serenity::all::{
 use std::{sync::Arc, time::Duration};
 use tokio::sync::watch;
 
-const NOT_ALLOWED: &str = "📊 Guess the Statistic is off on this server, because it shows who queued what. Someone who can manage the server can turn it on with `/aa statistic allow:true`.";
 const IS_ON: &str = "📊 Guess the Statistic is **on** for this server. Its rounds show facts from the queue history about the people in the voice channel, and then name them. `/aa statistic allow:false` turns it off.";
 const IS_OFF: &str = "📊 Guess the Statistic is **off** for this server. `/aa statistic allow:true` turns it on: its rounds show facts from the queue history about the people in the voice channel, and then name them.";
 
@@ -68,6 +67,18 @@ pub(super) async fn setting(
     })
 }
 
+/// Can the lobby offer the mode here? Without a database, or when it can't be
+/// read, no: `start` could not run it either.
+pub(super) async fn is_allowed(data: &Data, guild: GuildId) -> bool {
+    let Some(pool) = data.database_pool.as_ref() else {
+        return false;
+    };
+    stats::allowed(pool, guild).await.unwrap_or_else(|e| {
+        tracing::warn!("Guess the Statistic: reading {guild}'s setting: {e}");
+        false
+    })
+}
+
 /// `/aa start mode:Guess the Statistic`.
 // Live-Discord glue: it needs a poise Context with people in a voice channel.
 #[cfg_attr(test, mutants::skip)]
@@ -84,7 +95,7 @@ pub(super) async fn start(
         .as_ref()
         .ok_or(CrackedError::NoDatabasePool)?;
     if !stats::allowed(pool, guild).await? {
-        courier::reply_as(ctx, GpCard::Line(NOT_ALLOWED.into()).into(), true).await?;
+        courier::reply_as(ctx, GpCard::Line(STAT_NOT_ALLOWED.into()).into(), true).await?;
         return Ok(());
     }
     ctx.defer_ephemeral().await?;
@@ -637,7 +648,9 @@ mod tests {
             ..crate::DataInner::default()
         }));
         assert_eq!(setting(&data, G, A, None).await.unwrap(), IS_OFF);
+        assert!(!is_allowed(&data, G).await);
         assert_eq!(setting(&data, G, A, Some(true)).await.unwrap(), IS_ON);
+        assert!(is_allowed(&data, G).await);
         assert_eq!(setting(&data, G, B, None).await.unwrap(), IS_ON);
         let fake = Arc::new(FakeTransport::default());
         let game = session(&data, &fake, 1).unwrap();
@@ -651,5 +664,6 @@ mod tests {
             setting(&data(), G, A, None).await,
             Err(CrackedError::NoDatabasePool)
         ));
+        assert!(!is_allowed(&data(), G).await);
     }
 }

@@ -229,6 +229,7 @@ mod tests {
             reveal: GpReveal::Round,
             round_results: true,
             joined: vec![A],
+            statistic_allowed: true,
         }
     }
 

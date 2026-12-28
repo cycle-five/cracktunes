@@ -515,6 +515,8 @@ impl StatGame {
     }
 }
 
+/// Shown wherever the mode is asked for on a server that has it off.
+pub const STAT_NOT_ALLOWED: &str = "📊 Guess the Statistic is off on this server, because it shows who queued what. Someone who can manage the server can turn it on with `/aa statistic allow:true`.";
 const STAT_ROUND_OVER: &str = "📊 That round is over.";
 
 /// The game id and round number in a dropdown's custom id.

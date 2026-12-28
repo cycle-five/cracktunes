@@ -36,6 +36,7 @@ pub use state::{
 pub use statistic::{
     parse_stat_id, statistics, StatCard, StatFact, StatGame, StatGuess, StatResult, Statistic,
     STAT_CUSTOM_ID_PREFIX, STAT_DEFAULT_ROUNDS, STAT_DEFAULT_TIMER_SECS, STAT_MIN_PLAYERS,
+    STAT_NOT_ALLOWED,
 };
 pub use ui::{
     gp_dropped_text, gp_post, gp_rendered, gp_warning_text, parse_custom_id, user_refs,

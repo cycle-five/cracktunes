@@ -480,8 +480,8 @@ pub struct GpWrongPrompt {
     /// before joining was a thing; see `GpGame::from_saved`.
     #[serde(default)]
     pub(crate) joined: Vec<UserId>,
-    /// The last window got too few songs and dropping whoever sent none would
-    /// have ended the game, so they were let off, once.
+    /// The last window got too few songs, and whoever sent none was let off,
+    /// once: dropping them could leave too few players for another round.
     #[serde(default)]
     pub(crate) let_off: bool,
     pub(crate) deck: Vec<WrongPromptPair>,
@@ -720,8 +720,9 @@ impl GpGame {
             self.joined.clear();
             return missing;
         };
-        let left = wrong.joined.iter().filter(|u| !missing.contains(u)).count();
-        if left < GP_WRONG_PROMPT_MIN_PLAYERS && !wrong.let_off {
+        // Counted in songs, not in `joined`: someone can have joined and then
+        // left the voice channel, and the replay could not be dealt to them.
+        if !enough && !wrong.let_off {
             wrong.let_off = true;
             return Vec::new();
         }
@@ -987,15 +988,15 @@ impl GpGame {
         let prompt_message = round.prompt_message;
         let next = if let Some(wrong) = self.wrong_prompt_round(idx) {
             if count < GP_WRONG_PROMPT_MIN_PLAYERS {
-                let last_chance = if dropped.is_empty() {
-                    " If it happens again, the game ends."
+                let let_off = if dropped.is_empty() && self.can_replay() {
+                    " Nobody is out this time: send a song in the replay to stay in."
                 } else {
                     ""
                 };
                 self.retry_wrong_prompt(
                     now,
                     format!(
-                        "Fewer than {GP_WRONG_PROMPT_MIN_PLAYERS} players submitted a song.{last_chance}"
+                        "Fewer than {GP_WRONG_PROMPT_MIN_PLAYERS} players submitted a song.{let_off}"
                     ),
                 )
             } else if !self.rounds[idx]
@@ -1064,10 +1065,15 @@ impl GpGame {
         GpNext::Finished(self.sorted_scores())
     }
 
-    fn retry_wrong_prompt(&mut self, now: i64, reason: impl Into<Cow<'static, str>>) -> GpNext {
-        let next = if self.wrong_prompt.as_ref().is_some_and(|wrong| {
+    /// Is there an unused pair of prompts, and enough players to deal it to?
+    fn can_replay(&self) -> bool {
+        self.wrong_prompt.as_ref().is_some_and(|wrong| {
             !wrong.deck.is_empty() && wrong.joined.len() >= GP_WRONG_PROMPT_MIN_PLAYERS
-        }) {
+        })
+    }
+
+    fn retry_wrong_prompt(&mut self, now: i64, reason: impl Into<Cow<'static, str>>) -> GpNext {
+        let next = if self.can_replay() {
             self.rounds[self.current_round] = GpRound::wrong_prompt();
             GpNext::Window(self.open_window(now))
         } else {

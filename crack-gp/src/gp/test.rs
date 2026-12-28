@@ -3335,6 +3335,36 @@ fn a_four_player_game_survives_one_missed_window_but_not_two() {
     assert!(matches!(*next, GpNext::Finished(_)));
 }
 
+/// Someone who joined and then left the voice channel is not one of the players
+/// left, so the four who are there still get their replay.
+#[test]
+fn a_joined_player_out_of_voice_does_not_cost_the_others_their_replay() {
+    let data = data();
+    let opened = wrong_prompt_game_of(&data, &[A, B, C, D, E], &["one", "two", "three"], 2);
+    deal(&data, &opened, &[A, B, C, D]).unwrap();
+    let closed = send_and_close(&data, &[A, B, C]);
+    assert!(closed.dropped.is_empty(), "dave is let off");
+    let opened = retried(closed);
+    assert_eq!(joined(&data), [A, B, C, D, E]);
+    deal(&data, &opened, &[A, B, C, D]).expect("the same four play the replay");
+}
+
+/// The let-off is only mentioned when there is a replay to use it in: with no
+/// spare prompts the game ends here.
+#[test]
+fn a_replay_is_promised_only_when_there_is_one() {
+    for (pairs, promised) in [(&["one", "two"][..], true), (&["one"][..], false)] {
+        let data = data();
+        let opened = wrong_prompt_game_with(&data, pairs, 1);
+        deal(&data, &opened, &[A, B, C, D]).unwrap();
+        let GpNext::Retry { reason, next, .. } = send_and_close(&data, &[A, B, C]).next else {
+            panic!("three songs cannot be played");
+        };
+        assert_eq!(matches!(*next, GpNext::Window(_)), promised);
+        assert_eq!(reason.contains("Nobody is out"), promised, "{reason}");
+    }
+}
+
 #[test]
 fn a_full_window_earns_the_let_off_back() {
     let data = data();

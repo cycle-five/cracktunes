@@ -6,7 +6,7 @@ use super::state::{
     GpClip, GpReveal, GP_DEFAULT_ROUNDS, GP_DEFAULT_TIMER_SECS, GP_MAX_PLAYERS,
     GP_WRONG_PROMPT_MIN_PLAYERS,
 };
-use super::statistic::{STAT_DEFAULT_ROUNDS, STAT_DEFAULT_TIMER_SECS};
+use super::statistic::{STAT_DEFAULT_ROUNDS, STAT_DEFAULT_TIMER_SECS, STAT_NOT_ALLOWED};
 use super::ui::{field, mention};
 use crate::gp_prompts::{GpCategories, GpCategory, WrongPromptTheme, WrongPromptThemes};
 use ::serenity::all::{ChannelId, GenericChannelId, MessageId, UserId};
@@ -111,6 +111,10 @@ pub struct GpLobby {
     pub round_results: bool,
     /// Who opted in to Wrong Prompt.
     pub joined: Vec<UserId>,
+    /// Does the server allow Guess the Statistic? Off, its button is greyed out
+    /// and the card says how to turn it on: refusing it only at Start would
+    /// throw the host's lobby away.
+    pub statistic_allowed: bool,
 }
 
 impl GpLobby {
@@ -220,6 +224,9 @@ impl GpLobby {
                 let picked = LobbyMode::ALL
                     .into_iter()
                     .find(|mode| mode.action() == action);
+                if picked == Some(LobbyMode::Statistic) && !self.statistic_allowed {
+                    return LobbyPress::Say(STAT_NOT_ALLOWED.into());
+                }
                 self.mode = picked.or(self.mode);
             },
         }
@@ -275,6 +282,7 @@ impl GpLobby {
                 .into_iter()
                 .map(|mode| Button {
                     emoji: Some(mode.emoji().to_owned()),
+                    disabled: mode == LobbyMode::Statistic && !self.statistic_allowed,
                     ..self.button(mode.action(), mode.label(), ButtonStyle::Primary)
                 })
                 .collect();
@@ -362,7 +370,14 @@ impl GpLobby {
         let Some(mode) = self.mode else {
             let modes: Vec<String> = LobbyMode::ALL
                 .iter()
-                .map(|mode| format!("{} **{}**: {}", mode.emoji(), mode.label(), mode.summary()))
+                .map(|mode| {
+                    let off = if *mode == LobbyMode::Statistic && !self.statistic_allowed {
+                        " **Off on this server**: someone who can manage the server can turn it on with `/aa statistic allow:true`."
+                    } else {
+                        ""
+                    };
+                    format!("{} **{}**: {}{off}", mode.emoji(), mode.label(), mode.summary())
+                })
                 .collect();
             return Card {
                 title: Some(GP_TITLE.into()),
@@ -499,6 +514,7 @@ mod tests {
             reveal: GpReveal::Round,
             round_results: true,
             joined: vec![A],
+            statistic_allowed: true,
         }
     }
 
@@ -531,6 +547,30 @@ mod tests {
         l.press(A, &ALL, "back", &[]);
         l.press(A, &ALL, "classic", &[]);
         assert!(!ids(&l).contains(&"gplobby:7:join".to_owned()));
+    }
+
+    #[test]
+    fn guess_the_statistic_is_greyed_out_where_the_server_has_it_off() {
+        let off = |l: &GpLobby| -> Vec<String> {
+            let [Row::Buttons(buttons)] = &l.rows()[..] else {
+                panic!("the mode step is one row of buttons");
+            };
+            let off = buttons.iter().filter(|b| b.disabled);
+            off.map(|b| b.id.clone()).collect()
+        };
+        let mut l = lobby(None);
+        assert!(off(&l).is_empty());
+        assert!(!l.card().description.unwrap().contains("allow:true"));
+
+        l.statistic_allowed = false;
+        assert_eq!(off(&l), ["gplobby:7:statistic"]);
+        assert!(l.card().description.unwrap().contains("allow:true"));
+        // A click from a card drawn before it was turned off.
+        assert_eq!(
+            l.press(A, &ALL, "statistic", &[]),
+            LobbyPress::Say(STAT_NOT_ALLOWED.into())
+        );
+        assert_eq!(l.mode, None);
     }
 
     /// Discord's limits: five rows, five buttons a row, one default in a

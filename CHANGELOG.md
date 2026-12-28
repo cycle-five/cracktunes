@@ -51,8 +51,8 @@ checks both.
 - Sending no song puts you out of the game, and the room is told who is out.
   In Wrong Prompt you get no more prompts until you `/aa join` again. In Classic
   the next rounds don't wait for you until you send a song or run `/aa join`. If
-  it would leave Wrong Prompt with fewer than four players, the round is
-  replayed once before anyone is dropped.
+  fewer than four songs come in for Wrong Prompt, the round is replayed once
+  before anyone is dropped.
 
 ### Fixed
 
