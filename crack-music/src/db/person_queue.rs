@@ -77,7 +77,7 @@ impl ShelfStore for PgShelfStore {
 mod tests {
     use super::PgShelfStore;
     use crate::{
-        music::shelf::{Shelf, ShelfStore, Slots, StoredQueue, QUEUE_LIMIT},
+        music::shelf::{Shelf, ShelfStore, Slots, StoredQueue, Whereabouts, QUEUE_LIMIT},
         saved_song::SavedSong,
     };
     use serenity::all::{GuildId, UserId};
@@ -185,15 +185,75 @@ mod tests {
         assert_eq!(store.load(ME).await.unwrap(), mine);
     }
 
+    async fn insert(pool: &PgPool, place: i32, songs: &str, guild_id: Option<i64>) -> Uuid {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO person_queue (id, owner_id, place, songs, guild_id)
+             VALUES ($1, $2, $3, $4::jsonb, $5)",
+        )
+        .bind(id)
+        .bind(ME.get() as i64)
+        .bind(place)
+        .bind(songs)
+        .bind(guild_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    #[cfg_attr(
+        not(feature = "db-tests"),
+        ignore = "needs a postgres at DATABASE_URL; enable the db-tests feature"
+    )]
+    #[crack_test_macros::db_test(migrator = "MIGRATOR")]
+    async fn rows_load_by_place_however_they_were_written(pool: PgPool) {
+        let last = insert(&pool, 2, "[]", None).await;
+        let first = insert(&pool, 0, "[]", None).await;
+        let middle = insert(&pool, 1, "[]", None).await;
+        let loaded = PgShelfStore::new(pool).load(ME).await.unwrap();
+        let ids: Vec<Uuid> = loaded.iter().map(|q| q.id).collect();
+        assert_eq!(ids, [first, middle, last]);
+    }
+
+    #[cfg_attr(
+        not(feature = "db-tests"),
+        ignore = "needs a postgres at DATABASE_URL; enable the db-tests feature"
+    )]
+    #[crack_test_macros::db_test(migrator = "MIGRATOR")]
+    async fn a_song_stored_without_some_fields_loads(pool: PgPool) {
+        insert(&pool, 0, r#"[{"title":"Creep"},{}]"#, None).await;
+        let loaded = PgShelfStore::new(pool).load(ME).await.unwrap();
+        let creep = SavedSong {
+            title: Some("Creep".into()),
+            ..SavedSong::default()
+        };
+        assert_eq!(loaded[0].songs, [creep, SavedSong::default()]);
+    }
+
+    #[cfg_attr(
+        not(feature = "db-tests"),
+        ignore = "needs a postgres at DATABASE_URL; enable the db-tests feature"
+    )]
+    #[crack_test_macros::db_test(migrator = "MIGRATOR")]
+    async fn a_server_id_that_cannot_be_one_reads_as_none(pool: PgPool) {
+        insert(&pool, 0, "[]", Some(0)).await;
+        insert(&pool, 1, "[]", Some(-1)).await;
+        let loaded = PgShelfStore::new(pool).load(ME).await.unwrap();
+        let guilds: Vec<_> = loaded.iter().map(|q| q.guild_id).collect();
+        assert_eq!(guilds, [None, None]);
+    }
+
     #[cfg_attr(
         not(feature = "db-tests"),
         ignore = "needs a postgres at DATABASE_URL; enable the db-tests feature"
     )]
     #[crack_test_macros::db_test(migrator = "MIGRATOR")]
     async fn a_committed_slot_outlives_its_guard(pool: PgPool) {
-        let slots = Slots::new(Arc::new(PgShelfStore::new(pool)), QUEUE_LIMIT);
+        let store = Arc::new(PgShelfStore::new(pool));
+        let slots = Slots::new(store.clone(), QUEUE_LIMIT);
         let mut guard = slots.open(ME).await.unwrap();
-        let id = guard.create(Some("mine".into())).id;
+        let id = guard.create(Some("mine".into())).unwrap().id;
         guard.add(id, vec![song("a")]).unwrap();
         guard.commit().await.unwrap();
         guard.take(HERE).unwrap();
@@ -201,7 +261,10 @@ mod tests {
         drop(guard);
 
         let guard = slots.open(ME).await.unwrap();
-        let slot = guard.slot().expect("stored");
+        let slot = guard.slot().expect("held");
         assert_eq!((slot.id, slot.name.as_deref()), (id, Some("mine")));
+        assert_eq!(slot.at, Whereabouts::Active(HERE));
+        let stored = store.load(ME).await.unwrap();
+        assert_eq!((stored[0].id, stored[0].guild_id), (id, Some(HERE)));
     }
 }

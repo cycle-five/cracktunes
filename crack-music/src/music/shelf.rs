@@ -2,7 +2,8 @@
 //! one-at-a-time access to it.
 //!
 //! The front of the shelf is the slot, the only queue that can be active. A
-//! change is made to a loaded copy and kept by [`SlotGuard::commit`].
+//! shelf is loaded from the store once in a process and held in memory from
+//! then on. A change is made to a copy and kept by [`SlotGuard::commit`].
 //!
 //! # Lock order
 //!
@@ -11,7 +12,13 @@
 
 use crate::saved_song::SavedSong;
 use async_trait::async_trait;
-use crack_common::errors::CrackedError;
+use crack_common::{
+    errors::CrackedError,
+    messages::{
+        SHELF_NOTHING_ACTIVE, SHELF_NOTHING_PARKED, SHELF_NOT_PARKED, SHELF_NO_ROOM,
+        SHELF_NO_SUCH_QUEUE, SHELF_SLOT_BUSY,
+    },
+};
 use dashmap::DashMap;
 use serenity::all::{GuildId, UserId};
 use std::{
@@ -55,14 +62,18 @@ pub struct StoredQueue {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Created {
     pub id: Uuid,
-    /// The queues over the limit, no longer on the shelf. With a limit of 1
-    /// and an active slot this is the new queue itself.
+    /// The queues over the limit, no longer on the shelf.
     pub fell_off: Vec<PersonQueue>,
 }
 
-/// [`Shelf::switch`]: the queue in the slot is active.
+/// [`Shelf::switch`] changed nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SlotBusy;
+pub enum SwitchRefused {
+    /// The queue in the slot is active.
+    SlotBusy,
+    /// No queue has that id.
+    Unknown,
+}
 
 /// No parked queue has that id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +86,47 @@ pub struct NothingActive;
 /// [`Shelf::take`]: the slot holds no parked songs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NothingParked;
+
+/// [`Shelf::create`]: the limit is one queue, and it is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoRoom;
+
+/// Makes each refusal an error that says `words` to the person refused.
+macro_rules! refusal {
+    ($($refused:ident($me:ident) => $words:expr;)*) => {$(
+        impl std::fmt::Display for $refused {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.words())
+            }
+        }
+
+        impl std::error::Error for $refused {}
+
+        impl $refused {
+            fn words(self) -> &'static str {
+                let $me = self;
+                $words
+            }
+        }
+
+        impl From<$refused> for CrackedError {
+            fn from(refused: $refused) -> Self {
+                Self::Other(refused.words())
+            }
+        }
+    )*};
+}
+
+refusal! {
+    SwitchRefused(refused) => match refused {
+        SwitchRefused::SlotBusy => SHELF_SLOT_BUSY,
+        SwitchRefused::Unknown => SHELF_NO_SUCH_QUEUE,
+    };
+    NotParked(_refused) => SHELF_NOT_PARKED;
+    NothingActive(_refused) => SHELF_NOTHING_ACTIVE;
+    NothingParked(_refused) => SHELF_NOTHING_PARKED;
+    NoRoom(_refused) => SHELF_NO_ROOM;
+}
 
 /// One person's queues. The front is the slot; the others are parked, newest
 /// first.
@@ -96,13 +148,15 @@ impl Shelf {
         }
     }
 
-    /// The shelf as it was stored, every queue parked. More queues than
-    /// `limit` stay until the next [`Self::create`].
+    /// The shelf as a new process finds it, every queue parked. A queue that
+    /// was stored active and without songs has nothing left, and is left out.
+    /// More queues than `limit` stay until the next [`Self::create`].
     #[must_use]
     pub fn from_stored(owner: UserId, limit: usize, stored: Vec<StoredQueue>) -> Self {
         let mut shelf = Self::new(owner, limit);
         shelf.queues = stored
             .into_iter()
+            .filter(|q| q.guild_id.is_none() || !q.songs.is_empty())
             .map(|q| PersonQueue {
                 id: q.id,
                 name: q.name,
@@ -148,7 +202,14 @@ impl Shelf {
     }
 
     /// Start an empty queue in front, or second when the slot is active.
-    pub fn create(&mut self, name: Option<String>) -> Created {
+    ///
+    /// # Errors
+    ///
+    /// [`NoRoom`] when the limit is one and that queue is active.
+    pub fn create(&mut self, name: Option<String>) -> Result<Created, NoRoom> {
+        if self.limit == 1 && self.slot_active() {
+            return Err(NoRoom);
+        }
         let id = Uuid::new_v4();
         let queue = PersonQueue {
             id,
@@ -159,10 +220,10 @@ impl Shelf {
         // Only the front can be active, and the limit is at least one, so
         // what falls off is parked.
         let over = self.limit.min(self.queues.len());
-        Created {
+        Ok(Created {
             id,
             fell_off: self.queues.split_off(over).into(),
-        }
+        })
     }
 
     /// `false`: there is no such queue.
@@ -177,18 +238,18 @@ impl Shelf {
         self.queues.remove(at)
     }
 
-    /// Bring a queue to the slot. An unknown id changes nothing.
+    /// Bring a queue to the slot.
     ///
     /// # Errors
     ///
-    /// [`SlotBusy`] when the slot is active.
-    pub fn switch(&mut self, id: Uuid) -> Result<(), SlotBusy> {
+    /// [`SwitchRefused::SlotBusy`] when the slot is active, whatever the id,
+    /// and [`SwitchRefused::Unknown`] when no queue has it.
+    pub fn switch(&mut self, id: Uuid) -> Result<(), SwitchRefused> {
         if self.slot_active() {
-            return Err(SlotBusy);
+            return Err(SwitchRefused::SlotBusy);
         }
-        if let Some(queue) = self.destroy(id) {
-            self.queues.push_front(queue);
-        }
+        let queue = self.destroy(id).ok_or(SwitchRefused::Unknown)?;
+        self.queues.push_front(queue);
         Ok(())
     }
 
@@ -289,13 +350,18 @@ pub trait ShelfStore: Send + Sync {
     async fn save(&self, shelf: &Shelf) -> Result<(), CrackedError>;
 }
 
-/// Everybody's shelves, one holder per person. Clones share the store and the
-/// locks. The default has no store.
+/// A person's shelf as last committed; `None` until it is first loaded.
+type Committed = Arc<Mutex<Option<Shelf>>>;
+
+/// Everybody's shelves, one holder per person. Clones share the store, the
+/// shelves and the locks. The default has no store.
+///
+/// A person's entry stays for the life of the process.
 #[derive(Clone, Default)]
 pub struct Slots {
     store: Option<Arc<dyn ShelfStore>>,
     limit: usize,
-    locks: Arc<DashMap<UserId, Arc<Mutex<()>>>>,
+    people: Arc<DashMap<UserId, Committed>>,
 }
 
 impl std::fmt::Debug for Slots {
@@ -314,7 +380,7 @@ impl Slots {
         Self {
             store: Some(store),
             limit,
-            locks: Arc::default(),
+            people: Arc::default(),
         }
     }
 
@@ -327,10 +393,10 @@ impl Slots {
     /// Whether `other` keeps the same people apart as this does.
     #[must_use]
     pub fn same_locks(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.locks, &other.locks)
+        Arc::ptr_eq(&self.people, &other.people)
     }
 
-    /// Load `user`'s shelf, once nobody else holds it.
+    /// Hold `user`'s shelf, once nobody else does.
     ///
     /// # Errors
     ///
@@ -339,35 +405,44 @@ impl Slots {
         let store = self.store.clone().ok_or(CrackedError::NoDatabasePool)?;
         // 🪤 Clone the lock out: a dashmap reference held across an await
         // deadlocks its shard.
-        let lock = self.locks.entry(user).or_default().clone();
-        let exclusion = lock.lock_owned().await;
-        let stored = store.load(user).await?;
+        let person = self.people.entry(user).or_default().clone();
+        let mut committed = person.lock_owned().await;
+        let shelf = match &*committed {
+            Some(shelf) => shelf.clone(),
+            None => {
+                let stored = store.load(user).await?;
+                let shelf = Shelf::from_stored(user, self.limit, stored);
+                committed.insert(shelf).clone()
+            },
+        };
         Ok(SlotGuard {
-            shelf: Shelf::from_stored(user, self.limit, stored),
+            shelf,
             store,
-            _exclusion: exclusion,
+            committed,
         })
     }
 }
 
-/// One person's shelf, held. Changes reach the store only through
-/// [`Self::commit`]; those not committed are forgotten on drop.
+/// One person's shelf, held: a copy to change. [`Self::commit`] keeps the
+/// changes; those not committed are forgotten on drop.
 pub struct SlotGuard {
     shelf: Shelf,
     store: Arc<dyn ShelfStore>,
-    /// Dropping this lets the next holder in. Never read.
-    _exclusion: OwnedMutexGuard<()>,
+    /// Dropping this lets the next holder in.
+    committed: OwnedMutexGuard<Option<Shelf>>,
 }
 
 impl SlotGuard {
-    /// Keep the shelf as it is now.
+    /// Keep the shelf as it is now: in the store first, then in memory.
     ///
     /// # Errors
     ///
-    /// The store's. The guard still holds the changed shelf, so a later commit
-    /// tries again.
+    /// The store's, and then nothing is kept. The guard still holds the changed
+    /// shelf, so a later commit tries again.
     pub async fn commit(&mut self) -> Result<(), CrackedError> {
-        self.store.save(&self.shelf).await
+        self.store.save(&self.shelf).await?;
+        *self.committed = Some(self.shelf.clone());
+        Ok(())
     }
 }
 
@@ -455,12 +530,19 @@ pub use memory::MemoryShelfStore;
 
 #[cfg(test)]
 mod tests {
+    use super::ShelfStore;
     use super::{
-        Created, MemoryShelfStore, NotParked, NothingActive, NothingParked, PersonQueue, Shelf,
-        SlotBusy, Slots, StoredQueue, Whereabouts, QUEUE_LIMIT,
+        Created, MemoryShelfStore, NoRoom, NotParked, NothingActive, NothingParked, Shelf, Slots,
+        StoredQueue, SwitchRefused, Whereabouts, QUEUE_LIMIT,
     };
     use crate::saved_song::SavedSong;
-    use crack_common::errors::CrackedError;
+    use crack_common::{
+        errors::CrackedError,
+        messages::{
+            SHELF_NOTHING_ACTIVE, SHELF_NOTHING_PARKED, SHELF_NOT_PARKED, SHELF_NO_ROOM,
+            SHELF_NO_SUCH_QUEUE, SHELF_SLOT_BUSY,
+        },
+    };
     use serenity::all::{GuildId, UserId};
     use std::{sync::Arc, time::Duration};
     use uuid::Uuid;
@@ -500,7 +582,7 @@ mod tests {
     /// A shelf whose slot is active, and that queue's id.
     fn active(limit: usize) -> (Shelf, Uuid) {
         let mut shelf = Shelf::new(ME, limit);
-        let id = shelf.create(Some("now".into())).id;
+        let id = shelf.create(Some("now".into())).unwrap().id;
         shelf.add(id, songs(&["a"])).unwrap();
         assert_eq!(shelf.take(HERE), Ok(songs(&["a"])));
         (shelf, id)
@@ -512,7 +594,7 @@ mod tests {
             let mut shelf = Shelf::new(ME, limit);
             let mut made = Vec::new();
             for i in 0..limit + 2 {
-                let Created { id, fell_off } = shelf.create(None);
+                let Created { id, fell_off } = shelf.create(None).unwrap();
                 made.insert(0, id);
                 let fallen: Vec<Uuid> = fell_off.iter().map(|q| q.id).collect();
                 let expected = if i < limit {
@@ -533,36 +615,28 @@ mod tests {
         for limit in [2, 5] {
             let (mut shelf, first) = active(limit);
             for _ in 0..limit + 1 {
-                let made = shelf.create(None).id;
+                let made = shelf.create(None).unwrap().id;
                 assert_eq!(ids(&shelf)[..2], [first, made], "limit {limit}");
                 assert!(ids(&shelf).len() <= limit);
             }
             assert_eq!(shelf.slot().unwrap().at, Whereabouts::Active(HERE));
         }
         let (mut shelf, first) = active(1);
-        let Created { id, fell_off } = shelf.create(Some("late".into()));
-        assert_eq!(
-            fell_off,
-            vec![PersonQueue {
-                id,
-                name: Some("late".into()),
-                at: Whereabouts::Parked(vec![]),
-            }]
-        );
+        assert_eq!(shelf.create(Some("late".into())), Err(NoRoom));
         assert_eq!(ids(&shelf), [first]);
     }
 
     #[test]
     fn a_shelf_holds_at_least_one_queue() {
         let mut shelf = Shelf::new(ME, 0);
-        let id = shelf.create(None).id;
+        let id = shelf.create(None).unwrap().id;
         assert_eq!(ids(&shelf), [id]);
     }
 
     #[test]
     fn a_queue_is_renamed_and_destroyed() {
         let (mut shelf, first) = active(2);
-        let second = shelf.create(None).id;
+        let second = shelf.create(None).unwrap().id;
         assert!(shelf.rename(second, Some("later".into())));
         assert!(shelf.rename(first, None));
         assert!(!shelf.rename(Uuid::new_v4(), Some("nobody".into())));
@@ -578,27 +652,29 @@ mod tests {
     #[test]
     fn switch_brings_a_queue_forward_and_keeps_the_others_in_order() {
         let mut shelf = Shelf::new(ME, 5);
-        let a = shelf.create(None).id;
-        let b = shelf.create(None).id;
-        let c = shelf.create(None).id;
+        let a = shelf.create(None).unwrap().id;
+        let b = shelf.create(None).unwrap().id;
+        let c = shelf.create(None).unwrap().id;
         assert_eq!(shelf.switch(a), Ok(()));
         assert_eq!(ids(&shelf), [a, c, b]);
-        assert_eq!(shelf.switch(Uuid::new_v4()), Ok(()));
+        assert_eq!(shelf.switch(Uuid::new_v4()), Err(SwitchRefused::Unknown));
         assert_eq!(ids(&shelf), [a, c, b]);
     }
 
     #[test]
     fn an_active_slot_is_not_switched_away() {
         let (mut shelf, first) = active(2);
-        let second = shelf.create(None).id;
-        assert_eq!(shelf.switch(second), Err(SlotBusy));
+        let second = shelf.create(None).unwrap().id;
+        for id in [second, first, Uuid::new_v4()] {
+            assert_eq!(shelf.switch(id), Err(SwitchRefused::SlotBusy));
+        }
         assert_eq!(ids(&shelf), [first, second]);
     }
 
     #[test]
     fn songs_are_added_and_removed_only_while_parked() {
         let (mut shelf, first) = active(2);
-        let second = shelf.create(None).id;
+        let second = shelf.create(None).unwrap().id;
         shelf.add(second, songs(&["x", "y"])).unwrap();
         shelf.add(second, songs(&["z"])).unwrap();
         assert_eq!(parked(&shelf, second), songs(&["x", "y", "z"]));
@@ -635,9 +711,10 @@ mod tests {
     fn parking_nothing_drops_the_queue_and_the_next_takes_the_slot() {
         for limit in LIMITS {
             let (mut shelf, _) = active(limit);
-            let next = shelf.create(None);
+            let next = shelf.create(None).ok().map(|made| made.id);
             assert_eq!(shelf.park(vec![]), Ok(()));
-            let left: Vec<Uuid> = if limit == 1 { vec![] } else { vec![next.id] };
+            let left: Vec<Uuid> = next.into_iter().collect();
+            assert_eq!(left.len(), usize::from(limit > 1), "limit {limit}");
             assert_eq!(ids(&shelf), left, "limit {limit}");
             assert_eq!(shelf.slot().map(|q| q.id), left.first().copied());
         }
@@ -648,7 +725,7 @@ mod tests {
         let mut shelf = Shelf::new(ME, 2);
         assert_eq!(shelf.take(HERE), Err(NothingParked));
         assert_eq!(shelf.park(songs(&["a"])), Err(NothingActive));
-        shelf.create(None);
+        shelf.create(None).unwrap();
         assert_eq!(shelf.take(HERE), Err(NothingParked));
         assert_eq!(shelf.slot().unwrap().at, Whereabouts::Parked(vec![]));
     }
@@ -669,7 +746,7 @@ mod tests {
     #[test]
     fn a_stored_shelf_names_the_server_of_an_active_queue() {
         let (mut shelf, first) = active(2);
-        let second = shelf.create(Some("later".into())).id;
+        let second = shelf.create(Some("later".into())).unwrap().id;
         shelf.add(second, songs(&["x"])).unwrap();
         assert_eq!(
             shelf.stored(),
@@ -693,10 +770,10 @@ mod tests {
     #[test]
     fn queues_over_a_lowered_limit_fall_off_at_the_next_create() {
         let mut wide = Shelf::new(ME, 5);
-        let made: Vec<Uuid> = (0..4).map(|_| wide.create(None).id).collect();
+        let made: Vec<Uuid> = (0..4).map(|_| wide.create(None).unwrap().id).collect();
         let mut shelf = Shelf::from_stored(ME, 2, wide.stored());
         assert_eq!(ids(&shelf).len(), 4);
-        let Created { id, fell_off } = shelf.create(None);
+        let Created { id, fell_off } = shelf.create(None).unwrap();
         assert_eq!(ids(&shelf), [id, made[3]]);
         let fallen: Vec<Uuid> = fell_off.iter().map(|q| q.id).collect();
         assert_eq!(fallen, [made[2], made[1], made[0]]);
@@ -727,9 +804,9 @@ mod tests {
         assert!(slots.available());
         let mut guard = slots.open(ME).await.unwrap();
         assert_eq!(guard.owner(), ME);
-        let kept = guard.create(Some("kept".into())).id;
+        let kept = guard.create(Some("kept".into())).unwrap().id;
         guard.commit().await.unwrap();
-        guard.create(Some("forgotten".into()));
+        guard.create(Some("forgotten".into())).unwrap();
         drop(guard);
         assert_eq!(ids(&slots.open(ME).await.unwrap()), [kept]);
         assert_eq!(store.stored(ME).len(), 1);
@@ -739,13 +816,99 @@ mod tests {
     async fn a_failed_commit_keeps_nothing_and_can_be_tried_again() {
         let (store, slots) = slots();
         let mut guard = slots.open(ME).await.unwrap();
-        let id = guard.create(None).id;
+        let id = guard.create(None).unwrap().id;
         store.fail_next_save();
         assert!(guard.commit().await.is_err());
         assert_eq!(store.stored(ME), vec![]);
         assert_eq!(ids(&guard), [id]);
         guard.commit().await.unwrap();
         assert_eq!(store.stored(ME).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn what_was_committed_stays_as_it_was_for_the_next_holder() {
+        let (_, slots) = slots();
+        let mut guard = slots.open(ME).await.unwrap();
+        let first = guard.create(Some("now".into())).unwrap().id;
+        guard.add(first, songs(&["a"])).unwrap();
+        guard.take(HERE).unwrap();
+        guard.commit().await.unwrap();
+        guard.park(songs(&["forgotten"])).unwrap();
+        drop(guard);
+
+        let mut guard = slots.open(ME).await.unwrap();
+        assert_eq!(guard.slot().unwrap().at, Whereabouts::Active(HERE));
+        let second = guard.create(None).unwrap().id;
+        assert_eq!(ids(&guard), [first, second]);
+        assert_eq!(guard.switch(second), Err(SwitchRefused::SlotBusy));
+        assert_eq!(guard.park(songs(&["b"])), Ok(()));
+        assert_eq!(parked(&guard, first), songs(&["b"]));
+    }
+
+    #[tokio::test]
+    async fn a_failed_commit_changes_neither_memory_nor_store() {
+        let (store, slots) = slots();
+        let mut guard = slots.open(ME).await.unwrap();
+        let first = guard.create(None).unwrap().id;
+        guard.add(first, songs(&["a"])).unwrap();
+        guard.commit().await.unwrap();
+        guard.take(HERE).unwrap();
+        store.fail_next_save();
+        assert!(guard.commit().await.is_err());
+        drop(guard);
+
+        assert_eq!(parked(&slots.open(ME).await.unwrap(), first), songs(&["a"]));
+        assert_eq!(store.stored(ME)[0].guild_id, None);
+    }
+
+    #[tokio::test]
+    async fn a_new_process_parks_what_has_songs_and_forgets_the_rest() {
+        let (store, before) = slots();
+        let mut guard = before.open(ME).await.unwrap();
+        // An active queue, as it is committed: no songs of its own.
+        let active = guard.create(None).unwrap().id;
+        guard.add(active, songs(&["a"])).unwrap();
+        guard.take(HERE).unwrap();
+        let empty = guard.create(Some("empty".into())).unwrap().id;
+        guard.commit().await.unwrap();
+        drop(guard);
+
+        let after = Slots::new(store.clone(), QUEUE_LIMIT);
+        let guard = after.open(ME).await.unwrap();
+        assert_eq!(ids(&guard), [empty]);
+        assert_eq!(parked(&guard, empty), vec![]);
+        drop(guard);
+
+        // One written down with its songs is parked with them.
+        let written = StoredQueue {
+            id: active,
+            name: None,
+            songs: songs(&["a"]),
+            guild_id: Some(HERE),
+        };
+        let shelf = Shelf::from_stored(ME, QUEUE_LIMIT, vec![written]);
+        store.save(&shelf).await.unwrap();
+        let after = Slots::new(store, QUEUE_LIMIT);
+        assert_eq!(
+            parked(&after.open(ME).await.unwrap(), active),
+            songs(&["a"])
+        );
+    }
+
+    #[test]
+    fn a_refusal_reaches_the_person_in_words() {
+        for (refused, words) in [
+            (SwitchRefused::SlotBusy.into(), SHELF_SLOT_BUSY),
+            (SwitchRefused::Unknown.into(), SHELF_NO_SUCH_QUEUE),
+            (NotParked.into(), SHELF_NOT_PARKED),
+            (NothingActive.into(), SHELF_NOTHING_ACTIVE),
+            (NothingParked.into(), SHELF_NOTHING_PARKED),
+            (NoRoom.into(), SHELF_NO_ROOM),
+        ] {
+            let refused: CrackedError = refused;
+            assert_eq!(refused.to_string(), words);
+        }
+        assert_eq!(NoRoom.to_string(), SHELF_NO_ROOM);
     }
 
     #[tokio::test]
@@ -769,7 +932,7 @@ mod tests {
         tokio::time::sleep(SOON).await;
         assert!(!second.is_finished(), "the same person did not wait");
 
-        let id = first.create(None).id;
+        let id = first.create(None).unwrap().id;
         first.commit().await.unwrap();
         drop(first);
         let second = tokio::time::timeout(SOON, second)
