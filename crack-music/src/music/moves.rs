@@ -156,13 +156,29 @@ pub async fn move_to(
     guild: GuildId,
     image: Option<bool>,
 ) -> Result<MovedTo, CrackedError> {
+    let (moved, changed) = move_unwritten(data, slot, actor, guild, image).await?;
+    if changed {
+        slot.commit().await;
+    }
+    Ok(moved)
+}
+
+/// [`move_to`] up to the write: the shelf is kept and not yet stored. `true`:
+/// it changed.
+pub(crate) async fn move_unwritten(
+    data: &MusicData,
+    slot: &mut SlotGuard,
+    actor: Actor,
+    guild: GuildId,
+    image: Option<bool>,
+) -> Result<(MovedTo, bool), CrackedError> {
     // Asked first, so that a game there changes nothing anywhere.
     if data.playback_owner(guild) != PlaybackOwner::Free {
         return Err(CrackedError::GameInProgress);
     }
     let mut moved = MovedTo::default();
     let saved = match active_in(slot) {
-        Some(from) if from == guild => return Ok(moved),
+        Some(from) if from == guild => return Ok((moved, false)),
         Some(_) => {
             let moving = slot.slot().map(|queue| queue.id);
             moved.stayed = park_from_server(data, slot, actor.clone(), image)
@@ -170,8 +186,7 @@ pub async fn move_to(
                 .stayed;
             // Used up: the queue now in the slot is another one.
             if slot.slot().map(|queue| queue.id) != moving {
-                slot.commit().await;
-                return Ok(moved);
+                return Ok((moved, true));
             }
             true
         },
@@ -182,8 +197,7 @@ pub async fn move_to(
         Err(refused) if saved => moved.parked = Some(refused),
         Err(refused) => return Err(refused),
     }
-    slot.commit().await;
-    Ok(moved)
+    Ok((moved, true))
 }
 
 /// End `owner`'s image in `guild`; returns how many songs that removed.

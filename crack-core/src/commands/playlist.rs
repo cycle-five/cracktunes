@@ -21,7 +21,7 @@ use crate::messaging::messages::{
 };
 use crate::messaging::render::RenderCx;
 use crate::music::query::{spotify_query, ListingCap, ListingShortfall};
-use crate::music::queue::{label_of, queue_keyword_list, say_list_end, PlayTrace};
+use crate::music::queue::{label_of, queue_keyword_list, say_list_end, tell_privately, PlayTrace};
 use crate::poise_ext::ContextExt as _;
 use crate::utils::{create_paged_embed, PagedStyle};
 use crate::{Context, Data, Error};
@@ -226,10 +226,12 @@ async fn play(
     }
     let failed = loaded.err();
     let stop = failed.is_some();
+    let notes = trace.notes.lines();
     // The songs are queued by now: a lost edit must not fail the command.
     if let Err(err) = say_list_end(&PoiseReplies(ctx), &reply, trace.list.as_ref(), failed).await {
         tracing::warn!("playlist {}: could not end the reply: {err}", list.id);
     }
+    tell_privately(&PoiseReplies(ctx), notes).await;
     if stop {
         return Ok(());
     }

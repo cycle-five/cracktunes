@@ -5,6 +5,7 @@ pub mod autoplay;
 mod autoplay_probe;
 pub mod connected;
 pub mod disconnect;
+pub mod door;
 pub mod guild_queue;
 pub mod held;
 pub mod lavalink;

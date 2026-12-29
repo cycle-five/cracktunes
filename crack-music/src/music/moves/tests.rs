@@ -479,7 +479,7 @@ async fn a_lifted_place_answered_while_a_save_writes_is_parked() {
         let (data, store, mut slot) = playing_here(&[]).await;
         let place = hold_place(&data, HERE, "slow").await;
         let saving = save(&data, &mut slot, actor(), None);
-        let lookup = async { assert!(matches!(answer(&data, place).await, Filled::Gone)) };
+        let lookup = async { assert!(matches!(answer(&data, place).await, Filled::Moved)) };
         held(&store, fail, saving, lookup).await.unwrap();
         assert_eq!(parked(&slot), ["slow"]);
         assert_eq!(titles(&data, HERE), ["b0"]);

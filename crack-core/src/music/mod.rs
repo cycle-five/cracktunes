@@ -12,8 +12,8 @@ pub mod resume;
 pub mod queue {
     pub use super::queue_logged::{
         label_of, list_reply_line, queue_into, queue_keyword_list, queue_resolved_list,
-        reserve_and_resolve, reserve_track, say_list_end, settle, truncate_label, ListOutcome,
-        PlayTrace, PlayedInto, LABEL_MAX,
+        reserve_and_resolve, reserve_track, say_list_end, settle, tell_privately, truncate_label,
+        ListOutcome, Notes, PlayTrace, PlayedInto, LABEL_MAX,
     };
     pub use crack_music::music::queue::{
         build_anonymous_track, build_track, enqueue_playing_back, enqueue_resolved_tracks_back,

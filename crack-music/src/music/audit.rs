@@ -46,6 +46,8 @@ pub enum BotReason {
     JoinCleanup,
     /// A restart's queue, rebuilt.
     Resume,
+    /// A song that went with its owner's queue, looked up again.
+    Moved,
     /// A walk-on theme: the bot joined to play one, and leaves after it.
     Theme,
 }
@@ -60,6 +62,7 @@ impl BotReason {
             BotReason::Kicked => "disconnected",
             BotReason::JoinCleanup => "join cleanup",
             BotReason::Resume => "resume",
+            BotReason::Moved => "moved queue",
             BotReason::Theme => "theme",
         }
     }

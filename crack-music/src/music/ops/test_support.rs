@@ -6,7 +6,7 @@ use crate::music::{
     player::{FakePlayer, PlaySource},
     policy::Rules,
     queue::{enqueue_track_back, new_track},
-    shelf::{MemoryShelfStore, Slots, QUEUE_LIMIT},
+    shelf::{MemoryShelfStore, Slots},
     turn::Turn,
     view::{Requester, Standing},
     PlaybackOwner,
@@ -71,7 +71,10 @@ fn music_data_over(voices: crate::music::voice::Voices) -> MusicData {
         guild: crack_guild::operations::GuildData::default(),
         surface: Arc::new(RecordingSurface::default()),
         queues: Queues::fake_over(voices),
-        slots: Slots::new(Arc::new(MemoryShelfStore::default()), QUEUE_LIMIT),
+        slots: Slots::new(
+            Arc::new(MemoryShelfStore::default()),
+            Rules::default().limit,
+        ),
         rules: Rules::default(),
     }
 }

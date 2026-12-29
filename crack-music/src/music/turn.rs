@@ -1,10 +1,18 @@
 //! Who songs are added as, and what they are once in a server's list.
 //!
 //! Every function that adds songs takes a [`Turn`], and only a named door
-//! hands one out: [`Slots::enter`](crate::music::shelf::Slots::enter) for
-//! people, and here [`Turn::bought`], [`Turn::house`] and [`Turn::resumed`].
-//! The block added is the turn's owner's; each entry keeps the requester it
-//! came with and takes the turn's standing.
+//! hands one out: [`adding`](crate::music::door::adding) for people, and here
+//! [`Turn::bought`], [`Turn::house`] and [`Turn::resumed`].
+//! The block added is the turn's owner's, and each entry takes the turn's
+//! standing. A person's turn, their own or bought, makes them each entry's
+//! requester; on the others an entry keeps the requester it came with.
+//!
+//! A turn cannot be copied, so the one a person adds on ends with the add:
+//!
+//! ```compile_fail,E0277
+//! fn keepable<T: Clone>() {}
+//! keepable::<crack_music::music::turn::Turn>();
+//! ```
 //!
 //! A turn cannot be built by hand. The doors work from outside the crate:
 //!
@@ -34,20 +42,24 @@ use crate::music::view::{QueueEntry, Requester, Standing};
 use serenity::all::UserId;
 
 /// The right to add songs to a server, as someone.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub struct Turn {
     owner: Requester,
     standing: Standing,
+    /// Every entry added on the turn is `owner`'s, whatever its track says, so
+    /// that they can always take it with them.
+    claims: bool,
 }
 
 impl Turn {
     /// `user` adding songs of their own. People get this from
-    /// [`Slots::enter`](crate::music::shelf::Slots::enter); a load, which
-    /// already holds their shelf, makes it here.
+    /// [`adding`](crate::music::door::adding); a load, which already holds
+    /// their shelf, makes it here.
     pub(crate) fn own(user: UserId) -> Self {
         Self {
             owner: Requester::User(user),
             standing: Standing::Own,
+            claims: true,
         }
     }
 
@@ -57,6 +69,7 @@ impl Turn {
         Self {
             owner: Requester::User(by),
             standing: Standing::Bought,
+            claims: true,
         }
     }
 
@@ -66,13 +79,18 @@ impl Turn {
         Self {
             owner: Requester::Auto,
             standing: Standing::House,
+            claims: false,
         }
     }
 
     /// A saved queue going back as it was.
     #[must_use]
     pub fn resumed(owner: Requester, standing: Standing) -> Self {
-        Self { owner, standing }
+        Self {
+            owner,
+            standing,
+            claims: false,
+        }
     }
 
     /// Whose block the songs go in.
@@ -86,10 +104,14 @@ impl Turn {
         self.standing
     }
 
-    /// Give `entry` the turn's standing. `Own` changes nothing: a new entry is
-    /// already its requester's, or the house's when it is autoplay's, and a
-    /// stored row with no standing reads as `Own`.
+    /// Make `entry` the turn's: its owner's on a person's turn, and of the
+    /// turn's standing. `Own` changes no standing: a new entry is already its
+    /// requester's, or the house's when it is autoplay's, and a stored row
+    /// with no standing reads as `Own`.
     pub(crate) fn stamp(&self, entry: &mut QueueEntry) {
+        if self.claims {
+            entry.requester = Some(self.owner);
+        }
         if self.standing != Standing::Own {
             entry.standing = self.standing;
         }

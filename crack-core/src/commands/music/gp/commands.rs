@@ -1395,6 +1395,7 @@ pub async fn gp_saved(ctx: Context<'_>) -> Result<(), Error> {
     {
         tracing::warn!("aa saved: could not end the reply: {err}");
     }
+    crate::music::queue::tell_privately(&courier::PoiseReplies(ctx), trace.notes.lines()).await;
     Ok(())
 }
 

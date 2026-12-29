@@ -36,6 +36,9 @@ pub enum Filled {
     /// The place was removed meanwhile (`/remove`, `/skip`, `/stop`, the bot
     /// leaving); nothing was queued.
     Gone,
+    /// The place left with its owner's queue, to be looked up where that went;
+    /// nothing was queued here.
+    Moved,
     /// A game owns playback: the place was given up and nothing was queued.
     GameInProgress,
 }
@@ -97,13 +100,18 @@ pub async fn fill(
         Err(CrackedError::GameInProgress) => return Ok(Filled::GameInProgress),
         Err(e) => return Err(e),
     };
+    let gone = if r.moved().is_set() {
+        Filled::Moved
+    } else {
+        Filled::Gone
+    };
     // A queue that was discarded and made anew is not the one `r` is in.
     if !Arc::ptr_eq(guard.queue(), r.queue()) {
-        return Ok(Filled::Gone);
+        return Ok(gone);
     }
     let new = track.into_new_entry();
     let Some(entry) = guard.queue().fill(r.id(), new) else {
-        return Ok(Filled::Gone);
+        return Ok(gone);
     };
     guard
         .record(Action::Add {

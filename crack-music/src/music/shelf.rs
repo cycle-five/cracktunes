@@ -15,7 +15,7 @@
 //! A person's shelf, then one guild's queue ([`crate::music::MusicData::lock_queue`]).
 //! Never two guilds' at once. Neither is held across a lookup.
 
-use crate::{music::turn::Turn, saved_song::SavedSong};
+use crate::saved_song::SavedSong;
 use async_trait::async_trait;
 use crack_common::{
     errors::CrackedError,
@@ -562,21 +562,6 @@ impl Slots {
         Arc::ptr_eq(&self.people, &other.people)
     }
 
-    /// The door for people: the turn on which `user` adds songs in `guild`.
-    ///
-    /// For now it only hands the turn out. It opens no shelf, so it neither
-    /// waits nor fails, with a database or without. Step 2 makes playing go
-    /// through the slot here: it opens `user`'s shelf and enters their queue
-    /// for `guild`. So call it before taking the guild's lease, as the lock
-    /// order above says.
-    ///
-    /// # Errors
-    ///
-    /// None yet.
-    pub async fn enter(&self, user: UserId, _guild: GuildId) -> Result<Turn, CrackedError> {
-        Ok(Turn::own(user))
-    }
-
     /// Hold `user`'s shelf, once nobody else does.
     ///
     /// # Errors
@@ -635,6 +620,25 @@ impl Slots {
         let person = self.people.get(&user)?.clone();
         let kept = person.shelf.try_lock().ok()?;
         kept.clone()
+    }
+
+    /// Write `user`'s shelf, once nobody holds it, if it is unsaved; nobody
+    /// waits for the write.
+    pub(crate) fn write_later(&self, user: UserId) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let Some(person) = self.people.get(&user).map(|p| p.clone()) else {
+            return;
+        };
+        tokio::spawn(async move {
+            let kept = person.shelf.clone().lock_owned().await;
+            if let Some(shelf) = kept.as_ref() {
+                if person.unsaved.load(Ordering::SeqCst) {
+                    write(store.as_ref(), &person, shelf).await;
+                }
+            }
+        });
     }
 
     /// Write every unsaved shelf that nobody holds; a holder's own commit
@@ -774,10 +778,7 @@ mod tests {
         Created, MemoryShelfStore, NoRoom, NotParked, NothingActive, NothingParked, Shelf,
         SlotBusy, Slots, StoredQueue, SwitchRefused, Whereabouts, QUEUE_LIMIT,
     };
-    use crate::{
-        music::view::{Requester, Standing},
-        saved_song::SavedSong,
-    };
+    use crate::saved_song::SavedSong;
     use crack_common::{
         errors::CrackedError,
         messages::{
@@ -1452,16 +1453,5 @@ mod tests {
             .expect("never let in")
             .unwrap();
         assert_eq!(ids(&second), [id], "it reads after the first is done");
-    }
-
-    #[tokio::test]
-    async fn entering_hands_out_the_users_own_turn_with_a_database_or_without() {
-        let store = Arc::new(MemoryShelfStore::default());
-        store.fail_next_load();
-        for slots in [Slots::new(store, QUEUE_LIMIT), Slots::default()] {
-            let turn = slots.enter(ME, HERE).await.unwrap();
-            assert_eq!(turn.owner(), Requester::User(ME));
-            assert_eq!(turn.standing(), Standing::Own);
-        }
     }
 }

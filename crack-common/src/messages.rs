@@ -323,6 +323,32 @@ pub fn playlist_changed(name: &str) -> String {
     format!("**{name}** changed just now, so nothing was removed. Try again.")
 }
 
+/// `count` as a number of songs.
+fn songs_of(count: usize) -> String {
+    match count {
+        1 => "1 song".to_owned(),
+        _ => format!("{count} songs"),
+    }
+}
+
+/// The note on a play that brought the person's queue from another server.
+#[must_use]
+pub fn brought_along(count: usize) -> String {
+    format!("Brought your {} along.", songs_of(count))
+}
+
+/// Told to the person whose oldest queue, of `count` songs, fell off their
+/// full shelf. It names nothing, so it may be seen by others.
+#[must_use]
+pub fn queue_made_room(count: usize) -> String {
+    format!(
+        "Your oldest saved queue ({}) was dropped to make room.",
+        songs_of(count)
+    )
+}
+
+pub const MOVE_FAILED: &str = "Couldn't move your queue. Try again.";
+
 pub const PLAYLISTS: &str = "Playlists";
 pub const PLAY_FAILED_BLOCKED_DOMAIN: &str =
     "**is either not allowed in this server or is not supported!** \n\nTo explicitely allow this domain, ask a moderator to run the `/managesources` command. [Click to see a list of supported sources.](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md)";
@@ -330,6 +356,7 @@ pub const PLAY_UNKNOWN_MODE: &str = "⚠️ I don't know that mode. Try `next`, 
 pub const PLAY_PLAYLIST: &str = "📃 Added playlist to queue!";
 pub const PLAY_SEARCH: &str = "🔎 Searching...";
 pub const PLAY_QUEUE: &str = "📃 Added to queue!";
+pub const PLAY_MOVED_WHILE_LOADING: &str = "That song moved with your queue.";
 pub const PLAY_QUEUED_PENDING: &str = "📃 Queued";
 pub const PLAY_REMOVED_WHILE_LOADING: &str = "That track was removed before it loaded.";
 pub const PLAY_TOP: &str = "📃 Added to top!";

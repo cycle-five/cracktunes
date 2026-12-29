@@ -282,7 +282,7 @@ pub async fn enqueue_saved_runs(
                 Ok(track) => {
                     let mut new = track.0;
                     turn.stamp(&mut new.entry);
-                    first.get_or_insert(*turn);
+                    first.get_or_insert(turn);
                     built.push(new);
                 },
                 Err(e) => tracing::warn!("Failed to enqueue {}: {e}", resolved.get_url()),
@@ -1704,7 +1704,7 @@ mod test {
 
     /// Run every function that adds songs on `turn`, each on a queue of its
     /// own, with songs `who` asked for.
-    async fn added_every_way(turn: Turn, who: u64) -> Vec<Added> {
+    async fn added_every_way(make: fn() -> Turn, who: u64) -> Vec<Added> {
         use crate::music::ops;
         use crack_types::QueryType::VideoLink;
         let resolved = |title: &str| {
@@ -1736,6 +1736,7 @@ mod test {
             "reserve many",
         ];
         for way in ways {
+            let turn = make();
             let data = test_music_data();
             let g = guard(&data).await;
             let mut held = Vec::new();
@@ -1793,25 +1794,32 @@ mod test {
 
     #[tokio::test]
     async fn every_way_of_adding_takes_the_turns_standing_and_owner() {
-        let bob = UserId::new(7);
+        const BOB: UserId = UserId::new(7);
+        let bob = Requester::User(BOB);
         let auto = Requester::Auto;
-        // Who asked stays on the entry, whatever the turn says.
-        for (turn, who, owner, standing) in [
-            (Turn::bought(bob), 7, Requester::User(bob), Standing::Bought),
-            (Turn::house(), 7, auto, Standing::House),
+        // A person's turn makes every entry theirs, whatever its track says;
+        // on the others, who asked stays on the entry.
+        type Way = (fn() -> Turn, bool, Requester, Standing);
+        let turns: [Way; 4] = [
+            (|| Turn::own(BOB), true, bob, Standing::Own),
+            (|| Turn::bought(BOB), true, bob, Standing::Bought),
+            (Turn::house, false, auto, Standing::House),
             (
-                Turn::resumed(auto, Standing::Image { locked: true }),
-                7,
+                || Turn::resumed(Requester::Auto, Standing::Image { locked: true }),
+                false,
                 auto,
                 Standing::Image { locked: true },
             ),
-        ] {
-            for (way, data, _places) in added_every_way(turn, who).await {
+        ];
+        for (make, claims, owner, standing) in turns {
+            // The tracks say somebody else asked.
+            for (way, data, _places) in added_every_way(make, 8).await {
                 let (entries, blocks) = whose(&data);
                 let asked = match way {
-                    // Saved songs come back as the turn owner's.
+                    // Nothing but the turn says whose these are.
                     "put down" | "reserve" | "reserve many" => owner,
-                    _ => Requester::User(bob),
+                    _ if claims => owner,
+                    _ => Requester::User(UserId::new(8)),
                 };
                 for entry in &entries {
                     assert_eq!(*entry, (Some(asked), standing), "{way}");

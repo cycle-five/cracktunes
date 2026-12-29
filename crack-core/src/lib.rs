@@ -511,10 +511,10 @@ fn resolver_over(
 }
 
 /// People's queues, kept in `database_pool`.
-fn shelf_slots(database_pool: sqlx::PgPool) -> crack_music::music::shelf::Slots {
+fn shelf_slots(database_pool: sqlx::PgPool, limit: usize) -> crack_music::music::shelf::Slots {
     use crack_music::{db::person_queue::PgShelfStore, music::shelf};
     let store = Arc::new(PgShelfStore::new(database_pool));
-    shelf::Slots::new(store, shelf::QUEUE_LIMIT)
+    shelf::Slots::new(store, limit)
 }
 
 impl DataInner {
@@ -548,7 +548,7 @@ impl DataInner {
     pub fn with_database_pool(&self, database_pool: sqlx::PgPool) -> Self {
         Self {
             resolver: resolver_over(&self.bot_settings, &self.ct_client, Some(&database_pool)),
-            slots: shelf_slots(database_pool.clone()),
+            slots: shelf_slots(database_pool.clone(), self.rules.limit),
             database_pool: Some(database_pool),
             ..self.clone()
         }

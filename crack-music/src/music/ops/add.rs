@@ -1,10 +1,11 @@
 //! Add one track the member chose (a dashboard search hit) to the end of the
 //! queue or to play next. The one op that queues; it closes the gap the ops
 //! layer left. Spec §2.
-use super::{begin, CrackedError, Done, GuildId, OpCx, OpRefused, QueueGuard, Settle};
+use super::{CrackedError, Done, GuildId, OpCx, OpRefused, QueueGuard, Settle};
 use crate::{
     db::play_log_writer::MetadataMsg,
     music::{
+        door,
         queue::{enqueue_resolved_track_next, enqueue_resolved_tracks_back},
         turn::Turn,
     },
@@ -46,15 +47,36 @@ pub async fn add(
     if !public {
         return Err(OpRefused::Invalid(ADD_UNPLAYABLE));
     }
-    // Before the lease, as the lock order says.
-    let turn = cx
-        .data
-        .slots
-        .enter(user, cx.guild_id)
-        .await
-        .map_err(not_entered)?;
-    let g = begin(cx).await?;
-    add_with(cx, &g, &turn, &track, at, user, member_name).await
+    let mut refused = None;
+    let entered = door::adding(
+        &cx.data,
+        user,
+        cx.guild_id,
+        cx.actor.clone(),
+        async |g, turn| {
+            if g.voice().channel().await.is_none() {
+                refused = Some(OpRefused::NotConnected);
+                return Err(CrackedError::NotConnected);
+            }
+            add_with(cx, g, turn, &track, at, user, member_name)
+                .await
+                .map_err(|r| {
+                    refused = Some(r);
+                    CrackedError::Other(ADD_UNPLAYABLE)
+                })
+        },
+    )
+    .await;
+    match entered {
+        Ok(entered) => {
+            // The dashboard has nowhere private to say it.
+            if !entered.fell_off.is_empty() {
+                tracing::info!(%user, "a dashboard add pushed a queue off the shelf");
+            }
+            Ok(entered.value)
+        },
+        Err(e) => Err(refused.unwrap_or_else(|| not_entered(e))),
+    }
 }
 
 /// [`add`] past the lease and the call lookup, so a test can run all of it on
@@ -121,6 +143,7 @@ pub(crate) async fn add_on(
 fn not_entered(e: CrackedError) -> OpRefused {
     match e {
         CrackedError::GameInProgress => OpRefused::GameInProgress,
+        CrackedError::NotConnected => OpRefused::NotConnected,
         other => OpRefused::NotEntered(other),
     }
 }
@@ -299,8 +322,7 @@ mod test {
         ));
     }
 
-    /// [`Slots::enter`](crate::music::shelf::Slots::enter) has no way to fail
-    /// yet, so the mapping is tried by itself.
+    /// What the door itself refuses with keeps its words.
     #[test]
     fn a_refusal_at_the_door_is_not_called_unplayable() {
         for refused in [

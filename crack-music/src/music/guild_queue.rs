@@ -34,7 +34,10 @@ use std::{
     collections::{HashMap, VecDeque},
     ops::Range,
     panic::AssertUnwindSafe,
-    sync::{Arc, Mutex, MutexGuard, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard, Weak,
+    },
     time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -85,6 +88,22 @@ pub enum Place {
     Next,
 }
 
+/// Set when a place still being looked up is lifted out with its owner's
+/// queue, to tell that from a place removed. It outlives the place.
+#[derive(Debug, Default, Clone)]
+pub struct MovedMark(Arc<AtomicBool>);
+
+impl MovedMark {
+    #[must_use]
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn set(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 /// A place held in the queue for a track still being resolved. Dropping it
 /// without a fill gives the place up, so a resolve that fails, panics or is
 /// cancelled leaves nothing behind.
@@ -94,6 +113,7 @@ pub struct Reservation {
     id: Uuid,
     block: Uuid,
     at: Place,
+    moved: MovedMark,
 }
 
 impl Reservation {
@@ -107,6 +127,12 @@ impl Reservation {
     #[must_use]
     pub fn block(&self) -> Uuid {
         self.block
+    }
+
+    /// Whether the place left with its owner's queue: see [`MovedMark`].
+    #[must_use]
+    pub fn moved(&self) -> MovedMark {
+        self.moved.clone()
     }
 
     /// Where the place was asked for.
@@ -261,6 +287,8 @@ struct Item {
     reserved_at: Option<tokio::time::Instant>,
     /// [`Held::asked`], while the entry is pending.
     asked: Option<QueryType>,
+    /// Shared with the reservation of an entry that was pending.
+    moved: Option<MovedMark>,
 }
 
 impl Item {
@@ -281,6 +309,7 @@ impl Item {
             warm: None,
             reserved_at: Some(tokio::time::Instant::now()),
             asked: held.asked,
+            moved: Some(MovedMark::default()),
         }
     }
 }
@@ -829,6 +858,7 @@ impl GuildQueue {
         let mut item = Item::pending(held, block, owner);
         turn.stamp(&mut item.entry);
         let id = item.entry.id;
+        let moved = item.moved.clone().unwrap_or_default();
         st.blocks
             .push(Block::new(block, owner, label, false, false));
         st.entries.insert(slot, item);
@@ -840,6 +870,7 @@ impl GuildQueue {
             id,
             block,
             at,
+            moved,
         }
     }
 
@@ -869,22 +900,24 @@ impl GuildQueue {
         let slot = st.slot(index, owner);
         let block = Uuid::new_v4();
         st.blocks.push(Block::new(block, owner, label, false, true));
-        let mut ids = Vec::with_capacity(held.len());
+        let mut places = Vec::with_capacity(held.len());
         for (offset, held) in held.into_iter().enumerate() {
             let mut item = Item::pending(held, block, owner);
             turn.stamp(&mut item.entry);
-            ids.push(item.entry.id);
+            places.push((item.entry.id, item.moved.clone().unwrap_or_default()));
             st.entries.insert(slot + offset, item);
         }
         st.sync_turns();
         self.reconcile(&mut st, None);
         drop(st);
-        ids.into_iter()
-            .map(|id| Reservation {
+        places
+            .into_iter()
+            .map(|(id, moved)| Reservation {
                 queue: self.clone(),
                 id,
                 block,
                 at,
+                moved,
             })
             .collect()
     }
@@ -912,8 +945,8 @@ impl GuildQueue {
             .collect()
     }
 
-    /// Turn the pending entry `id` into `new`, keeping its id, place and
-    /// standing.
+    /// Turn the pending entry `id` into `new`, keeping its id, place,
+    /// standing and requester.
     /// The entry as the queue now holds it. `None`: there is no such pending
     /// entry (it was removed, or already filled), and nothing is added.
     pub(crate) fn fill(&self, id: Uuid, new: NewEntry) -> Option<QueueEntry> {
@@ -925,9 +958,11 @@ impl GuildQueue {
         item.entry = QueueEntry {
             id,
             standing: item.entry.standing,
+            requester: item.entry.requester,
             ..new.entry
         };
         item.asked = None;
+        item.moved = None;
         item.link = Some(new.source.link);
         item.warm = new.source.warm;
         let entry = item.entry.clone();
@@ -1054,6 +1089,7 @@ impl GuildQueue {
                     warm: n.source.warm,
                     reserved_at: None,
                     asked: None,
+                    moved: None,
                 },
             );
         }
@@ -1186,6 +1222,7 @@ impl GuildQueue {
             warm: None,
             reserved_at: None,
             asked: None,
+            moved: None,
         });
         st.sync_turns();
         self.reconcile(&mut st, stop);

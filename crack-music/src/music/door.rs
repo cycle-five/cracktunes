@@ -1,0 +1,423 @@
+//! The one door for a person's songs. It holds their shelf, then the server's
+//! lease: it brings their queue where they ask, as the policy says, and lets
+//! songs be added there.
+//!
+//! The shelf is held from the decision until the places are reserved and the
+//! shelf is kept, so that nothing moves the queue in between. Nothing is looked
+//! up meanwhile: a turn, a shelf and a lease all end with the call.
+//!
+//! What adds songs gets its turn here and cannot keep it:
+//!
+//! ```no_run
+//! # use crack_music::music::{audit::Actor, door, MusicData};
+//! # use serenity::all::{GuildId, UserId};
+//! # async fn play(data: &MusicData, user: UserId, guild: GuildId, actor: Actor) {
+//! let mut owner = None;
+//! let _ = door::adding(data, user, guild, actor, async |_guard, turn| {
+//!     owner = Some(turn.owner());
+//!     Ok(())
+//! })
+//! .await;
+//! # }
+//! ```
+//!
+//! ```compile_fail
+//! # use crack_music::music::{audit::Actor, door, MusicData};
+//! # use serenity::all::{GuildId, UserId};
+//! # async fn play(data: &MusicData, user: UserId, guild: GuildId, actor: Actor) {
+//! let mut kept = None;
+//! let _ = door::adding(data, user, guild, actor, async |_guard, turn| {
+//!     kept = Some(turn);
+//!     Ok(())
+//! })
+//! .await;
+//! drop(kept);
+//! # }
+//! ```
+
+use crate::music::{
+    audit::{Actor, BotReason},
+    guild_queue::Reservation,
+    lookup::{source_of, Lookup},
+    moves,
+    ops::{self, Filled},
+    policy::{self, on_add, on_bring, OnAdd, OnBring, SlotAt},
+    resolver::{Job, Kind, RunError},
+    shelf::{PersonQueue, SlotGuard, Whereabouts},
+    turn::Turn,
+    view::Requester,
+    MusicData, PlaybackOwner, QueueGuard,
+};
+use crack_common::{errors::CrackedError, messages::MOVE_FAILED};
+use crack_types::QueryType;
+use futures::{stream::FuturesUnordered, StreamExt};
+use serenity::all::{GuildId, UserId};
+use std::{collections::HashMap, time::Duration};
+
+/// How often [`look_up`] checks that it still has places to fill while it
+/// waits for the next result.
+const TICK: Duration = Duration::from_secs(1);
+
+/// What [`adding`] did.
+#[derive(Debug, Default)]
+pub struct Entered<T> {
+    /// What the add answered.
+    pub value: T,
+    /// How many songs came from another server, apart from any added now.
+    pub brought: usize,
+    /// How many of the owner's own could not be brought and stayed there.
+    pub stayed: usize,
+    /// The queues pushed off the end of the full shelf. Only their owner is
+    /// told of them.
+    pub fell_off: Vec<PersonQueue>,
+}
+
+/// What [`bring`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Brought {
+    /// The queue's songs are here now.
+    Songs { count: usize, stayed: usize },
+    /// The queue was active here before.
+    AlreadyHere,
+    /// There was nothing to bring.
+    Nothing,
+}
+
+/// Where the slot is, seen from `guild`.
+fn slot_at(slot: &SlotGuard, guild: GuildId) -> SlotAt {
+    match slot.slot().map(|queue| &queue.at) {
+        None => SlotAt::Empty,
+        Some(Whereabouts::Parked { .. }) => SlotAt::Parked,
+        Some(Whereabouts::Active { guild: there, .. }) if *there == guild => SlotAt::Here,
+        Some(Whereabouts::Active { .. }) => SlotAt::Elsewhere,
+    }
+}
+
+/// Make the slot agree with the server's list: refresh the last known songs,
+/// or retire the queue when none of its songs waits or plays there. The change
+/// is the caller's to keep.
+pub(crate) fn settle(data: &MusicData, slot: &mut SlotGuard) {
+    let Some(Whereabouts::Active { guild, .. }) = slot.slot().map(|queue| &queue.at) else {
+        return;
+    };
+    let owner = slot.owner();
+    let songs = data
+        .queues
+        .existing(*guild)
+        .and_then(|queue| queue.own_songs(owner));
+    match songs {
+        Some(songs) => {
+            slot.seen(songs);
+        },
+        // The slot is active, so there is one to retire.
+        None => {
+            let _ = slot.used_up();
+        },
+    }
+}
+
+/// Refuse what can take no songs, before anything is changed.
+async fn ready(data: &MusicData, guild: GuildId) -> Result<(), CrackedError> {
+    if data.playback_owner(guild) != PlaybackOwner::Free {
+        return Err(CrackedError::GameInProgress);
+    }
+    if data.voices.of(guild).channel().await.is_none() {
+        return Err(CrackedError::NotConnected);
+    }
+    Ok(())
+}
+
+/// What a move brought.
+struct Travelled {
+    count: usize,
+    stayed: usize,
+}
+
+/// Bring the slot's queue to `guild` in a task of its own, so that a command
+/// dropped meanwhile cannot cut it, and look up what still needs it.
+async fn travel(
+    data: &MusicData,
+    mut slot: SlotGuard,
+    actor: Actor,
+    guild: GuildId,
+) -> Result<(SlotGuard, Travelled), CrackedError> {
+    let data = data.clone();
+    let task = tokio::spawn(async move {
+        let image = policy::image(&data.rules);
+        let moved = moves::move_unwritten(&data, &mut slot, actor, guild, image).await;
+        // Written once the shelf is let go, whoever is still waiting.
+        data.slots.write_later(slot.owner());
+        let (moved, _) = moved?;
+        let count = moved.put.ready + moved.put.loading.len();
+        look_up(&data, moved.put.loading);
+        match moved.parked {
+            Some(refused) => Err(refused),
+            None => Ok((
+                slot,
+                Travelled {
+                    count,
+                    stayed: moved.stayed,
+                },
+            )),
+        }
+    });
+    task.await.map_err(|error| {
+        tracing::error!(%error, "a move did not finish");
+        CrackedError::Other(MOVE_FAILED)
+    })?
+}
+
+/// Run `add` under the server's lease, past the slot.
+async fn beside_the_slot<T>(
+    data: &MusicData,
+    user: UserId,
+    guild: GuildId,
+    actor: Actor,
+    add: impl AsyncFnOnce(&QueueGuard, &Turn) -> Result<T, CrackedError>,
+) -> Result<Entered<T>, CrackedError> {
+    let guard = data.lock_queue(guild, PlaybackOwner::Free, actor).await?;
+    let value = add(&guard, &Turn::own(user)).await?;
+    Ok(Entered {
+        value,
+        brought: 0,
+        stayed: 0,
+        fell_off: Vec::new(),
+    })
+}
+
+/// Hold `user`'s shelf, make the slot active in `guild` as the policy says,
+/// then run `add` under the server's lease. `add` reserves places and adds what
+/// is ready; it looks nothing up.
+///
+/// Without a database, or when the shelf cannot be read, `add` runs under the
+/// lease and there is no more to it.
+///
+/// # Errors
+///
+/// There is a game in `guild` or the bot is not connected there, and nothing
+/// changed; a move was refused; or `add` failed, and the shelf is as it was
+/// with the queue where the move left it.
+pub async fn adding<T>(
+    data: &MusicData,
+    user: UserId,
+    guild: GuildId,
+    actor: Actor,
+    add: impl AsyncFnOnce(&QueueGuard, &Turn) -> Result<T, CrackedError>,
+) -> Result<Entered<T>, CrackedError> {
+    if !data.slots.available() {
+        return beside_the_slot(data, user, guild, actor, add).await;
+    }
+    let slot = match data.slots.open(user).await {
+        Ok(slot) => slot,
+        Err(error) => {
+            tracing::warn!(%user, %error, "a shelf cannot be read; adding without it");
+            return beside_the_slot(data, user, guild, actor, add).await;
+        },
+    };
+    let added = through(data, slot, guild, actor, add).await;
+    data.slots.write_later(user);
+    added
+}
+
+/// [`adding`] with the shelf held, up to the write. The lease is let go before
+/// the shelf.
+async fn through<T>(
+    data: &MusicData,
+    mut slot: SlotGuard,
+    guild: GuildId,
+    actor: Actor,
+    add: impl AsyncFnOnce(&QueueGuard, &Turn) -> Result<T, CrackedError>,
+) -> Result<Entered<T>, CrackedError> {
+    let user = slot.owner();
+    settle(data, &mut slot);
+    ready(data, guild).await?;
+    let mut moved = Travelled {
+        count: 0,
+        stayed: 0,
+    };
+    if on_add(slot_at(&slot, guild)) == OnAdd::MoveThenAdd {
+        (slot, moved) = travel(data, slot, actor.clone(), guild).await?;
+    }
+    let guard = data.lock_queue(guild, PlaybackOwner::Free, actor).await?;
+    // Not active here: there was no queue, or it was parked, or it was used up.
+    let started = slot_at(&slot, guild) != SlotAt::Here;
+    let mut fell_off = if started {
+        slot.start(None, guild)?.fell_off
+    } else {
+        Vec::new()
+    };
+    let value = add(&guard, &Turn::own(user)).await?;
+    if started && guard.queue().own_songs(user).is_none() {
+        // Nothing went in, so no queue is started and none makes room.
+        fell_off.clear();
+    } else {
+        settle(data, &mut slot);
+        slot.keep();
+    }
+    Ok(Entered {
+        value,
+        brought: moved.count,
+        stayed: moved.stayed,
+        fell_off,
+    })
+}
+
+/// An empty `/play`: bring `user`'s queue to `guild`.
+///
+/// # Errors
+///
+/// The shelf cannot be read; there is a game in `guild` or the bot is not
+/// connected there, and nothing changed; or the move was refused.
+pub async fn bring(
+    data: &MusicData,
+    user: UserId,
+    guild: GuildId,
+    actor: Actor,
+) -> Result<Brought, CrackedError> {
+    if !data.slots.available() {
+        return Ok(Brought::Nothing);
+    }
+    let slot = data.slots.open(user).await?;
+    let brought = fetch(data, slot, guild, actor).await;
+    data.slots.write_later(user);
+    brought
+}
+
+/// [`bring`] with the shelf held, up to the write.
+async fn fetch(
+    data: &MusicData,
+    mut slot: SlotGuard,
+    guild: GuildId,
+    actor: Actor,
+) -> Result<Brought, CrackedError> {
+    let before = (*slot).clone();
+    settle(data, &mut slot);
+    ready(data, guild).await?;
+    let has_songs = |slot: &SlotGuard| {
+        matches!(
+            slot.slot().map(|queue| &queue.at),
+            Some(Whereabouts::Parked { songs, .. }) if !songs.is_empty()
+        )
+    };
+    let answer = match on_bring(slot_at(&slot, guild)) {
+        OnBring::ResumeHere => Brought::AlreadyHere,
+        OnBring::Nothing => Brought::Nothing,
+        OnBring::LoadHere if !has_songs(&slot) => Brought::Nothing,
+        OnBring::LoadHere | OnBring::MoveHere => {
+            let (back, moved) = travel(data, slot, actor, guild).await?;
+            slot = back;
+            match moved.count {
+                0 => Brought::Nothing,
+                count => Brought::Songs {
+                    count,
+                    stayed: moved.stayed,
+                },
+            }
+        },
+    };
+    if *slot != before {
+        slot.keep();
+    }
+    Ok(answer)
+}
+
+/// Look up the places a move put down, in a task of its own, a few at a time in
+/// the order they will play, and fill each as its result comes. A song that
+/// cannot be found gives its place up, with a log line. A place removed
+/// meanwhile is not looked up, and `/stop` and `/leave` end the lot.
+pub fn look_up(data: &MusicData, loading: Vec<(Reservation, QueryType)>) {
+    if loading.is_empty() {
+        return;
+    }
+    tokio::spawn(fill_places(data.clone(), loading));
+}
+
+/// The body of [`look_up`]: the places are one queue's.
+async fn fill_places(data: MusicData, loading: Vec<(Reservation, QueryType)>) {
+    let Some((first, _)) = loading.first() else {
+        return;
+    };
+    let queue = first.queue().clone();
+    let guild = queue.guild();
+    let ids: Vec<_> = loading.iter().map(|(place, _)| place.id()).collect();
+    let owners: HashMap<_, _> = queue
+        .entries()
+        .iter()
+        .filter_map(|entry| Some((entry.id, entry.requester_id()?)))
+        .collect();
+    // `/leave` discards the queue, and the orphan keeps its places pending.
+    let live = |id| {
+        data.queues
+            .existing(guild)
+            .is_some_and(|now| std::sync::Arc::ptr_eq(&now, &queue))
+            && queue.is_pending(id)
+    };
+    let (resolver, owners) = (&data.resolver, &owners);
+    let start = |place: Reservation, query: QueryType| async move {
+        let owner = owners.get(&place.id()).copied();
+        let job = Job {
+            guild,
+            owner: owner.map_or(Requester::Auto, Requester::User),
+            kind: Kind::Fill,
+            block: Some(place.block()),
+            place: Some(place.id()),
+            label: crate::music::held::label_of(&query),
+        };
+        let source = source_of(&query);
+        let lookup = Lookup {
+            query,
+            starts_now: place.starts_now(),
+        };
+        let found = resolver.run(job, lookup).await;
+        (place, owner, source, found)
+    };
+    let window = resolver.limit().max(1);
+    let mut waiting: HashMap<_, _> = loading
+        .into_iter()
+        .map(|(place, query)| (place.id(), (place, query)))
+        .collect();
+    let mut results = FuturesUnordered::new();
+    loop {
+        for (_, id) in queue.pending() {
+            if results.len() >= window {
+                break;
+            }
+            if !live(id) {
+                continue;
+            }
+            if let Some((place, query)) = waiting.remove(&id) {
+                results.push(start(place, query));
+            }
+        }
+        let next = match tokio::time::timeout(TICK, results.next()).await {
+            Ok(next) => next,
+            // A lookup that never returns must not outlive its places.
+            Err(_) if ids.iter().any(|id| live(*id)) => continue,
+            Err(_) => break,
+        };
+        let Some((place, owner, source, found)) = next else {
+            break;
+        };
+        match found {
+            // Stopped: give this place and every other up.
+            Err(RunError::Cancelled) => break,
+            Ok(found) if live(place.id()) => {
+                let actor = Actor::bot(BotReason::Moved);
+                match ops::fill(&data, actor, place, found.into_track(owner)).await {
+                    Ok(Filled::Queued(_)) => crack_metrics::track_started(source, guild.get()),
+                    Ok(_) => {},
+                    Err(error) => tracing::warn!(%guild, %error, "a moved song was not queued"),
+                }
+            },
+            Err(RunError::Lookup(error)) if live(place.id()) => {
+                tracing::warn!(%guild, %error, "a moved song was not found");
+                ops::fail(place).await;
+            },
+            // The place went meanwhile.
+            Ok(_) | Err(RunError::Lookup(_)) => {},
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

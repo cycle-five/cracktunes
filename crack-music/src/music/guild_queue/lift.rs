@@ -91,8 +91,35 @@ impl GuildQueue {
                 None => lifted.stayed += 1,
             }
         }
+        for item in &st.entries {
+            if gone.iter().any(|entry| entry.id == item.entry.id) {
+                if let Some(moved) = &item.moved {
+                    moved.set();
+                }
+            }
+        }
         self.take_waiting(&mut st, &gone);
         (lifted, gone)
+    }
+
+    /// `owner`'s own songs here. `None`: none of them waits, loads or plays.
+    /// Else those waiting that could be taken elsewhere, in play order.
+    pub(crate) fn own_songs(&self, owner: UserId) -> Option<Vec<SavedSong>> {
+        let st = self.st();
+        let own = |item: &Item| {
+            item.entry.requester == Some(Requester::User(owner))
+                && item.entry.standing == Standing::Own
+        };
+        if !st.entries.iter().any(own) {
+            return None;
+        }
+        let waiting = st.waiting_of(owner).into_iter().map(|at| &st.entries[at]);
+        Some(
+            waiting
+                .filter(|item| own(item))
+                .filter_map(Item::song)
+                .collect(),
+        )
     }
 
     /// Mark what [`Self::lift`] would take as an image, and give every entry
@@ -192,6 +219,7 @@ impl GuildQueue {
                     warm: None,
                     reserved_at: None,
                     asked: None,
+                    moved: None,
                 });
             } else {
                 let item = Item::pending(held_of(&query), block, requester);
@@ -200,6 +228,7 @@ impl GuildQueue {
                     id: item.entry.id,
                     block,
                     at: Place::Back,
+                    moved: item.moved.clone().unwrap_or_default(),
                 };
                 put.loading.push((place, query));
                 items.push(item);
@@ -434,7 +463,7 @@ mod tests {
                 Some(QueryType::Keywords(words)) if words == "creep"
             ));
             let filled = ops::fill(&data, cx_offline().actor, place, track(ANN, "found")).await;
-            assert!(matches!(filled, Ok(Filled::Gone)), "{filled:?}");
+            assert!(matches!(filled, Ok(Filled::Moved)), "{filled:?}");
             assert_eq!(titles(&data), ["b0"], "{mode}");
         }
     }
