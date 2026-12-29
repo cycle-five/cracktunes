@@ -1,6 +1,6 @@
 # Queues that belong to people
 
-Status: draft, waiting for the owner's approval. Follows `/playlist` (#760).
+Status: waiting for the owner's approval. Follows `/playlist` (#760).
 
 ## Why
 
@@ -15,8 +15,10 @@ of. The behaviours below are the first ones built from them, not the last.
 
 ## Words
 
-- **Queue**: one person's songs, in order, with a name. In a server it is all
-  the blocks that person owns there. Playing uses it up.
+- **Queue**: one person's songs, in order, with a name. In a server it is every
+  waiting song that person asked for, wherever others have moved it. Moving a
+  song into someone else's block still changes whose turn it plays in, and never
+  whose it is. Playing uses a queue up.
 - **Playlist**: a saved list. Playing one copies its songs into a queue and
   never changes it.
 - **Slot**: the front of a person's list of queues, and the only one that can
@@ -24,8 +26,9 @@ of. The behaviours below are the first ones built from them, not the last.
   is one setting, and nothing may assume it is 2.
 - **Active / parked**: a queue is active in one server, or parked on its owner's
   account.
-- **Image**: a locked copy of a queue, left in a server. It names its owner, is
-  in nobody's slot, and is never parked.
+- **Image**: a copy of a queue, left in a server. It names its owner, is in
+  nobody's slot, and is never parked. It is **locked** when a moderator stickied
+  it, and **loose** when the server leaves one for everybody.
 
 ## Always true
 
@@ -34,9 +37,10 @@ of. The behaviours below are the first ones built from them, not the last.
    `copy` makes a second.
 3. Its owner was in voice in that server when they played, or may play there
    without being in voice (a server setting).
-4. An image is never added to, reordered or renamed, and none of its songs is
-   removed alone. It plays, can be skipped like any song, runs out, or is ended
-   whole.
+4. A locked image is never added to or reordered, and none of its songs is
+   removed alone: `/remove`, `/movesong` and the dashboard refuse, and a shuffle
+   leaves it where it is. It plays, can be skipped like any song, runs out, or is
+   ended whole.
 5. A queue disappears only when it is used up, its owner destroys it, or it
    falls off the end of the full list.
 
@@ -56,13 +60,15 @@ Everything else is composed:
 | Behaviour | Made of |
 |---|---|
 | save to account | lift, park |
-| load here | take, put_down |
+| load here | end (an image of it here, if any), take, put_down |
 | move here | lift, park, take, put_down |
-| sticky, when the owner goes | copy, lift, park |
+| any of these, from a place where the queue is sticky | copy first |
 | reclaim | end |
 
 `move` always passes through the account, so it never holds two servers' queues
-at once, and a crash half way leaves the songs parked, not lost.
+at once, and a crash half way leaves the songs parked, not lost. The song that is
+playing is never lifted: it finishes where it is, and is not in the queue that
+goes.
 
 **Rules stay out of the operations.** When something happens (a `/play`, someone
 leaving), one place, the policy, decides which operations to run, from settings
@@ -84,23 +90,30 @@ When the slot's queue is used up, the next queue takes the slot, parked. It does
 not start by itself.
 
 **Leaving.** Two minutes after someone leaves the bot's voice channel, their
-queue is parked. The song that's playing finishes. Coming back in time changes
-nothing. Joining the bot's channel in another server never starts music by
+queue is parked. Coming back in time changes nothing. Joining the bot's channel in another server never starts music by
 itself.
 
-**Sticky.** A server's setting is one of:
+**Sticky.** It applies however the queue leaves: after the 2 minutes, saved, or
+moved. A server's setting is one of:
 - *Off*: songs go with their owner.
 - *Moderators*: they can sticky a queue while it is there, the 2 minutes
-  included.
-- *Always*: every queue leaves an image.
+  included. It leaves a locked image.
+- *Always*: every queue leaves a loose image, which people can edit, skip and
+  clear as they can any songs today. A moderator can still lock one.
 
-The owner of an image can reclaim it, and a moderator can end it. Loading a
-queue into a server that has its image ends the image first. The queue is as its
-owner has it: songs the image has played meanwhile are still in it.
+The owner can reclaim an image of either kind. Only its owner or a moderator can
+end a locked one. Loading a queue into a server that has its image ends the image
+first. The queue is as its owner has it: songs the image has played meanwhile are
+still in it.
 
-**Clearing.** `/clear`, `/stop` and `/leave` destroy only the queue of whoever
-ran them. Everyone else's is parked, and so is everyone's when the bot is
-disconnected or leaves by itself. Images end.
+**Clearing the room.** `/clear`, `/stop` and `/leave` empty the server's list, as
+today; `/clear` lets the current song finish. The queue of whoever ran them is
+destroyed. Everyone else's is parked, and the reply says so. When the bot is
+disconnected or leaves by itself, everyone's is parked. Loose images end. A
+locked one ends with the bot's leaving, or when a moderator clears.
+
+**The queue behind.** `/myqueue switch` brings a waiting queue to the front. One
+that was active is parked first.
 
 ## Edges
 
@@ -108,23 +121,30 @@ disconnected or leaves by itself. Images end.
   down.
 - **Uploaded files** have no lasting link. They stay and play out, and the owner
   is told how many didn't come along.
-- **Paid plays** (`/shop`) are bought for that room. They stay.
+- **Paid plays** (`/shop`) are bought for that room. They stay, and share its
+  fate as today. The queue has to be able to tell one, which it can't yet.
 - **Autoplay's picks and game songs** are nobody's. During a game nothing is
-  lifted or put down; the 2 minutes are checked again when it ends.
+  lifted or put down there. A queue due to leave stays silent, has given up the
+  slot, and is parked when the game ends.
 - **Restart**: active queues come back as they do today, images still images.
-  The 2 minutes start again for owners who are gone.
+  When the bot decides not to resume a room, each queue is parked and not thrown
+  away. The 2 minutes start again for owners who are gone.
+- **Crash**: active queues are written down as they change, at most every 30
+  seconds, and are found parked after a crash.
 - **No database**: a queue that would be parked stays where it is, as today.
 
 ## Defaults: my calls, for the owner to check
 
-- CrackTunes starts with *always* sticky. Rooms notice no change, and people
-  gain a queue that comes with them. TuneTitan starts with *moderators*.
+- CrackTunes starts with *always* sticky, with loose images. Rooms work as they
+  do now, and people gain a queue that comes with them. TuneTitan starts with
+  *moderators*.
 - Playing without being in voice stays allowed for everyone, as today, until a
   server limits it. Such a queue leaves when it is saved or moved, as there is
   no leaving to time.
 - "Moderator" means Manage Server or Move Members.
 - The commands live under `/myqueue`, as `/queue` shows the server's: `show`,
-  `save`, `here`, `rename`, `remove`, `clear`, `sticky`, `reclaim`.
+  `new`, `save`, `here`, `switch`, `rename`, `remove`, `clear`, `sticky`,
+  `reclaim`.
 
 ## Approaches
 
@@ -140,9 +160,12 @@ disconnected or leaves by itself. Images end.
 
 ## Order of work
 
-1. **Operations and slot.** Every way of adding songs goes through the slot. The
-   policy answers as the bot behaves today, so nobody notices.
-2. **Moving.** The playing, leaving and clearing rules, and `/myqueue`.
+1. **Operations and slot.** All the operations exist and are tested, and every
+   way of adding songs goes through the slot. The policy still answers as the bot
+   behaves today, two servers at once included, so nobody notices. *Always true*
+   1 and 3 start to hold in step 2.
+2. **Moving.** The playing, leaving and clearing rules, restart and crash, and
+   `/myqueue`.
 3. **Sticky.** Images, reclaiming and the settings.
 
 Each ships on its own, TuneTitan first.
