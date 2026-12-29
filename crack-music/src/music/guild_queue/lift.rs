@@ -31,18 +31,6 @@ pub(crate) struct Marks {
     former: Vec<(Uuid, Standing)>,
 }
 
-/// The entries of an image that was ended, kept to be put back.
-pub(crate) struct Ended {
-    items: Vec<Item>,
-    label: String,
-}
-
-impl Ended {
-    pub(crate) fn len(&self) -> usize {
-        self.items.len()
-    }
-}
-
 /// What putting songs into a queue made.
 #[derive(Debug, Default)]
 pub struct PutDown {
@@ -156,9 +144,8 @@ impl GuildQueue {
         changed
     }
 
-    /// Remove the waiting entries of `owner`'s image; returns them, and what
-    /// it takes to put them back.
-    pub(crate) fn end_image(&self, owner: UserId) -> (Vec<QueueEntry>, Ended) {
+    /// Remove the waiting entries of `owner`'s image; returns them.
+    pub(crate) fn end_image(&self, owner: UserId) -> Vec<QueueEntry> {
         let mut st = self.st();
         let gone: Vec<QueueEntry> = st
             .waiting_of(owner)
@@ -167,55 +154,8 @@ impl GuildQueue {
             .filter(|entry| matches!(entry.standing, Standing::Image { .. }))
             .cloned()
             .collect();
-        let mut ended = Ended {
-            items: Vec::with_capacity(gone.len()),
-            label: String::new(),
-        };
-        for entry in &gone {
-            let Some(item) = st.entries.iter().find(|i| i.entry.id == entry.id) else {
-                continue;
-            };
-            if ended.label.is_empty() {
-                let block = st.blocks.iter().find(|b| b.id == item.block);
-                ended.label = block.map(|b| b.label.clone()).unwrap_or_default();
-            }
-            ended.items.push(Item {
-                entry: item.entry.clone(),
-                block: item.block,
-                link: item.link.clone(),
-                warm: None,
-                reserved_at: item.reserved_at,
-                asked: item.asked.clone(),
-            });
-        }
         self.take_waiting(&mut st, &gone);
-        (gone, ended)
-    }
-
-    /// Put an ended image back, as one block at the back with the same ids, so
-    /// a lookup under way still fills its place. Returns the entries.
-    pub(crate) fn restore_image(&self, owner: UserId, ended: Ended) -> Vec<QueueEntry> {
-        let Ended { mut items, label } = ended;
-        if items.is_empty() {
-            return Vec::new();
-        }
-        let block = Uuid::new_v4();
-        for item in &mut items {
-            item.block = block;
-        }
-        let added = items.iter().map(|i| i.entry.clone()).collect();
-        let mut st = self.st();
-        st.blocks.push(Block::new(
-            block,
-            Requester::User(owner),
-            label,
-            false,
-            true,
-        ));
-        st.entries.extend(items);
-        st.sync_turns();
-        self.reconcile(&mut st, None);
-        added
+        gone
     }
 
     /// Remove the entries `ids`, one that is playing included; returns those
@@ -957,5 +897,62 @@ mod tests {
         assert_eq!(titles(&data)[0], "a1");
         queue::force_skip_top_track(&g).await.unwrap();
         assert!(!titles(&data).contains(&"a1".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn taking_back_removes_those_entries_the_playing_one_included() {
+        for mode in MODES {
+            let (data, mut rx) = server(mode);
+            let g = guard(&data).await;
+            let song = |title: &str| {
+                let meta = AuxMetadata {
+                    source_url: Some(link(title)),
+                    ..titled(title)
+                };
+                SavedSong::from_playing(&meta).unwrap()
+            };
+            let put = queue::put_down(&g, ANN, "x", &[song("a1"), song("a2")]).await;
+            add(&g, BOB, "b1").await;
+            add(&g, BOB, "b2").await;
+            let playing = put.added[0];
+            assert_eq!(played(&data).await, [playing]);
+            recorded(&mut rx);
+
+            queue::take_back(&g, ANN, &put.added).await;
+            assert_eq!(titles(&data), ["b1", "b2"], "{mode}");
+            // The other of the pair was not started on the way out.
+            assert_eq!(played(&data).await, [playing, entries(&data)[0].id]);
+            let lifted = recorded(&mut rx);
+            assert!(
+                matches!(&lifted[..], [Action::Lift { tracks, .. }] if tracks.len() == 2),
+                "{lifted:?}"
+            );
+            queue::take_back(&g, ANN, &put.added).await;
+            assert_eq!(recorded(&mut rx), []);
+        }
+    }
+
+    #[tokio::test]
+    async fn unmarking_says_which_are_still_an_image() {
+        let (data, mut rx) = server(PlayMode::Linear);
+        let g = guard(&data).await;
+        add(&g, BOB, "b0").await;
+        add(&g, ANN, "a1").await;
+        queue::copy(&g, ANN, false).await;
+        add(&g, ANN, "a2").await;
+        let (_, marks) = queue::copy_undoably(&g, ANN, true).await;
+        recorded(&mut rx);
+        queue::unmark(&g, ANN, marks).await;
+        let done = recorded(&mut rx);
+        assert!(
+            matches!(
+                &done[..],
+                [
+                    Action::EndImage { tracks: own, .. },
+                    Action::Image { tracks: image, locked: false, .. },
+                ] if own.len() == 1 && image.len() == 1
+            ),
+            "{done:?}"
+        );
     }
 }

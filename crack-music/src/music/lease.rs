@@ -254,9 +254,9 @@ impl crate::music::MusicData {
         Ok(self.guard_of(guild_id, actor, exclusion))
     }
 
-    /// The guild's lease whoever owns playback, only to give back what was
-    /// just taken out of its list: a game that starts in between must not
-    /// lose it.
+    /// The guild's lease whoever owns playback, only to give back or finish
+    /// what was begun under [`Self::lock_queue`]: a game that starts in between
+    /// must not leave a move half done.
     pub(crate) async fn lock_queue_to_undo(
         &self,
         guild_id: GuildId,

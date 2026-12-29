@@ -5,7 +5,8 @@
 //! The shelf is held throughout ([`SlotGuard`]). A server's lease is taken only
 //! to change its list and let go before the shelf is committed. When a commit
 //! fails, the server's list gets back what it had, except for places in the
-//! play order.
+//! play order. What cannot be given back, ending an image, waits for the
+//! commit.
 //!
 //! A commit can reach the database and lose its answer. That reads as a
 //! failure, so the songs are in the server again and also stored.
@@ -28,6 +29,16 @@ pub struct Moved {
     pub stayed: usize,
 }
 
+/// What [`move_to`] did.
+#[derive(Debug, Default)]
+pub struct MovedTo {
+    /// What went into the server. 🔑 The caller looks up what `loading` holds:
+    /// a place dropped unfilled is given up.
+    pub put: PutDown,
+    /// How many of the owner's own have no lasting link and stayed behind.
+    pub stayed: usize,
+}
+
 /// A [`save`] or [`move_to`] that failed.
 #[derive(Debug)]
 pub struct MoveFailed {
@@ -35,6 +46,12 @@ pub struct MoveFailed {
     /// What was lifted and has been put back. 🔑 The caller looks up what
     /// `loading` holds: a place dropped unfilled is given up.
     pub put_back: PutDown,
+    /// How many of the owner's own have no lasting link, where the save got as
+    /// far as looking.
+    pub stayed: usize,
+    /// The save worked and only the load failed: the queue has left the server
+    /// it was active in, and is parked.
+    pub parked: bool,
 }
 
 /// A failure before anything was lifted, or after it was safely parked.
@@ -43,6 +60,8 @@ impl From<CrackedError> for Box<MoveFailed> {
         Box::new(MoveFailed {
             error,
             put_back: PutDown::default(),
+            stayed: 0,
+            parked: false,
         })
     }
 }
@@ -108,7 +127,12 @@ pub async fn save(
             },
             None => queue::put_down(&guard, owner, &label, &taken.songs).await,
         };
-        return Err(Box::new(MoveFailed { error, put_back }));
+        return Err(Box::new(MoveFailed {
+            error,
+            put_back,
+            stayed: taken.stayed,
+            parked: false,
+        }));
     }
     Ok(Moved {
         songs: taken.songs.len(),
@@ -116,9 +140,12 @@ pub async fn save(
     })
 }
 
-/// Put the parked queue of the slot into `guild`, where it is then active,
-/// ending the owner's image there first. 🔑 The caller looks up what `loading`
-/// holds: a place dropped unfilled is given up.
+/// Put the parked queue of the slot into `guild`, where it is then active. The
+/// owner's image there is ended once that is committed. 🔑 The caller looks up
+/// what `loading` holds: a place dropped unfilled is given up.
+///
+/// A failed commit removes what was put down, a song that had started to play
+/// included.
 ///
 /// # Errors
 ///
@@ -140,17 +167,17 @@ pub async fn load(
         .await?;
     let before = (**slot).clone();
     let songs = slot.take(guild)?;
-    let image = queue::end_image_undoably(&guard, owner).await;
     let put = queue::put_down(&guard, owner, &label, &songs).await;
     drop(guard);
 
-    if let Err(error) = slot.commit().await {
+    let committed = slot.commit().await;
+    let guard = data.lock_queue_to_undo(guild, actor).await;
+    if let Err(error) = committed {
         **slot = before;
-        let guard = data.lock_queue_to_undo(guild, actor).await;
         queue::take_back(&guard, owner, &put.added).await;
-        queue::restore_image(&guard, owner, image).await;
         return Err(error);
     }
+    queue::end_image(&guard, owner).await;
     Ok(put)
 }
 
@@ -166,24 +193,38 @@ pub async fn move_to(
     actor: Actor,
     guild: GuildId,
     image: Option<bool>,
-) -> Result<PutDown, Box<MoveFailed>> {
+) -> Result<MovedTo, Box<MoveFailed>> {
     // Asked first, so that a game there changes nothing anywhere.
     if data.playback_owner(guild) != PlaybackOwner::Free {
         return Err(CrackedError::GameInProgress.into());
     }
+    let mut saved = None;
     match active_in(slot) {
-        Some(from) if from == guild => return Ok(PutDown::default()),
+        Some(from) if from == guild => return Ok(MovedTo::default()),
         Some(_) => {
             let moving = slot.slot().map(|queue| queue.id);
-            save(data, slot, actor.clone(), image).await?;
+            let moved = save(data, slot, actor.clone(), image).await?;
             // Used up: the queue now in the slot is another one.
             if slot.slot().map(|queue| queue.id) != moving {
-                return Ok(PutDown::default());
+                return Ok(MovedTo {
+                    put: PutDown::default(),
+                    stayed: moved.stayed,
+                });
             }
+            saved = Some(moved);
         },
         None => {},
     }
-    Ok(load(data, slot, actor, guild).await?)
+    let stayed = saved.map_or(0, |moved| moved.stayed);
+    match load(data, slot, actor, guild).await {
+        Ok(put) => Ok(MovedTo { put, stayed }),
+        Err(error) => Err(Box::new(MoveFailed {
+            error,
+            put_back: PutDown::default(),
+            stayed,
+            parked: saved.is_some(),
+        })),
+    }
 }
 
 /// End `owner`'s image in `guild`; returns how many songs that removed.

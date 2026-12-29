@@ -10,7 +10,7 @@ use crate::{
     music::{
         guild_queue::{Place, Reservation},
         held::held_of,
-        moves::{load, move_to, reclaim, save, Moved},
+        moves::{load, move_to, reclaim, save, Moved, MovedTo},
         ops::{self, test_support::*, Filled, OpRefused, Target},
         play_order::PlayMode,
         player::PlaySource,
@@ -251,7 +251,9 @@ impl World {
             PlayMode::RoundRobin
         };
         for g in 0..GUILDS {
-            data.queues.get(guild(g)).set_mode(mode);
+            let queue = data.queues.get(guild(g));
+            queue.set_mode(mode);
+            queue.seed_shuffles(seed * 16 + g as u64);
         }
         Self {
             data,
@@ -568,13 +570,34 @@ impl World {
         self.count(if many > 1 { "skip: several" } else { "skip" });
     }
 
+    /// The servers with a locked song in them.
+    fn locked_in(&self) -> Vec<usize> {
+        let locked = |s: &Song| s.kind == (Kind::Image { locked: true });
+        (0..GUILDS)
+            .filter(|&g| self.servers[g].songs().any(locked))
+            .collect()
+    }
+
     async fn remove(&mut self) {
-        let g = self.pick(GUILDS);
+        // Often aimed at a locked song, which a pick at random seldom finds.
+        let held = self.locked_in();
+        let aimed = !held.is_empty() && self.chance(90);
+        let g = if aimed {
+            held[self.pick(held.len())]
+        } else {
+            self.pick(GUILDS)
+        };
         let order = self.order(g);
         if self.game[g] || order.len() <= 1 {
             return;
         }
-        let at = self.pick(order.len());
+        let locked_at: Vec<usize> = (0..order.len())
+            .filter(|&at| self.song_at(g, at).kind == (Kind::Image { locked: true }))
+            .collect();
+        let at = match locked_at.first() {
+            Some(&at) if aimed => at,
+            _ => self.pick(order.len()),
+        };
         let locked = self.song_at(g, at).kind == (Kind::Image { locked: true });
         let was_playing = self.servers[g].playing.is_some();
         let guard = lease(&self.data, guild(g)).await;
@@ -743,8 +766,16 @@ impl World {
         if fail {
             self.store.arm(0);
         }
+        let before = self.stored();
         let saved = save(&self.data, &mut slot, actor(), image).await;
         self.store.disarm();
+        for g in 0..GUILDS {
+            self.data.queues.get(guild(g)).settled().await;
+        }
+        self.check_places(&before);
+        if image.is_some() {
+            assert_eq!(self.ids(&self.stored()), self.ids(&before), "a copy moved");
+        }
         self.note(format!("{p} saves (image {image:?}, failing {fail})"));
         let Some(g) = self.active(p) else {
             let error = saved.expect_err("nothing was active").error;
@@ -814,7 +845,10 @@ impl World {
             places.insert(name.clone(), reservation.id());
             self.lookups.push((reservation, name, p, g));
         }
+        let entries = self.entries(g);
         for (&id, song) in put.added.iter().zip(&songs) {
+            let entry = entries.iter().find(|e| e.id == id).expect("put down");
+            assert_eq!(entry.title(), Some(song.name.as_str()), "another song");
             self.names.insert(id, song.name.clone());
         }
         // They play in the order they were kept in.
@@ -847,8 +881,10 @@ impl World {
         if fail {
             self.store.arm(0);
         }
+        let before = self.stored();
         let loaded = load(&self.data, &mut slot, actor(), guild(g)).await;
         self.store.disarm();
+        self.check_places(&before);
         self.note(format!("{p} loads into {g} (failing {fail})"));
         if self.active(p).is_some() {
             let error = loaded.expect_err("the slot was busy");
@@ -877,12 +913,20 @@ impl World {
         let fail = self.chance(30).then(|| self.pick(2));
         let mut slot = self.open(p).await;
         // Read before the move changes the list.
-        let to_take = self.active(p).map(|from| self.to_take(p, from).0);
+        let to_take = self.active(p).map(|from| self.to_take(p, from));
         if let Some(through) = fail {
             self.store.arm(through);
         }
+        let before = self.stored();
         let moved = move_to(&self.data, &mut slot, actor(), guild(g), image).await;
         self.store.disarm();
+        self.check_places(&before);
+        // A copy moves nothing where it was made.
+        if let (Some(from), Some(_)) = (self.active(p), image) {
+            if from != g {
+                assert_eq!(self.ids(&self.stored())[from], self.ids(&before)[from]);
+            }
+        }
         self.note(format!(
             "{p} moves to {g} (image {image:?}, failing commit {fail:?})"
         ));
@@ -892,9 +936,10 @@ impl World {
             return;
         }
         let mut commit = 0;
+        let (mut left, mut saved) = (0, false);
         match self.active(p) {
             Some(from) if from == g => {
-                assert!(moved.expect("nothing to do").added.is_empty());
+                assert!(moved.expect("nothing to do").put.added.is_empty());
                 self.count("move_to: already there");
                 return;
             },
@@ -904,9 +949,11 @@ impl World {
                 return;
             },
             Some(from) => {
-                let taken = to_take.expect("active");
+                let (taken, stayed) = to_take.expect("active");
+                left = stayed;
                 if fail == Some(0) {
                     let failed = moved.expect_err("the save failed");
+                    assert_eq!((failed.stayed, failed.parked), (left, false));
                     self.put_back(p, from, failed.put_back);
                     self.count("move_to: save failed");
                     return;
@@ -915,10 +962,12 @@ impl World {
                 let used_up = taken.is_empty();
                 self.saved(p, from, taken, image);
                 if used_up {
-                    assert!(moved.expect("used up").added.is_empty());
+                    let MovedTo { put, stayed } = moved.expect("used up");
+                    assert_eq!((put.added.len(), stayed), (0, left));
                     self.count("move_to: used up");
                     return;
                 }
+                saved = true;
             },
             None => self.count("move_to: from parked"),
         }
@@ -928,16 +977,34 @@ impl World {
         } else if fail == Some(commit) {
             let failed = moved.expect_err("the load failed");
             assert!(failed.put_back.added.is_empty());
+            assert_eq!((failed.stayed, failed.parked), (left, saved));
             self.count("move_to: load failed");
         } else {
-            self.loaded(p, g, moved.expect("moved"));
+            let MovedTo { put, stayed } = moved.expect("moved");
+            assert_eq!(stayed, left);
+            self.loaded(p, g, put);
             self.count("move_to");
         }
     }
 
     async fn reclaim_step(&mut self) {
-        let (p, g) = (self.pick(PEOPLE), self.pick(GUILDS));
+        // Often aimed at someone with an image to reclaim.
+        let images: Vec<(usize, usize)> = (0..GUILDS)
+            .flat_map(|g| {
+                let waiting = self.servers[g].waiting.iter();
+                waiting
+                    .filter(|s| matches!(s.kind, Kind::Image { .. }))
+                    .filter_map(move |s| s.owner.map(|p| (p, g)))
+            })
+            .collect();
+        let (p, g) = if !images.is_empty() && self.chance(70) {
+            images[self.pick(images.len())]
+        } else {
+            (self.pick(PEOPLE), self.pick(GUILDS))
+        };
+        let before = self.stored();
         let reclaimed = reclaim(&self.data, user(p), actor(), guild(g)).await;
+        self.check_places(&before);
         self.note(format!("{p} reclaims in {g}"));
         if self.game[g] {
             assert!(is_game(&reclaimed.expect_err("a game")));
@@ -1128,6 +1195,37 @@ impl World {
 
     // ---- what must hold after each step ----
 
+    fn ids(&self, lists: &[Vec<QueueEntry>]) -> Vec<Vec<Uuid>> {
+        lists
+            .iter()
+            .map(|list| list.iter().map(|e| e.id).collect())
+            .collect()
+    }
+
+    /// Each list as it is kept, which is not always as it plays.
+    fn stored(&self) -> Vec<Vec<QueueEntry>> {
+        (0..GUILDS)
+            .map(|g| self.data.queues.get(guild(g)).stored())
+            .collect()
+    }
+
+    /// A move leaves the other entries in their order and adds at the end. A
+    /// ready entry may take the front when the front leaves or is loading.
+    fn check_places(&self, before: &[Vec<QueueEntry>]) {
+        for (g, (before, after)) in before.iter().zip(self.stored()).enumerate() {
+            let before: Vec<Uuid> = before.iter().map(|e| e.id).collect();
+            let after: Vec<Uuid> = after.iter().map(|e| e.id).collect();
+            let promoted = usize::from(after.first() != before.first());
+            let rest = after.get(promoted..).unwrap_or_default();
+            let kept: Vec<_> = before.iter().filter(|id| rest.contains(id)).collect();
+            assert!(rest.len() >= kept.len());
+            let (old, new) = rest.split_at(kept.len());
+            assert_eq!(old.iter().collect::<Vec<_>>(), kept, "{g} was reordered");
+            let added = new.iter().all(|id| !before.contains(id));
+            assert!(added, "{g} has something new that is not last");
+        }
+    }
+
     /// Hold the lists against the model. Which of the waiting songs started,
     /// when nothing was playing, is the queue's to choose.
     fn check_servers(&mut self) {
@@ -1256,7 +1354,6 @@ impl World {
     async fn run(&mut self) {
         for _ in 0..STEPS {
             let locked = self.locked();
-            let steps = self.trace.steps.len();
             self.step().await;
             for g in 0..GUILDS {
                 self.data.queues.get(guild(g)).settled().await;
@@ -1264,19 +1361,13 @@ impl World {
             self.check_servers();
             self.check_shelves().await;
             self.check_songs();
-            // A locked image is not reordered. A load that fails puts an image
-            // back at the end.
-            let failed_load = self.trace.steps[steps..]
-                .iter()
-                .any(|s| s.contains("loads into") && s.contains("failing true"));
-            if !failed_load {
-                let now = self.locked();
-                for (who, before) in locked {
-                    let after = now.get(&who).cloned().unwrap_or_default();
-                    let kept: Vec<_> = before.iter().filter(|id| after.contains(id)).collect();
-                    let order: Vec<_> = after.iter().filter(|id| before.contains(id)).collect();
-                    assert_eq!(order, kept, "locked songs were reordered");
-                }
+            // A locked image is not reordered.
+            let now = self.locked();
+            for (who, before) in locked {
+                let after = now.get(&who).cloned().unwrap_or_default();
+                let kept: Vec<_> = before.iter().filter(|id| after.contains(id)).collect();
+                let order: Vec<_> = after.iter().filter(|id| before.contains(id)).collect();
+                assert_eq!(order, kept, "locked songs were reordered");
             }
             let two = (0..PEOPLE).any(|p| {
                 let has = |s: &&Server| s.songs().any(|x| x.owner == Some(p));
@@ -1305,4 +1396,20 @@ async fn random_runs_keep_the_rules() {
         .filter(|what| !counts.contains_key(*what))
         .collect();
     assert!(never.is_empty(), "never exercised: {never:?}");
+    // Kept from going thin: a pick at random seldom finds these.
+    for what in ["reclaim", "remove: locked"] {
+        assert!(counts[what] >= 50, "{what}: {}", counts[what]);
+    }
+}
+
+#[tokio::test]
+async fn a_seed_replays() {
+    let mut runs = Vec::new();
+    for _ in 0..2 {
+        let mut world = World::new(5);
+        world.run().await;
+        let lists: Vec<_> = (0..GUILDS).map(|g| world.order(g)).collect();
+        runs.push((std::mem::take(&mut world.trace.steps), lists));
+    }
+    assert_eq!(runs[0], runs[1]);
 }

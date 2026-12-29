@@ -40,7 +40,7 @@ use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 mod lift;
-pub(crate) use lift::{Ended, Marks};
+pub(crate) use lift::Marks;
 pub use lift::{Lifted, PutDown};
 
 /// One entry to add: what readers see, and how to play it.
@@ -326,6 +326,9 @@ struct State {
     /// The queue has announced its end and nothing has played since: a late
     /// `Ended` of a stopped track, or a lost load, is not a second end.
     end_reported: bool,
+    /// Makes shuffles repeat in tests.
+    #[cfg(test)]
+    shuffle_seed: Option<rand::rngs::StdRng>,
     /// A pause was asked for while nothing was current but entries were
     /// loading: the next entry to start is paused as it starts.
     hold: bool,
@@ -910,6 +913,12 @@ impl GuildQueue {
     }
 
     #[cfg(test)]
+    pub(crate) fn seed_shuffles(&self, seed: u64) {
+        use rand::SeedableRng;
+        self.st().shuffle_seed = Some(rand::rngs::StdRng::seed_from_u64(seed));
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_standing(&self, id: Uuid, standing: crate::music::view::Standing) {
         let mut st = self.st();
         if let Some(item) = st.entries.iter_mut().find(|i| i.entry.id == id) {
@@ -1327,7 +1336,13 @@ impl GuildQueue {
             },
         };
         let mut shuffled = 0;
+        #[cfg(not(test))]
         let mut rng = rand::rng();
+        #[cfg(test)]
+        let mut rng = st.shuffle_seed.take().unwrap_or_else(|| {
+            use rand::SeedableRng;
+            rand::rngs::StdRng::seed_from_u64(rand::random())
+        });
         for held in groups.iter().filter(|held| held.len() >= 2) {
             for &at in held {
                 let block = st.entries[at].block;
@@ -1337,6 +1352,10 @@ impl GuildQueue {
                 st.entries.swap(held[a], held[b]);
             });
             shuffled += held.len();
+        }
+        #[cfg(test)]
+        {
+            st.shuffle_seed = Some(rng);
         }
         if shuffled == 0 {
             return 0;
