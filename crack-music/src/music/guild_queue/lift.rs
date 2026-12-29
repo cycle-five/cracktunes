@@ -21,7 +21,8 @@ use uuid::Uuid;
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Lifted {
     pub songs: Vec<SavedSong>,
-    /// How many have no lasting link; they stayed as they were.
+    /// How many could not be brought back elsewhere, having no lasting link or
+    /// nothing to look up; they stayed as they were.
     pub stayed: usize,
 }
 
@@ -35,8 +36,14 @@ pub struct PutDown {
 }
 
 impl Item {
-    /// The entry as a song to keep. `None`: nothing of it would last.
+    /// The entry as a song to keep. `None`: [`GuildQueue::put_down`] could not
+    /// bring it back.
     fn song(&self) -> Option<SavedSong> {
+        self.kept().filter(|song| song.query().is_some())
+    }
+
+    /// What of the entry would last.
+    fn kept(&self) -> Option<SavedSong> {
         if !self.ready() {
             return self.asked.as_ref().and_then(SavedSong::of_asked);
         }
@@ -332,6 +339,25 @@ mod tests {
             .set_standing(ids[3], Standing::Bought);
         while rx.try_recv().is_ok() {}
         (data, rx, ids)
+    }
+
+    #[tokio::test]
+    async fn a_place_with_nothing_to_look_up_again_stays() {
+        let (data, _) = server(PlayMode::Linear);
+        let g = guard(&data).await;
+        add(&g, BOB, "playing").await;
+        // A link to a track, with no name to search for.
+        let bare =
+            QueryType::VideoLink("https://open.spotify.com/track/70LcF31zb1H0PyJoS1Sx1r".into());
+        let turn = turn(Requester::User(ANN));
+        let place = ops::reserve(&g, &turn, held_of(&bare), Place::Back).await;
+
+        let copied = queue::copy(&g, ANN, true).await;
+        assert_eq!((copied.songs.len(), copied.stayed), (0, 1));
+        let lifted = queue::lift(&g, ANN).await;
+        assert_eq!((lifted.songs.len(), lifted.stayed), (0, 1));
+        assert!(data.queues.get(GUILD).is_pending(place.id()));
+        assert_eq!(entries(&data)[1].standing, Standing::Own);
     }
 
     #[tokio::test]

@@ -27,7 +27,7 @@ use serenity::all::{GuildId, UserId};
 pub struct Moved {
     /// How many songs are on the shelf now.
     pub songs: usize,
-    /// How many of the owner's own have no lasting link and did not come.
+    /// How many of the owner's own could not be brought and did not come.
     pub stayed: usize,
 }
 
@@ -37,7 +37,7 @@ pub struct MovedTo {
     /// What went into the server. 🔑 The caller looks up what `loading` holds:
     /// a place dropped unfilled is given up.
     pub put: PutDown,
-    /// How many of the owner's own have no lasting link and stayed behind.
+    /// How many of the owner's own could not be brought and stayed behind.
     pub stayed: usize,
     /// Why the load was refused after the save: the queue has left its server
     /// and is parked.
