@@ -13,12 +13,12 @@ any server. The commands existed until v0.4.0 and were always meant to return.
 | Command | Does |
 |---|---|
 | `/playlist create <name>` | Makes an empty list |
-| `/playlist addto <name>` | Adds the song that's playing, making the list if needed |
+| `/playlist addto <name> [song] [playlist]` | Adds to a list, making it if needed: the song that's playing, or what `song` finds (a search, or a link to a song, album or playlist), or all of another of your lists |
 | `/playlist list` | Shows your lists and how many songs each has |
 | `/playlist get <name>` | Shows the songs in a list |
 | `/playlist play <name>` | Queues a list |
 | `/playlist delete <name>` | Deletes a list |
-| `/playlist loadspotify <link> <name>` | Saves a Spotify playlist, album or track as a new list |
+| `/playlist loadspotify <link> <name>` | Saves a Spotify playlist, album or track into a list, making it if needed |
 
 `play` replaces the old `pplay`. Every `<name>` for an existing list
 autocompletes from the caller's own lists.
@@ -35,8 +35,12 @@ autocompletes from the caller's own lists.
   name (nothing stopped it before v0.4.0) stay: the exact spelling wins, then
   the oldest.
 - **Songs keep their order**: the order they were added in.
-- **A song is stored once per list by `addto`.** `loadspotify` keeps the
-  Spotify list as it is, repeats included.
+- **Adding skips songs the list already has**, and the reply says how many. The
+  same song is the same link; without a link, the same title and artist. A song
+  saved from Spotify and the same song saved from YouTube count as two. Repeats
+  inside what is being added are kept.
+- **A search is looked up when it is added**, so the list holds the song that
+  was found, and the reply names it.
 - **Each saved song has its own row** in `metadata`, starting at 0, so another
   play's start offset is never picked up.
 - **During a game, `addto` and `play` are refused** (`GP_BLOCKED_COMMANDS`).
@@ -61,6 +65,9 @@ its Spotify id, and `/playlist play` reads it through the same lookup. So
 nothing is written back, and a second play searches for nothing that was found
 in the last 30 days.
 
+A song saved from a link is queued with its saved title and length, so playing
+the list looks nothing up for it either.
+
 ## Approaches considered
 
 1. **Uncomment the old module and patch it.** Seven files whose queries have
@@ -75,4 +82,11 @@ in the last 30 days.
 ## Not in this change
 
 Sharing lists, saving the whole queue as a list (#205), removing one song from
-a list, renaming a list, sources other than Spotify in the load command.
+a list, renaming a list.
+
+## Added after the first TuneTitan test (2026-12-29)
+
+The owner made a list with `create`, then `loadspotify` refused to load into
+it. They asked to add a playlist to an existing one, and to add a song by
+searching for it. `loadspotify` now adds to a list that exists, and `addto`
+takes `song` and `playlist`.
