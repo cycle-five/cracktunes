@@ -1092,7 +1092,7 @@ impl World {
                     return;
                 }
                 let which = self.pick(next[at].songs.len());
-                let Whereabouts::Parked(songs) = &slot.queues().nth(at).unwrap().at else {
+                let Whereabouts::Parked { songs, .. } = &slot.queues().nth(at).unwrap().at else {
                     panic!("active");
                 };
                 let song = songs[which].clone();
@@ -1255,7 +1255,7 @@ impl World {
                         Whereabouts::Active { guild, last } => {
                             (kept(last), Some(guild.get() as usize - 1))
                         },
-                        Whereabouts::Parked(songs) => (kept(songs), None),
+                        Whereabouts::Parked { songs, .. } => (kept(songs), None),
                     };
                     (q.id, q.name.clone(), songs, active)
                 })

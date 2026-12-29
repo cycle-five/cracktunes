@@ -48,7 +48,7 @@ pub struct MovedTo {
 fn active_in(slot: &SlotGuard) -> Option<GuildId> {
     match slot.slot()?.at {
         Whereabouts::Active { guild, .. } => Some(guild),
-        Whereabouts::Parked(_) => None,
+        Whereabouts::Parked { .. } => None,
     }
 }
 

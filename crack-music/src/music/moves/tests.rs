@@ -157,7 +157,9 @@ fn standings(data: &MusicData, guild: GuildId) -> Vec<Standing> {
 
 fn parked(slot: &SlotGuard) -> Vec<String> {
     match &slot.slot().expect("a queue").at {
-        Whereabouts::Parked(songs) => songs.iter().filter_map(|s| s.metadata().title).collect(),
+        Whereabouts::Parked { songs, .. } => {
+            songs.iter().filter_map(|s| s.metadata().title).collect()
+        },
         Whereabouts::Active { .. } => panic!("active"),
     }
 }
@@ -170,7 +172,7 @@ fn at(slot: &SlotGuard) -> Option<&Whereabouts> {
 fn active_in(slot: &SlotGuard) -> Option<GuildId> {
     match at(slot)? {
         Whereabouts::Active { guild, .. } => Some(*guild),
-        Whereabouts::Parked(_) => None,
+        Whereabouts::Parked { .. } => None,
     }
 }
 
@@ -270,7 +272,7 @@ fn hers(data: &MusicData, guild: GuildId, slot: &SlotGuard) -> (Vec<String>, Vec
     let mut listed = titles(data, guild);
     listed.retain(|t| t.starts_with('a'));
     let shelved = match at(slot) {
-        Some(Whereabouts::Parked(_)) => parked(slot),
+        Some(Whereabouts::Parked { .. }) => parked(slot),
         _ => Vec::new(),
     };
     (listed, shelved)

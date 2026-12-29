@@ -245,6 +245,25 @@ mod tests {
         ignore = "needs a postgres at DATABASE_URL; enable the db-tests feature"
     )]
     #[crack_test_macros::db_test(migrator = "MIGRATOR")]
+    async fn a_row_that_was_active_is_found_with_its_server(pool: PgPool) {
+        insert(&pool, 0, r#"[{"title":"Creep"}]"#, Some(1)).await;
+        let slots = Slots::new(Arc::new(PgShelfStore::new(pool)), QUEUE_LIMIT);
+        let guard = slots.open(ME).await.unwrap();
+        let at = Whereabouts::Parked {
+            songs: vec![SavedSong {
+                title: Some("Creep".into()),
+                ..SavedSong::default()
+            }],
+            was_in: Some(HERE),
+        };
+        assert_eq!(guard.slot().expect("loaded").at, at);
+    }
+
+    #[cfg_attr(
+        not(feature = "db-tests"),
+        ignore = "needs a postgres at DATABASE_URL; enable the db-tests feature"
+    )]
+    #[crack_test_macros::db_test(migrator = "MIGRATOR")]
     async fn a_committed_slot_outlives_its_guard(pool: PgPool) {
         let store = Arc::new(PgShelfStore::new(pool));
         let slots = Slots::new(store.clone(), QUEUE_LIMIT);
