@@ -193,6 +193,34 @@ pub fn list_reply_line(outcome: &ListOutcome) -> String {
     format!("Queued {queued} of {total} tracks. Couldn't find: {named}{tail}")
 }
 
+/// Ends a list command's reply with one message: what was queued and what
+/// could not be found, or why the load `failed`. `list` is what the load left
+/// in its [`PlayTrace`].
+///
+/// # Errors
+/// The reply could not be edited.
+pub async fn say_list_end<S: ReplySink>(
+    sink: &S,
+    reply: &S::Handle,
+    list: Option<&ListOutcome>,
+    failed: Option<Error>,
+) -> Result<(), CrackedError> {
+    // When nothing was found, the line names what was missing and the error
+    // would only say it again.
+    let none_found = |list: &&ListOutcome| list.queued == 0 && !list.missing.is_empty();
+    let message = match failed {
+        None => match list {
+            Some(list) => CrackedMessage::Other(list_reply_line(list)),
+            None => return Ok(()),
+        },
+        Some(err) => match list.filter(none_found) {
+            Some(list) => CrackedMessage::Other(list_reply_line(list)),
+            None => CrackedMessage::from(CrackedError::Poise(err)),
+        },
+    };
+    courier::edit_reply_on(sink, reply, &message, &RenderCx::now()).await
+}
+
 /// How a resolved track ended up in the place that was held for it.
 #[derive(Debug, Clone)]
 #[expect(
@@ -1304,6 +1332,60 @@ mod reserve_tests {
         let after = data.queues.get(GUILD).view().await.ids();
         assert!(after.is_empty(), "what was resolved is dropped");
         assert_eq!(queued_outcome(&before, &after), PlayOutcome::NothingQueued);
+    }
+}
+
+#[cfg(test)]
+mod list_end_tests {
+    use super::*;
+    use crate::messaging::test_support::{FakeReplies, ReplyOp};
+
+    async fn said(list: Option<ListOutcome>, failed: Option<CrackedError>) -> Vec<ReplyOp> {
+        let sink = FakeReplies::default();
+        say_list_end(&sink, &7, list.as_ref(), failed.map(Into::into))
+            .await
+            .unwrap();
+        sink.ops()
+    }
+
+    fn outcome(queued: usize, total: usize, missing: &[&str]) -> Option<ListOutcome> {
+        Some(ListOutcome {
+            queued,
+            total,
+            missing: missing.iter().map(|m| (*m).to_owned()).collect(),
+        })
+    }
+
+    fn edit(text: &str) -> Vec<ReplyOp> {
+        vec![ReplyOp::EditHandle {
+            handle: 7,
+            text: text.to_owned(),
+        }]
+    }
+
+    #[tokio::test]
+    async fn the_reply_ends_naming_what_was_not_found() {
+        assert_eq!(
+            said(outcome(2, 3, &["Lost Song"]), None).await,
+            edit("Queued 2 of 3 tracks. Couldn't find: Lost Song")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_list_with_nothing_found_is_said_once_as_its_line() {
+        let failed = CrackedError::Other("None of the tracks could be found");
+        assert_eq!(
+            said(outcome(0, 2, &["A", "B"]), Some(failed)).await,
+            edit("Queued 0 of 2 tracks. Couldn't find: A, B")
+        );
+    }
+
+    #[tokio::test]
+    async fn any_other_failure_replaces_the_line() {
+        for list in [outcome(1, 3, &["A"]), outcome(0, 3, &[]), None] {
+            let ops = said(list, Some(CrackedError::GameInProgress)).await;
+            assert_eq!(ops, edit(&CrackedError::GameInProgress.to_string()));
+        }
     }
 }
 

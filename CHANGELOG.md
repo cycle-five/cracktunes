@@ -21,6 +21,10 @@ checks both.
   they follow you across servers. A list saves or queues at most 300 songs at
   once, unless the bot's owner sets a different limit (#753).
 
+### Fixed
+
+- `/aa saved` now says which songs it couldn't find.
+
 ## v0.64.1 (2026-12-28)
 
 ### Fixed

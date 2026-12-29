@@ -1,18 +1,12 @@
 //! `/playlist`: a member's own saved lists of songs. Every reply is the
-//! caller's alone.
-
-// poise's prefix parser for a `#[rest]` `String` has an `Err(Infallible)` arm,
-// which Rust 1.100 reports as unreachable.
-#![expect(
-    unreachable_code,
-    reason = "poise::command generates an Err(Infallible) arm for a #[rest] String"
-)]
+//! caller's alone, so the commands are slash-only: a text command cannot be
+//! answered privately.
 
 use crate::commands::{cmd_check_music, voice_or_join_author};
 use crate::config::note_command_failed;
 use crate::db::playlist::{Added, ListName, Playlist, PlaylistSummary, SavedSong, Saver};
 use crate::errors::CrackedError;
-use crate::messaging::courier;
+use crate::messaging::courier::{self, PoiseReplies};
 use crate::messaging::format::{
     cap, duration_text, escape, http_url, link_target, TrackLabel, INLINE_TITLE_MAX,
 };
@@ -23,7 +17,7 @@ use crate::messaging::messages::{
     PLAYLISTS, PLAYLIST_NONE, PLAYLIST_NOT_SPOTIFY, PLAYLIST_NO_LASTING_LINK, TRACK_UNTITLED,
 };
 use crate::music::query::{spotify_query, ListingCap};
-use crate::music::queue::{queue_keyword_list, PlayTrace};
+use crate::music::queue::{queue_keyword_list, say_list_end, PlayTrace};
 use crate::poise_ext::ContextExt as _;
 use crate::utils::{create_paged_embed, PagedStyle};
 use crate::{Context, Data, Error};
@@ -31,6 +25,7 @@ use crack_music::intake::{classify, Request};
 use crack_music::music::guild_queue::Place;
 use crack_types::QueryType;
 use poise::serenity_prelude::{AutocompleteChoice, CreateAutocompleteResponse, GuildId};
+use songbird::input::AuxMetadata;
 use sqlx::PgPool;
 
 /// Discord's limits on autocomplete choices.
@@ -42,10 +37,8 @@ const PAGE_SIZE: usize = 900;
 #[poise::command(
     category = "Music",
     slash_command,
-    prefix_command,
     guild_only,
     subcommand_required,
-    aliases("pl"),
     subcommands("addto", "create", "delete", "get", "list", "loadspotify", "play")
 )]
 pub async fn playlist(_ctx: Context<'_>) -> Result<(), Error> {
@@ -53,12 +46,10 @@ pub async fn playlist(_ctx: Context<'_>) -> Result<(), Error> {
 }
 
 /// Make an empty playlist.
-#[poise::command(slash_command, prefix_command, guild_only, check = "cmd_check_music")]
+#[poise::command(slash_command, guild_only, check = "cmd_check_music")]
 async fn create(
     ctx: Context<'_>,
-    #[rest]
-    #[description = "Name of the new playlist"]
-    name: String,
+    #[description = "Name of the new playlist"] name: String,
 ) -> Result<(), Error> {
     let pool = open(ctx).await?;
     let name = ListName::parse(&name)?;
@@ -70,10 +61,9 @@ async fn create(
 }
 
 /// Add the song that's playing to a playlist.
-#[poise::command(slash_command, prefix_command, guild_only, check = "cmd_check_music")]
+#[poise::command(slash_command, guild_only, check = "cmd_check_music")]
 async fn addto(
     ctx: Context<'_>,
-    #[rest]
     #[description = "Playlist to add to; a new name makes one"]
     #[autocomplete = "autocomplete_list"]
     name: String,
@@ -92,19 +82,12 @@ async fn addto(
     let Some(song) = SavedSong::from_playing(&meta) else {
         return say(ctx, PLAYLIST_NO_LASTING_LINK.to_owned()).await;
     };
-    let title = meta.title.as_deref().or(meta.track.as_deref());
-    let title = title.unwrap_or(TRACK_UNTITLED);
     let (list, added) = Playlist::add(&pool, &saver(ctx)?, &name, &song).await?;
-    let reply = match added {
-        Added::Created => playlist_made_and_added(&list.name, title),
-        Added::Added => playlist_added(title, &list.name),
-        Added::Already => playlist_already(title, &list.name),
-    };
-    say(ctx, reply).await
+    say(ctx, added_reply(added, title_of(&meta), &list.name)).await
 }
 
 /// Show your playlists.
-#[poise::command(slash_command, prefix_command, guild_only, check = "cmd_check_music")]
+#[poise::command(slash_command, guild_only, check = "cmd_check_music")]
 async fn list(ctx: Context<'_>) -> Result<(), Error> {
     let pool = open(ctx).await?;
     let lists = Playlist::summaries(&pool, user_of(ctx)).await?;
@@ -116,10 +99,9 @@ async fn list(ctx: Context<'_>) -> Result<(), Error> {
 }
 
 /// Show the songs in a playlist.
-#[poise::command(slash_command, prefix_command, guild_only, check = "cmd_check_music")]
+#[poise::command(slash_command, guild_only, check = "cmd_check_music")]
 async fn get(
     ctx: Context<'_>,
-    #[rest]
     #[description = "Playlist to show"]
     #[autocomplete = "autocomplete_list"]
     name: String,
@@ -131,19 +113,14 @@ async fn get(
     if songs.is_empty() {
         return say(ctx, playlist_no_songs(&list.name)).await;
     }
-    let lines: Vec<String> = (1..)
-        .zip(&songs)
-        .map(|(n, song)| song_line(n, song))
-        .collect();
     let title = escape(&cap(&list.name, CHOICE_CHARS_MAX));
-    page(ctx, title, lines.join("\n")).await
+    page(ctx, title, song_lines(&songs)).await
 }
 
 /// Queue a playlist.
-#[poise::command(slash_command, prefix_command, guild_only, check = "cmd_check_music")]
+#[poise::command(slash_command, guild_only, check = "cmd_check_music")]
 async fn play(
     ctx: Context<'_>,
-    #[rest]
     #[description = "Playlist to queue"]
     #[autocomplete = "autocomplete_list"]
     name: String,
@@ -173,11 +150,16 @@ async fn play(
     let queuing = CrackedMessage::PlaylistQueuing(escape(&list.name));
     let reply = courier::reply_as(ctx, queuing, true).await?;
     let mut trace = PlayTrace::default();
-    if let Err(err) = queue_keyword_list(ctx, queries, Place::Back, &reply, &mut trace).await {
-        // The framework's error reply is public once a reply has been sent.
+    let loaded = queue_keyword_list(ctx, queries, Place::Back, &reply, &mut trace).await;
+    if let Err(err) = &loaded {
+        // Kept from the framework, whose error reply would be public here.
+        tracing::warn!("playlist {}: queuing failed: {err}", list.id);
         note_command_failed(&ctx.command().qualified_name);
-        let message = CrackedMessage::from(CrackedError::Poise(err));
-        courier::reply_as(ctx, message, true).await?;
+    }
+    let failed = loaded.err();
+    let stop = failed.is_some();
+    say_list_end(&PoiseReplies(ctx), &reply, trace.list.as_ref(), failed).await?;
+    if stop {
         return Ok(());
     }
     if let Some(cut) = cut {
@@ -202,10 +184,9 @@ async fn play(
 }
 
 /// Delete a playlist.
-#[poise::command(slash_command, prefix_command, guild_only, check = "cmd_check_music")]
+#[poise::command(slash_command, guild_only, check = "cmd_check_music")]
 async fn delete(
     ctx: Context<'_>,
-    #[rest]
     #[description = "Playlist to delete"]
     #[autocomplete = "autocomplete_list"]
     name: String,
@@ -218,13 +199,11 @@ async fn delete(
 }
 
 /// Save a Spotify playlist, album or track as a new playlist.
-#[poise::command(slash_command, prefix_command, guild_only, check = "cmd_check_music")]
+#[poise::command(slash_command, guild_only, check = "cmd_check_music")]
 async fn loadspotify(
     ctx: Context<'_>,
     #[description = "Spotify link to a public playlist, album or track"] link: String,
-    #[rest]
-    #[description = "Name of the new playlist"]
-    name: String,
+    #[description = "Name of the new playlist"] name: String,
 ) -> Result<(), Error> {
     let pool = open(ctx).await?;
     let name = ListName::parse(&name)?;
@@ -296,6 +275,32 @@ fn list_line(list: &PlaylistSummary) -> String {
     format!("**{name}** · {} {noun}", list.songs)
 }
 
+/// The title, else the track's name, else "(untitled)". Blank counts as none.
+fn title_of(meta: &AuxMetadata) -> &str {
+    [&meta.title, &meta.track]
+        .into_iter()
+        .filter_map(|text| text.as_deref())
+        .find(|text| !text.trim().is_empty())
+        .unwrap_or(TRACK_UNTITLED)
+}
+
+fn added_reply(added: Added, title: &str, name: &str) -> String {
+    match added {
+        Added::Created => playlist_made_and_added(name, title),
+        Added::Added => playlist_added(title, name),
+        Added::Already => playlist_already(title, name),
+    }
+}
+
+/// The lines of `get`, numbered from 1.
+fn song_lines(songs: &[SavedSong]) -> String {
+    let lines: Vec<String> = (1..)
+        .zip(songs)
+        .map(|(n, song)| song_line(n, song))
+        .collect();
+    lines.join("\n")
+}
+
 fn song_line(n: usize, song: &SavedSong) -> String {
     let label = TrackLabel::from_metadata(&song.metadata());
     let title = label.title_text(INLINE_TITLE_MAX);
@@ -359,8 +364,10 @@ async fn page(ctx: Context<'_>, title: String, lines: String) -> Result<(), Erro
 
 #[cfg(test)]
 mod tests {
-    use super::{list_line, matching, playlist, song_line, songs_of};
-    use crate::db::playlist::{PlaylistSummary, SavedSong};
+    use super::{
+        added_reply, list_line, matching, playlist, song_line, song_lines, songs_of, title_of,
+    };
+    use crate::db::playlist::{Added, PlaylistSummary, SavedSong};
     use crate::messaging::messages::{
         playlist_added, playlist_already, playlist_created, playlist_deleted, playlist_load_cut,
         playlist_loaded, playlist_made_and_added, playlist_no_songs, playlist_taken,
@@ -417,6 +424,78 @@ mod tests {
                 sub.name
             );
         }
+    }
+
+    /// A text command cannot be answered privately, and the lists are private.
+    #[test]
+    fn no_playlist_command_can_be_typed_as_text() {
+        let command = playlist();
+        for command in std::iter::once(&command).chain(&command.subcommands) {
+            assert!(command.prefix_action.is_none(), "{}", command.name);
+            assert!(command
+                .subcommands
+                .iter()
+                .all(|c| c.prefix_action.is_none()));
+        }
+    }
+
+    #[test]
+    fn each_way_of_adding_has_its_own_reply() {
+        assert_eq!(
+            added_reply(Added::Created, "Song", "mix"),
+            "📃 Made **mix** and added **Song**."
+        );
+        assert_eq!(
+            added_reply(Added::Added, "Song", "mix"),
+            "📃 Added **Song** to **mix**."
+        );
+        assert_eq!(
+            added_reply(Added::Already, "Song", "mix"),
+            "**Song** is already in **mix**."
+        );
+    }
+
+    #[test]
+    fn a_blank_title_falls_back_to_the_track_then_untitled() {
+        let meta = |title: Option<&str>, track: Option<&str>| AuxMetadata {
+            title: title.map(str::to_owned),
+            track: track.map(str::to_owned),
+            ..AuxMetadata::default()
+        };
+        assert_eq!(title_of(&meta(Some("Title"), Some("Track"))), "Title");
+        assert_eq!(title_of(&meta(Some("  "), Some("Track"))), "Track");
+        assert_eq!(title_of(&meta(None, Some(""))), "(untitled)");
+    }
+
+    #[test]
+    fn long_names_and_titles_are_cut() {
+        let name = "n".repeat(101);
+        let summary = PlaylistSummary {
+            name: name.clone(),
+            songs: 1,
+        };
+        assert_eq!(
+            list_line(&summary),
+            format!("**{}…** · 1 song", "n".repeat(100))
+        );
+        let long = SavedSong::from_hint(&hint(&"t".repeat(61), None));
+        assert_eq!(song_line(1, &long), format!("`1.` {}…", "t".repeat(60)));
+        assert_eq!(
+            playlist_unknown(&name),
+            format!(
+                "You don't have a playlist called **{}…**. `/playlist list` shows yours.",
+                "n".repeat(100)
+            )
+        );
+    }
+
+    #[test]
+    fn songs_are_numbered_from_one() {
+        let songs = [
+            SavedSong::from_hint(&hint("First", None)),
+            SavedSong::from_hint(&hint("Second", None)),
+        ];
+        assert_eq!(song_lines(&songs), "`1.` First\n`2.` Second");
     }
 
     #[test]

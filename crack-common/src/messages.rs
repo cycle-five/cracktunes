@@ -1,4 +1,4 @@
-use crate::format::escape;
+use crate::format::{cap, escape};
 
 pub const ADDED_QUEUE: &str = "📃 Added to queue!";
 pub const AUTOPAUSE_OFF: &str = "🤖 Autopause OFF!";
@@ -217,7 +217,8 @@ pub fn playlist_already(title: &str, name: &str) -> String {
 
 #[must_use]
 pub fn playlist_unknown(name: &str) -> String {
-    let name = escape(name);
+    // As typed, so it may be far too long for one message.
+    let name = escape(&cap(name, 100));
     format!("You don't have a playlist called **{name}**. `/playlist list` shows yours.")
 }
 
