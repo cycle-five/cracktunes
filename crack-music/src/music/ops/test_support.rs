@@ -5,6 +5,7 @@ use crate::music::{
     guild_queue::Queues,
     player::{FakePlayer, PlaySource},
     queue::{enqueue_track_back, new_track},
+    shelf::{MemoryShelfStore, Slots, QUEUE_LIMIT},
     PlaybackOwner,
 };
 use crate::music::{surface::Surface, MusicData};
@@ -62,6 +63,7 @@ fn music_data_over(voices: crate::music::voice::Voices) -> MusicData {
         guild: crack_guild::operations::GuildData::default(),
         surface: Arc::new(RecordingSurface::default()),
         queues: Queues::fake_over(voices),
+        slots: Slots::new(Arc::new(MemoryShelfStore::default()), QUEUE_LIMIT),
     }
 }
 

@@ -22,6 +22,7 @@ pub(crate) use query::NewQueryType;
 pub mod queue;
 pub mod remote;
 pub mod search;
+pub mod shelf;
 pub mod songbird_player;
 pub mod surface;
 pub mod view;
@@ -58,6 +59,8 @@ pub struct MusicData {
     pub surface: std::sync::Arc<dyn surface::Surface>,
     /// Every guild's own queue.
     pub queues: guild_queue::Queues,
+    /// Every person's queues.
+    pub slots: shelf::Slots,
 }
 
 impl std::fmt::Debug for MusicData {

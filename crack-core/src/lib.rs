@@ -372,6 +372,8 @@ pub struct DataInner {
         Arc<dashmap::DashMap<serenity::GuildId, crate::music::lease::PlaybackOwner>>,
     /// Per-guild queue-mutation mutex. Held for milliseconds; see `lock_queue`.
     pub queue_locks: Arc<dashmap::DashMap<serenity::GuildId, Arc<tokio::sync::Mutex<()>>>>,
+    /// Every person's queues; unavailable without a database.
+    pub slots: crack_music::music::shelf::Slots,
     /// Per-guild floating status message; see `messaging::status`.
     pub status_slots: dashmap::DashMap<
         serenity::GuildId,
@@ -489,6 +491,13 @@ fn resolver_over(
     )
 }
 
+/// People's queues, kept in `database_pool`.
+fn shelf_slots(database_pool: sqlx::PgPool) -> crack_music::music::shelf::Slots {
+    use crack_music::{db::person_queue::PgShelfStore, music::shelf};
+    let store = Arc::new(PgShelfStore::new(database_pool));
+    shelf::Slots::new(store, shelf::QUEUE_LIMIT)
+}
+
 impl DataInner {
     /// The data a running bot starts from: the defaults, with `bot_settings`
     /// set and the lookup line built to its `resolve_concurrency`. The
@@ -514,10 +523,12 @@ impl DataInner {
     /// Set the database pool for the data.
     ///
     /// The result has its OWN resolver, whose lookups keep their matches in the
-    /// database: use it for setup and tests, as [`Self::with_bot_settings`].
+    /// database, and its own shelf locks: use it for setup and tests, as
+    /// [`Self::with_bot_settings`].
     pub fn with_database_pool(&self, database_pool: sqlx::PgPool) -> Self {
         Self {
             resolver: resolver_over(&self.bot_settings, &self.ct_client, Some(&database_pool)),
+            slots: shelf_slots(database_pool.clone()),
             database_pool: Some(database_pool),
             ..self.clone()
         }
@@ -668,6 +679,7 @@ impl Default for DataInner {
             bot_settings: Default::default(),
             playback_owners: Arc::default(),
             queue_locks: Arc::default(),
+            slots: Default::default(),
             status_slots: Default::default(),
             queue_panels: Default::default(),
             failure_notices: Default::default(),
@@ -779,6 +791,7 @@ impl Data {
             playback_owners: self.playback_owners.clone(),
             queue_locks: self.queue_locks.clone(),
             queues: self.queues.clone(),
+            slots: self.slots.clone(),
             guild: self.guild_data(),
             surface: Arc::new(crate::music::core_surface::CoreSurface {
                 data: Arc::new(self.clone()),
@@ -1076,6 +1089,9 @@ msg_on_dc:     false
         assert!(music.database_pool.is_some());
         assert!(Arc::ptr_eq(&music.playback_owners, &data.playback_owners));
         assert!(Arc::ptr_eq(&music.queue_locks, &data.queue_locks));
+        assert!(music.slots.available());
+        assert!(music.slots.same_locks(&data.slots));
+        assert!(!Data::default().music_data().slots.available());
         assert!(data.voices.same_manager(&data.music_data().voices));
         assert!(Arc::ptr_eq(&music.autoplay_buffer, &data.autoplay_buffer));
         assert!(
