@@ -1445,7 +1445,10 @@ impl GuildQueue {
             }
             match self.player.seek(id, to).await {
                 Ok(()) => SeekOutcome::Done,
-                Err(_) => SeekOutcome::Failed,
+                Err(error) => {
+                    tracing::warn!(%id, %error, "the player could not seek");
+                    SeekOutcome::Failed
+                },
             }
         };
         match limit {

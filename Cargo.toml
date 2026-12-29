@@ -31,7 +31,7 @@ resolver = "2"
 # did not bump it. docker.yml refuses a tag that does not match this line, since
 # a mismatched tag would publish yesterday's code under the new image name that
 # the homelab compose files pin to.
-version = "0.64.0"
+version = "0.64.1"
 
 # The import lints (wildcard_imports, enum_glob_use) do not fire in test code:
 # clippy skips test crates and #[cfg(test)] modules. Review keeps globs out of
@@ -89,14 +89,16 @@ features = [
 
 [workspace.dependencies.songbird]
 # The CycleFive fork: upstream `serenity-next` (songbird 0.6.x) at 3fe7289 plus
-# our `YoutubeDl` fixes:
+# our fixes to `YoutubeDl`:
 # - wait until yt-dlp's `available_at` before fetching a stream, at most 45 s.
 #   YouTube refuses the URL with 403 until any pre-roll ad served with it
 #   would have ended; fetching at once failed every track (2026-10-27);
 # - open the stream from the resolve that fetched the metadata, so yt-dlp
 #   runs once per track rather than twice.
-# The first is offered upstream as serenity-rs/songbird#317. Return to
-# serenity-rs/songbird once upstream has both.
+# And one mixer fix: a seek sent while a track is still loading waits for it,
+# where it was dropped on the next tick (#727: a resumed queue lost its place).
+# The first was offered upstream as serenity-rs/songbird#317 and declined.
+# Return to serenity-rs/songbird once upstream has all three.
 git = "https://github.com/CycleFive/songbird"
 branch = "serenity-next-cracktunes"
 version = "0.6"
