@@ -10,6 +10,15 @@ checks both.
 
 ## Unreleased
 
+## v0.64.1 (2026-12-28)
+
+### Fixed
+
+- After a restart, the song that was playing picks up where it stopped instead
+  of starting again. The jump to its old position was sent while the song was
+  still loading, and the audio library threw it away. `/seek` just after a song
+  starts failed the same way (#727).
+
 ## v0.64.0 (2026-12-28)
 
 ### Added
