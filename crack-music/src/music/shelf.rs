@@ -1,9 +1,13 @@
 //! One person's queues: the [`Shelf`] they are on, where it is stored, and the
 //! one-at-a-time access to it.
 //!
-//! The front of the shelf is the slot, the only queue that can be active. A
-//! shelf is loaded from the store once in a process and held in memory from
-//! then on. A change is made to a copy and kept by [`SlotGuard::commit`].
+//! The front of the shelf is the slot, the only queue that can be active.
+//!
+//! Memory is the truth: a shelf is loaded from the store once in a process and
+//! the store gets copies from then on. A change is made to a copy
+//! ([`SlotGuard`]); [`SlotGuard::commit`] keeps it in memory and writes it. A
+//! write that fails undoes nothing: the shelf stays unsaved until the next
+//! commit or [`Slots::flush`] writes it, and is lost if the process ends first.
 //!
 //! # Lock order
 //!
@@ -24,7 +28,10 @@ use serenity::all::{GuildId, UserId};
 use std::{
     collections::VecDeque,
     ops::{Deref, DerefMut},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use uuid::Uuid;
@@ -35,7 +42,8 @@ pub const QUEUE_LIMIT: usize = 2;
 /// Where a queue's songs are.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Whereabouts {
-    /// In that server's list, which holds the songs.
+    /// In that server's list, which holds the songs. If the bot leaves, this
+    /// stays and the list is gone, until leaving parks queues.
     Active(GuildId),
     /// On the shelf, next to play first.
     Parked(Vec<SavedSong>),
@@ -390,8 +398,28 @@ pub trait ShelfStore: Send + Sync {
     async fn save(&self, shelf: &Shelf) -> Result<(), CrackedError>;
 }
 
-/// A person's shelf as last committed; `None` until it is first loaded.
-type Committed = Arc<Mutex<Option<Shelf>>>;
+/// One person's entry in [`Slots`].
+#[derive(Default)]
+struct Person {
+    /// The shelf as last kept; `None` until it is first loaded.
+    shelf: Arc<Mutex<Option<Shelf>>>,
+    /// Kept since the store last took it. Changed only by who holds `shelf`.
+    unsaved: AtomicBool,
+}
+
+/// Write `shelf`, the one `person` keeps. `false`: the store would not.
+async fn write(store: &dyn ShelfStore, person: &Person, shelf: &Shelf) -> bool {
+    match store.save(shelf).await {
+        Ok(()) => {
+            person.unsaved.store(false, Ordering::SeqCst);
+            true
+        },
+        Err(error) => {
+            tracing::warn!(user = %shelf.owner, %error, "a shelf is not stored; memory keeps it");
+            false
+        },
+    }
+}
 
 /// Everybody's shelves, one holder per person. Clones share the store, the
 /// shelves and the locks. The default has no store.
@@ -401,7 +429,7 @@ type Committed = Arc<Mutex<Option<Shelf>>>;
 pub struct Slots {
     store: Option<Arc<dyn ShelfStore>>,
     limit: usize,
-    people: Arc<DashMap<UserId, Committed>>,
+    people: Arc<DashMap<UserId, Arc<Person>>>,
 }
 
 impl std::fmt::Debug for Slots {
@@ -446,43 +474,69 @@ impl Slots {
         // 🪤 Clone the lock out: a dashmap reference held across an await
         // deadlocks its shard.
         let person = self.people.entry(user).or_default().clone();
-        let mut committed = person.lock_owned().await;
-        let shelf = match &*committed {
+        let mut kept = person.shelf.clone().lock_owned().await;
+        let shelf = match &*kept {
             Some(shelf) => shelf.clone(),
             None => {
                 let stored = store.load(user).await?;
                 let shelf = Shelf::from_stored(user, self.limit, stored);
-                committed.insert(shelf).clone()
+                kept.insert(shelf).clone()
             },
         };
         Ok(SlotGuard {
             shelf,
             store,
-            committed,
+            person,
+            kept,
         })
+    }
+
+    /// Write every unsaved shelf that nobody holds; a holder's own commit
+    /// writes theirs. Returns how many are still unsaved.
+    pub async fn flush(&self) -> usize {
+        let Some(store) = &self.store else { return 0 };
+        let unsaved = |person: &Person| person.unsaved.load(Ordering::SeqCst);
+        // 🪤 Collected first: no dashmap reference is held across an await.
+        let people: Vec<Arc<Person>> = self
+            .people
+            .iter()
+            .filter(|p| unsaved(p))
+            .map(|p| p.clone())
+            .collect();
+        for person in people {
+            let Ok(kept) = person.shelf.clone().try_lock_owned() else {
+                continue;
+            };
+            if let Some(shelf) = kept.as_ref().filter(|_| unsaved(&person)) {
+                write(store.as_ref(), &person, shelf).await;
+            }
+        }
+        self.people.iter().filter(|p| unsaved(p)).count()
     }
 }
 
 /// One person's shelf, held: a copy to change. [`Self::commit`] keeps the
-/// changes; those not committed are forgotten on drop.
+/// changes; those never committed are forgotten on drop.
 pub struct SlotGuard {
     shelf: Shelf,
     store: Arc<dyn ShelfStore>,
+    person: Arc<Person>,
     /// Dropping this lets the next holder in.
-    committed: OwnedMutexGuard<Option<Shelf>>,
+    kept: OwnedMutexGuard<Option<Shelf>>,
 }
 
 impl SlotGuard {
-    /// Keep the shelf as it is now: in the store first, then in memory.
-    ///
-    /// # Errors
-    ///
-    /// The store's, and then nothing is kept. The guard still holds the changed
-    /// shelf, so a later commit tries again.
-    pub async fn commit(&mut self) -> Result<(), CrackedError> {
-        self.store.save(&self.shelf).await?;
-        *self.committed = Some(self.shelf.clone());
-        Ok(())
+    /// Make the shelf as it is now the one in memory, to be written.
+    pub(crate) fn keep(&mut self) {
+        *self.kept = Some(self.shelf.clone());
+        self.person.unsaved.store(true, Ordering::SeqCst);
+    }
+
+    /// Keep the shelf as it is now, then write it. It is kept before the first
+    /// wait, whatever becomes of the write. `false`: it is not stored yet.
+    pub async fn commit(&mut self) -> bool {
+        self.keep();
+        write(self.store.as_ref(), &self.person, &self.shelf).await
     }
 }
 
@@ -881,23 +935,10 @@ mod tests {
         let mut guard = slots.open(ME).await.unwrap();
         assert_eq!(guard.owner(), ME);
         let kept = guard.create(Some("kept".into())).unwrap().id;
-        guard.commit().await.unwrap();
+        assert!(guard.commit().await);
         guard.create(Some("forgotten".into())).unwrap();
         drop(guard);
         assert_eq!(ids(&slots.open(ME).await.unwrap()), [kept]);
-        assert_eq!(store.stored(ME).len(), 1);
-    }
-
-    #[tokio::test]
-    async fn a_failed_commit_keeps_nothing_and_can_be_tried_again() {
-        let (store, slots) = slots();
-        let mut guard = slots.open(ME).await.unwrap();
-        let id = guard.create(None).unwrap().id;
-        store.fail_next_save();
-        assert!(guard.commit().await.is_err());
-        assert_eq!(store.stored(ME), vec![]);
-        assert_eq!(ids(&guard), [id]);
-        guard.commit().await.unwrap();
         assert_eq!(store.stored(ME).len(), 1);
     }
 
@@ -908,7 +949,7 @@ mod tests {
         let first = guard.create(Some("now".into())).unwrap().id;
         guard.add(first, songs(&["a"])).unwrap();
         guard.take(HERE).unwrap();
-        guard.commit().await.unwrap();
+        assert!(guard.commit().await);
         guard.park(songs(&["forgotten"])).unwrap();
         drop(guard);
 
@@ -922,19 +963,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_commit_changes_neither_memory_nor_store() {
+    async fn a_commit_that_is_not_stored_is_kept_and_written_later() {
         let (store, slots) = slots();
         let mut guard = slots.open(ME).await.unwrap();
         let first = guard.create(None).unwrap().id;
-        guard.add(first, songs(&["a"])).unwrap();
-        guard.commit().await.unwrap();
-        guard.take(HERE).unwrap();
         store.fail_next_save();
-        assert!(guard.commit().await.is_err());
+        assert!(!guard.commit().await);
+        assert_eq!(store.stored(ME), vec![]);
         drop(guard);
 
-        assert_eq!(parked(&slots.open(ME).await.unwrap(), first), songs(&["a"]));
-        assert_eq!(store.stored(ME)[0].guild_id, None);
+        let guard = slots.open(ME).await.unwrap();
+        assert_eq!(ids(&guard), [first]);
+        // Held: its holder's commit writes it, not a flush.
+        assert_eq!(slots.flush().await, 1);
+        assert_eq!(store.stored(ME), vec![]);
+        drop(guard);
+
+        store.fail_next_save();
+        assert_eq!(slots.flush().await, 1);
+        assert_eq!(slots.flush().await, 0);
+        assert_eq!(store.stored(ME)[0].id, first);
+        // Nothing left to write.
+        store.fail_next_save();
+        assert_eq!(slots.flush().await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_flush_writes_everyone_it_can() {
+        let (store, slots) = slots();
+        for user in [ME, OTHER] {
+            let mut guard = slots.open(user).await.unwrap();
+            guard.create(None).unwrap();
+            store.fail_next_save();
+            assert!(!guard.commit().await);
+        }
+        let held = slots.open(ME).await.unwrap();
+        let flushed = tokio::time::timeout(SOON, slots.flush()).await;
+        assert_eq!(flushed.expect("waited for a held shelf"), 1);
+        assert_eq!((store.stored(ME).len(), store.stored(OTHER).len()), (0, 1));
+        drop(held);
+        assert_eq!(slots.flush().await, 0);
+        assert_eq!(store.stored(ME).len(), 1);
+        assert_eq!(Slots::default().flush().await, 0);
     }
 
     #[tokio::test]
@@ -946,7 +1016,7 @@ mod tests {
         guard.add(active, songs(&["a"])).unwrap();
         guard.take(HERE).unwrap();
         let empty = guard.create(Some("empty".into())).unwrap().id;
-        guard.commit().await.unwrap();
+        assert!(guard.commit().await);
         drop(guard);
 
         let after = Slots::new(store.clone(), QUEUE_LIMIT);
@@ -1009,7 +1079,7 @@ mod tests {
         assert!(!second.is_finished(), "the same person did not wait");
 
         let id = first.create(None).unwrap().id;
-        first.commit().await.unwrap();
+        assert!(first.commit().await);
         drop(first);
         let second = tokio::time::timeout(SOON, second)
             .await

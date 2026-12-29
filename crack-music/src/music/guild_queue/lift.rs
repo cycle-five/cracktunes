@@ -24,13 +24,6 @@ pub struct Lifted {
     pub stayed: usize,
 }
 
-/// What [`GuildQueue::copy`] marked, and what each was before.
-#[derive(Debug)]
-pub(crate) struct Marks {
-    set: Standing,
-    former: Vec<(Uuid, Standing)>,
-}
-
 /// What putting songs into a queue made.
 #[derive(Debug, Default)]
 pub struct PutDown {
@@ -38,8 +31,6 @@ pub struct PutDown {
     pub ready: usize,
     /// The places held for the others, each with what to look up for it.
     pub loading: Vec<(Reservation, QueryType)>,
-    /// Every entry added, ready or held, in order.
-    pub added: Vec<Uuid>,
 }
 
 impl Item {
@@ -97,16 +88,14 @@ impl GuildQueue {
 
     /// Mark what [`Self::lift`] would take as an image, and give every entry
     /// of `owner`'s image the newer lock; also the entries that changed.
-    pub(crate) fn copy(&self, owner: UserId, locked: bool) -> (Lifted, Vec<QueueEntry>, Marks) {
+    pub(crate) fn copy(&self, owner: UserId, locked: bool) -> (Lifted, Vec<QueueEntry>) {
         let mut st = self.st();
         let image = Standing::Image { locked };
         let mut copied = Lifted::default();
         let mut marked = Vec::new();
-        let mut former = Vec::new();
         for item in &mut st.entries {
             let theirs = item.entry.requester == Some(Requester::User(owner));
             if theirs && item.entry.standing == (Standing::Image { locked: !locked }) {
-                former.push((item.entry.id, item.entry.standing));
                 item.entry.standing = image;
                 marked.push(item.entry.clone());
             }
@@ -119,29 +108,13 @@ impl GuildQueue {
             match item.song() {
                 Some(song) => {
                     copied.songs.push(song);
-                    former.push((item.entry.id, item.entry.standing));
                     item.entry.standing = image;
                     marked.push(item.entry.clone());
                 },
                 None => copied.stayed += 1,
             }
         }
-        (copied, marked, Marks { set: image, former })
-    }
-
-    /// Give back what [`Self::copy`] marked, where it is still marked; returns
-    /// the entries that changed.
-    pub(crate) fn unmark(&self, marks: Marks) -> Vec<QueueEntry> {
-        let mut st = self.st();
-        let mut changed = Vec::new();
-        for (id, former) in marks.former {
-            let item = st.entries.iter_mut().find(|i| i.entry.id == id);
-            if let Some(item) = item.filter(|i| i.entry.standing == marks.set) {
-                item.entry.standing = former;
-                changed.push(item.entry.clone());
-            }
-        }
-        changed
+        (copied, marked)
     }
 
     /// Remove the waiting entries of `owner`'s image; returns them.
@@ -156,17 +129,6 @@ impl GuildQueue {
             .collect();
         self.take_waiting(&mut st, &gone);
         gone
-    }
-
-    /// Remove the entries `ids`, one that is playing included; returns those
-    /// that were there.
-    pub(crate) fn take_back(&self, ids: &[Uuid]) -> Vec<QueueEntry> {
-        // Latest first, so that removing the front starts none of the others.
-        ids.iter()
-            .rev()
-            .filter_map(|&id| self.remove_by_id(id))
-            .map(|(entry, _)| entry)
-            .collect()
     }
 
     /// Remove `gone`, none of them playing, given in play order.
@@ -234,8 +196,7 @@ impl GuildQueue {
         if items.is_empty() {
             return (put, Vec::new());
         }
-        let added: Vec<QueueEntry> = items.iter().map(|i| i.entry.clone()).collect();
-        put.added = added.iter().map(|e| e.id).collect();
+        let added = items.iter().map(|i| i.entry.clone()).collect();
         let mut st = self.st();
         st.blocks
             .push(Block::new(block, requester, label.to_owned(), false, true));
@@ -897,62 +858,5 @@ mod tests {
         assert_eq!(titles(&data)[0], "a1");
         queue::force_skip_top_track(&g).await.unwrap();
         assert!(!titles(&data).contains(&"a1".to_owned()));
-    }
-
-    #[tokio::test]
-    async fn taking_back_removes_those_entries_the_playing_one_included() {
-        for mode in MODES {
-            let (data, mut rx) = server(mode);
-            let g = guard(&data).await;
-            let song = |title: &str| {
-                let meta = AuxMetadata {
-                    source_url: Some(link(title)),
-                    ..titled(title)
-                };
-                SavedSong::from_playing(&meta).unwrap()
-            };
-            let put = queue::put_down(&g, ANN, "x", &[song("a1"), song("a2")]).await;
-            add(&g, BOB, "b1").await;
-            add(&g, BOB, "b2").await;
-            let playing = put.added[0];
-            assert_eq!(played(&data).await, [playing]);
-            recorded(&mut rx);
-
-            queue::take_back(&g, ANN, &put.added).await;
-            assert_eq!(titles(&data), ["b1", "b2"], "{mode}");
-            // The other of the pair was not started on the way out.
-            assert_eq!(played(&data).await, [playing, entries(&data)[0].id]);
-            let lifted = recorded(&mut rx);
-            assert!(
-                matches!(&lifted[..], [Action::Lift { tracks, .. }] if tracks.len() == 2),
-                "{lifted:?}"
-            );
-            queue::take_back(&g, ANN, &put.added).await;
-            assert_eq!(recorded(&mut rx), []);
-        }
-    }
-
-    #[tokio::test]
-    async fn unmarking_says_which_are_still_an_image() {
-        let (data, mut rx) = server(PlayMode::Linear);
-        let g = guard(&data).await;
-        add(&g, BOB, "b0").await;
-        add(&g, ANN, "a1").await;
-        queue::copy(&g, ANN, false).await;
-        add(&g, ANN, "a2").await;
-        let (_, marks) = queue::copy_undoably(&g, ANN, true).await;
-        recorded(&mut rx);
-        queue::unmark(&g, ANN, marks).await;
-        let done = recorded(&mut rx);
-        assert!(
-            matches!(
-                &done[..],
-                [
-                    Action::EndImage { tracks: own, .. },
-                    Action::Image { tracks: image, locked: false, .. },
-                ] if own.len() == 1 && image.len() == 1
-            ),
-            "{done:?}"
-        );
     }
 }

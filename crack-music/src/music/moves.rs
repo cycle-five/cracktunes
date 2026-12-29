@@ -2,14 +2,14 @@
 //! the operations on each. No rule is decided here: whoever calls says where
 //! and whether an image is left.
 //!
-//! The shelf is held throughout ([`SlotGuard`]). A server's lease is taken only
-//! to change its list and let go before the shelf is committed. When a commit
-//! fails, the server's list gets back what it had, except for places in the
-//! play order. What cannot be given back, ending an image, waits for the
-//! commit.
+//! The shelf is held throughout ([`SlotGuard`]) and its memory is the truth.
+//! A move changes a server's list and keeps the shelf under one lease, with
+//! nothing waited for in between, and writes the store after letting the lease
+//! go. A write that fails undoes nothing: the shelf is written again later.
 //!
-//! A commit can reach the database and lose its answer. That reads as a
-//! failure, so the songs are in the server again and also stored.
+//! So a move dropped at any wait leaves each song either in a list or on the
+//! shelf. One exception: [`load`] holds the places still loading while it
+//! writes, and a load dropped then gives those up.
 
 use super::{
     audit::Actor,
@@ -37,33 +37,9 @@ pub struct MovedTo {
     pub put: PutDown,
     /// How many of the owner's own have no lasting link and stayed behind.
     pub stayed: usize,
-}
-
-/// A [`save`] or [`move_to`] that failed.
-#[derive(Debug)]
-pub struct MoveFailed {
-    pub error: CrackedError,
-    /// What was lifted and has been put back. 🔑 The caller looks up what
-    /// `loading` holds: a place dropped unfilled is given up.
-    pub put_back: PutDown,
-    /// How many of the owner's own have no lasting link, where the save got as
-    /// far as looking.
-    pub stayed: usize,
-    /// The save worked and only the load failed: the queue has left the server
-    /// it was active in, and is parked.
-    pub parked: bool,
-}
-
-/// A failure before anything was lifted, or after it was safely parked.
-impl From<CrackedError> for Box<MoveFailed> {
-    fn from(error: CrackedError) -> Self {
-        Box::new(MoveFailed {
-            error,
-            put_back: PutDown::default(),
-            stayed: 0,
-            parked: false,
-        })
-    }
+    /// Why the load was refused after the save: the queue has left its server
+    /// and is parked.
+    pub parked: Option<CrackedError>,
 }
 
 /// The server the slot is active in.
@@ -84,73 +60,43 @@ fn label(slot: &SlotGuard) -> String {
 /// `image`, they stay there too, as an image that is locked or not. With
 /// nothing to take, the queue is used up; what stayed plays out there.
 ///
-/// A failed commit puts lifted songs back as one block at the back, which is
-/// not where they were.
-///
 /// # Errors
 ///
-/// Nothing changed, but for that place: no active queue, a game in the server,
-/// or a shelf that could not be committed.
+/// Nothing changed: no active queue, or a game in the server.
 pub async fn save(
     data: &MusicData,
     slot: &mut SlotGuard,
     actor: Actor,
     image: Option<bool>,
-) -> Result<Moved, Box<MoveFailed>> {
-    let guild = active_in(slot).ok_or_else(|| CrackedError::from(NothingActive))?;
+) -> Result<Moved, CrackedError> {
+    let guild = active_in(slot).ok_or(NothingActive)?;
     let owner = slot.owner();
-    let label = label(slot);
-    let guard = data
-        .lock_queue(guild, PlaybackOwner::Free, actor.clone())
-        .await?;
-    let (taken, marks) = match image {
-        None => (queue::lift(&guard, owner).await, None),
-        Some(locked) => {
-            let (copied, marks) = queue::copy_undoably(&guard, owner, locked).await;
-            (copied, Some(marks))
-        },
+    let guard = data.lock_queue(guild, PlaybackOwner::Free, actor).await?;
+    // The last wait before the list changes; none until the shelf is kept.
+    let room = guard.room().await;
+    let taken = match image {
+        None => queue::lift_in(&guard, room, owner),
+        Some(locked) => queue::copy_in(&guard, room, owner, locked),
     };
+    let songs = taken.songs.len();
+    slot.park(taken.songs)?;
+    slot.keep();
     drop(guard);
-
-    let before = (**slot).clone();
-    let parked = match slot.park(taken.songs.clone()) {
-        Ok(()) => slot.commit().await,
-        Err(refused) => Err(refused.into()),
-    };
-    if let Err(error) = parked {
-        **slot = before;
-        let guard = data.lock_queue_to_undo(guild, actor).await;
-        let put_back = match marks {
-            Some(marks) => {
-                queue::unmark(&guard, owner, marks).await;
-                PutDown::default()
-            },
-            None => queue::put_down(&guard, owner, &label, &taken.songs).await,
-        };
-        return Err(Box::new(MoveFailed {
-            error,
-            put_back,
-            stayed: taken.stayed,
-            parked: false,
-        }));
-    }
+    slot.commit().await;
     Ok(Moved {
-        songs: taken.songs.len(),
+        songs,
         stayed: taken.stayed,
     })
 }
 
-/// Put the parked queue of the slot into `guild`, where it is then active. The
-/// owner's image there is ended once that is committed. 🔑 The caller looks up
-/// what `loading` holds: a place dropped unfilled is given up.
-///
-/// A failed commit removes what was put down, a song that had started to play
-/// included.
+/// Put the parked queue of the slot into `guild`, where it is then active, and
+/// end the owner's image there. 🔑 The caller looks up what `loading` holds: a
+/// place dropped unfilled is given up.
 ///
 /// # Errors
 ///
-/// Nothing changed: the slot is active or has no songs, there is a game in
-/// `guild`, or the shelf could not be committed.
+/// Nothing changed: the slot is active or has no songs, or there is a game in
+/// `guild`.
 pub async fn load(
     data: &MusicData,
     slot: &mut SlotGuard,
@@ -162,22 +108,15 @@ pub async fn load(
     }
     let owner = slot.owner();
     let label = label(slot);
-    let guard = data
-        .lock_queue(guild, PlaybackOwner::Free, actor.clone())
-        .await?;
-    let before = (**slot).clone();
+    let guard = data.lock_queue(guild, PlaybackOwner::Free, actor).await?;
+    // The last wait before the list changes; none until the shelf is kept.
+    let room = guard.room().await;
     let songs = slot.take(guild)?;
-    let put = queue::put_down(&guard, owner, &label, &songs).await;
+    let put = queue::put_down_in(&guard, room, owner, &label, &songs);
+    slot.keep();
+    queue::end_image_in(&guard, room, owner);
     drop(guard);
-
-    let committed = slot.commit().await;
-    let guard = data.lock_queue_to_undo(guild, actor).await;
-    if let Err(error) = committed {
-        **slot = before;
-        queue::take_back(&guard, owner, &put.added).await;
-        return Err(error);
-    }
-    queue::end_image(&guard, owner).await;
+    slot.commit().await;
     Ok(put)
 }
 
@@ -186,45 +125,39 @@ pub async fn load(
 ///
 /// # Errors
 ///
-/// As [`save`] and [`load`]. If only the load fails, the queue stays parked.
+/// Nothing changed, as [`save`] and [`load`]. A load refused after the save is
+/// not an error: see [`MovedTo::parked`].
 pub async fn move_to(
     data: &MusicData,
     slot: &mut SlotGuard,
     actor: Actor,
     guild: GuildId,
     image: Option<bool>,
-) -> Result<MovedTo, Box<MoveFailed>> {
+) -> Result<MovedTo, CrackedError> {
     // Asked first, so that a game there changes nothing anywhere.
     if data.playback_owner(guild) != PlaybackOwner::Free {
-        return Err(CrackedError::GameInProgress.into());
+        return Err(CrackedError::GameInProgress);
     }
-    let mut saved = None;
-    match active_in(slot) {
-        Some(from) if from == guild => return Ok(MovedTo::default()),
+    let mut moved = MovedTo::default();
+    let saved = match active_in(slot) {
+        Some(from) if from == guild => return Ok(moved),
         Some(_) => {
             let moving = slot.slot().map(|queue| queue.id);
-            let moved = save(data, slot, actor.clone(), image).await?;
+            moved.stayed = save(data, slot, actor.clone(), image).await?.stayed;
             // Used up: the queue now in the slot is another one.
             if slot.slot().map(|queue| queue.id) != moving {
-                return Ok(MovedTo {
-                    put: PutDown::default(),
-                    stayed: moved.stayed,
-                });
+                return Ok(moved);
             }
-            saved = Some(moved);
+            true
         },
-        None => {},
-    }
-    let stayed = saved.map_or(0, |moved| moved.stayed);
+        None => false,
+    };
     match load(data, slot, actor, guild).await {
-        Ok(put) => Ok(MovedTo { put, stayed }),
-        Err(error) => Err(Box::new(MoveFailed {
-            error,
-            put_back: PutDown::default(),
-            stayed,
-            parked: saved.is_some(),
-        })),
+        Ok(put) => moved.put = put,
+        Err(refused) if saved => moved.parked = Some(refused),
+        Err(refused) => return Err(refused),
     }
+    Ok(moved)
 }
 
 /// End `owner`'s image in `guild`; returns how many songs that removed.

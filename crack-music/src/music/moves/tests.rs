@@ -6,7 +6,7 @@ use crate::{
         held::held_of,
         ops::{self, test_support::*, Filled},
         player::PlaySource,
-        queue::{self, new_track, PutDown},
+        queue::{self, new_track},
         shelf::{
             MemoryShelfStore, Shelf, ShelfStore, SlotGuard, Slots, StoredQueue, Whereabouts,
             QUEUE_LIMIT,
@@ -173,7 +173,7 @@ async fn playing_here(songs: &[&str]) -> (MusicData, Arc<Flaky>, SlotGuard) {
     add(&data, HERE, BOB, "b0").await;
     let mut slot = data.slots.open(ANN).await.unwrap();
     slot.start(None, HERE).unwrap();
-    slot.commit().await.unwrap();
+    assert!(slot.commit().await);
     for name in songs {
         add(&data, HERE, ANN, name).await;
     }
@@ -197,16 +197,6 @@ async fn answer(data: &MusicData, place: Reservation) -> Filled {
     ops::fill(data, actor(), place, track).await.unwrap()
 }
 
-fn loading_words(put: &PutDown) -> Vec<String> {
-    put.loading
-        .iter()
-        .map(|(_, query)| match query {
-            QueryType::Keywords(words) => words.clone(),
-            other => panic!("{other:?}"),
-        })
-        .collect()
-}
-
 #[tokio::test]
 async fn save_parks_the_owners_waiting_songs() {
     let (data, store, mut slot) = playing_here(&["a1", "a2"]).await;
@@ -222,14 +212,8 @@ async fn save_parks_the_owners_waiting_songs() {
     assert_eq!(titles(&data, HERE), ["b0", "up"]);
     assert_eq!(parked(&slot), ["a1", "a2"]);
     assert_eq!(store.inner.stored(ANN)[0].songs.len(), 2);
-    assert_eq!(
-        save(&data, &mut slot, actor(), None)
-            .await
-            .unwrap_err()
-            .error
-            .to_string(),
-        SHELF_NOTHING_ACTIVE
-    );
+    let again = save(&data, &mut slot, actor(), None).await.unwrap_err();
+    assert_eq!(again.to_string(), SHELF_NOTHING_ACTIVE);
 }
 
 #[tokio::test]
@@ -273,81 +257,87 @@ async fn save_with_nothing_to_take_uses_the_queue_up() {
     }
 }
 
-#[tokio::test]
-async fn a_save_that_cannot_commit_puts_the_songs_back() {
-    let (data, store, mut slot) = playing_here(&["a1"]).await;
-    let place = hold_place(&data, HERE, "slow").await;
-    add(&data, HERE, BOB, "b1").await;
-
-    store.arm(0);
-    let failed = save(&data, &mut slot, actor(), None).await.unwrap_err();
-    assert!(matches!(failed.error, CrackedError::SQLX(_)));
-    // Back as one block at the end, the loading one with its query.
-    assert_eq!(titles(&data, HERE), ["b0", "b1", "a1", "slow"]);
-    assert_eq!(standings(&data, HERE), [Standing::Own; 4]);
-    assert_eq!(loading_words(&failed.put_back), ["slow"]);
-    assert_eq!(at(&slot), Some(&Whereabouts::Active(HERE)));
-    assert!(data
-        .queues
-        .get(HERE)
-        .is_pending(failed.put_back.loading[0].0.id()));
-    assert!(!data.queues.get(HERE).is_pending(place.id()));
-
-    // The guard forgot the move, so a later commit stores none of it.
-    slot.commit().await.unwrap();
-    assert_eq!(store.inner.stored(ANN)[0].guild_id, Some(HERE));
+/// The titles of ANN's songs: in `guild`'s list, and on her shelf if parked.
+fn hers(data: &MusicData, guild: GuildId, slot: &SlotGuard) -> (Vec<String>, Vec<String>) {
+    let mut listed = titles(data, guild);
+    listed.retain(|t| t.starts_with('a'));
+    let shelved = match at(slot) {
+        Some(Whereabouts::Parked(_)) => parked(slot),
+        _ => Vec::new(),
+    };
+    (listed, shelved)
 }
 
 #[tokio::test]
-async fn a_copy_that_cannot_commit_is_unmarked() {
+async fn a_move_stands_when_the_store_will_not_write() {
     let (data, store, mut slot) = playing_here(&["a1", "a2"]).await;
-    // One she already has an image of, loose.
-    let first = entries(&data, HERE)[1].id;
-    data.queues
-        .get(HERE)
-        .set_standing(first, Standing::Image { locked: false });
-    let before = snapshot(&data, HERE);
+    add(&data, THERE, BOB, "c0").await;
+
     store.arm(0);
-    let failed = save(&data, &mut slot, actor(), Some(true))
-        .await
-        .unwrap_err();
-    assert!(failed.put_back.added.is_empty());
-    assert_eq!(snapshot(&data, HERE), before);
-    assert_eq!(at(&slot), Some(&Whereabouts::Active(HERE)));
+    let moved = save(&data, &mut slot, actor(), None).await.unwrap();
+    assert_eq!(moved.songs, 2);
+    assert_eq!(titles(&data, HERE), ["b0"]);
+    assert_eq!(parked(&slot), ["a1", "a2"]);
+    assert_eq!(store.inner.stored(ANN)[0].guild_id, Some(HERE));
+    drop(slot);
+    assert_eq!(data.slots.flush().await, 0);
+    assert_eq!(store.inner.stored(ANN)[0].songs.len(), 2);
+
+    let mut slot = data.slots.open(ANN).await.unwrap();
+    store.arm(0);
+    load(&data, &mut slot, actor(), THERE).await.unwrap();
+    assert_eq!(titles(&data, THERE), ["c0", "a1", "a2"]);
+    assert_eq!(at(&slot), Some(&Whereabouts::Active(THERE)));
+    assert_eq!(store.inner.stored(ANN)[0].guild_id, None);
+    drop(slot);
+    assert_eq!(data.slots.flush().await, 0);
+    assert_eq!(store.inner.stored(ANN)[0].guild_id, Some(THERE));
+
+    // Both writes of a move.
+    let mut slot = data.slots.open(ANN).await.unwrap();
+    for through in [0, 1] {
+        store.arm(through);
+        let to = if through == 0 { HERE } else { THERE };
+        let moved = move_to(&data, &mut slot, actor(), to, None).await.unwrap();
+        assert!(moved.parked.is_none());
+        assert_eq!(at(&slot), Some(&Whereabouts::Active(to)));
+        assert_eq!(hers(&data, to, &slot).0, ["a1", "a2"]);
+    }
 }
 
-/// What happens between a move's list change and its commit.
-#[derive(Debug, Clone, Copy)]
+/// What happens while a move writes the shelf.
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Meanwhile {
     /// BOB's song is skipped.
     Skip,
     /// BOB's song finishes.
     Finish,
     Game,
+    /// The bot leaves.
+    Leave,
 }
-
-const MEANWHILE: [Meanwhile; 3] = [Meanwhile::Skip, Meanwhile::Finish, Meanwhile::Game];
 
 impl Meanwhile {
     async fn happen(self, data: &MusicData, guild: GuildId) {
-        let playing = entries(data, guild)[0].id;
         match self {
             Self::Skip => {
                 let guard = lease(data, guild).await;
                 let _done = ops::skip_on(&guard, 1, None).await.unwrap();
             },
-            Self::Finish => data
-                .queues
-                .fake_player(guild)
-                .finish(playing, std::time::Duration::from_secs(1)),
+            Self::Finish => {
+                let playing = entries(data, guild)[0].id;
+                let player = data.queues.fake_player(guild);
+                player.finish(playing, std::time::Duration::from_secs(1));
+            },
             Self::Game => data.claim_playback(guild, PlaybackOwner::Game).unwrap(),
+            Self::Leave => data.queues.discard(guild),
         }
         data.queues.get(guild).settled().await;
     }
 }
 
-/// Run a save or a load of ANN's, hold its commit, let `meanwhile` happen, then
-/// fail the commit or let it through.
+/// Run a move of ANN's, hold its first write, let `meanwhile` happen, then
+/// fail the write or let it through.
 async fn held<F, T>(store: &Flaky, fail: bool, moving: F, meanwhile: impl std::future::Future) -> T
 where
     F: std::future::Future<Output = T>,
@@ -364,8 +354,15 @@ where
     tokio::join!(moving, during).0
 }
 
+const MEANWHILE: [Meanwhile; 4] = [
+    Meanwhile::Skip,
+    Meanwhile::Finish,
+    Meanwhile::Game,
+    Meanwhile::Leave,
+];
+
 #[tokio::test]
-async fn a_save_loses_nothing_to_what_happens_while_it_commits() {
+async fn what_happens_while_a_save_writes_loses_and_doubles_nothing() {
     for meanwhile in MEANWHILE {
         for image in [None, Some(true)] {
             for fail in [false, true] {
@@ -373,117 +370,155 @@ async fn a_save_loses_nothing_to_what_happens_while_it_commits() {
                 add(&data, HERE, BOB, "b1").await;
                 let saving = save(&data, &mut slot, actor(), image);
                 let during = meanwhile.happen(&data, HERE);
-                let saved = held(&store, fail, saving, during).await;
+                held(&store, fail, saving, during).await.unwrap();
                 let case = format!("{meanwhile:?}, image {image:?}, fail {fail}");
-                assert_eq!(saved.is_err(), fail, "{case}");
 
-                let mut there = titles(&data, HERE);
-                there.retain(|t| t.starts_with('a'));
-                if fail || image.is_some() {
-                    assert_eq!(there, ["a1", "a2"], "{case}");
+                let (listed, shelved) = hers(&data, HERE, &slot);
+                assert_eq!(shelved, ["a1", "a2"], "{case}");
+                if image.is_some() && meanwhile != Meanwhile::Leave {
+                    assert_eq!(listed, ["a1", "a2"], "{case}");
                 } else {
-                    assert!(there.is_empty(), "{case}: {there:?}");
+                    assert!(listed.is_empty(), "{case}: {listed:?}");
                 }
-                if fail {
-                    assert_eq!(at(&slot), Some(&Whereabouts::Active(HERE)), "{case}");
-                    let own = entries(&data, HERE)
-                        .iter()
-                        .all(|e| e.standing == Standing::Own);
-                    assert!(own, "{case}");
-                } else {
-                    assert_eq!(parked(&slot), ["a1", "a2"], "{case}");
-                }
+                drop(slot);
+                assert_eq!(data.slots.flush().await, 0, "{case}");
+                assert_eq!(store.inner.stored(ANN)[0].songs.len(), 2, "{case}");
             }
         }
     }
 }
 
 #[tokio::test]
-async fn a_load_loses_nothing_to_what_happens_while_it_commits() {
-    for meanwhile in MEANWHILE {
+async fn what_happens_while_a_load_writes_loses_and_doubles_nothing() {
+    // The bot leaving the server it loads into is not here: see
+    // `Whereabouts::Active`.
+    for meanwhile in [Meanwhile::Skip, Meanwhile::Finish, Meanwhile::Game] {
         for fail in [false, true] {
             let (data, store, mut slot) = saved(Some(true)).await;
             add(&data, HERE, BOB, "b1").await;
-            let image: Vec<_> = snapshot(&data, HERE)
-                .into_iter()
-                .filter(|(_, standing, _)| *standing != Standing::Own)
-                .collect();
             let loading = load(&data, &mut slot, actor(), HERE);
             let during = meanwhile.happen(&data, HERE);
-            let loaded = held(&store, fail, loading, during).await;
+            held(&store, fail, loading, during).await.unwrap();
             let case = format!("{meanwhile:?}, fail {fail}");
-            assert_eq!(loaded.is_err(), fail, "{case}");
 
-            let mut now = snapshot(&data, HERE);
-            now.retain(|(_, _, t)| t.as_ref().is_some_and(|t| t.starts_with('a')));
-            if fail {
-                assert_eq!(now, image, "{case}");
-                assert_eq!(parked(&slot), ["a1", "a2"], "{case}");
-            } else {
-                // The image has gone, but for a song of it that had started.
-                let own: Vec<_> = now.iter().filter(|e| e.1 == Standing::Own).collect();
-                assert_eq!(own.len(), 2, "{case}");
-                let started = entries(&data, HERE)[0].standing != Standing::Own;
-                assert_eq!(now.len(), 2 + usize::from(started), "{case}");
-                assert_eq!(at(&slot), Some(&Whereabouts::Active(HERE)), "{case}");
-            }
+            let (listed, _) = hers(&data, HERE, &slot);
+            assert_eq!(listed, ["a1", "a2"], "{case}");
+            assert_eq!(at(&slot), Some(&Whereabouts::Active(HERE)), "{case}");
         }
     }
 }
 
 #[tokio::test]
-async fn a_lifted_place_answered_while_a_save_commits_is_asked_for_again() {
+async fn what_happens_in_the_old_server_while_a_move_writes_does_not_stop_it() {
+    for meanwhile in MEANWHILE {
+        for fail in [false, true] {
+            let (data, store, mut slot) = playing_here(&["a1", "a2"]).await;
+            add(&data, THERE, BOB, "c0").await;
+            let moving = move_to(&data, &mut slot, actor(), THERE, None);
+            let during = meanwhile.happen(&data, HERE);
+            let moved = held(&store, fail, moving, during).await.unwrap();
+            let case = format!("{meanwhile:?}, fail {fail}");
+            assert!(moved.parked.is_none(), "{case}");
+            assert_eq!(titles(&data, THERE), ["c0", "a1", "a2"], "{case}");
+            assert!(hers(&data, HERE, &slot).0.is_empty(), "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_game_that_starts_at_the_target_leaves_the_queue_parked() {
+    let (data, store, mut slot) = playing_here(&["a1"]).await;
+    add_at(&data, HERE, ANN, "up", upload("up")).await;
+    let moving = move_to(&data, &mut slot, actor(), THERE, None);
+    let during = async { data.claim_playback(THERE, PlaybackOwner::Game).unwrap() };
+    let moved = held(&store, false, moving, during).await.unwrap();
+    assert!(matches!(moved.parked, Some(CrackedError::GameInProgress)));
+    assert_eq!((moved.put.ready, moved.stayed), (0, 1));
+    assert_eq!(parked(&slot), ["a1"]);
+    assert!(entries(&data, THERE).is_empty());
+}
+
+#[tokio::test]
+async fn a_lifted_place_answered_while_a_save_writes_is_parked() {
     for fail in [false, true] {
         let (data, store, mut slot) = playing_here(&[]).await;
         let place = hold_place(&data, HERE, "slow").await;
         let saving = save(&data, &mut slot, actor(), None);
-        let answer = answer(&data, place);
-        let saved = held(&store, fail, saving, async {
-            assert!(matches!(answer.await, Filled::Gone));
-        })
-        .await;
-        match saved {
-            Ok(_) => assert_eq!(parked(&slot), ["slow"]),
-            Err(failed) => assert_eq!(loading_words(&failed.put_back), ["slow"]),
-        }
+        let lookup = async { assert!(matches!(answer(&data, place).await, Filled::Gone)) };
+        held(&store, fail, saving, lookup).await.unwrap();
+        assert_eq!(parked(&slot), ["slow"]);
+        assert_eq!(titles(&data, HERE), ["b0"]);
     }
 }
 
 #[tokio::test]
-async fn an_image_place_answered_while_a_load_commits_is_not_stranded() {
-    for found in [false, true] {
+async fn an_ended_images_place_answered_while_a_load_writes_fills_nothing() {
+    for fail in [false, true] {
         let (data, store, mut slot) = playing_here(&[]).await;
         let place = hold_place(&data, HERE, "slow").await;
         save(&data, &mut slot, actor(), Some(true)).await.unwrap();
-        let id = place.id();
         let loading = load(&data, &mut slot, actor(), HERE);
-        let lookup = async {
-            if found {
-                assert!(matches!(answer(&data, place).await, Filled::Queued(_)));
-            } else {
-                ops::fail(place).await;
-            }
-        };
-        assert!(held(&store, true, loading, lookup).await.is_err());
-
-        let left = entries(&data, HERE);
-        if found {
-            let image = Standing::Image { locked: true };
-            assert_eq!(standings(&data, HERE), [Standing::Own, image]);
-            assert_eq!((left[1].id, left[1].pending), (id, false));
-        } else {
-            assert_eq!(titles(&data, HERE), ["b0"]);
-        }
+        let lookup = async { assert!(matches!(answer(&data, place).await, Filled::Gone)) };
+        let put = held(&store, fail, loading, lookup).await.unwrap();
+        assert_eq!(titles(&data, HERE), ["b0", "slow"]);
+        assert!(data.queues.get(HERE).is_pending(put.loading[0].0.id()));
     }
 }
 
 #[tokio::test]
-async fn a_failed_load_keeps_the_queue_when_the_bot_has_left() {
-    let (data, store, mut slot) = saved(None).await;
-    let loading = load(&data, &mut slot, actor(), THERE);
-    let leaving = async { data.queues.discard(THERE) };
-    assert!(held(&store, true, loading, leaving).await.is_err());
-    assert_eq!(parked(&slot), ["a1", "a2"]);
+async fn a_move_dropped_while_it_waits_for_the_server_changes_nothing() {
+    let (data, _, mut slot) = playing_here(&["a1"]).await;
+    let before = snapshot(&data, HERE);
+    let busy = lease(&data, HERE).await;
+    tokio::select! {
+        biased;
+        _ = save(&data, &mut slot, actor(), None) => panic!("did not wait"),
+        () = tokio::task::yield_now() => {},
+    }
+    drop(busy);
+    assert_eq!(snapshot(&data, HERE), before);
+    assert_eq!(at(&slot), Some(&Whereabouts::Active(HERE)));
+}
+
+#[tokio::test]
+async fn a_save_dropped_while_it_writes_has_parked_the_songs() {
+    for moving in [false, true] {
+        let (data, store, mut slot) = playing_here(&["a1", "a2"]).await;
+        let gate = store.hold();
+        if moving {
+            tokio::select! {
+                _ = move_to(&data, &mut slot, actor(), THERE, None) => panic!("not held"),
+                _ = gate.entered => {},
+            }
+        } else {
+            tokio::select! {
+                _ = save(&data, &mut slot, actor(), None) => panic!("not held"),
+                _ = gate.entered => {},
+            }
+        }
+        drop(slot);
+        assert_eq!(titles(&data, HERE), ["b0"]);
+        assert!(entries(&data, THERE).is_empty());
+        assert_eq!(parked(&data.slots.open(ANN).await.unwrap()), ["a1", "a2"]);
+        assert_eq!(data.slots.flush().await, 0);
+        assert_eq!(store.inner.stored(ANN)[0].songs.len(), 2);
+    }
+}
+
+/// The one loss a dropped move can make: the places still loading.
+#[tokio::test]
+async fn a_load_dropped_while_it_writes_keeps_the_ready_songs_only() {
+    let (data, store, mut slot) = playing_here(&["a1"]).await;
+    let place = hold_place(&data, HERE, "slow").await;
+    save(&data, &mut slot, actor(), None).await.unwrap();
+    drop(place);
+    let gate = store.hold();
+    tokio::select! {
+        _ = load(&data, &mut slot, actor(), HERE) => panic!("not held"),
+        _ = gate.entered => {},
+    }
+    assert_eq!(titles(&data, HERE), ["b0", "a1"]);
+    assert_eq!(at(&slot), Some(&Whereabouts::Active(HERE)));
 }
 
 #[tokio::test]
@@ -505,30 +540,15 @@ async fn a_block_of_loaded_songs_is_called_what_its_queue_is() {
 }
 
 #[tokio::test]
-async fn a_move_says_how_many_stayed_and_whether_it_parked() {
-    // Moved, used up by the save, and each half failing.
-    let (data, _, mut slot) = playing_here(&["a1"]).await;
-    add_at(&data, HERE, ANN, "up", upload("up")).await;
-    let moved = move_to(&data, &mut slot, actor(), THERE, None)
-        .await
-        .unwrap();
-    assert_eq!((moved.put.added.len(), moved.stayed), (1, 1));
-
-    let (data, _, mut slot) = playing_here(&[]).await;
-    add_at(&data, HERE, ANN, "up", upload("up")).await;
-    let moved = move_to(&data, &mut slot, actor(), THERE, None)
-        .await
-        .unwrap();
-    assert_eq!((moved.put.added.len(), moved.stayed), (0, 1));
-
-    for (through, parked) in [(0, false), (1, true)] {
-        let (data, store, mut slot) = playing_here(&["a1"]).await;
+async fn a_move_says_how_many_stayed() {
+    for (songs, ready) in [(&["a1"][..], 1), (&[][..], 0)] {
+        let (data, _, mut slot) = playing_here(songs).await;
         add_at(&data, HERE, ANN, "up", upload("up")).await;
-        store.arm(through);
-        let failed = move_to(&data, &mut slot, actor(), THERE, None)
+        let moved = move_to(&data, &mut slot, actor(), THERE, None)
             .await
-            .unwrap_err();
-        assert_eq!((failed.stayed, failed.parked), (1, parked), "{through}");
+            .unwrap();
+        assert_eq!((moved.put.ready, moved.stayed), (ready, 1));
+        assert!(moved.parked.is_none());
     }
 }
 
@@ -562,22 +582,6 @@ async fn load_ends_the_owners_image_there() {
 }
 
 #[tokio::test]
-async fn a_load_that_cannot_commit_changes_nothing() {
-    let (data, store, mut slot) = saved(Some(true)).await;
-    let before = snapshot(&data, HERE);
-    store.arm(0);
-    assert!(load(&data, &mut slot, actor(), HERE).await.is_err());
-    assert_eq!(snapshot(&data, HERE), before);
-    assert_eq!(parked(&slot), ["a1", "a2"]);
-
-    // In a silent room the first song had started; it goes too.
-    store.arm(0);
-    assert!(load(&data, &mut slot, actor(), THERE).await.is_err());
-    data.queues.get(THERE).settled().await;
-    assert!(entries(&data, THERE).is_empty());
-}
-
-#[tokio::test]
 async fn load_with_nothing_parked_changes_nothing() {
     let (data, _) = world(QUEUE_LIMIT);
     let mut slot = data.slots.open(ANN).await.unwrap();
@@ -599,7 +603,7 @@ async fn move_to_saves_and_loads() {
     let put = move_to(&data, &mut slot, actor(), THERE, None)
         .await
         .unwrap();
-    assert!(put.put.added.is_empty());
+    assert!(put.put.ready == 0);
     assert_eq!(titles(&data, THERE), ["a1", "a2"]);
 }
 
@@ -617,25 +621,12 @@ async fn move_to_does_not_load_the_next_queue_when_this_one_is_used_up() {
         }],
     )
     .unwrap();
-    slot.commit().await.unwrap();
+    assert!(slot.commit().await);
     let put = move_to(&data, &mut slot, actor(), THERE, None)
         .await
         .unwrap();
-    assert!(put.put.added.is_empty());
+    assert!(put.put.ready == 0);
     assert_eq!(parked(&slot), ["later"]);
-}
-
-#[tokio::test]
-async fn a_move_whose_load_cannot_commit_leaves_the_queue_parked() {
-    let (data, store, mut slot) = playing_here(&["a1"]).await;
-    store.arm(1);
-    let failed = move_to(&data, &mut slot, actor(), THERE, None)
-        .await
-        .unwrap_err();
-    assert!(failed.put_back.added.is_empty());
-    assert_eq!(parked(&slot), ["a1"]);
-    assert_eq!(titles(&data, HERE), ["b0"]);
-    assert!(entries(&data, THERE).is_empty());
 }
 
 #[tokio::test]
@@ -650,17 +641,17 @@ async fn a_game_refuses_every_move_and_nothing_changes() {
     let failed = move_to(&data, &mut slot, actor(), THERE, None)
         .await
         .unwrap_err();
-    assert!(refused(&failed.error));
+    assert!(refused(&failed));
     data.release_playback(THERE);
 
     // A game where it is.
     game(HERE);
     let failed = save(&data, &mut slot, actor(), None).await.unwrap_err();
-    assert!(refused(&failed.error));
+    assert!(refused(&failed));
     let failed = move_to(&data, &mut slot, actor(), THERE, None)
         .await
         .unwrap_err();
-    assert!(refused(&failed.error));
+    assert!(refused(&failed));
     let failed = reclaim(&data, ANN, actor(), HERE).await.unwrap_err();
     assert!(refused(&failed));
     assert_eq!(snapshot(&data, HERE), before);
@@ -696,7 +687,7 @@ async fn two_moves_of_one_person_take_turns() {
             let mut slot = data.slots.open(ANN).await.unwrap();
             move_to(&data, &mut slot, actor(), guild, None)
                 .await
-                .map(|moved| moved.put.added.len())
+                .map(|moved| moved.put.ready)
                 .unwrap()
         })
     };

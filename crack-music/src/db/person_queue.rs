@@ -255,9 +255,9 @@ mod tests {
         let mut guard = slots.open(ME).await.unwrap();
         let id = guard.create(Some("mine".into())).unwrap().id;
         guard.add(id, vec![song("a")]).unwrap();
-        guard.commit().await.unwrap();
+        assert!(guard.commit().await);
         guard.take(HERE).unwrap();
-        guard.commit().await.unwrap();
+        assert!(guard.commit().await);
         drop(guard);
 
         let guard = slots.open(ME).await.unwrap();

@@ -20,7 +20,6 @@ use serenity::all::{ChannelId, UserId};
 use songbird::input::AuxMetadata;
 use std::time::Duration;
 
-use crate::music::guild_queue::Marks;
 pub use crate::music::guild_queue::{Lifted, PutDown};
 pub use crate::music::songbird_player::{play_clip_beside_queue, play_theme_beside_queue};
 
@@ -436,14 +435,22 @@ pub async fn clear_from(guard: &QueueGuard, from: usize) {
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild.
 pub async fn lift(guard: &QueueGuard, owner: UserId) -> Lifted {
+    let room = guard.room().await;
+    lift_in(guard, room, owner)
+}
+
+/// [`lift`] with the [`QueueGuard::room`] already asked: it waits for nothing,
+/// so what leaves the list reaches the caller. So too the other `_in` forms.
+pub(crate) fn lift_in(guard: &QueueGuard, room: Option<ChannelId>, owner: UserId) -> Lifted {
     let (lifted, gone) = guard.queue().lift(owner);
     if !gone.is_empty() {
-        guard
-            .record(Action::Lift {
+        guard.record_in(
+            room,
+            Action::Lift {
                 owner,
                 tracks: gone.iter().map(track_ref_of).collect(),
-            })
-            .await;
+            },
+        );
     }
     lifted
 }
@@ -455,56 +462,28 @@ pub async fn lift(guard: &QueueGuard, owner: UserId) -> Lifted {
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild.
 pub async fn copy(guard: &QueueGuard, owner: UserId, locked: bool) -> Lifted {
-    copy_undoably(guard, owner, locked).await.0
+    let room = guard.room().await;
+    copy_in(guard, room, owner, locked)
 }
 
-/// [`copy`], with what [`unmark`] needs to undo it.
-pub(crate) async fn copy_undoably(
+pub(crate) fn copy_in(
     guard: &QueueGuard,
+    room: Option<ChannelId>,
     owner: UserId,
     locked: bool,
-) -> (Lifted, Marks) {
-    let (copied, marked, marks) = guard.queue().copy(owner, locked);
+) -> Lifted {
+    let (copied, marked) = guard.queue().copy(owner, locked);
     if !marked.is_empty() {
-        guard
-            .record(Action::Image {
+        guard.record_in(
+            room,
+            Action::Image {
                 owner,
                 tracks: marked.iter().map(track_ref_of).collect(),
                 locked,
-            })
-            .await;
+            },
+        );
     }
-    (copied, marks)
-}
-
-/// Undo a [`copy`]: the songs are their owner's again, and those that were an
-/// image before have their former lock.
-pub(crate) async fn unmark(guard: &QueueGuard, owner: UserId, marks: Marks) {
-    let changed = guard.queue().unmark(marks);
-    let (images, own): (Vec<_>, Vec<_>) = changed
-        .into_iter()
-        .partition(|e| matches!(e.standing, Standing::Image { .. }));
-    if !own.is_empty() {
-        guard
-            .record(Action::EndImage {
-                owner,
-                tracks: own.iter().map(track_ref_of).collect(),
-            })
-            .await;
-    }
-    // These had one lock before the copy, as a whole image does.
-    let locked = images
-        .iter()
-        .any(|e| e.standing == (Standing::Image { locked: true }));
-    if !images.is_empty() {
-        guard
-            .record(Action::Image {
-                owner,
-                tracks: images.iter().map(track_ref_of).collect(),
-                locked,
-            })
-            .await;
-    }
+    copied
 }
 
 /// Remove the waiting songs of `owner`'s image; returns how many.
@@ -512,30 +491,22 @@ pub(crate) async fn unmark(guard: &QueueGuard, owner: UserId, marks: Marks) {
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild.
 pub async fn end_image(guard: &QueueGuard, owner: UserId) -> usize {
-    let gone = guard.queue().end_image(owner);
-    if !gone.is_empty() {
-        guard
-            .record(Action::EndImage {
-                owner,
-                tracks: gone.iter().map(track_ref_of).collect(),
-            })
-            .await;
-    }
-    gone.len()
+    let room = guard.room().await;
+    end_image_in(guard, room, owner)
 }
 
-/// Undo a [`put_down`]: remove the entries `ids`, one that has started to play
-/// included.
-pub(crate) async fn take_back(guard: &QueueGuard, owner: UserId, ids: &[uuid::Uuid]) {
-    let gone = guard.queue().take_back(ids);
+pub(crate) fn end_image_in(guard: &QueueGuard, room: Option<ChannelId>, owner: UserId) -> usize {
+    let gone = guard.queue().end_image(owner);
     if !gone.is_empty() {
-        guard
-            .record(Action::Lift {
+        guard.record_in(
+            room,
+            Action::EndImage {
                 owner,
                 tracks: gone.iter().map(track_ref_of).collect(),
-            })
-            .await;
+            },
+        );
     }
+    gone.len()
 }
 
 /// Queue `songs` at the back as `owner`'s, in one block labelled `label`.
@@ -549,14 +520,26 @@ pub async fn put_down(
     label: &str,
     songs: &[SavedSong],
 ) -> PutDown {
+    let room = guard.room().await;
+    put_down_in(guard, room, owner, label, songs)
+}
+
+pub(crate) fn put_down_in(
+    guard: &QueueGuard,
+    room: Option<ChannelId>,
+    owner: UserId,
+    label: &str,
+    songs: &[SavedSong],
+) -> PutDown {
     let (put, added) = guard.queue().put_down(owner, label, songs);
     if !added.is_empty() {
-        guard
-            .record(Action::PutDown {
+        guard.record_in(
+            room,
+            Action::PutDown {
                 owner,
                 tracks: added.iter().map(track_ref_of).collect(),
-            })
-            .await;
+            },
+        );
     }
     put
 }

@@ -73,7 +73,7 @@
 
 use crack_common::errors::CrackedError;
 use dashmap::mapref::entry::Entry;
-use serenity::all::GuildId;
+use serenity::all::{ChannelId, GuildId};
 use std::sync::Arc;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -149,17 +149,28 @@ impl QueueGuard {
         &self.voice
     }
 
+    /// The channel the voice connection is in now: what a record names.
+    pub(crate) async fn room(&self) -> Option<ChannelId> {
+        self.voice.channel().await
+    }
+
     /// Record a change made under this guard, in the channel the voice
     /// connection is in now. Call it only after the change succeeded. Never
     /// fails: see `audit::emit`.
     pub async fn record(&self, action: crate::music::audit::Action) {
-        let voice = self.voice.channel().await;
+        let room = self.room().await;
+        self.record_in(room, action);
+    }
+
+    /// [`Self::record`] with the [`Self::room`] already asked, so that nothing
+    /// is waited for after the change.
+    pub(crate) fn record_in(&self, room: Option<ChannelId>, action: crate::music::audit::Action) {
         crate::music::audit::emit(
             self.audit_tx.as_ref(),
             crate::music::audit::AuditEvent {
                 at: chrono::Utc::now(),
                 guild_id: self.guild_id,
-                voice_channel: voice,
+                voice_channel: room,
                 actor: self.actor.clone(),
                 action,
             },
@@ -246,27 +257,6 @@ impl crate::music::MusicData {
             return Err(CrackedError::GameInProgress);
         }
 
-        let exclusion = self.exclusion(guild_id).await;
-        // The caller holding the guard may have started a game while we waited.
-        if !self.playback_owner(guild_id).allows_queue_access(as_) {
-            return Err(CrackedError::GameInProgress);
-        }
-        Ok(self.guard_of(guild_id, actor, exclusion))
-    }
-
-    /// The guild's lease whoever owns playback, only to give back or finish
-    /// what was begun under [`Self::lock_queue`]: a game that starts in between
-    /// must not leave a move half done.
-    pub(crate) async fn lock_queue_to_undo(
-        &self,
-        guild_id: GuildId,
-        actor: crate::music::audit::Actor,
-    ) -> QueueGuard {
-        let exclusion = self.exclusion(guild_id).await;
-        self.guard_of(guild_id, actor, exclusion)
-    }
-
-    async fn exclusion(&self, guild_id: GuildId) -> OwnedMutexGuard<()> {
         // 🪤 The `.clone()` matters: a dashmap reference held across the await
         // below deadlocks the shard. Cloning the Arc lets the entry ref drop at
         // the end of this statement.
@@ -276,25 +266,21 @@ impl crate::music::MusicData {
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone();
 
-        lock.lock_owned().await
-    }
-
-    fn guard_of(
-        &self,
-        guild_id: GuildId,
-        actor: crate::music::audit::Actor,
-        exclusion: OwnedMutexGuard<()>,
-    ) -> QueueGuard {
+        let exclusion = lock.lock_owned().await;
+        // The caller holding the guard may have started a game while we waited.
+        if !self.playback_owner(guild_id).allows_queue_access(as_) {
+            return Err(CrackedError::GameInProgress);
+        }
         let queue = self.queues.get(guild_id);
         queue.set_game(self.playback_owner(guild_id) == PlaybackOwner::Game);
-        QueueGuard {
+        Ok(QueueGuard {
             guild_id,
             actor,
             queue,
             voice: self.voices.of(guild_id),
             audit_tx: self.audit_tx.clone(),
             _exclusion: exclusion,
-        }
+        })
     }
 }
 

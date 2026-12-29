@@ -40,7 +40,6 @@ use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 mod lift;
-pub(crate) use lift::Marks;
 pub use lift::{Lifted, PutDown};
 
 /// One entry to add: what readers see, and how to play it.

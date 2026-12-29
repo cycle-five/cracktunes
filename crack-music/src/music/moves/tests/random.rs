@@ -10,7 +10,7 @@ use crate::{
     music::{
         guild_queue::{Place, Reservation},
         held::held_of,
-        moves::{load, move_to, reclaim, save, Moved, MovedTo},
+        moves::{load, move_to, reclaim, save, Moved},
         ops::{self, test_support::*, Filled, OpRefused, Target},
         play_order::PlayMode,
         player::PlaySource,
@@ -70,9 +70,6 @@ const EXERCISED: &[&str] = &[
     "save: locked image",
     "save: used up",
     "save: something stayed",
-    "save: commit failed",
-    "save: commit failed with loading places",
-    "save: image commit failed",
     "save: nothing active",
     "save: game",
     "load",
@@ -80,14 +77,11 @@ const EXERCISED: &[&str] = &[
     "load: busy",
     "load: nothing parked",
     "load: game",
-    "load: commit failed",
     "move_to",
     "move_to: from parked",
     "move_to: already there",
     "move_to: used up",
     "move_to: game",
-    "move_to: save failed",
-    "move_to: load failed",
     "reclaim",
     "reclaim: nothing",
     "reclaim: game",
@@ -102,8 +96,9 @@ const EXERCISED: &[&str] = &[
     "shelf remove",
     "shelf remove: not parked",
     "used_up",
-    "shelf commit failed",
     "fell off",
+    "a write failed",
+    "flush wrote",
     "game on",
     "game off",
     "a person in two servers",
@@ -453,35 +448,53 @@ impl World {
     async fn start(&mut self, p: usize, g: usize) {
         let mut slot = self.open(p).await;
         let made = slot.start(None, guild(g)).unwrap();
-        if self.commit(&mut slot).await {
-            self.shelves[p].insert(
-                0,
-                Queue {
-                    id: made.id,
-                    name: None,
-                    songs: Vec::new(),
-                    active: Some(g),
-                },
-            );
-            self.trim(p);
-            self.count("play: starts a queue");
-            self.note(format!("{p} starts a queue in {g}"));
+        self.commit(&mut slot).await;
+        self.shelves[p].insert(
+            0,
+            Queue {
+                id: made.id,
+                name: None,
+                songs: Vec::new(),
+                active: Some(g),
+            },
+        );
+        self.trim(p);
+        self.count("play: starts a queue");
+        self.note(format!("{p} starts a queue in {g}"));
+    }
+
+    /// Fail a write now and then: the one after `through` more.
+    fn break_store(&mut self, through: usize) {
+        if self.chance(20) {
+            self.store.arm(through);
+            self.note(format!("write {through} of this step fails"));
         }
     }
 
-    /// Commit a shelf operation, which the store now and then refuses.
-    async fn commit(&mut self, slot: &mut SlotGuard) -> bool {
-        let fail = self.chance(10);
-        if fail {
-            self.store.arm(0);
+    async fn commit(&mut self, slot: &mut SlotGuard) {
+        self.break_store(0);
+        if !slot.commit().await {
+            self.count("a write failed");
         }
-        let done = slot.commit().await.is_ok();
-        assert_eq!(done, !fail);
-        if fail {
-            self.count("shelf commit failed");
-            self.note("the shelf is not committed".into());
+        self.store.disarm();
+    }
+
+    /// With a working store, everything is written and the rows are what
+    /// memory holds.
+    async fn flush(&mut self) {
+        let mut stale = false;
+        for p in 0..PEOPLE {
+            let memory = self.open(p).await.stored();
+            stale |= self.store.inner.stored(user(p)) != memory;
         }
-        done
+        assert_eq!(self.data.slots.flush().await, 0);
+        for p in 0..PEOPLE {
+            let memory = self.open(p).await.stored();
+            assert_eq!(self.store.inner.stored(user(p)), memory, "{p}'s rows");
+        }
+        if stale {
+            self.count("flush wrote");
+        }
     }
 
     async fn look_up(&mut self) {
@@ -733,21 +746,6 @@ impl World {
         }
     }
 
-    /// Take up the places a failed save held again for `g`.
-    fn put_back(&mut self, p: usize, g: usize, put_back: PutDown) {
-        if !put_back.loading.is_empty() {
-            self.count("save: commit failed with loading places");
-        }
-        for (reservation, query) in put_back.loading {
-            let name = words(&query);
-            let id = reservation.id();
-            let song = self.servers[g].waiting.iter_mut().find(|s| s.name == name);
-            song.expect("put back what was not lifted").place = Some(id);
-            self.names.insert(id, name.clone());
-            self.lookups.push((reservation, name, p, g));
-        }
-    }
-
     fn image(&mut self) -> Option<bool> {
         match self.pick(4) {
             0 => Some(false),
@@ -759,13 +757,10 @@ impl World {
     async fn save_step(&mut self) {
         let p = self.pick(PEOPLE);
         let image = self.image();
-        let fail = self.chance(15);
         let mut slot = self.open(p).await;
         // Read before the save changes the list.
         let to_take = self.active(p).map(|g| self.to_take(p, g));
-        if fail {
-            self.store.arm(0);
-        }
+        self.break_store(0);
         let before = self.stored();
         let saved = save(&self.data, &mut slot, actor(), image).await;
         self.store.disarm();
@@ -776,28 +771,19 @@ impl World {
         if image.is_some() {
             assert_eq!(self.ids(&self.stored()), self.ids(&before), "a copy moved");
         }
-        self.note(format!("{p} saves (image {image:?}, failing {fail})"));
+        self.note(format!("{p} saves (image {image:?})"));
         let Some(g) = self.active(p) else {
-            let error = saved.expect_err("nothing was active").error;
+            let error = saved.expect_err("nothing was active");
             assert_eq!(error.to_string(), SHELF_NOTHING_ACTIVE);
             self.count("save: nothing active");
             return;
         };
         if self.game[g] {
-            assert!(is_game(&saved.expect_err("a game").error));
+            assert!(is_game(&saved.expect_err("a game")));
             self.count("save: game");
             return;
         }
         let (taken, stayed) = to_take.expect("active");
-        if fail {
-            let failed = saved.expect_err("the store failed");
-            self.count(match image {
-                None => "save: commit failed",
-                Some(_) => "save: image commit failed",
-            });
-            self.put_back(p, g, failed.put_back);
-            return;
-        }
         let songs = taken.len();
         assert_eq!(saved.expect("saved"), Moved { songs, stayed });
         self.count(match image {
@@ -814,8 +800,8 @@ impl World {
         self.saved(p, g, taken, image);
     }
 
-    /// What a load does when its commit goes through.
-    fn loaded(&mut self, p: usize, g: usize, put: PutDown) {
+    /// What a load does, given the lists as they were.
+    fn loaded(&mut self, p: usize, g: usize, put: PutDown, before: &[Vec<QueueEntry>]) {
         let images: Vec<String> = self.servers[g]
             .waiting
             .iter()
@@ -837,7 +823,19 @@ impl World {
             (put.ready, put.loading.len()),
             (linked, songs.len() - linked)
         );
-        assert_eq!(put.added.len(), songs.len());
+        // What is new in the list, in play order: they play in the order they
+        // were kept in, and each is the song the model says.
+        let added: Vec<QueueEntry> = self
+            .entries(g)
+            .into_iter()
+            .filter(|e| before[g].iter().all(|b| b.id != e.id))
+            .collect();
+        let titles: Vec<_> = added.iter().map(|e| e.title()).collect();
+        let kept: Vec<_> = songs.iter().map(|s| Some(s.name.as_str())).collect();
+        assert_eq!(titles, kept, "other songs, or out of order");
+        for (entry, song) in added.iter().zip(&songs) {
+            self.names.insert(entry.id, song.name.clone());
+        }
 
         let mut places = HashMap::new();
         for (reservation, query) in put.loading {
@@ -845,20 +843,6 @@ impl World {
             places.insert(name.clone(), reservation.id());
             self.lookups.push((reservation, name, p, g));
         }
-        let entries = self.entries(g);
-        for (&id, song) in put.added.iter().zip(&songs) {
-            let entry = entries.iter().find(|e| e.id == id).expect("put down");
-            assert_eq!(entry.title(), Some(song.name.as_str()), "another song");
-            self.names.insert(id, song.name.clone());
-        }
-        // They play in the order they were kept in.
-        let order: Vec<Uuid> = self
-            .entries(g)
-            .iter()
-            .map(|e| e.id)
-            .filter(|id| put.added.contains(id))
-            .collect();
-        assert_eq!(order, put.added, "out of order");
         for song in songs {
             self.servers[g].waiting.push(Song {
                 owner: Some(p),
@@ -876,16 +860,13 @@ impl World {
 
     async fn load_step(&mut self) {
         let (p, g) = (self.pick(PEOPLE), self.pick(GUILDS));
-        let fail = self.chance(15);
         let mut slot = self.open(p).await;
-        if fail {
-            self.store.arm(0);
-        }
+        self.break_store(0);
         let before = self.stored();
         let loaded = load(&self.data, &mut slot, actor(), guild(g)).await;
         self.store.disarm();
         self.check_places(&before);
-        self.note(format!("{p} loads into {g} (failing {fail})"));
+        self.note(format!("{p} loads into {g}"));
         if self.active(p).is_some() {
             let error = loaded.expect_err("the slot was busy");
             assert_eq!(error.to_string(), SHELF_SLOT_BUSY);
@@ -897,11 +878,8 @@ impl World {
             let error = loaded.expect_err("nothing parked");
             assert_eq!(error.to_string(), SHELF_NOTHING_PARKED);
             self.count("load: nothing parked");
-        } else if fail {
-            loaded.expect_err("the store failed");
-            self.count("load: commit failed");
         } else {
-            self.loaded(p, g, loaded.expect("loaded"));
+            self.loaded(p, g, loaded.expect("loaded"), &before);
             self.count("load");
         }
     }
@@ -909,14 +887,12 @@ impl World {
     async fn move_step(&mut self) {
         let (p, g) = (self.pick(PEOPLE), self.pick(GUILDS));
         let image = self.image();
-        // Which commit of the move fails.
-        let fail = self.chance(30).then(|| self.pick(2));
         let mut slot = self.open(p).await;
         // Read before the move changes the list.
         let to_take = self.active(p).map(|from| self.to_take(p, from));
-        if let Some(through) = fail {
-            self.store.arm(through);
-        }
+        // Either write of the move.
+        let through = self.pick(2);
+        self.break_store(through);
         let before = self.stored();
         let moved = move_to(&self.data, &mut slot, actor(), guild(g), image).await;
         self.store.disarm();
@@ -927,62 +903,46 @@ impl World {
                 assert_eq!(self.ids(&self.stored())[from], self.ids(&before)[from]);
             }
         }
-        self.note(format!(
-            "{p} moves to {g} (image {image:?}, failing commit {fail:?})"
-        ));
+        self.note(format!("{p} moves to {g} (image {image:?})"));
         if self.game[g] {
-            assert!(is_game(&moved.expect_err("a game there").error));
+            assert!(is_game(&moved.expect_err("a game there")));
             self.count("move_to: game");
             return;
         }
-        let mut commit = 0;
-        let (mut left, mut saved) = (0, false);
+        let mut left = 0;
         match self.active(p) {
             Some(from) if from == g => {
-                assert!(moved.expect("nothing to do").put.added.is_empty());
+                assert_eq!(moved.expect("nothing to do").put.ready, 0);
                 self.count("move_to: already there");
                 return;
             },
             Some(from) if self.game[from] => {
-                assert!(is_game(&moved.expect_err("a game here").error));
+                assert!(is_game(&moved.expect_err("a game here")));
                 self.count("move_to: game");
                 return;
             },
             Some(from) => {
                 let (taken, stayed) = to_take.expect("active");
                 left = stayed;
-                if fail == Some(0) {
-                    let failed = moved.expect_err("the save failed");
-                    assert_eq!((failed.stayed, failed.parked), (left, false));
-                    self.put_back(p, from, failed.put_back);
-                    self.count("move_to: save failed");
-                    return;
-                }
-                commit = 1;
                 let used_up = taken.is_empty();
                 self.saved(p, from, taken, image);
                 if used_up {
-                    let MovedTo { put, stayed } = moved.expect("used up");
-                    assert_eq!((put.added.len(), stayed), (0, left));
+                    let moved = moved.expect("used up");
+                    assert_eq!((moved.put.ready, moved.stayed), (0, left));
                     self.count("move_to: used up");
                     return;
                 }
-                saved = true;
             },
             None => self.count("move_to: from parked"),
         }
         if !self.has_parked_songs(p) {
-            let error = moved.expect_err("nothing parked").error;
+            let error = moved.expect_err("nothing parked");
             assert_eq!(error.to_string(), SHELF_NOTHING_PARKED);
-        } else if fail == Some(commit) {
-            let failed = moved.expect_err("the load failed");
-            assert!(failed.put_back.added.is_empty());
-            assert_eq!((failed.stayed, failed.parked), (left, saved));
-            self.count("move_to: load failed");
         } else {
-            let MovedTo { put, stayed } = moved.expect("moved");
-            assert_eq!(stayed, left);
-            self.loaded(p, g, put);
+            let moved = moved.expect("moved");
+            assert!(moved.parked.is_none());
+            assert_eq!(moved.stayed, left);
+            self.loaded(p, g, moved.put, &before);
             self.count("move_to");
         }
     }
@@ -1107,8 +1067,6 @@ impl World {
                     return;
                 };
                 assert_eq!(added, Ok(()));
-                // Kept only if the commit goes through.
-                self.gone.insert(name.clone());
                 next[at].songs.push(Kept { name, linked });
                 "add"
             },
@@ -1144,14 +1102,7 @@ impl World {
             },
         };
         self.note(format!("{p}: {what} (queue {at:?})"));
-        if !self.commit(&mut slot).await {
-            return;
-        }
-        if what == "add" {
-            for song in next.iter().flat_map(|q| &q.songs) {
-                self.gone.remove(&song.name);
-            }
-        }
+        self.commit(&mut slot).await;
         self.gone.extend(dropped.into_iter().map(|s| s.name));
         self.shelves[p] = next;
         self.trim(p);
@@ -1352,7 +1303,7 @@ impl World {
     }
 
     async fn run(&mut self) {
-        for _ in 0..STEPS {
+        for step in 0..STEPS {
             let locked = self.locked();
             self.step().await;
             for g in 0..GUILDS {
@@ -1361,6 +1312,9 @@ impl World {
             self.check_servers();
             self.check_shelves().await;
             self.check_songs();
+            if step % 10 == 9 {
+                self.flush().await;
+            }
             // A locked image is not reordered.
             let now = self.locked();
             for (who, before) in locked {

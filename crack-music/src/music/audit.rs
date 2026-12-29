@@ -231,8 +231,7 @@ pub enum Action {
         tracks: Vec<TrackRef>,
         locked: bool,
     },
-    /// `owner`'s image was ended: its waiting songs were removed, or the
-    /// marks of one that could not be saved were taken off again.
+    /// The waiting songs of `owner`'s image were removed.
     EndImage {
         owner: UserId,
         tracks: Vec<TrackRef>,
