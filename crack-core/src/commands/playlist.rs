@@ -12,17 +12,24 @@ use crate::messaging::format::{
 };
 use crate::messaging::message::CrackedMessage;
 use crate::messaging::messages::{
-    playlist_added, playlist_already, playlist_created, playlist_deleted, playlist_load_cut,
-    playlist_loaded, playlist_made_and_added, playlist_no_songs, playlist_taken, playlist_unknown,
-    PLAYLISTS, PLAYLIST_NONE, PLAYLIST_NOT_SPOTIFY, PLAYLIST_NO_LASTING_LINK, TRACK_UNTITLED,
+    playlist_added, playlist_added_many, playlist_all_there, playlist_already, playlist_created,
+    playlist_deleted, playlist_first_saved, playlist_load_cut, playlist_loaded,
+    playlist_made_and_added, playlist_no_songs, playlist_taken, playlist_unknown, PLAYLISTS,
+    PLAYLIST_NONE, PLAYLIST_NOTHING_FOUND, PLAYLIST_NOT_SPOTIFY, PLAYLIST_NO_LASTING_LINK,
+    TRACK_UNTITLED,
 };
-use crate::music::query::{spotify_query, ListingCap};
-use crate::music::queue::{queue_keyword_list, say_list_end, PlayTrace};
+use crate::music::query::{spotify_query, ListingCap, ListingShortfall};
+use crate::music::queue::{label_of, queue_keyword_list, say_list_end, PlayTrace};
 use crate::poise_ext::ContextExt as _;
 use crate::utils::{create_paged_embed, PagedStyle};
 use crate::{Context, Data, Error};
-use crack_music::intake::{classify, Request};
+use crack_metrics::ExpandSource;
+use crack_music::intake::{classify, resolve, timed_expand, Limits, Request};
 use crack_music::music::guild_queue::Place;
+use crack_music::music::lookup::Lookup;
+use crack_music::music::player::PlayLink;
+use crack_music::music::resolver::{Job, Kind, RunError};
+use crack_music::music::view::Requester;
 use crack_types::QueryType;
 use poise::serenity_prelude::{AutocompleteChoice, CreateAutocompleteResponse, GuildId};
 use songbird::input::AuxMetadata;
@@ -54,36 +61,50 @@ async fn create(
     let pool = open(ctx).await?;
     let name = ListName::parse(&name)?;
     let by = saver(ctx)?;
-    match Playlist::create(&pool, &by, &name, &[]).await? {
+    match Playlist::create(&pool, &by, &name).await? {
         Some(list) => say(ctx, playlist_created(&list.name)).await,
         None => say(ctx, playlist_taken(name.as_str())).await,
     }
 }
 
-/// Add the song that's playing to a playlist.
+/// Add to a playlist: the playing song, a search, a link, or another list.
 #[poise::command(slash_command, guild_only, check = "cmd_check_music")]
 async fn addto(
     ctx: Context<'_>,
     #[description = "Playlist to add to; a new name makes one"]
     #[autocomplete = "autocomplete_list"]
     name: String,
+    #[description = "A search, or a link to a song, album or playlist. Leave empty for the song that's playing"]
+    song: Option<String>,
+    #[description = "Another of your playlists, to add all its songs"]
+    #[autocomplete = "autocomplete_list"]
+    playlist: Option<String>,
 ) -> Result<(), Error> {
     let pool = open(ctx).await?;
     let name = ListName::parse(&name)?;
-    let guild = guild_of(ctx)?;
-    // An entry still loading is not playing, and has no link yet.
-    let meta = ctx
-        .data()
-        .queue(guild)
-        .current()
-        .filter(|entry| !entry.pending)
-        .and_then(|entry| entry.meta)
-        .ok_or(CrackedError::NothingPlaying)?;
-    let Some(song) = SavedSong::from_playing(&meta) else {
-        return say(ctx, PLAYLIST_NO_LASTING_LINK.to_owned()).await;
+    let given = |text: Option<String>| text.filter(|text| !text.trim().is_empty());
+    let (song, playlist) = (given(song), given(playlist));
+
+    // The other list is read first: a wrong name should not wait for a search.
+    let other = match &playlist {
+        Some(other) => {
+            let Some((list, songs)) = Playlist::songs(&pool, user_of(ctx), other).await? else {
+                return say(ctx, playlist_unknown(other)).await;
+            };
+            if songs.is_empty() {
+                return say(ctx, playlist_no_songs(&list.name)).await;
+            }
+            songs
+        },
+        None => Vec::new(),
     };
-    let (list, added) = Playlist::add(&pool, &saver(ctx)?, &name, &song).await?;
-    say(ctx, added_reply(added, title_of(&meta), &list.name)).await
+    let mut gathered = match &song {
+        Some(text) => look_up(ctx, text.trim()).await?,
+        None if playlist.is_none() => Gathered::playing(ctx)?,
+        None => Gathered::default(),
+    };
+    gathered.songs.extend(other);
+    save(ctx, &pool, &name, gathered).await
 }
 
 /// Show your playlists.
@@ -201,36 +222,187 @@ async fn delete(
     }
 }
 
-/// Save a Spotify playlist, album or track as a new playlist.
+/// Save a Spotify playlist, album or track into a playlist.
 #[poise::command(slash_command, guild_only, check = "cmd_check_music")]
 async fn loadspotify(
     ctx: Context<'_>,
     #[description = "Spotify link to a public playlist, album or track"] link: String,
-    #[description = "Name of the new playlist"] name: String,
+    #[description = "Playlist to save into; a new name makes one"] name: String,
 ) -> Result<(), Error> {
     let pool = open(ctx).await?;
     let name = ListName::parse(&name)?;
-    let by = saver(ctx)?;
-    // Asked before Spotify is, which takes seconds.
-    if Playlist::find(&pool, by.user, name.as_str())
-        .await?
-        .is_some()
-    {
-        return say(ctx, playlist_taken(name.as_str())).await;
-    }
     let Request::Spotify(url) = classify(link.trim(), None) else {
         return say(ctx, PLAYLIST_NOT_SPOTIFY.to_owned()).await;
     };
     let found = spotify_query(&url, ctx.data().bot_settings.get_playlist_limit()).await?;
-    let songs = songs_of(found.query);
-    let Some(list) = Playlist::create(&pool, &by, &name, &songs).await? else {
-        return say(ctx, playlist_taken(name.as_str())).await;
-    };
-    say(ctx, playlist_loaded(songs.len(), &list.name)).await?;
-    if let Some(cut) = found.cap {
-        say(ctx, playlist_load_cut(cut.kept, cut.total)).await?;
+    let mut gathered = Gathered::listing(&found.query, &url);
+    gathered.cut = found.cap.map(Cut::from);
+    gathered.shortfall = found.shortfall;
+    save(ctx, &pool, &name, gathered).await
+}
+
+/// What was left out of a listing longer than `playlist_limit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    Of {
+        kept: usize,
+        total: usize,
+    },
+    /// The source does not say how many there were.
+    First(usize),
+}
+
+impl From<ListingCap> for Cut {
+    fn from(cap: ListingCap) -> Self {
+        Self::Of {
+            kept: cap.kept,
+            total: cap.total,
+        }
     }
-    if let Some(short) = found.shortfall {
+}
+
+/// The songs a command is about to save, and what to say besides.
+#[derive(Debug, Default)]
+struct Gathered {
+    songs: Vec<SavedSong>,
+    /// Songs left out because they have no lasting link.
+    linkless: usize,
+    cut: Option<Cut>,
+    shortfall: Option<ListingShortfall>,
+}
+
+impl Gathered {
+    fn add(&mut self, song: Option<SavedSong>) {
+        match song {
+            Some(song) => self.songs.push(song),
+            None => self.linkless += 1,
+        }
+    }
+
+    /// The songs of a resolved query that needs no lookup.
+    fn listing(query: &QueryType, typed: &str) -> Self {
+        let songs = songs_of(query, typed);
+        let linkless = usize::from(matches!(query, QueryType::NewYoutubeDl(_)) && songs.is_empty());
+        Self {
+            songs,
+            linkless,
+            ..Self::default()
+        }
+    }
+
+    /// The song that's playing.
+    fn playing(ctx: Context<'_>) -> Result<Self, CrackedError> {
+        // An entry still loading is not playing, and has no link yet.
+        let meta = ctx
+            .data()
+            .queue(guild_of(ctx)?)
+            .current()
+            .filter(|entry| !entry.pending)
+            .and_then(|entry| entry.meta)
+            .ok_or(CrackedError::NothingPlaying)?;
+        let mut gathered = Self::default();
+        gathered.add(SavedSong::from_playing(&meta));
+        Ok(gathered)
+    }
+}
+
+/// The songs a search or link stands for, read as `/play` reads it.
+async fn look_up(ctx: Context<'_>, text: &str) -> Result<Gathered, Error> {
+    let limit = ctx.data().bot_settings.get_playlist_limit();
+    let resolved = resolve(classify(text, None), Limits { playlist: limit }).await?;
+    let query = resolved.query.0;
+    let mut gathered = match &query {
+        QueryType::Keywords(_) | QueryType::VideoLink(_) => {
+            let mut gathered = Gathered::default();
+            gathered.add(find_song(ctx, query.clone()).await?);
+            gathered
+        },
+        QueryType::PlaylistLink(url) => {
+            // One more than the limit, to know whether anything is left out.
+            let mut tracks = timed_expand(
+                ExpandSource::YoutubePlaylist,
+                ctx.data()
+                    .ct_client
+                    .resolve_playlist_limit(url, limit.saturating_add(1)),
+            )
+            .await?;
+            let cut = youtube_cut(&mut tracks, limit);
+            let mut gathered = Gathered {
+                cut,
+                ..Gathered::default()
+            };
+            for track in tracks {
+                let link = track.get_url();
+                gathered.add(song_found(track.metadata, Some(&link)));
+            }
+            gathered
+        },
+        _ => Gathered::listing(&query, text),
+    };
+    gathered.cut = gathered.cut.or(resolved.cap.map(Cut::from));
+    gathered.shortfall = resolved.shortfall;
+    Ok(gathered)
+}
+
+/// Look one song up through the bot-wide resolver, holding no queue place.
+async fn find_song(ctx: Context<'_>, query: QueryType) -> Result<Option<SavedSong>, CrackedError> {
+    let job = Job {
+        guild: guild_of(ctx)?,
+        owner: Requester::User(ctx.author().id),
+        kind: Kind::Single,
+        block: None,
+        place: None,
+        label: label_of(&query),
+    };
+    let lookup = Lookup {
+        query,
+        starts_now: false,
+    };
+    let found = match ctx.data().music_data().resolver.run(job, lookup).await {
+        Ok(found) => found,
+        Err(RunError::Cancelled) => {
+            return Err(CrackedError::Other("The lookup was cancelled"));
+        },
+        Err(RunError::Lookup(e)) => return Err(e.into()),
+    };
+    let link = match &found.source.link {
+        PlayLink::Url(url) | PlayLink::Direct(url) | PlayLink::Lavalink(url) => Some(url.as_str()),
+        PlayLink::Search(_) => None,
+    };
+    Ok(song_found(found.metadata, link))
+}
+
+/// Save what was gathered into `name` and say what happened.
+async fn save(
+    ctx: Context<'_>,
+    pool: &PgPool,
+    name: &ListName,
+    gathered: Gathered,
+) -> Result<(), Error> {
+    let Gathered {
+        songs,
+        linkless,
+        cut,
+        shortfall,
+    } = gathered;
+    let Some(first) = songs.first() else {
+        let why = if linkless > 0 {
+            PLAYLIST_NO_LASTING_LINK
+        } else {
+            PLAYLIST_NOTHING_FOUND
+        };
+        return say(ctx, why.to_owned()).await;
+    };
+    if linkless > 0 {
+        tracing::warn!("playlist: {linkless} song(s) with no lasting link skipped");
+    }
+    let (list, added) = Playlist::add(pool, &saver(ctx)?, name, &songs).await?;
+    let title = first.metadata();
+    say(ctx, added_reply(added, title_of(&title), &list.name)).await?;
+    if let Some(cut) = cut {
+        say(ctx, cut_reply(cut)).await?;
+    }
+    if let Some(short) = shortfall {
         let message = CrackedMessage::SpotifyListingShort {
             seen: short.seen,
             declared: short.declared,
@@ -287,12 +459,43 @@ fn title_of(meta: &AuxMetadata) -> &str {
         .unwrap_or(TRACK_UNTITLED)
 }
 
+/// `title` is said only when one song was added to or already there.
 fn added_reply(added: Added, title: &str, name: &str) -> String {
-    match added {
-        Added::Created => playlist_made_and_added(name, title),
-        Added::Added => playlist_added(title, name),
-        Added::Already => playlist_already(title, name),
+    let Added {
+        created,
+        added,
+        already,
+    } = added;
+    match (added, already) {
+        (1, 0) if created => playlist_made_and_added(name, title),
+        (1, 0) => playlist_added(title, name),
+        (0, 1) => playlist_already(title, name),
+        _ if created => playlist_loaded(added, name),
+        (0, _) => playlist_all_there(already, name),
+        _ => playlist_added_many(added, already, name),
     }
+}
+
+fn cut_reply(cut: Cut) -> String {
+    match cut {
+        Cut::Of { kept, total } => playlist_load_cut(kept, total),
+        Cut::First(kept) => playlist_first_saved(kept),
+    }
+}
+
+/// Cut a YouTube listing, asked for one over the limit, back to the limit.
+fn youtube_cut<T>(tracks: &mut Vec<T>, limit: u64) -> Option<Cut> {
+    ListingCap::apply(tracks, limit).map(|cap| Cut::First(cap.kept))
+}
+
+/// A song from a lookup's metadata, with the found link when the metadata has
+/// none. `None`: it has no link that lasts.
+fn song_found(meta: Option<AuxMetadata>, link: Option<&str>) -> Option<SavedSong> {
+    let mut meta = meta.unwrap_or_default();
+    if meta.source_url.is_none() {
+        meta.source_url = link.map(str::to_owned);
+    }
+    SavedSong::from_playing(&meta)
 }
 
 /// The lines of `get`, numbered from 1.
@@ -317,11 +520,14 @@ fn song_line(n: usize, song: &SavedSong) -> String {
     format!("`{n}.` {title}{length}")
 }
 
-/// The songs to save from what a Spotify link resolved to.
-fn songs_of(query: QueryType) -> Vec<SavedSong> {
+/// The songs of a query that needs no lookup. `typed` is what was asked for.
+fn songs_of(query: &QueryType, typed: &str) -> Vec<SavedSong> {
     match query {
-        QueryType::Song(song) => vec![SavedSong::from_hint(&song)],
+        QueryType::Song(song) => vec![SavedSong::from_hint(song)],
         QueryType::Songs(songs) => songs.iter().map(SavedSong::from_hint).collect(),
+        QueryType::NewYoutubeDl((_, meta)) => song_found(Some(meta.clone()), Some(typed))
+            .into_iter()
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -366,248 +572,4 @@ async fn page(ctx: Context<'_>, title: String, lines: String) -> Result<(), Erro
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{
-        added_reply, list_line, matching, playlist, song_line, song_lines, songs_of, title_of,
-    };
-    use crate::db::playlist::{Added, PlaylistSummary, SavedSong};
-    use crate::messaging::messages::{
-        playlist_added, playlist_already, playlist_created, playlist_deleted, playlist_load_cut,
-        playlist_loaded, playlist_made_and_added, playlist_no_songs, playlist_taken,
-        playlist_unknown,
-    };
-    use crack_types::{Hint, QueryType};
-    use songbird::input::AuxMetadata;
-    use std::time::Duration;
-
-    fn hint(title: &str, id: Option<&str>) -> Hint {
-        Hint {
-            title: title.to_owned(),
-            artists: Vec::new(),
-            album: None,
-            duration: None,
-            cover: None,
-            spotify_id: id.map(str::to_owned),
-        }
-    }
-
-    #[test]
-    fn it_registers_every_subcommand() {
-        let command = playlist();
-        assert!(command.subcommand_required);
-        let mut names: Vec<&str> = command
-            .subcommands
-            .iter()
-            .map(|c| c.name.as_ref())
-            .collect();
-        names.sort_unstable();
-        assert_eq!(
-            names,
-            [
-                "addto",
-                "create",
-                "delete",
-                "get",
-                "list",
-                "loadspotify",
-                "play"
-            ]
-        );
-        for sub in &command.subcommands {
-            assert!(sub.slash_action.is_some(), "{}", sub.name);
-            assert!(sub.guild_only && !sub.checks.is_empty(), "{}", sub.name);
-            let completes = sub
-                .parameters
-                .iter()
-                .any(|p| p.name == "name" && p.autocomplete_callback.is_some());
-            assert_eq!(
-                completes,
-                ["addto", "delete", "get", "play"].contains(&sub.name.as_ref()),
-                "{}",
-                sub.name
-            );
-        }
-    }
-
-    /// A text command cannot be answered privately, and the lists are private.
-    #[test]
-    fn no_playlist_command_can_be_typed_as_text() {
-        let command = playlist();
-        for command in std::iter::once(&command).chain(&command.subcommands) {
-            assert!(command.prefix_action.is_none(), "{}", command.name);
-            assert!(command
-                .subcommands
-                .iter()
-                .all(|c| c.prefix_action.is_none()));
-        }
-    }
-
-    #[test]
-    fn each_way_of_adding_has_its_own_reply() {
-        assert_eq!(
-            added_reply(Added::Created, "Song", "mix"),
-            "📃 Made **mix** and added **Song**."
-        );
-        assert_eq!(
-            added_reply(Added::Added, "Song", "mix"),
-            "📃 Added **Song** to **mix**."
-        );
-        assert_eq!(
-            added_reply(Added::Already, "Song", "mix"),
-            "**Song** is already in **mix**."
-        );
-    }
-
-    #[test]
-    fn a_blank_title_falls_back_to_the_track_then_untitled() {
-        let meta = |title: Option<&str>, track: Option<&str>| AuxMetadata {
-            title: title.map(str::to_owned),
-            track: track.map(str::to_owned),
-            ..AuxMetadata::default()
-        };
-        assert_eq!(title_of(&meta(Some("Title"), Some("Track"))), "Title");
-        assert_eq!(title_of(&meta(Some("  "), Some("Track"))), "Track");
-        assert_eq!(title_of(&meta(None, Some(""))), "(untitled)");
-    }
-
-    #[test]
-    fn long_names_and_titles_are_cut() {
-        let name = "n".repeat(101);
-        let summary = PlaylistSummary {
-            name: name.clone(),
-            songs: 1,
-        };
-        assert_eq!(
-            list_line(&summary),
-            format!("**{}…** · 1 song", "n".repeat(100))
-        );
-        let long = SavedSong::from_hint(&hint(&"t".repeat(61), None));
-        assert_eq!(song_line(1, &long), format!("`1.` {}…", "t".repeat(60)));
-        assert_eq!(
-            playlist_unknown(&name),
-            format!(
-                "You don't have a playlist called **{}…**. `/playlist list` shows yours.",
-                "n".repeat(100)
-            )
-        );
-    }
-
-    #[test]
-    fn songs_are_numbered_from_one() {
-        let songs = [
-            SavedSong::from_hint(&hint("First", None)),
-            SavedSong::from_hint(&hint("Second", None)),
-        ];
-        assert_eq!(song_lines(&songs), "`1.` First\n`2.` Second");
-    }
-
-    #[test]
-    fn only_lists_that_match_are_offered() {
-        let names = |all: &[&str]| all.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
-        assert_eq!(
-            matching(names(&["Road Trip", "gym", "ROADS"]), "road"),
-            ["Road Trip", "ROADS"]
-        );
-        let many: Vec<String> = (0..30).map(|i| format!("list {i}")).collect();
-        assert_eq!(matching(many, "").len(), 25);
-        // Discord refuses a choice that is empty or over 100 characters.
-        let long = "é".repeat(101);
-        let fits = "é".repeat(100);
-        assert_eq!(
-            matching(names(&[&long, "", &fits]), ""),
-            std::slice::from_ref(&fits)
-        );
-    }
-
-    #[test]
-    fn song_lines_escape_titles() {
-        let song = SavedSong::from_playing(&AuxMetadata {
-            title: Some("a*b @everyone [x](y)".into()),
-            source_url: Some("https://example.com/a_(1)".into()),
-            duration: Some(Duration::from_secs(187)),
-            ..AuxMetadata::default()
-        })
-        .expect("a lasting link");
-        assert_eq!(
-            song_line(1, &song),
-            "`1.` [a\\*b \\@everyone \\[x\\](y)](https://example.com/a_%281%29) `3:07`"
-        );
-    }
-
-    #[test]
-    fn a_song_line_without_link_or_length() {
-        let song = SavedSong::from_hint(&hint("Song", None));
-        assert_eq!(song_line(2, &song), "`2.` Song");
-    }
-
-    #[test]
-    fn one_song_and_many_songs() {
-        let summary = |songs| PlaylistSummary {
-            name: "a*b".into(),
-            songs,
-        };
-        assert_eq!(list_line(&summary(1)), "**a\\*b** · 1 song");
-        assert_eq!(list_line(&summary(12)), "**a\\*b** · 12 songs");
-        assert_eq!(list_line(&summary(0)), "**a\\*b** · 0 songs");
-        assert_eq!(
-            playlist_loaded(1, "mix"),
-            "📃 Saved 1 song as **mix**. `/playlist play` queues it."
-        );
-        assert_eq!(
-            playlist_loaded(3, "mix"),
-            "📃 Saved 3 songs as **mix**. `/playlist play` queues them."
-        );
-        assert_eq!(
-            playlist_load_cut(300, 412),
-            "⚠️ **300 of 412** songs saved: that's the most I take from one playlist at a time."
-        );
-    }
-
-    #[test]
-    fn replies_escape_names_and_titles() {
-        let (name, title) = ("@n", "*t*");
-        let (n, t) = ("**\\@n**", "**\\*t\\***");
-        assert_eq!(
-            playlist_created(name),
-            format!("📃 Made {n}. Play a song and use `/playlist addto` to put it in.")
-        );
-        assert_eq!(
-            playlist_taken(name),
-            format!("You already have a playlist called {n}.")
-        );
-        assert_eq!(playlist_added(title, name), format!("📃 Added {t} to {n}."));
-        assert_eq!(
-            playlist_made_and_added(name, title),
-            format!("📃 Made {n} and added {t}.")
-        );
-        assert_eq!(
-            playlist_already(title, name),
-            format!("{t} is already in {n}.")
-        );
-        assert_eq!(
-            playlist_unknown(name),
-            format!("You don't have a playlist called {n}. `/playlist list` shows yours.")
-        );
-        assert_eq!(
-            playlist_no_songs(name),
-            format!("{n} has no songs yet. Play one and use `/playlist addto`.")
-        );
-        assert_eq!(playlist_deleted(name), format!("🗑️ Deleted {n}."));
-        assert!(playlist_loaded(2, name).contains(n));
-    }
-
-    #[test]
-    fn a_spotify_answer_becomes_songs() {
-        let one = hint("One", Some("abc"));
-        let two = hint("Two", None);
-        assert_eq!(
-            songs_of(QueryType::Song(one.clone())),
-            [SavedSong::from_hint(&one)]
-        );
-        assert_eq!(
-            songs_of(QueryType::Songs(vec![one.clone(), two.clone()])),
-            [SavedSong::from_hint(&one), SavedSong::from_hint(&two)]
-        );
-        assert!(songs_of(QueryType::None).is_empty());
-    }
-}
+mod tests;

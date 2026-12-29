@@ -15,12 +15,13 @@ checks both.
 ### Added
 
 - **Playlists are back**: `/playlist create`, `addto`, `list`, `get`, `play`,
-  `delete` and `loadspotify`. `addto` saves the song that's playing, `play`
-  queues a whole list, and `loadspotify` saves a Spotify playlist, album or
-  track as a new list. Your lists are private, only you see the replies, and
-  they follow you across servers. `/playlist loadspotify` saves, and
-  `/playlist play` queues, at most 300 songs at a time, unless the bot's owner
-  sets a different limit (#753).
+  `delete` and `loadspotify`. `addto` saves the song that's playing, a search,
+  a link to a song, album or playlist, or all of another of your lists.
+  `loadspotify` saves a Spotify playlist, album or track, and `play` queues a
+  whole list. Adding skips songs the list already has. Your lists are private,
+  only you see the replies, and they follow you across servers. A link adds,
+  and `play` queues, at most 300 songs at a time, unless the bot's owner sets a
+  different limit (#753).
 
 ### Fixed
 

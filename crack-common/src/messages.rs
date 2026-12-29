@@ -180,7 +180,8 @@ pub const PLAYLIST_NO_LASTING_LINK: &str =
     "I can't save this one: it was uploaded as a file, so there's no link that lasts.";
 pub const PLAYLIST_NONE: &str = "You have no playlists yet. `/playlist create` makes one, and `/playlist loadspotify` saves one from Spotify.";
 pub const PLAYLIST_NOT_SPOTIFY: &str =
-    "That isn't a Spotify link. Paste the link to a Spotify playlist, album or track.";
+    "That isn't a Spotify link. `/playlist addto` takes other links, and searches too.";
+pub const PLAYLIST_NOTHING_FOUND: &str = "I found no songs there.";
 
 // The `/playlist` replies that name a list or a song. Each escapes what it is
 // given.
@@ -213,6 +214,29 @@ pub fn playlist_made_and_added(name: &str, title: &str) -> String {
 #[must_use]
 pub fn playlist_already(title: &str, name: &str) -> String {
     format!("**{}** is already in **{}**.", escape(title), escape(name))
+}
+
+#[must_use]
+pub fn playlist_added_many(added: usize, already: usize, name: &str) -> String {
+    let songs = if added == 1 { "song" } else { "songs" };
+    let text = format!("📃 Added {added} {songs} to **{}**.", escape(name));
+    match already {
+        0 => text,
+        1 => format!("{text} 1 was already there."),
+        _ => format!("{text} {already} were already there."),
+    }
+}
+
+#[must_use]
+pub fn playlist_all_there(songs: usize, name: &str) -> String {
+    format!("All {songs} songs are already in **{}**.", escape(name))
+}
+
+#[must_use]
+pub fn playlist_first_saved(kept: usize) -> String {
+    format!(
+        "⚠️ Saved the first **{kept}** songs: that's the most I take from one playlist at a time."
+    )
 }
 
 #[must_use]

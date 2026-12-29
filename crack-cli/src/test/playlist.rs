@@ -38,7 +38,7 @@ mod test {
             channel: 3,
         };
         let name = ListName::parse("Test Playlist").expect("a good name");
-        let made = Playlist::create(&pool, &by, &name, &[])
+        let made = Playlist::create(&pool, &by, &name)
             .await
             .expect("Failed to create playlist");
         assert!(made.is_some());

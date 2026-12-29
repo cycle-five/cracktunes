@@ -2,11 +2,12 @@
 //! one owner take turns on the user row, so two commands at once cannot both
 //! make a list.
 use super::User;
+use crate::http_utils;
 use crack_common::{errors::CrackedError, messages::PLAYLIST_BAD_NAME, CrackedResult};
-use crack_types::{Hint, QueryType};
+use crack_types::{ytdl_for_url, Hint, QueryType};
 use songbird::input::AuxMetadata;
 use sqlx::{PgConnection, PgExecutor, PgPool, Postgres, Transaction};
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 use url::Url;
 
 const NAME_MAX_CHARS: usize = 100;
@@ -121,6 +122,7 @@ impl SavedSong {
         })
     }
 
+    /// A link with a title is queued as it is, with nothing to look up.
     /// `None`: the row holds neither a link nor a title.
     #[must_use]
     pub fn query(&self) -> Option<QueryType> {
@@ -129,7 +131,7 @@ impl SavedSong {
             .and_then(|l| l.strip_prefix(SPOTIFY_TRACK))
             .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()));
         match (link, spotify_id) {
-            (Some(link), None) => Some(QueryType::VideoLink(link.to_owned())),
+            (Some(link), None) => Some(self.link_query(link)),
             _ => self.hint(spotify_id).map(QueryType::Song),
         }
     }
@@ -145,6 +147,15 @@ impl SavedSong {
             thumbnail: self.cover.clone(),
             duration: self.duration,
             ..AuxMetadata::default()
+        }
+    }
+
+    fn link_query(&self, link: &str) -> QueryType {
+        let source = present(&self.title)
+            .and_then(|_| ytdl_for_url(http_utils::get_client_old().clone(), link).ok());
+        match source {
+            Some(ytdl) => QueryType::NewYoutubeDl((ytdl, self.metadata())),
+            None => QueryType::VideoLink(link.to_owned()),
         }
     }
 
@@ -185,57 +196,72 @@ fn present(text: &Option<String>) -> Option<&str> {
     text.as_deref().filter(|t| !t.is_empty())
 }
 
+/// What an `add` did. `created`: the list is new.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Added {
-    Created,
-    Added,
-    Already,
+pub struct Added {
+    pub created: bool,
+    pub added: usize,
+    pub already: usize,
 }
 
 impl Playlist {
-    /// `None`: the name is taken.
+    /// Makes an empty list. `None`: the name is taken.
     pub async fn create(
         pool: &PgPool,
         by: &Saver,
         name: &ListName,
-        songs: &[SavedSong],
     ) -> CrackedResult<Option<Playlist>> {
         let mut tx = lock_saver(pool, by).await?;
         if find_in(&mut *tx, by.user, name.as_str()).await?.is_some() {
             return Ok(None);
         }
         let list = insert_list(&mut tx, by.user, name).await?;
-        for song in songs {
-            insert_song(&mut tx, by, list.id, song).await?;
-        }
         tx.commit().await?;
         Ok(Some(list))
     }
 
+    /// Adds the songs the list does not have yet, in order, making the list if
+    /// needed. Repeats within `songs` are kept. When nothing is added, nothing
+    /// is written: an empty `songs` makes no list, so do not pass one.
     pub async fn add(
         pool: &PgPool,
         by: &Saver,
         name: &ListName,
-        song: &SavedSong,
+        songs: &[SavedSong],
     ) -> CrackedResult<(Playlist, Added)> {
         let mut tx = lock_saver(pool, by).await?;
-        let (list, added) = match find_in(&mut *tx, by.user, name.as_str()).await? {
-            Some(list) => (list, Added::Added),
-            None => (insert_list(&mut tx, by.user, name).await?, Added::Created),
+        let (list, created) = match find_in(&mut *tx, by.user, name.as_str()).await? {
+            Some(list) => (list, false),
+            None => (insert_list(&mut tx, by.user, name).await?, true),
         };
-        let there = sqlx::query_scalar!(
-            r#"SELECT EXISTS(SELECT 1 FROM playlist_track pt
+        let held = sqlx::query!(
+            "SELECT m.source_url, m.title, m.artist
+             FROM playlist_track pt
              JOIN metadata m ON m.id = pt.metadata_id
-             WHERE pt.playlist_id = $1 AND m.source_url = $2) AS "exists!""#,
-            list.id,
-            song.link.as_deref()
+             WHERE pt.playlist_id = $1",
+            list.id
         )
-        .fetch_one(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
-        if there {
-            return Ok((list, Added::Already));
+        let held: HashSet<_> = held
+            .iter()
+            .map(|row| identity(&row.source_url, &row.title, &row.artist))
+            .collect();
+        let new: Vec<&SavedSong> = songs
+            .iter()
+            .filter(|song| !held.contains(&identity(&song.link, &song.title, &song.artist)))
+            .collect();
+        let added = Added {
+            created,
+            added: new.len(),
+            already: songs.len() - new.len(),
+        };
+        if new.is_empty() {
+            return Ok((list, added));
         }
-        insert_song(&mut tx, by, list.id, song).await?;
+        for song in new {
+            insert_song(&mut tx, by, list.id, song).await?;
+        }
         tx.commit().await?;
         Ok((list, added))
     }
@@ -319,6 +345,25 @@ impl Playlist {
             .await?;
         tx.commit().await?;
         Ok(Some(list))
+    }
+}
+
+/// What makes two songs the same: the link, or without one the title and
+/// artist.
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum Identity<'a> {
+    Link(&'a str),
+    Named(Option<&'a str>, Option<&'a str>),
+}
+
+fn identity<'a>(
+    link: &'a Option<String>,
+    title: &'a Option<String>,
+    artist: &'a Option<String>,
+) -> Identity<'a> {
+    match present(link) {
+        Some(link) => Identity::Link(link),
+        None => Identity::Named(present(title), present(artist)),
     }
 }
 
@@ -446,6 +491,47 @@ mod tests {
         .unwrap()
     }
 
+    /// A new list holding `songs`.
+    async fn made(pool: &PgPool, user: i64, raw: &str, songs: &[SavedSong]) -> Playlist {
+        let (list, added) = Playlist::add(pool, &saver(user), &name(raw), songs)
+            .await
+            .unwrap();
+        assert!(added.created);
+        list
+    }
+
+    async fn add(pool: &PgPool, user: i64, raw: &str, songs: &[SavedSong]) -> Added {
+        Playlist::add(pool, &saver(user), &name(raw), songs)
+            .await
+            .unwrap()
+            .1
+    }
+
+    fn outcome(created: bool, added: usize, already: usize) -> Added {
+        Added {
+            created,
+            added,
+            already,
+        }
+    }
+
+    /// A song from a listing that gave no Spotify id: it has no link.
+    fn linkless(title: &str, artist: &str) -> SavedSong {
+        SavedSong::from_hint(&Hint {
+            title: title.into(),
+            artists: vec![artist.into()],
+            ..Hint::default()
+        })
+    }
+
+    fn link_of(song: &SavedSong) -> String {
+        match song.query() {
+            Some(QueryType::VideoLink(link)) => link,
+            Some(QueryType::NewYoutubeDl((_, meta))) => meta.source_url.unwrap(),
+            other => panic!("not a link: {other:?}"),
+        }
+    }
+
     fn titles(songs: &[SavedSong]) -> Vec<String> {
         songs.iter().map(|s| s.metadata().title.unwrap()).collect()
     }
@@ -504,10 +590,29 @@ mod tests {
     }
 
     #[test]
-    fn a_video_is_queued_by_its_link() {
-        match video("abc").query() {
-            Some(QueryType::VideoLink(link)) => assert_eq!(link, "https://youtu.be/abc"),
-            other => panic!("not a link: {other:?}"),
+    fn a_saved_link_is_queued_with_its_title() {
+        let song = video("abc");
+        match song.query() {
+            Some(QueryType::NewYoutubeDl((_, meta))) => {
+                assert_eq!(meta, song.metadata());
+                assert_eq!(meta.title.as_deref(), Some("abc"));
+                assert_eq!(meta.source_url.as_deref(), Some("https://youtu.be/abc"));
+            },
+            other => panic!("not a read link: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_link_without_a_title_is_looked_up() {
+        for title in [None, Some(String::new())] {
+            let song = SavedSong {
+                title,
+                ..video("abc")
+            };
+            match song.query() {
+                Some(QueryType::VideoLink(link)) => assert_eq!(link, "https://youtu.be/abc"),
+                other => panic!("not a link: {other:?}"),
+            }
         }
     }
 
@@ -535,10 +640,7 @@ mod tests {
                 link: Some(link.to_owned()),
                 ..SavedSong::from_hint(&hint())
             };
-            match song.query() {
-                Some(QueryType::VideoLink(queued)) => assert_eq!(queued, link),
-                other => panic!("not a link: {other:?}"),
-            }
+            assert_eq!(link_of(&song), link);
         }
     }
 
@@ -568,7 +670,7 @@ mod tests {
     #[crack_test_macros::db_test(migrator = "MIGRATOR")]
     async fn someone_new_can_make_a_list(pool: PgPool) {
         assert!(User::get_user(&pool, 100).await.is_none());
-        let made = Playlist::create(&pool, &saver(100), &name("Gym"), &[])
+        let made = Playlist::create(&pool, &saver(100), &name("Gym"))
             .await
             .unwrap()
             .unwrap();
@@ -588,7 +690,7 @@ mod tests {
         let make = |user, raw: &'static str| {
             let pool = pool.clone();
             async move {
-                Playlist::create(&pool, &saver(user), &name(raw), &[])
+                Playlist::create(&pool, &saver(user), &name(raw))
                     .await
                     .unwrap()
             }
@@ -604,10 +706,7 @@ mod tests {
     )]
     #[crack_test_macros::db_test(migrator = "MIGRATOR")]
     async fn nobody_reaches_another_persons_list(pool: PgPool) {
-        let made = Playlist::create(&pool, &saver(1), &name("Gym"), &[video("a")])
-            .await
-            .unwrap()
-            .unwrap();
+        let made = made(&pool, 1, "Gym", &[video("a")]).await;
         User::insert_or_update_user(&pool, 2, "listener2".into())
             .await
             .unwrap();
@@ -629,13 +728,8 @@ mod tests {
     #[crack_test_macros::db_test(migrator = "MIGRATOR")]
     async fn songs_come_back_in_the_order_they_went_in(pool: PgPool) {
         let five = ["a", "b", "c", "d", "e"].map(video);
-        Playlist::create(&pool, &saver(1), &name("Gym"), &five)
-            .await
-            .unwrap()
-            .unwrap();
-        Playlist::add(&pool, &saver(1), &name("Gym"), &video("f"))
-            .await
-            .unwrap();
+        made(&pool, 1, "Gym", &five).await;
+        add(&pool, 1, "Gym", &[video("f")]).await;
         // Move the first song's rows to the end of their tables.
         for sql in [
             "UPDATE metadata SET title = title WHERE title = 'a'",
@@ -654,18 +748,11 @@ mod tests {
     )]
     #[crack_test_macros::db_test(migrator = "MIGRATOR")]
     async fn adding_twice_keeps_one(pool: PgPool) {
-        let add = |title: &'static str| {
-            let pool = pool.clone();
-            async move {
-                Playlist::add(&pool, &saver(1), &name("Gym"), &video(title))
-                    .await
-                    .unwrap()
-                    .1
-            }
-        };
-        assert_eq!(add("a").await, Added::Created);
-        assert_eq!(add("a").await, Added::Already);
-        assert_eq!(add("b").await, Added::Added);
+        let one = |title| add(&pool, 1, "Gym", std::slice::from_ref(title));
+        let (a, b) = (video("a"), video("b"));
+        assert_eq!(one(&a).await, outcome(true, 1, 0));
+        assert_eq!(one(&a).await, outcome(false, 0, 1));
+        assert_eq!(one(&b).await, outcome(false, 1, 0));
         let (_, songs) = Playlist::songs(&pool, 1, "Gym").await.unwrap().unwrap();
         assert_eq!(titles(&songs), ["a", "b"]);
     }
@@ -677,7 +764,7 @@ mod tests {
     #[crack_test_macros::db_test(migrator = "MIGRATOR")]
     async fn two_adds_at_once_make_one_list(pool: PgPool) {
         let (by, list) = (saver(1), name("Gym"));
-        let (first, second) = (video("a"), video("b"));
+        let (first, second) = ([video("a")], [video("b")]);
         let (a, b) = tokio::join!(
             Playlist::add(&pool, &by, &list, &first),
             Playlist::add(&pool, &by, &list, &second)
@@ -705,9 +792,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        Playlist::add(&pool, &saver(1), &name("Gym"), &video("a"))
-            .await
-            .unwrap();
+        add(&pool, 1, "Gym", &[video("a")]).await;
         let start: i64 = sqlx::query_scalar(
             "SELECT m.start_time FROM metadata m
              JOIN playlist_track pt ON pt.metadata_id = m.id",
@@ -798,10 +883,7 @@ mod tests {
         })
         .unwrap();
         let saved = [SavedSong::from_hint(&hint()), playing];
-        Playlist::create(&pool, &saver(1), &name("Gym"), &saved)
-            .await
-            .unwrap()
-            .unwrap();
+        made(&pool, 1, "Gym", &saved).await;
         let (_, songs) = Playlist::songs(&pool, 1, "Gym").await.unwrap().unwrap();
         assert_eq!(songs, saved);
         let meta = songs[1].metadata();
@@ -872,10 +954,7 @@ mod tests {
     )]
     #[crack_test_macros::db_test(migrator = "MIGRATOR")]
     async fn a_shared_list_can_be_deleted(pool: PgPool) {
-        let made = Playlist::create(&pool, &saver(1), &name("Gym"), &[video("a")])
-            .await
-            .unwrap()
-            .unwrap();
+        let made = made(&pool, 1, "Gym", &[video("a")]).await;
         sqlx::query(
             "INSERT INTO shared_playlist (playlist_id, shared_with_user_id) VALUES ($1, 2)",
         )
@@ -892,19 +971,14 @@ mod tests {
     )]
     #[crack_test_macros::db_test(migrator = "MIGRATOR")]
     async fn a_song_can_be_in_two_lists(pool: PgPool) {
-        let add = |list: &'static str, title: &'static str| {
+        let one = |list, title| {
             let pool = pool.clone();
-            async move {
-                Playlist::add(&pool, &saver(1), &name(list), &video(title))
-                    .await
-                    .unwrap()
-                    .1
-            }
+            async move { add(&pool, 1, list, &[video(title)]).await }
         };
-        assert_eq!(add("A", "a").await, Added::Created);
-        assert_eq!(add("B", "b").await, Added::Created);
-        assert_eq!(add("B", "a").await, Added::Added);
-        assert_eq!(add("C", "a").await, Added::Created);
+        assert!(one("A", "a").await.created);
+        assert!(one("B", "b").await.created);
+        assert_eq!(one("B", "a").await, outcome(false, 1, 0));
+        assert_eq!(one("C", "a").await, outcome(true, 1, 0));
     }
 
     #[cfg_attr(
@@ -913,11 +987,8 @@ mod tests {
     )]
     #[crack_test_macros::db_test(migrator = "MIGRATOR")]
     async fn lists_are_counted_and_ordered_by_name(pool: PgPool) {
-        Playlist::create(&pool, &saver(1), &name("Zed"), &[video("a"), video("b")])
-            .await
-            .unwrap()
-            .unwrap();
-        Playlist::create(&pool, &saver(1), &name("apple"), &[])
+        made(&pool, 1, "Zed", &[video("a"), video("b")]).await;
+        Playlist::create(&pool, &saver(1), &name("apple"))
             .await
             .unwrap()
             .unwrap();
@@ -929,5 +1000,61 @@ mod tests {
             Playlist::summaries(&pool, 1).await.unwrap(),
             vec![summary("apple", 0), summary("Zed", 2)]
         );
+    }
+
+    #[cfg_attr(
+        not(feature = "db-tests"),
+        ignore = "needs a postgres at DATABASE_URL; enable the db-tests feature"
+    )]
+    #[crack_test_macros::db_test(migrator = "MIGRATOR")]
+    async fn adding_to_a_list_skips_what_it_has(pool: PgPool) {
+        made(&pool, 1, "Gym", &[video("a"), video("b")]).await;
+        let added = add(&pool, 1, "gym", &[video("b"), video("c"), video("c")]).await;
+        assert_eq!(added, outcome(false, 2, 1));
+        let (_, songs) = Playlist::songs(&pool, 1, "Gym").await.unwrap().unwrap();
+        assert_eq!(titles(&songs), ["a", "b", "c", "c"]);
+    }
+
+    #[cfg_attr(
+        not(feature = "db-tests"),
+        ignore = "needs a postgres at DATABASE_URL; enable the db-tests feature"
+    )]
+    #[crack_test_macros::db_test(migrator = "MIGRATOR")]
+    async fn a_linkless_song_is_known_by_title_and_artist(pool: PgPool) {
+        made(&pool, 1, "Gym", &[linkless("Song", "One")]).await;
+        let again = add(&pool, 1, "Gym", &[linkless("Song", "One")]).await;
+        assert_eq!(again, outcome(false, 0, 1));
+        let other = add(&pool, 1, "Gym", &[linkless("Song", "Two")]).await;
+        assert_eq!(other, outcome(false, 1, 0));
+        // The same title and artist with a link is another song.
+        let linked = SavedSong {
+            link: Some("https://youtu.be/x".into()),
+            ..linkless("Song", "One")
+        };
+        assert_eq!(add(&pool, 1, "Gym", &[linked]).await, outcome(false, 1, 0));
+    }
+
+    #[cfg_attr(
+        not(feature = "db-tests"),
+        ignore = "needs a postgres at DATABASE_URL; enable the db-tests feature"
+    )]
+    #[crack_test_macros::db_test(migrator = "MIGRATOR")]
+    async fn adding_to_another_persons_list_makes_your_own(pool: PgPool) {
+        let theirs = made(&pool, 1, "Gym", &[video("a")]).await;
+        let mine = made(&pool, 2, "Gym", &[video("a")]).await;
+        assert_ne!(mine.id, theirs.id);
+        add(&pool, 2, "Gym", &[video("b")]).await;
+        let (_, songs) = Playlist::songs(&pool, 1, "Gym").await.unwrap().unwrap();
+        assert_eq!(titles(&songs), ["a"]);
+    }
+
+    #[cfg_attr(
+        not(feature = "db-tests"),
+        ignore = "needs a postgres at DATABASE_URL; enable the db-tests feature"
+    )]
+    #[crack_test_macros::db_test(migrator = "MIGRATOR")]
+    async fn adding_nothing_makes_no_list(pool: PgPool) {
+        assert_eq!(add(&pool, 1, "Gym", &[]).await, outcome(true, 0, 0));
+        assert_eq!(Playlist::find(&pool, 1, "Gym").await.unwrap(), None);
     }
 }
