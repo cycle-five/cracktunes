@@ -27,7 +27,8 @@ autocompletes from the caller's own lists.
 
 - **Lists are private.** Every query takes the caller's id, there is no lookup
   by playlist number, and every reply is seen by the caller alone. A list
-  called "2024" is found by that name.
+  called "2024" is found by that name. So the commands are slash-only: a text
+  command cannot be answered privately.
 - **One list per name, per person, ignoring case.** Every write that makes or
   changes a list first locks the person's `user` row, as `gp_saved::save` does,
   so two commands at once cannot both make the list. Lists that already share a
@@ -42,6 +43,8 @@ autocompletes from the caller's own lists.
   `addto` names the current song, which is what a round hides.
 - **`playlist_limit` applies twice**: `loadspotify` saves at most that many
   songs, `play` queues at most that many, and each says so when it cuts.
+- **`play` ends by saying what was queued and what couldn't be found**, as
+  `/play` does for a list.
 - **A song without a lasting link is refused** by `addto`: `/playfile` uploads
   live on Discord's CDN, whose links expire.
 - Without a database every command answers with the usual "no database" error.
