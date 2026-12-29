@@ -1,6 +1,6 @@
 # Queues that belong to people
 
-Status: waiting for the owner's approval. Follows `/playlist` (#760).
+Status: approved by the owner, 2026-12-29, to build and take to TuneTitan. Follows `/playlist` (#760).
 
 ## Why
 
@@ -133,7 +133,7 @@ that was active is parked first.
   seconds, and are found parked after a crash.
 - **No database**: a queue that would be parked stays where it is, as today.
 
-## Defaults: my calls, for the owner to check
+## Defaults
 
 - CrackTunes starts with *always* sticky, with loose images. Rooms work as they
   do now, and people gain a queue that comes with them. TuneTitan starts with
