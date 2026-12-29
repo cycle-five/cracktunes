@@ -8,13 +8,14 @@ use crate::db::playlist::{Added, ListName, Playlist, PlaylistSummary, SavedSong,
 use crate::errors::CrackedError;
 use crate::messaging::courier::{self, PoiseReplies};
 use crate::messaging::format::{
-    cap, duration_text, escape, http_url, link_target, TrackLabel, INLINE_TITLE_MAX,
+    cap, clip, duration_text, escape, http_url, link_target, TrackLabel, INLINE_TITLE_MAX,
 };
 use crate::messaging::message::CrackedMessage;
 use crate::messaging::messages::{
-    playlist_added, playlist_added_many, playlist_all_there, playlist_already, playlist_created,
-    playlist_deleted, playlist_first_saved, playlist_left_out, playlist_load_cut, playlist_loaded,
-    playlist_made_and_added, playlist_no_songs, playlist_taken, playlist_unknown, PLAYLISTS,
+    playlist_added, playlist_added_many, playlist_all_there, playlist_already, playlist_changed,
+    playlist_created, playlist_deleted, playlist_first_saved, playlist_left_out, playlist_load_cut,
+    playlist_loaded, playlist_made_and_added, playlist_no_songs, playlist_no_such_song,
+    playlist_removed, playlist_several_fit, playlist_taken, playlist_unknown, PLAYLISTS,
     PLAYLIST_NONE, PLAYLIST_NOTHING_FOUND, PLAYLIST_NOT_SPOTIFY, PLAYLIST_NO_LASTING_LINK,
     TRACK_UNTITLED,
 };
@@ -32,7 +33,9 @@ use crack_music::music::resolver::{Job, Kind, RunError};
 use crack_music::music::view::Requester;
 use crack_testing::ResolvedTrack;
 use crack_types::QueryType;
-use poise::serenity_prelude::{AutocompleteChoice, CreateAutocompleteResponse, GuildId};
+use poise::serenity_prelude::{
+    AutocompleteChoice, CreateAutocompleteResponse, GuildId, ResolvedValue,
+};
 use songbird::input::AuxMetadata;
 use sqlx::PgPool;
 
@@ -47,7 +50,16 @@ const PAGE_SIZE: usize = 900;
     slash_command,
     guild_only,
     subcommand_required,
-    subcommands("addto", "create", "delete", "get", "list", "loadspotify", "play")
+    subcommands(
+        "addto",
+        "create",
+        "delete",
+        "get",
+        "list",
+        "loadspotify",
+        "play",
+        "remove"
+    )
 )]
 pub async fn playlist(_ctx: Context<'_>) -> Result<(), Error> {
     Ok(())
@@ -137,6 +149,39 @@ async fn get(
     }
     let title = escape(&cap(&list.name, CHOICE_CHARS_MAX));
     page(ctx, title, song_lines(&songs)).await
+}
+
+/// Take a song out of a playlist.
+#[poise::command(slash_command, guild_only, check = "cmd_check_music")]
+async fn remove(
+    ctx: Context<'_>,
+    #[description = "Playlist to take a song out of"]
+    #[autocomplete = "autocomplete_list"]
+    name: String,
+    #[description = "Its number in /playlist get, or words from its title or artist"]
+    #[autocomplete = "autocomplete_song"]
+    song: String,
+) -> Result<(), Error> {
+    let pool = open(ctx).await?;
+    let user = user_of(ctx);
+    let Some((list, songs)) = Playlist::songs(&pool, user, &name).await? else {
+        return say(ctx, playlist_unknown(&name)).await;
+    };
+    if songs.is_empty() {
+        return say(ctx, playlist_no_songs(&list.name)).await;
+    }
+    let at = match pick(&songs, &song) {
+        Pick::One(at) => at,
+        Pick::Many(fits) => return say(ctx, playlist_several_fit(fits, &list.name)).await,
+        Pick::None => return say(ctx, playlist_no_such_song(&list.name)).await,
+    };
+    let meant = &songs[at];
+    let reply = if Playlist::remove(&pool, user, &name, at, meant).await? {
+        playlist_removed(title_of(&meant.metadata()), &list.name)
+    } else {
+        playlist_changed(&list.name)
+    };
+    say(ctx, reply).await
 }
 
 /// Queue a playlist.
@@ -242,6 +287,78 @@ async fn loadspotify(
     gathered.cut = found.cap.map(Cut::from);
     gathered.shortfall = found.shortfall;
     save(ctx, &pool, &name, gathered).await
+}
+
+/// Which song of a list the words stand for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pick {
+    /// Its place, 0 the first.
+    One(usize),
+    /// This many different songs fit.
+    Many(usize),
+    None,
+}
+
+/// A number is a place as `get` shows it. Anything else, a number with no such
+/// place included, is words from the title or artist.
+fn pick(songs: &[SavedSong], wanted: &str) -> Pick {
+    let wanted = wanted.trim().to_lowercase();
+    let place = wanted.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+    if let Some(at) = place.filter(|at| *at < songs.len()) {
+        return Pick::One(at);
+    }
+    if wanted.is_empty() {
+        return Pick::None;
+    }
+    let mut fits: Vec<usize> = (0..songs.len())
+        .filter(|&at| words_of(&songs[at].metadata()).contains(&wanted))
+        .collect();
+    let exact: Vec<usize> = fits
+        .iter()
+        .copied()
+        .filter(|&at| is_called(&songs[at].metadata(), &wanted))
+        .collect();
+    if !exact.is_empty() {
+        fits = exact;
+    }
+    match fits.as_slice() {
+        [] => Pick::None,
+        [first, rest @ ..] if rest.iter().all(|&at| songs[at] == songs[*first]) => {
+            Pick::One(*first)
+        },
+        several => Pick::Many(several.len()),
+    }
+}
+
+/// What words are looked for in: the artist, then the title as it is shown.
+fn words_of(meta: &AuxMetadata) -> String {
+    let artist = meta.artist.as_deref().unwrap_or_default();
+    format!("{artist} {}", title_of(meta)).to_lowercase()
+}
+
+/// `wanted` is the whole title. A Spotify song is shown as `Artist - Track`, so
+/// its track name counts too.
+fn is_called(meta: &AuxMetadata, wanted: &str) -> bool {
+    [Some(title_of(meta)), meta.track.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|title| title.trim().to_lowercase() == wanted)
+}
+
+/// The songs offered to `remove`, as (label, value).
+fn suggestions(songs: &[SavedSong], partial: &str) -> Vec<(String, String)> {
+    let partial = partial.trim().to_lowercase();
+    (1..)
+        .zip(songs)
+        .filter_map(|(n, song)| {
+            let meta = song.metadata();
+            let label = format!("{n}. {}", title_of(&meta));
+            let fits =
+                label.to_lowercase().contains(&partial) || words_of(&meta).contains(&partial);
+            fits.then(|| (clip(&label, CHOICE_CHARS_MAX), n.to_string()))
+        })
+        .take(CHOICES_MAX)
+        .collect()
 }
 
 /// What was left out of a listing longer than `playlist_limit`.
@@ -423,6 +540,34 @@ async fn autocomplete_list<'a>(
     let choices: Vec<AutocompleteChoice<'a>> = names
         .into_iter()
         .map(|name| AutocompleteChoice::new(name.clone(), name))
+        .collect();
+    CreateAutocompleteResponse::new().set_choices(choices)
+}
+
+/// The songs of the list named in the same command. No choices before a list
+/// is named, or on an error.
+async fn autocomplete_song<'a>(
+    ctx: poise::ApplicationContext<'_, Data, Error>,
+    partial: &'a str,
+) -> CreateAutocompleteResponse<'a> {
+    let name = ctx
+        .args
+        .iter()
+        .find_map(|option| match (option.name, &option.value) {
+            ("name", ResolvedValue::String(name)) => Some(*name),
+            _ => None,
+        });
+    let mut offered = Vec::new();
+    if let (Some(name), Some(pool)) = (name, ctx.data().database_pool.as_ref()) {
+        match Playlist::songs(pool, ctx.interaction.user.id.get() as i64, name).await {
+            Ok(Some((_, songs))) => offered = suggestions(&songs, partial),
+            Ok(None) => {},
+            Err(err) => tracing::warn!("playlist song autocomplete: {err}"),
+        }
+    }
+    let choices: Vec<AutocompleteChoice<'a>> = offered
+        .into_iter()
+        .map(|(label, value)| AutocompleteChoice::new(label, value))
         .collect();
     CreateAutocompleteResponse::new().set_choices(choices)
 }

@@ -281,6 +281,33 @@ pub fn playlist_load_cut(kept: usize, total: usize) -> String {
     )
 }
 
+#[must_use]
+pub fn playlist_removed(title: &str, name: &str) -> String {
+    format!(
+        "🗑️ Removed **{}** from **{}**.",
+        escape(title),
+        escape(name)
+    )
+}
+
+#[must_use]
+pub fn playlist_no_such_song(name: &str) -> String {
+    let name = escape(name);
+    format!("**{name}** has no song like that. `/playlist get` shows what's in it.")
+}
+
+#[must_use]
+pub fn playlist_several_fit(songs: usize, name: &str) -> String {
+    let name = escape(name);
+    format!("That fits {songs} songs in **{name}**. Pick one from the suggestions, or give its number from `/playlist get`.")
+}
+
+#[must_use]
+pub fn playlist_changed(name: &str) -> String {
+    let name = escape(name);
+    format!("**{name}** changed just now, so nothing was removed. Try again.")
+}
+
 pub const PLAYLISTS: &str = "Playlists";
 pub const PLAY_FAILED_BLOCKED_DOMAIN: &str =
     "**is either not allowed in this server or is not supported!** \n\nTo explicitely allow this domain, ask a moderator to run the `/managesources` command. [Click to see a list of supported sources.](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md)";

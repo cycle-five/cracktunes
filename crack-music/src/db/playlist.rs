@@ -293,32 +293,39 @@ impl Playlist {
         let Some(list) = find_in(pool, user, name).await? else {
             return Ok(None);
         };
-        let rows = sqlx::query!(
-            "SELECT m.source_url, m.title, m.track, m.artist, m.album, m.thumbnail, m.duration
-             FROM playlist_track pt
-             JOIN metadata m ON m.id = pt.metadata_id
-             WHERE pt.playlist_id = $1
-             ORDER BY pt.id",
-            list.id
-        )
-        .fetch_all(pool)
-        .await?;
-        let songs = rows
+        let songs = rows_in(pool, list.id)
+            .await?
             .into_iter()
-            .map(|row| SavedSong {
-                link: row.source_url,
-                title: row.title,
-                track: row.track,
-                artist: row.artist,
-                album: row.album,
-                cover: row.thumbnail,
-                duration: u64::try_from(row.duration)
-                    .ok()
-                    .filter(|secs| *secs > 0)
-                    .map(Duration::from_secs),
-            })
+            .map(|(_, song)| song)
             .collect();
         Ok(Some((list, songs)))
+    }
+
+    /// Takes `song` out of the list if it is still the one at `at` (0 is the
+    /// first). `false`: the list changed, and nothing was removed.
+    pub async fn remove(
+        pool: &PgPool,
+        user: i64,
+        name: &str,
+        at: usize,
+        song: &SavedSong,
+    ) -> CrackedResult<bool> {
+        let mut tx = pool.begin().await?;
+        if !lock_user(&mut tx, user).await? {
+            return Ok(false);
+        }
+        let Some(list) = find_in(&mut *tx, user, name).await? else {
+            return Ok(false);
+        };
+        let rows = rows_in(&mut *tx, list.id).await?;
+        let Some((row, _)) = rows.get(at).filter(|(_, held)| held == song) else {
+            return Ok(false);
+        };
+        sqlx::query!("DELETE FROM playlist_track WHERE id = $1", *row)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// The deleted list, or `None` if there was none by that name.
@@ -346,6 +353,39 @@ impl Playlist {
         tx.commit().await?;
         Ok(Some(list))
     }
+}
+
+/// A list's songs in its order, each with its `playlist_track` id.
+async fn rows_in(db: impl PgExecutor<'_>, list: i32) -> CrackedResult<Vec<(i32, SavedSong)>> {
+    let rows = sqlx::query!(
+        "SELECT pt.id, m.source_url, m.title, m.track, m.artist, m.album, m.thumbnail, m.duration
+         FROM playlist_track pt
+         JOIN metadata m ON m.id = pt.metadata_id
+         WHERE pt.playlist_id = $1
+         ORDER BY pt.id",
+        list
+    )
+    .fetch_all(db)
+    .await?;
+    let songs = rows
+        .into_iter()
+        .map(|row| {
+            let song = SavedSong {
+                link: row.source_url,
+                title: row.title,
+                track: row.track,
+                artist: row.artist,
+                album: row.album,
+                cover: row.thumbnail,
+                duration: u64::try_from(row.duration)
+                    .ok()
+                    .filter(|secs| *secs > 0)
+                    .map(Duration::from_secs),
+            };
+            (row.id, song)
+        })
+        .collect();
+    Ok(songs)
 }
 
 /// What makes two songs the same: the link, or without one the title and
@@ -1056,5 +1096,74 @@ mod tests {
     async fn adding_nothing_makes_no_list(pool: PgPool) {
         assert_eq!(add(&pool, 1, "Gym", &[]).await, outcome(true, 0, 0));
         assert_eq!(Playlist::find(&pool, 1, "Gym").await.unwrap(), None);
+    }
+
+    /// The row ids of a list, in its order.
+    async fn row_ids(pool: &PgPool, list: i32) -> Vec<i32> {
+        sqlx::query_scalar("SELECT id FROM playlist_track WHERE playlist_id = $1 ORDER BY id")
+            .bind(list)
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn held(pool: &PgPool, user: i64, raw: &str) -> Vec<String> {
+        let (_, songs) = Playlist::songs(pool, user, raw).await.unwrap().unwrap();
+        titles(&songs)
+    }
+
+    #[cfg_attr(
+        not(feature = "db-tests"),
+        ignore = "needs a postgres at DATABASE_URL; enable the db-tests feature"
+    )]
+    #[crack_test_macros::db_test(migrator = "MIGRATOR")]
+    async fn removing_takes_out_that_one(pool: PgPool) {
+        // Repeats within one add are kept.
+        let songs = [video("a"), video("b"), video("a"), video("c")];
+        let list = made(&pool, 1, "Gym", &songs).await;
+        let before = row_ids(&pool, list.id).await;
+        assert!(Playlist::remove(&pool, 1, " gym ", 2, &video("a"))
+            .await
+            .unwrap());
+        assert_eq!(held(&pool, 1, "Gym").await, ["a", "b", "c"]);
+        assert_eq!(
+            row_ids(&pool, list.id).await,
+            [before[0], before[1], before[3]]
+        );
+    }
+
+    #[cfg_attr(
+        not(feature = "db-tests"),
+        ignore = "needs a postgres at DATABASE_URL; enable the db-tests feature"
+    )]
+    #[crack_test_macros::db_test(migrator = "MIGRATOR")]
+    async fn a_song_that_moved_is_not_removed(pool: PgPool) {
+        made(&pool, 1, "Gym", &[video("a"), video("b")]).await;
+        for at in [0, 2] {
+            assert!(!Playlist::remove(&pool, 1, "Gym", at, &video("b"))
+                .await
+                .unwrap());
+        }
+        assert_eq!(held(&pool, 1, "Gym").await, ["a", "b"]);
+    }
+
+    #[cfg_attr(
+        not(feature = "db-tests"),
+        ignore = "needs a postgres at DATABASE_URL; enable the db-tests feature"
+    )]
+    #[crack_test_macros::db_test(migrator = "MIGRATOR")]
+    async fn nobody_removes_from_another_persons_list(pool: PgPool) {
+        made(&pool, 1, "Gym", &[video("a")]).await;
+        // No user row, then a user with no such list.
+        assert!(!Playlist::remove(&pool, 2, "Gym", 0, &video("a"))
+            .await
+            .unwrap());
+        User::insert_or_update_user(&pool, 2, "listener2".into())
+            .await
+            .unwrap();
+        assert!(!Playlist::remove(&pool, 2, "Gym", 0, &video("a"))
+            .await
+            .unwrap());
+        assert_eq!(held(&pool, 1, "Gym").await, ["a"]);
     }
 }

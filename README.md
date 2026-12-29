@@ -44,9 +44,10 @@ or what its `song` option finds (a search, or a link to a song, album or
 playlist), or all of another of your lists (`playlist`), and skips songs the
 list already has. `loadspotify` saves a Spotify playlist, album or track the
 same way. A new name makes the list. `create`, `list`, `get` and `delete`
-manage lists, and `play` queues one. Lists are private, only you see the
-replies, and they follow your account across servers. `addto` and
-`loadspotify` take at most 300 songs from a link, and `play` queues at most
+manage lists, `remove` takes one song out of a list (give its number from `get`,
+or words from its title or artist), and `play` queues one. Lists are private,
+only you see the replies, and they follow your account across servers. `addto`
+and `loadspotify` take at most 300 songs from a link, and `play` queues at most
 300 songs at a time, unless the bot's owner sets `playlist_limit`. Needs
 `DATABASE_URL`.
 

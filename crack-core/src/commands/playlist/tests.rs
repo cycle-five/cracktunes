@@ -1,11 +1,13 @@
 use super::{
-    added_reply, cut_reply, list_line, matching, notes, playlist, song_found, song_line,
-    song_lines, songs_of, title_of, youtube_songs, Cut, Gathered,
+    added_reply, cut_reply, list_line, matching, notes, pick, playlist, song_found, song_line,
+    song_lines, songs_of, suggestions, title_of, youtube_songs, Cut, Gathered, Pick,
 };
 use crate::db::playlist::{Added, PlaylistSummary, SavedSong};
 use crate::messaging::messages::{
-    playlist_added, playlist_already, playlist_created, playlist_deleted, playlist_load_cut,
-    playlist_loaded, playlist_made_and_added, playlist_no_songs, playlist_taken, playlist_unknown,
+    playlist_added, playlist_already, playlist_changed, playlist_created, playlist_deleted,
+    playlist_load_cut, playlist_loaded, playlist_made_and_added, playlist_no_songs,
+    playlist_no_such_song, playlist_removed, playlist_several_fit, playlist_taken,
+    playlist_unknown,
 };
 use crack_testing::ResolvedTrack;
 use crack_types::{Hint, QueryType};
@@ -42,7 +44,8 @@ fn it_registers_every_subcommand() {
             "get",
             "list",
             "loadspotify",
-            "play"
+            "play",
+            "remove"
         ]
     );
     for sub in &command.subcommands {
@@ -54,7 +57,8 @@ fn it_registers_every_subcommand() {
             .any(|p| p.name == "name" && p.autocomplete_callback.is_some());
         assert_eq!(
             completes,
-            ["addto", "delete", "get", "loadspotify", "play"].contains(&sub.name.as_ref()),
+            ["addto", "delete", "get", "loadspotify", "play", "remove"]
+                .contains(&sub.name.as_ref()),
             "{}",
             sub.name
         );
@@ -417,5 +421,164 @@ fn a_link_already_read_keeps_its_own_link_or_the_typed_one() {
     assert_eq!(
         read(Some("https://example.com/own")),
         ["https://example.com/own"]
+    );
+}
+
+/// `remove` takes both, and completes both.
+#[test]
+fn remove_takes_a_name_and_a_song() {
+    let command = playlist();
+    let remove = command
+        .subcommands
+        .iter()
+        .find(|c| c.name == "remove")
+        .unwrap();
+    let params: Vec<(&str, bool, bool)> = remove
+        .parameters
+        .iter()
+        .map(|p| {
+            (
+                p.name.as_ref(),
+                p.required,
+                p.autocomplete_callback.is_some(),
+            )
+        })
+        .collect();
+    assert_eq!(params, [("name", true, true), ("song", true, true)]);
+}
+
+fn titled(title: &str, artist: Option<&str>) -> SavedSong {
+    SavedSong::from_playing(&AuxMetadata {
+        title: Some(title.to_owned()),
+        artist: artist.map(str::to_owned),
+        source_url: Some(format!("https://example.com/{}", title.replace(' ', "_"))),
+        ..AuxMetadata::default()
+    })
+    .expect("a lasting link")
+}
+
+fn titled_all(titles: &[&str]) -> Vec<SavedSong> {
+    titles.iter().map(|title| titled(title, None)).collect()
+}
+
+#[test]
+fn a_number_is_a_place_counted_from_one() {
+    let songs = titled_all(&["3", "Two", "Three"]);
+    assert_eq!(pick(&songs, "1"), Pick::One(0));
+    assert_eq!(pick(&songs, " 3 "), Pick::One(2));
+    assert_eq!(pick(&songs, "4"), Pick::None);
+}
+
+#[test]
+fn a_number_with_no_such_place_is_read_as_words() {
+    let songs = titled_all(&["Intro", "1999"]);
+    assert_eq!(pick(&songs, "1999"), Pick::One(1));
+    assert_eq!(pick(&songs, "0"), Pick::None);
+}
+
+#[test]
+fn words_match_the_title_or_artist_whatever_the_case() {
+    let songs = [titled("Intro", None), titled("Creep", Some("Radiohead"))];
+    assert_eq!(pick(&songs, "REE"), Pick::One(1));
+    assert_eq!(pick(&songs, "radio"), Pick::One(1));
+    assert_eq!(pick(&songs, "Radiohead Creep"), Pick::One(1));
+}
+
+#[test]
+fn an_exact_title_wins_over_a_partial_one() {
+    let songs = titled_all(&["Bad Romance", "bad", "Too Bad"]);
+    assert_eq!(pick(&songs, "Bad"), Pick::One(1));
+}
+
+/// A Spotify song is shown as `Artist - Track`: its track name is its title.
+#[test]
+fn a_track_name_counts_as_an_exact_title() {
+    let songs = [
+        SavedSong::from_hint(&hint("Bad Romance", None)),
+        SavedSong::from_hint(&Hint {
+            artists: vec!["Michael Jackson".into()],
+            ..hint("Bad", None)
+        }),
+    ];
+    assert_eq!(pick(&songs, "bad"), Pick::One(1));
+}
+
+#[test]
+fn several_songs_that_fit_are_counted() {
+    let songs = titled_all(&["Bad Romance", "Too Bad", "Good"]);
+    assert_eq!(pick(&songs, "bad"), Pick::Many(2));
+    let two_exact = [titled("Bad", Some("A")), titled("Bad", Some("B"))];
+    assert_eq!(pick(&two_exact, "bad"), Pick::Many(2));
+}
+
+#[test]
+fn repeats_of_one_song_give_the_first() {
+    let songs = titled_all(&["Other", "Again", "Again"]);
+    assert_eq!(pick(&songs, "again"), Pick::One(1));
+}
+
+#[test]
+fn words_that_fit_nothing_pick_nothing() {
+    let songs = titled_all(&["One"]);
+    assert_eq!(pick(&songs, "two"), Pick::None);
+    assert_eq!(pick(&songs, "  "), Pick::None);
+    assert_eq!(pick(&[], "1"), Pick::None);
+}
+
+fn offered(labels: &[(&str, &str)]) -> Vec<(String, String)> {
+    labels
+        .iter()
+        .map(|(label, value)| ((*label).to_owned(), (*value).to_owned()))
+        .collect()
+}
+
+#[test]
+fn suggestions_keep_their_numbers_when_filtered() {
+    let songs = [
+        titled("Intro", None),
+        titled("Creep", Some("Radiohead")),
+        titled("*Creeping*", None),
+    ];
+    assert_eq!(
+        suggestions(&songs, ""),
+        offered(&[("1. Intro", "1"), ("2. Creep", "2"), ("3. *Creeping*", "3")])
+    );
+    assert_eq!(
+        suggestions(&songs, "CREE"),
+        offered(&[("2. Creep", "2"), ("3. *Creeping*", "3")])
+    );
+    assert_eq!(suggestions(&songs, "radio"), offered(&[("2. Creep", "2")]));
+    assert_eq!(suggestions(&songs, "3"), offered(&[("3. *Creeping*", "3")]));
+}
+
+#[test]
+fn suggestions_fit_what_discord_takes() {
+    let many: Vec<SavedSong> = (0..30).map(|i| titled(&format!("s{i}"), None)).collect();
+    assert_eq!(suggestions(&many, "").len(), 25);
+    let long = [titled(&"é".repeat(200), None)];
+    let label = &suggestions(&long, "")[0].0;
+    assert_eq!(label.chars().count(), 100);
+    assert_eq!(*label, format!("1. {}…", "é".repeat(96)));
+}
+
+#[test]
+fn removing_has_its_own_replies() {
+    let (name, title) = ("@n", "*t*");
+    let n = "**\\@n**";
+    assert_eq!(
+        playlist_removed(title, name),
+        format!("🗑️ Removed **\\*t\\*** from {n}.")
+    );
+    assert_eq!(
+        playlist_no_such_song(name),
+        format!("{n} has no song like that. `/playlist get` shows what's in it.")
+    );
+    assert_eq!(
+        playlist_several_fit(3, name),
+        format!("That fits 3 songs in {n}. Pick one from the suggestions, or give its number from `/playlist get`.")
+    );
+    assert_eq!(
+        playlist_changed(name),
+        format!("{n} changed just now, so nothing was removed. Try again.")
     );
 }
