@@ -158,12 +158,20 @@ fn standings(data: &MusicData, guild: GuildId) -> Vec<Standing> {
 fn parked(slot: &SlotGuard) -> Vec<String> {
     match &slot.slot().expect("a queue").at {
         Whereabouts::Parked(songs) => songs.iter().filter_map(|s| s.metadata().title).collect(),
-        Whereabouts::Active(_) => panic!("active"),
+        Whereabouts::Active { .. } => panic!("active"),
     }
 }
 
 fn at(slot: &SlotGuard) -> Option<&Whereabouts> {
     slot.slot().map(|queue| &queue.at)
+}
+
+/// The server the slot is active in.
+fn active_in(slot: &SlotGuard) -> Option<GuildId> {
+    match at(slot)? {
+        Whereabouts::Active { guild, .. } => Some(*guild),
+        Whereabouts::Parked(_) => None,
+    }
 }
 
 /// ANN's slot active in [`HERE`], with BOB's `b0` playing and `songs` of hers
@@ -287,7 +295,7 @@ async fn a_move_stands_when_the_store_will_not_write() {
     store.arm(0);
     load(&data, &mut slot, actor(), THERE).await.unwrap();
     assert_eq!(titles(&data, THERE), ["c0", "a1", "a2"]);
-    assert_eq!(at(&slot), Some(&Whereabouts::Active(THERE)));
+    assert_eq!(active_in(&slot), Some(THERE));
     assert_eq!(store.inner.stored(ANN)[0].guild_id, None);
     drop(slot);
     assert_eq!(data.slots.flush().await, 0);
@@ -300,7 +308,7 @@ async fn a_move_stands_when_the_store_will_not_write() {
         let to = if through == 0 { HERE } else { THERE };
         let moved = move_to(&data, &mut slot, actor(), to, None).await.unwrap();
         assert!(moved.parked.is_none());
-        assert_eq!(at(&slot), Some(&Whereabouts::Active(to)));
+        assert_eq!(active_in(&slot), Some(to));
         assert_eq!(hers(&data, to, &slot).0, ["a1", "a2"]);
     }
 }
@@ -403,7 +411,7 @@ async fn what_happens_while_a_load_writes_loses_and_doubles_nothing() {
 
             let (listed, _) = hers(&data, HERE, &slot);
             assert_eq!(listed, ["a1", "a2"], "{case}");
-            assert_eq!(at(&slot), Some(&Whereabouts::Active(HERE)), "{case}");
+            assert_eq!(active_in(&slot), Some(HERE), "{case}");
         }
     }
 }
@@ -477,7 +485,7 @@ async fn a_move_dropped_while_it_waits_for_the_server_changes_nothing() {
     }
     drop(busy);
     assert_eq!(snapshot(&data, HERE), before);
-    assert_eq!(at(&slot), Some(&Whereabouts::Active(HERE)));
+    assert_eq!(active_in(&slot), Some(HERE));
 }
 
 #[tokio::test]
@@ -518,7 +526,7 @@ async fn a_load_dropped_while_it_writes_keeps_the_ready_songs_only() {
         _ = gate.entered => {},
     }
     assert_eq!(titles(&data, HERE), ["b0", "a1"]);
-    assert_eq!(at(&slot), Some(&Whereabouts::Active(HERE)));
+    assert_eq!(active_in(&slot), Some(HERE));
 }
 
 #[tokio::test]
@@ -566,7 +574,7 @@ async fn load_puts_the_songs_down_and_the_queue_is_active_there() {
     let put = load(&data, &mut slot, actor(), THERE).await.unwrap();
     assert_eq!((put.ready, put.loading.len()), (2, 0));
     assert_eq!(titles(&data, THERE), ["c0", "a1", "a2"]);
-    assert_eq!(at(&slot), Some(&Whereabouts::Active(THERE)));
+    assert_eq!(active_in(&slot), Some(THERE));
     assert_eq!(store.inner.stored(ANN)[0].guild_id, Some(THERE));
     let again = load(&data, &mut slot, actor(), HERE).await.unwrap_err();
     assert_eq!(again.to_string(), SHELF_SLOT_BUSY);
@@ -598,7 +606,7 @@ async fn move_to_saves_and_loads() {
     assert_eq!(put.put.ready, 2);
     assert_eq!(titles(&data, THERE), ["a1", "a2"]);
     assert_eq!(titles(&data, HERE), ["b0", "a1", "a2"]);
-    assert_eq!(at(&slot), Some(&Whereabouts::Active(THERE)));
+    assert_eq!(active_in(&slot), Some(THERE));
     // Where it already is, nothing moves.
     let put = move_to(&data, &mut slot, actor(), THERE, None)
         .await
@@ -655,7 +663,7 @@ async fn a_game_refuses_every_move_and_nothing_changes() {
     let failed = reclaim(&data, ANN, actor(), HERE).await.unwrap_err();
     assert!(refused(&failed));
     assert_eq!(snapshot(&data, HERE), before);
-    assert_eq!(at(&slot), Some(&Whereabouts::Active(HERE)));
+    assert_eq!(active_in(&slot), Some(HERE));
     data.release_playback(HERE);
 
     save(&data, &mut slot, actor(), None).await.unwrap();
@@ -694,7 +702,7 @@ async fn two_moves_of_one_person_take_turns() {
     let (first, second) = tokio::join!(to(THERE), to(GuildId::new(3)));
     assert_eq!((first.unwrap(), second.unwrap()), (2, 2));
     let slot = data.slots.open(ANN).await.unwrap();
-    let Some(Whereabouts::Active(last)) = at(&slot) else {
+    let Some(last) = active_in(&slot) else {
         panic!("not active");
     };
     let all: usize = [HERE, THERE, GuildId::new(3)]
@@ -706,5 +714,5 @@ async fn two_moves_of_one_person_take_turns() {
                 .count()
         })
         .sum();
-    assert_eq!((all, titles(&data, *last).len()), (2, 3));
+    assert_eq!((all, titles(&data, last).len()), (2, 3));
 }

@@ -173,6 +173,8 @@ struct Queue {
     name: Option<String>,
     songs: Vec<Kept>,
     active: Option<usize>,
+    /// While active: the songs it took to get there.
+    last: Vec<Kept>,
 }
 
 /// Prints how a run got where it failed.
@@ -462,6 +464,7 @@ impl World {
                 name: None,
                 songs: Vec::new(),
                 active: Some(g),
+                last: Vec::new(),
             },
         );
         self.trim(p);
@@ -824,6 +827,7 @@ impl World {
 
         let songs = std::mem::take(&mut self.shelves[p][0].songs);
         self.shelves[p][0].active = Some(g);
+        self.shelves[p][0].last.clone_from(&songs);
         let linked = songs.iter().filter(|s| s.linked).count();
         assert_eq!(
             (put.ready, put.loading.len()),
@@ -1024,6 +1028,7 @@ impl World {
                         name: Some("new".into()),
                         songs: Vec::new(),
                         active: None,
+                        last: Vec::new(),
                     },
                 );
                 "create"
@@ -1234,25 +1239,37 @@ impl World {
     async fn check_shelves(&self) {
         for p in 0..PEOPLE {
             let slot = self.open(p).await;
+            let kept = |songs: &[SavedSong]| -> Vec<Kept> {
+                songs
+                    .iter()
+                    .map(|s| Kept {
+                        name: s.metadata().title.expect("titled"),
+                        linked: s.metadata().source_url.is_some(),
+                    })
+                    .collect()
+            };
             let real: Vec<_> = slot
                 .queues()
                 .map(|q| {
                     let (songs, active) = match &q.at {
-                        Whereabouts::Active(g) => (Vec::new(), Some(g.get() as usize - 1)),
-                        Whereabouts::Parked(songs) => {
-                            let kept = songs.iter().map(|s| Kept {
-                                name: s.metadata().title.expect("titled"),
-                                linked: s.metadata().source_url.is_some(),
-                            });
-                            (kept.collect(), None)
+                        Whereabouts::Active { guild, last } => {
+                            (kept(last), Some(guild.get() as usize - 1))
                         },
+                        Whereabouts::Parked(songs) => (kept(songs), None),
                     };
                     (q.id, q.name.clone(), songs, active)
                 })
                 .collect();
             let model: Vec<_> = self.shelves[p]
                 .iter()
-                .map(|q| (q.id, q.name.clone(), q.songs.clone(), q.active))
+                .map(|q| {
+                    let songs = if q.active.is_some() {
+                        &q.last
+                    } else {
+                        &q.songs
+                    };
+                    (q.id, q.name.clone(), songs.clone(), q.active)
+                })
                 .collect();
             assert_eq!(real, model, "the shelf of {p}");
             assert!(real.len() <= self.limit);

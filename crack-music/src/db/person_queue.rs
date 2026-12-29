@@ -111,12 +111,8 @@ mod tests {
 
     /// A shelf that stores as `rows`, which may have one active queue in front.
     fn shelf_of(owner: UserId, rows: &[StoredQueue]) -> Shelf {
-        let mut front = rows.to_vec();
-        let active = front.first().and_then(|q| q.guild_id);
-        if active.is_some() {
-            front[0].songs = vec![song("taken")];
-        }
-        let mut shelf = Shelf::from_stored(owner, 5, front);
+        let active = rows.first().and_then(|q| q.guild_id);
+        let mut shelf = Shelf::from_stored(owner, 5, rows.to_vec());
         if let Some(guild) = active {
             shelf.take(guild).unwrap();
         }
@@ -132,7 +128,7 @@ mod tests {
         let store = PgShelfStore::new(pool);
         assert_eq!(store.load(ME).await.unwrap(), vec![]);
         let rows = vec![
-            queue(Some("now"), &[], Some(HERE)),
+            queue(Some("now"), &["taken"], Some(HERE)),
             queue(None, &["b", "a"], None),
             queue(Some("old"), &[], None),
         ];
@@ -263,7 +259,11 @@ mod tests {
         let guard = slots.open(ME).await.unwrap();
         let slot = guard.slot().expect("held");
         assert_eq!((slot.id, slot.name.as_deref()), (id, Some("mine")));
-        assert_eq!(slot.at, Whereabouts::Active(HERE));
+        let at = Whereabouts::Active {
+            guild: HERE,
+            last: vec![song("a")],
+        };
+        assert_eq!(slot.at, at);
         let stored = store.load(ME).await.unwrap();
         assert_eq!((stored[0].id, stored[0].guild_id), (id, Some(HERE)));
     }
