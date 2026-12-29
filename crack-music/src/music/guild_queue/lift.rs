@@ -24,6 +24,25 @@ pub struct Lifted {
     pub stayed: usize,
 }
 
+/// What [`GuildQueue::copy`] marked, and what each was before.
+#[derive(Debug)]
+pub(crate) struct Marks {
+    set: Standing,
+    former: Vec<(Uuid, Standing)>,
+}
+
+/// The entries of an image that was ended, kept to be put back.
+pub(crate) struct Ended {
+    items: Vec<Item>,
+    label: String,
+}
+
+impl Ended {
+    pub(crate) fn len(&self) -> usize {
+        self.items.len()
+    }
+}
+
 /// What putting songs into a queue made.
 #[derive(Debug, Default)]
 pub struct PutDown {
@@ -31,6 +50,8 @@ pub struct PutDown {
     pub ready: usize,
     /// The places held for the others, each with what to look up for it.
     pub loading: Vec<(Reservation, QueryType)>,
+    /// Every entry added, ready or held, in order.
+    pub added: Vec<Uuid>,
 }
 
 impl Item {
@@ -88,14 +109,16 @@ impl GuildQueue {
 
     /// Mark what [`Self::lift`] would take as an image, and give every entry
     /// of `owner`'s image the newer lock; also the entries that changed.
-    pub(crate) fn copy(&self, owner: UserId, locked: bool) -> (Lifted, Vec<QueueEntry>) {
+    pub(crate) fn copy(&self, owner: UserId, locked: bool) -> (Lifted, Vec<QueueEntry>, Marks) {
         let mut st = self.st();
         let image = Standing::Image { locked };
         let mut copied = Lifted::default();
         let mut marked = Vec::new();
+        let mut former = Vec::new();
         for item in &mut st.entries {
             let theirs = item.entry.requester == Some(Requester::User(owner));
             if theirs && item.entry.standing == (Standing::Image { locked: !locked }) {
+                former.push((item.entry.id, item.entry.standing));
                 item.entry.standing = image;
                 marked.push(item.entry.clone());
             }
@@ -108,17 +131,34 @@ impl GuildQueue {
             match item.song() {
                 Some(song) => {
                     copied.songs.push(song);
+                    former.push((item.entry.id, item.entry.standing));
                     item.entry.standing = image;
                     marked.push(item.entry.clone());
                 },
                 None => copied.stayed += 1,
             }
         }
-        (copied, marked)
+        (copied, marked, Marks { set: image, former })
     }
 
-    /// Remove the waiting entries of `owner`'s image; returns them.
-    pub(crate) fn end_image(&self, owner: UserId) -> Vec<QueueEntry> {
+    /// Give back what [`Self::copy`] marked, where it is still marked; returns
+    /// the entries that changed.
+    pub(crate) fn unmark(&self, marks: Marks) -> Vec<QueueEntry> {
+        let mut st = self.st();
+        let mut changed = Vec::new();
+        for (id, former) in marks.former {
+            let item = st.entries.iter_mut().find(|i| i.entry.id == id);
+            if let Some(item) = item.filter(|i| i.entry.standing == marks.set) {
+                item.entry.standing = former;
+                changed.push(item.entry.clone());
+            }
+        }
+        changed
+    }
+
+    /// Remove the waiting entries of `owner`'s image; returns them, and what
+    /// it takes to put them back.
+    pub(crate) fn end_image(&self, owner: UserId) -> (Vec<QueueEntry>, Ended) {
         let mut st = self.st();
         let gone: Vec<QueueEntry> = st
             .waiting_of(owner)
@@ -127,8 +167,66 @@ impl GuildQueue {
             .filter(|entry| matches!(entry.standing, Standing::Image { .. }))
             .cloned()
             .collect();
+        let mut ended = Ended {
+            items: Vec::with_capacity(gone.len()),
+            label: String::new(),
+        };
+        for entry in &gone {
+            let Some(item) = st.entries.iter().find(|i| i.entry.id == entry.id) else {
+                continue;
+            };
+            if ended.label.is_empty() {
+                let block = st.blocks.iter().find(|b| b.id == item.block);
+                ended.label = block.map(|b| b.label.clone()).unwrap_or_default();
+            }
+            ended.items.push(Item {
+                entry: item.entry.clone(),
+                block: item.block,
+                link: item.link.clone(),
+                warm: None,
+                reserved_at: item.reserved_at,
+                asked: item.asked.clone(),
+            });
+        }
         self.take_waiting(&mut st, &gone);
-        gone
+        (gone, ended)
+    }
+
+    /// Put an ended image back, as one block at the back with the same ids, so
+    /// a lookup under way still fills its place. Returns the entries.
+    pub(crate) fn restore_image(&self, owner: UserId, ended: Ended) -> Vec<QueueEntry> {
+        let Ended { mut items, label } = ended;
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let block = Uuid::new_v4();
+        for item in &mut items {
+            item.block = block;
+        }
+        let added = items.iter().map(|i| i.entry.clone()).collect();
+        let mut st = self.st();
+        st.blocks.push(Block::new(
+            block,
+            Requester::User(owner),
+            label,
+            false,
+            true,
+        ));
+        st.entries.extend(items);
+        st.sync_turns();
+        self.reconcile(&mut st, None);
+        added
+    }
+
+    /// Remove the entries `ids`, one that is playing included; returns those
+    /// that were there.
+    pub(crate) fn take_back(&self, ids: &[Uuid]) -> Vec<QueueEntry> {
+        // Latest first, so that removing the front starts none of the others.
+        ids.iter()
+            .rev()
+            .filter_map(|&id| self.remove_by_id(id))
+            .map(|(entry, _)| entry)
+            .collect()
     }
 
     /// Remove `gone`, none of them playing, given in play order.
@@ -196,7 +294,8 @@ impl GuildQueue {
         if items.is_empty() {
             return (put, Vec::new());
         }
-        let added = items.iter().map(|i| i.entry.clone()).collect();
+        let added: Vec<QueueEntry> = items.iter().map(|i| i.entry.clone()).collect();
+        put.added = added.iter().map(|e| e.id).collect();
         let mut st = self.st();
         st.blocks
             .push(Block::new(block, requester, label.to_owned(), false, true));

@@ -10,6 +10,7 @@ pub mod held;
 pub mod lavalink;
 pub mod lease;
 pub mod lookup;
+pub mod moves;
 pub mod ops;
 pub mod pace;
 pub mod perms;

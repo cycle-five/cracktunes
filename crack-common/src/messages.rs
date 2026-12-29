@@ -110,6 +110,8 @@ pub const OP_TRACK_PLAYING: &str = "That track is playing";
 pub const QUEUE_LOCKED_PREFIX: &str = "That's ";
 pub const QUEUE_LOCKED_SUFFIX: &str = "'s queue, and it's locked here.";
 pub const QUEUE_LOCKED_UNNAMED: &str = "That's someone's queue, and it's locked here.";
+/// What a block of songs brought from a person's queue is called.
+pub const SAVED_QUEUE_LABEL: &str = "Saved queue";
 pub const SHELF_SLOT_BUSY: &str = "Your current queue is still in use.";
 pub const SHELF_NO_SUCH_QUEUE: &str = "You don't have that queue.";
 pub const SHELF_NOT_PARKED: &str = "You have no saved queue like that to change.";

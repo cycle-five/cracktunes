@@ -87,6 +87,10 @@ pub struct NothingActive;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NothingParked;
 
+/// The queue in the slot is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotBusy;
+
 /// [`Shelf::create`]: the limit is one queue, and it is active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NoRoom;
@@ -126,6 +130,7 @@ refusal! {
     NothingActive(_refused) => SHELF_NOTHING_ACTIVE;
     NothingParked(_refused) => SHELF_NOTHING_PARKED;
     NoRoom(_refused) => SHELF_NO_ROOM;
+    SlotBusy(_refused) => SHELF_SLOT_BUSY;
 }
 
 /// One person's queues. The front is the slot; the others are parked, newest
@@ -224,6 +229,41 @@ impl Shelf {
             id,
             fell_off: self.queues.split_off(over).into(),
         })
+    }
+
+    /// Start a queue in front that is active in `guild` at once, for songs
+    /// that go straight into the server's list. A parked queue in the slot
+    /// moves back.
+    ///
+    /// # Errors
+    ///
+    /// [`SlotBusy`] when the slot is active.
+    pub fn start(&mut self, name: Option<String>, guild: GuildId) -> Result<Created, SlotBusy> {
+        if self.slot_active() {
+            return Err(SlotBusy);
+        }
+        let id = Uuid::new_v4();
+        self.queues.push_front(PersonQueue {
+            id,
+            name,
+            at: Whereabouts::Active(guild),
+        });
+        // The limit is at least one, so the new queue stays.
+        let over = self.limit.min(self.queues.len());
+        Ok(Created {
+            id,
+            fell_off: self.queues.split_off(over).into(),
+        })
+    }
+
+    /// The active queue's last song has gone: the queue is gone, and the next
+    /// one takes the slot, parked.
+    ///
+    /// # Errors
+    ///
+    /// [`NothingActive`] when the slot is not active.
+    pub fn used_up(&mut self) -> Result<(), NothingActive> {
+        self.park(Vec::new())
     }
 
     /// `false`: there is no such queue.
@@ -532,8 +572,8 @@ pub use memory::MemoryShelfStore;
 mod tests {
     use super::ShelfStore;
     use super::{
-        Created, MemoryShelfStore, NoRoom, NotParked, NothingActive, NothingParked, Shelf, Slots,
-        StoredQueue, SwitchRefused, Whereabouts, QUEUE_LIMIT,
+        Created, MemoryShelfStore, NoRoom, NotParked, NothingActive, NothingParked, Shelf,
+        SlotBusy, Slots, StoredQueue, SwitchRefused, Whereabouts, QUEUE_LIMIT,
     };
     use crate::saved_song::SavedSong;
     use crack_common::{
@@ -777,6 +817,42 @@ mod tests {
         assert_eq!(ids(&shelf), [id, made[3]]);
         let fallen: Vec<Uuid> = fell_off.iter().map(|q| q.id).collect();
         assert_eq!(fallen, [made[2], made[1], made[0]]);
+    }
+
+    #[test]
+    fn a_started_queue_is_active_in_front_and_the_parked_one_moves_back() {
+        for limit in LIMITS {
+            let mut shelf = Shelf::new(ME, limit);
+            let old = shelf.create(Some("old".into())).unwrap().id;
+            shelf.add(old, songs(&["a"])).unwrap();
+            let Created { id, fell_off } = shelf.start(Some("new".into()), HERE).unwrap();
+            assert_eq!(shelf.slot().unwrap().id, id);
+            assert_eq!(shelf.slot().unwrap().at, Whereabouts::Active(HERE));
+            let fallen: Vec<Uuid> = fell_off.iter().map(|q| q.id).collect();
+            if limit == 1 {
+                assert_eq!(fallen, [old]);
+                assert_eq!(ids(&shelf), [id]);
+            } else {
+                assert_eq!(fallen, Vec::<Uuid>::new());
+                assert_eq!(ids(&shelf), [id, old]);
+                assert_eq!(parked(&shelf, old), songs(&["a"]));
+            }
+            let before = shelf.clone();
+            assert_eq!(shelf.start(None, HERE), Err(SlotBusy));
+            assert_eq!(shelf, before);
+        }
+    }
+
+    #[test]
+    fn a_used_up_queue_gives_the_slot_to_the_next_one() {
+        let (mut shelf, first) = active(2);
+        let second = shelf.create(None).unwrap().id;
+        assert_eq!(shelf.used_up(), Ok(()));
+        assert_eq!(ids(&shelf), [second]);
+        assert_eq!(parked(&shelf, second), vec![]);
+        assert_ne!(first, second);
+        assert_eq!(shelf.used_up(), Err(NothingActive));
+        assert_eq!(ids(&shelf), [second]);
     }
 
     fn slots() -> (Arc<MemoryShelfStore>, Slots) {

@@ -246,6 +246,27 @@ impl crate::music::MusicData {
             return Err(CrackedError::GameInProgress);
         }
 
+        let exclusion = self.exclusion(guild_id).await;
+        // The caller holding the guard may have started a game while we waited.
+        if !self.playback_owner(guild_id).allows_queue_access(as_) {
+            return Err(CrackedError::GameInProgress);
+        }
+        Ok(self.guard_of(guild_id, actor, exclusion))
+    }
+
+    /// The guild's lease whoever owns playback, only to give back what was
+    /// just taken out of its list: a game that starts in between must not
+    /// lose it.
+    pub(crate) async fn lock_queue_to_undo(
+        &self,
+        guild_id: GuildId,
+        actor: crate::music::audit::Actor,
+    ) -> QueueGuard {
+        let exclusion = self.exclusion(guild_id).await;
+        self.guard_of(guild_id, actor, exclusion)
+    }
+
+    async fn exclusion(&self, guild_id: GuildId) -> OwnedMutexGuard<()> {
         // 🪤 The `.clone()` matters: a dashmap reference held across the await
         // below deadlocks the shard. Cloning the Arc lets the entry ref drop at
         // the end of this statement.
@@ -255,21 +276,25 @@ impl crate::music::MusicData {
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone();
 
-        let exclusion = lock.lock_owned().await;
-        // The caller holding the guard may have started a game while we waited.
-        if !self.playback_owner(guild_id).allows_queue_access(as_) {
-            return Err(CrackedError::GameInProgress);
-        }
+        lock.lock_owned().await
+    }
+
+    fn guard_of(
+        &self,
+        guild_id: GuildId,
+        actor: crate::music::audit::Actor,
+        exclusion: OwnedMutexGuard<()>,
+    ) -> QueueGuard {
         let queue = self.queues.get(guild_id);
         queue.set_game(self.playback_owner(guild_id) == PlaybackOwner::Game);
-        Ok(QueueGuard {
+        QueueGuard {
             guild_id,
             actor,
             queue,
             voice: self.voices.of(guild_id),
             audit_tx: self.audit_tx.clone(),
             _exclusion: exclusion,
-        })
+        }
     }
 }
 
