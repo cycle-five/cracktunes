@@ -810,7 +810,7 @@ impl GuildQueue {
     }
 
     /// Hold a place for a track still being resolved: a new block of its own
-    /// owned by `owner`, labelled as `held` is, with one pending entry at the
+    /// owned by `turn`'s owner, labelled as `held` is, with one pending entry at the
     /// back or in the `Next` slot. The block is not `loading` (the spec's
     /// draft said it was): a one-track block has nothing more to load, and a
     /// loading flag would keep the block alive after the entry is removed or
@@ -844,7 +844,7 @@ impl GuildQueue {
     }
 
     /// Hold a place for every track of a list still being resolved: one new
-    /// block labelled `label` owned by `owner`, with one pending entry per
+    /// block labelled `label` owned by `turn`'s owner, with one pending entry per
     /// element of `held` (shown as it says), together and in order: at the
     /// back, or where [`reserve_on`](Self::reserve_on) puts a `Next` place. Every
     /// reservation is at `at`, in the same block; each gives its place up

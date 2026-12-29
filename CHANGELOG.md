@@ -10,6 +10,14 @@ checks both.
 
 ## Unreleased
 
+### Added
+
+- `/auditlog` has four more kinds of change to filter by: Lift (someone's
+  waiting songs taken out of the queue), Image (a copy of them left in the
+  server), End image (that copy removed) and Put down (songs put into a queue).
+  They are for queues that will follow people between servers, and nothing
+  records them yet.
+
 ### Fixed
 
 - In round-robin mode, `/remove` with a range now removes the songs that
