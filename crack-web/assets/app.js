@@ -156,6 +156,7 @@
     else if (result === "not_allowed") say("Join the bot's voice channel to reorder.");
     else if (result === "game_in_progress") say("An Aux Anonymous game is on — the queue is locked.");
     else if (result === "not_playing") say("Nothing is playing.");
+    else if (result === "locked") say(body.message);
     else if (status) say(`That did not work (${status}).`);
     // The answer's view is read after the move. Never keep an order the
     // server did not accept; if another drag began meanwhile, it waits.

@@ -524,12 +524,13 @@ pub async fn drain_after_current(guard: &QueueGuard, count: usize) {
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild. That is what makes forgetting a `GP_BLOCKED_COMMANDS` entry a worse
 /// error message rather than a corrupted `/gp` round.
-pub async fn shuffle_behind_current(guard: &QueueGuard) {
+pub async fn shuffle_behind_current(guard: &QueueGuard) -> usize {
     // Fewer than two upcoming tracks cannot be reordered, and are not recorded.
     let count = guard.queue().shuffle_upcoming();
     if count >= 2 {
         guard.record(Action::Shuffle { count }).await;
     }
+    count
 }
 
 /// Move a track from one queue index to another. Used by `/movesong`.

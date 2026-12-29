@@ -148,7 +148,7 @@ pub async fn active_guilds(data: &MusicData) -> Vec<(GuildId, ChannelId)> {
 }
 
 /// Why a move was not made.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MoveRefused {
     /// The bot is not connected in this guild.
     NotPlaying,
@@ -158,6 +158,8 @@ pub enum MoveRefused {
     Absent,
     /// That track is the one playing; only upcoming tracks move.
     NowPlaying,
+    /// That track is part of a locked image. `name`: its owner's, when known.
+    Locked { name: Option<String> },
 }
 
 /// Move a track by id. The queue messages in Discord are refreshed in the
@@ -194,6 +196,7 @@ pub async fn move_by_id(
         Err(ops::OpRefused::NotConnected) => Err(MoveRefused::NotPlaying),
         Err(ops::OpRefused::Absent) => Err(MoveRefused::Absent),
         Err(ops::OpRefused::NowPlaying) => Err(MoveRefused::NowPlaying),
+        Err(ops::OpRefused::Locked { name, .. }) => Err(MoveRefused::Locked { name }),
         Err(other) => {
             tracing::warn!("dashboard move refused: {other:?}");
             Err(MoveRefused::NotPlaying)

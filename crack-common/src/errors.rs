@@ -269,7 +269,7 @@ impl Display for CrackedError {
             Self::PoisonError(err) => f.write_str(&format!("{err}")),
             Self::QueueEmpty => f.write_str(QUEUE_IS_EMPTY),
             Self::QueueLocked { owner: Some(name) } => f.write_fmt(format_args!(
-                "{QUEUE_LOCKED_PREFIX}{}{QUEUE_LOCKED_SUFFIX}",
+                "{QUEUE_LOCKED_PREFIX}**{}**{QUEUE_LOCKED_SUFFIX}",
                 crate::format::escape(name)
             )),
             Self::QueueLocked { owner: None } => f.write_str(QUEUE_LOCKED_UNNAMED),

@@ -134,7 +134,9 @@ pub enum ActionChoice {
     Leave,
     Lift,
     Image,
+    #[name = "End image"]
     EndImage,
+    #[name = "Put down"]
     PutDown,
 }
 
@@ -300,6 +302,14 @@ mod test {
         for (c, a) in pairs {
             assert_eq!(c.name(), a.name());
         }
+    }
+
+    #[test]
+    fn choices_are_shown_in_plain_words() {
+        use poise::ChoiceParameter;
+        assert_eq!(ActionChoice::EndImage.name(), "end_image");
+        assert_eq!(ChoiceParameter::name(&ActionChoice::EndImage), "End image");
+        assert_eq!(ChoiceParameter::name(&ActionChoice::PutDown), "Put down");
     }
 
     #[test]

@@ -227,7 +227,7 @@ impl Backend for FakeBackend {
         // A real move takes a moment (the queue lease, the call lock): long
         // enough for anything the routes set going early to run first.
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        let result = *self.move_result.lock().unwrap();
+        let result = self.move_result.lock().unwrap().clone();
         if result.is_ok() {
             if let Some(v) = self.view_after_move.lock().unwrap().take() {
                 *self.view.lock().unwrap() = v;

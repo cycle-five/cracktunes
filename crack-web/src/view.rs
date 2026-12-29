@@ -125,11 +125,19 @@ pub struct MoveRequest {
 #[derive(Debug, Serialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum MoveResult {
-    Moved { view: QueueView },
-    Conflict { view: QueueView },
+    Moved {
+        view: QueueView,
+    },
+    Conflict {
+        view: QueueView,
+    },
     NotAllowed,
     GameInProgress,
     NotPlaying,
+    /// The track is in a locked queue; `message` says whose.
+    Locked {
+        message: String,
+    },
 }
 
 /// A change token for the queue's order: the ids, in order, hashed.

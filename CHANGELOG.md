@@ -10,6 +10,11 @@ checks both.
 
 ## Unreleased
 
+### Fixed
+
+- In round-robin mode, `/remove` with a range now removes the songs that
+  `/queue` shows at those numbers.
+
 ## v0.65.0 (2026-12-28)
 
 ### Added

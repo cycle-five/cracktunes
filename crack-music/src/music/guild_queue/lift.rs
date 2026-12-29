@@ -350,23 +350,20 @@ mod tests {
 
     #[tokio::test]
     async fn lift_takes_songs_in_the_order_they_would_play() {
-        for (mode, want) in [
-            (PlayMode::Linear, ["a1", "a2", "a3"]),
-            (PlayMode::RoundRobin, ["a2", "a1", "a3"]),
-        ] {
-            let (data, _rx) = server(mode);
-            let g = guard(&data).await;
-            add(&g, BOB, "playing").await;
-            add(&g, ANN, "a1").await;
-            add(&g, ANN, "a2").await;
-            add(&g, ANN, "a3").await;
-            // Ann plays her second song first.
-            queue::move_track(&g, 2, 1).await;
-            let order: Vec<String> = titles(&data).into_iter().skip(1).collect();
-            let lifted = queue::lift(&g, ANN).await;
-            assert_eq!(song_titles(&lifted.songs), order, "{mode}");
-            assert_eq!(order.len(), want.len());
-        }
+        let (data, _rx) = server(PlayMode::RoundRobin);
+        let g = guard(&data).await;
+        add(&g, UserId::new(300), "c0").await;
+        add(&g, BOB, "b1").await;
+        add(&g, BOB, "b2").await;
+        add(&g, ANN, "x").await;
+        add(&g, ANN, "y").await;
+        // Ann's `x` into Bob's block, in front of `b2`: stored before `y`,
+        // and played after it.
+        queue::move_track(&g, 2, 3).await;
+        assert_eq!(titles(&data), ["c0", "b1", "y", "x", "b2"]);
+        let lifted = queue::lift(&g, ANN).await;
+        assert_eq!(song_titles(&lifted.songs), ["y", "x"]);
+        assert_eq!(titles(&data), ["c0", "b1", "b2"]);
     }
 
     #[tokio::test]
@@ -566,6 +563,104 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn taking_the_prepared_song_prepares_the_one_that_is_next_now() {
+        for end in [false, true] {
+            let (data, _rx) = server(PlayMode::Linear);
+            let g = guard(&data).await;
+            add(&g, BOB, "playing").await;
+            add(&g, ANN, "a1").await;
+            let b = add(&g, BOB, "b1").await;
+            if end {
+                queue::copy(&g, ANN, false).await;
+            }
+            data.queues.get(GUILD).settled().await;
+            fake_player(&data).clear_calls();
+            if end {
+                assert_eq!(queue::end_image(&g, ANN).await, 1);
+            } else {
+                assert_eq!(queue::lift(&g, ANN).await.songs.len(), 1);
+            }
+            data.queues.get(GUILD).settled().await;
+            assert_eq!(
+                fake_player(&data).calls(),
+                [FakeCall::ForgetPrepared, FakeCall::Prepare { id: b }],
+                "end: {end}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_loose_image_is_moved_removed_and_shuffled_like_any_song() {
+        for mode in MODES {
+            let (data, _rx) = server(mode);
+            let g = guard(&data).await;
+            add(&g, BOB, "playing").await;
+            queue::put_down(&g, ANN, "l", &linked(&["a1", "a2", "a3"])).await;
+            queue::copy(&g, ANN, false).await;
+            let ids: Vec<Uuid> = entries(&data).iter().map(|e| e.id).collect();
+            let mut orders = std::collections::HashSet::new();
+            for _ in 0..200 {
+                queue::shuffle_behind_current(&g).await;
+                orders.insert(titles(&data));
+            }
+            assert_eq!(orders.len(), 6, "{mode}");
+            assert!(ops::move_on(&g, Target::Id(ids[3]), 0).await.is_ok());
+            assert_eq!(entries(&data)[1].id, ids[3], "{mode}");
+            assert!(ops::remove_on(&g, Target::Id(ids[3])).await.is_ok());
+            assert!(ops::remove_on(&g, Target::Range(1, 2)).await.is_ok());
+            assert_eq!(titles(&data), ["playing"], "{mode}");
+        }
+    }
+
+    #[tokio::test]
+    async fn copy_counts_what_it_cannot_keep_and_leaves_it_theirs() {
+        let (data, _rx) = server(PlayMode::Linear);
+        let g = guard(&data).await;
+        add(&g, BOB, "b0").await;
+        let source = PlaySource::direct("https://cdn.discordapp.com/attachments/1/2/a.mp3");
+        queue::enqueue_track_back(&g, new_track(source, Some(titled("up")), Some(ANN))).await;
+        add(&g, ANN, "a1").await;
+        let copied = queue::copy(&g, ANN, true).await;
+        assert_eq!(
+            (song_titles(&copied.songs), copied.stayed),
+            (vec!["a1".to_owned()], 1)
+        );
+        let standings: Vec<Standing> = entries(&data).iter().map(|e| e.standing).collect();
+        let locked = Standing::Image { locked: true };
+        assert_eq!(standings, [Standing::Own, Standing::Own, locked]);
+    }
+
+    #[tokio::test]
+    async fn relocking_an_image_reaches_the_song_that_is_playing() {
+        let (data, mut rx) = server(PlayMode::Linear);
+        let g = guard(&data).await;
+        let a = add(&g, ANN, "a0").await;
+        data.queues
+            .get(GUILD)
+            .set_standing(a, Standing::Image { locked: false });
+        recorded(&mut rx);
+        assert!(queue::copy(&g, ANN, true).await.songs.is_empty());
+        assert_eq!(entries(&data)[0].standing, Standing::Image { locked: true });
+        assert!(matches!(
+            recorded(&mut rx).as_slice(),
+            [Action::Image { locked: true, tracks, .. }] if tracks.len() == 1
+        ));
+    }
+
+    /// Songs with a link and a title, which go in ready.
+    fn linked(titles: &[&str]) -> Vec<SavedSong> {
+        titles
+            .iter()
+            .filter_map(|t| {
+                SavedSong::from_playing(&AuxMetadata {
+                    source_url: Some(link(t)),
+                    ..titled(t)
+                })
+            })
+            .collect()
+    }
+
     /// A read link, typed words and a named song.
     fn saved() -> Vec<SavedSong> {
         let linked = SavedSong::from_playing(&AuxMetadata {
@@ -732,16 +827,7 @@ mod tests {
             let (data, _rx) = server(mode);
             let g = guard(&data).await;
             let first = add(&g, BOB, "b0").await;
-            let songs: Vec<SavedSong> = ["b1", "a1", "b2", "a2", "b3"]
-                .iter()
-                .filter_map(|t| {
-                    SavedSong::from_playing(&AuxMetadata {
-                        source_url: Some(link(t)),
-                        ..titled(t)
-                    })
-                })
-                .collect();
-            queue::put_down(&g, BOB, "l", &songs).await;
+            queue::put_down(&g, BOB, "l", &linked(&["b1", "a1", "b2", "a2", "b3"])).await;
             let q = data.queues.get(GUILD);
             for at in [2, 4] {
                 q.set_standing(q.stored()[at].id, Standing::Image { locked: true });
@@ -752,7 +838,7 @@ mod tests {
             };
             let held = places(&q);
             let mut orders = std::collections::HashSet::new();
-            for _ in 0..60 {
+            for _ in 0..200 {
                 queue::shuffle_behind_current(&g).await;
                 assert_eq!(places(&q), held, "{mode}");
                 let stored: Vec<Uuid> = q.stored().iter().map(|e| e.id).collect();
