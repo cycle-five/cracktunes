@@ -300,9 +300,9 @@ enum Pick {
 }
 
 /// A number is a place as `get` shows it. Anything else, a number with no such
-/// place included, is words from the title or artist.
+/// place included, is words from the title or artist, in any order.
 fn pick(songs: &[SavedSong], wanted: &str) -> Pick {
-    let wanted = wanted.trim().to_lowercase();
+    let wanted = one_spaced(wanted);
     let place = wanted.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
     if let Some(at) = place.filter(|at| *at < songs.len()) {
         return Pick::One(at);
@@ -311,7 +311,7 @@ fn pick(songs: &[SavedSong], wanted: &str) -> Pick {
         return Pick::None;
     }
     let mut fits: Vec<usize> = (0..songs.len())
-        .filter(|&at| words_of(&songs[at].metadata()).contains(&wanted))
+        .filter(|&at| has_words(&songs[at].metadata(), &wanted))
         .collect();
     let exact: Vec<usize> = fits
         .iter()
@@ -330,10 +330,18 @@ fn pick(songs: &[SavedSong], wanted: &str) -> Pick {
     }
 }
 
-/// What words are looked for in: the artist, then the title as it is shown.
-fn words_of(meta: &AuxMetadata) -> String {
+/// Every word of `wanted`, already lowercase, is somewhere in the artist or the
+/// title as it is shown.
+fn has_words(meta: &AuxMetadata, wanted: &str) -> bool {
     let artist = meta.artist.as_deref().unwrap_or_default();
-    format!("{artist} {}", title_of(meta)).to_lowercase()
+    let text = format!("{artist} {}", title_of(meta)).to_lowercase();
+    wanted.split_whitespace().all(|word| text.contains(word))
+}
+
+/// Lowercase, with one space between words.
+fn one_spaced(text: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    words.join(" ").to_lowercase()
 }
 
 /// `wanted` is the whole title. A Spotify song is shown as `Artist - Track`, so
@@ -342,19 +350,19 @@ fn is_called(meta: &AuxMetadata, wanted: &str) -> bool {
     [Some(title_of(meta)), meta.track.as_deref()]
         .into_iter()
         .flatten()
-        .any(|title| title.trim().to_lowercase() == wanted)
+        .any(|title| one_spaced(title) == wanted)
 }
 
 /// The songs offered to `remove`, as (label, value).
 fn suggestions(songs: &[SavedSong], partial: &str) -> Vec<(String, String)> {
-    let partial = partial.trim().to_lowercase();
+    let partial = one_spaced(partial);
     (1..)
         .zip(songs)
         .filter_map(|(n, song)| {
             let meta = song.metadata();
             let label = format!("{n}. {}", title_of(&meta));
-            let fits =
-                label.to_lowercase().contains(&partial) || words_of(&meta).contains(&partial);
+            // The label too, so that a typed number offers its song.
+            let fits = label.to_lowercase().contains(&partial) || has_words(&meta, &partial);
             fits.then(|| (clip(&label, CHOICE_CHARS_MAX), n.to_string()))
         })
         .take(CHOICES_MAX)

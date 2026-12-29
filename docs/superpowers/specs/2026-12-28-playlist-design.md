@@ -55,7 +55,7 @@ autocompletes from the caller's own lists.
 - Without a database every command answers with the usual "no database" error.
 
 - **`remove` takes one song at a time**, by its number in `/playlist get`, or by
-  words in its title or artist when they fit only one song. Its suggestions are
+  words from its title or artist, in any order, when they fit only one song. Its suggestions are
   the songs of the list named in the same command. It checks under the lock that
   the song at that place is still the one that was meant, and removes nothing
   otherwise.

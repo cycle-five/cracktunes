@@ -582,3 +582,28 @@ fn removing_has_its_own_replies() {
         format!("{n} changed just now, so nothing was removed. Try again.")
     );
 }
+
+#[test]
+fn words_are_found_one_by_one_in_any_order() {
+    let songs = [
+        SavedSong::from_hint(&Hint {
+            artists: vec!["OBNX".into()],
+            ..hint("March of Death", None)
+        }),
+        titled("Creep", Some("Radiohead")),
+    ];
+    for wanted in ["obnx march of death", "death OBNX", "march  obnx"] {
+        assert_eq!(pick(&songs, wanted), Pick::One(0), "{wanted}");
+        assert_eq!(suggestions(&songs, wanted)[0].1, "1", "{wanted}");
+    }
+    assert_eq!(pick(&songs, "creep radiohead"), Pick::One(1));
+    assert_eq!(pick(&songs, "obnx march of life"), Pick::None);
+    assert!(suggestions(&songs, "obnx march of life").is_empty());
+}
+
+#[test]
+fn an_exact_title_ignores_extra_spaces() {
+    let songs = titled_all(&["Too  Bad Again", "Too   Bad"]);
+    assert_eq!(pick(&songs, "too bad"), Pick::One(1));
+    assert_eq!(pick(&songs, " too    bad "), Pick::One(1));
+}
