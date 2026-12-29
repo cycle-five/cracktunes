@@ -457,7 +457,11 @@ pub async fn clear_from(guard: &QueueGuard, from: usize) {
 ///
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild.
-pub async fn lift(guard: &QueueGuard, owner: UserId) -> Lifted {
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "a move uses the `_in` form, its room asked first")
+)]
+pub(crate) async fn lift(guard: &QueueGuard, owner: UserId) -> Lifted {
     let room = guard.room().await;
     lift_in(guard, room, owner)
 }
@@ -484,7 +488,11 @@ pub(crate) fn lift_in(guard: &QueueGuard, room: Option<ChannelId>, owner: UserId
 ///
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild.
-pub async fn copy(guard: &QueueGuard, owner: UserId, locked: bool) -> Lifted {
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "a move uses the `_in` form, its room asked first")
+)]
+pub(crate) async fn copy(guard: &QueueGuard, owner: UserId, locked: bool) -> Lifted {
     let room = guard.room().await;
     copy_in(guard, room, owner, locked)
 }
@@ -513,7 +521,7 @@ pub(crate) fn copy_in(
 ///
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild.
-pub async fn end_image(guard: &QueueGuard, owner: UserId) -> usize {
+pub(crate) async fn end_image(guard: &QueueGuard, owner: UserId) -> usize {
     let room = guard.room().await;
     end_image_in(guard, room, owner)
 }
@@ -537,7 +545,11 @@ pub(crate) fn end_image_in(guard: &QueueGuard, room: Option<ChannelId>, owner: U
 ///
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild.
-pub async fn put_down(
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "a move uses the `_in` form, its room asked first")
+)]
+pub(crate) async fn put_down(
     guard: &QueueGuard,
     turn: &Turn,
     label: &str,

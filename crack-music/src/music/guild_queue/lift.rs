@@ -18,6 +18,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 /// The songs of one person taken or copied from a queue.
+#[must_use = "a lifted song is in no list: keep it on a shelf"]
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Lifted {
     pub songs: Vec<SavedSong>,
@@ -527,7 +528,7 @@ mod tests {
             add(&g, BOB, title).await;
         }
         add(&g, cat, "c0").await;
-        queue::lift(&g, BOB).await;
+        let _ = queue::lift(&g, BOB).await;
         assert_eq!(titles(&data), ["a0", "c0", "a1"]);
         let blocks = data.queues.get(GUILD).blocks();
         assert!(blocks.iter().all(|b| b.owner != Requester::User(BOB)));
@@ -591,8 +592,8 @@ mod tests {
             let (data, mut rx, ids) = mixed(mode).await;
             let g = guard(&data).await;
             let place = hold(&g, ANN, "later").await;
-            queue::copy(&g, ANN, true).await;
-            queue::copy(&g, BOB, true).await;
+            let _ = queue::copy(&g, ANN, true).await;
+            let _ = queue::copy(&g, BOB, true).await;
             // The playing song is part of it too, and plays on.
             data.queues
                 .get(GUILD)
@@ -623,7 +624,7 @@ mod tests {
             add(&g, ANN, "a1").await;
             let b = add(&g, BOB, "b1").await;
             if end {
-                queue::copy(&g, ANN, false).await;
+                let _ = queue::copy(&g, ANN, false).await;
             }
             data.queues.get(GUILD).settled().await;
             fake_player(&data).clear_calls();
@@ -654,7 +655,7 @@ mod tests {
                 &linked(&["a1", "a2", "a3"]),
             )
             .await;
-            queue::copy(&g, ANN, false).await;
+            let _ = queue::copy(&g, ANN, false).await;
             let ids: Vec<Uuid> = entries(&data).iter().map(|e| e.id).collect();
             let mut orders = std::collections::HashSet::new();
             for _ in 0..200 {
@@ -850,7 +851,7 @@ mod tests {
         ] {
             ids.push(add(&g, who, title).await);
         }
-        queue::copy(&g, ANN, true).await;
+        let _ = queue::copy(&g, ANN, true).await;
         (data, ids)
     }
 
