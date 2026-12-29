@@ -25,11 +25,11 @@ use crate::{
         INVITE_LINK_TEXT, INVITE_TEXT, INVITE_URL, IP_DETAILS, JOINING, KICKED, LEAVING,
         LISTING_CAPPED, LOOP_DISABLED, LOOP_ENABLED, MUTED, NO_AUTO_ROLE, OLD_VOLUME, ONETWOFT,
         OWNERS_ONLY, PAGINATION_COMPLETE, PASSWORD_PWNED, PASSWORD_SAFE, PAUSED,
-        PHONE_NUMBER_INFO_ERROR, PLAYLIST_CREATED, PLAY_FAILED_BLOCKED_DOMAIN, PLAY_LOG,
-        PLAY_PLAYLIST, PLAY_QUEUED_PENDING, PREFIXES, PREMIUM, PREMIUM_PLUG, PREMIUM_THANKS,
-        PROGRESS_LOADING, QUEUE_NOW_PLAYING, REMOVED_QUEUE_MULTIPLE, RESUMED, ROLE_CREATED,
-        ROLE_DELETED, ROLE_NOT_FOUND, SEARCHING, SEEKED, SEEK_FAIL, SHUFFLED_SUCCESS, SKIPPED,
-        SKIPPED_ALL, SKIPPED_TO, SKIP_VOTE_EMOJI, SKIP_VOTE_MISSING, SKIP_VOTE_USER, SONG_MOVED,
+        PHONE_NUMBER_INFO_ERROR, PLAY_FAILED_BLOCKED_DOMAIN, PLAY_LOG, PLAY_PLAYLIST,
+        PLAY_QUEUED_PENDING, PREFIXES, PREMIUM, PREMIUM_PLUG, PREMIUM_THANKS, PROGRESS_LOADING,
+        QUEUE_NOW_PLAYING, REMOVED_QUEUE_MULTIPLE, RESUMED, ROLE_CREATED, ROLE_DELETED,
+        ROLE_NOT_FOUND, SEARCHING, SEEKED, SEEK_FAIL, SHUFFLED_SUCCESS, SKIPPED, SKIPPED_ALL,
+        SKIPPED_TO, SKIP_VOTE_EMOJI, SKIP_VOTE_MISSING, SKIP_VOTE_USER, SONG_MOVED,
         SONG_MOVED_FROM, SONG_MOVED_TO, SPOTIFY_LISTING_SHORT, STATUS_FINISHED_TITLE, STOPPED,
         SUBCOMMAND_NOT_FOUND, TEXT_CHANNEL_CREATED, TIMEOUT, UNBANNED, UNDEAFENED, UNDEAFENED_FAIL,
         UNMUTED, UNTIL, VERSION, VERSION_LATEST, VERSION_LATEST_HASH, VOICE_CHANNEL_CREATED,
@@ -99,7 +99,6 @@ pub enum CrackedMessage {
     PlayDomainBanned {
         domain: String,
     },
-    PlaylistCreated(String, usize),
     PlaylistQueued,
     PlaylistQueuing(String),
     PlayLog(Vec<String>),
@@ -432,10 +431,6 @@ impl Display for CrackedMessage {
             Self::Paywall(url) => f.write_str(&format!("{}{}", ONETWOFT, url)),
             Self::PhoneNumberInfo(info) => f.write_str(info),
             Self::PhoneNumberInfoError => f.write_str(PHONE_NUMBER_INFO_ERROR),
-            Self::PlaylistCreated(name, len) => f.write_str(&format!(
-                "{} **{}** with {} tracks!",
-                PLAYLIST_CREATED, name, len
-            )),
             Self::PlaylistQueuing(name) => f.write_str(&format!("Queuing **{}**", name)),
             Self::PlaylistQueued => f.write_str(PLAY_PLAYLIST),
             Self::SpotifyListingShort {

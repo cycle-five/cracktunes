@@ -39,6 +39,13 @@ keep a single entry. The button is available while the song plays. After the
 game, `/aa saved` queues your list in full in your voice channel; the list
 follows your account across servers.
 
+`/playlist` keeps named lists of songs. `addto` adds the song that's playing
+(a new name makes the list), `create`, `list`, `get` and `delete` manage them,
+`play` queues one, and `loadspotify` saves a Spotify playlist, album or track
+as a new list. Lists are private, only you see the replies, and they follow
+your account across servers. One list saves or queues at most 300 songs unless
+the bot's owner sets `playlist_limit`. Needs `DATABASE_URL`.
+
 Guess the Statistic (`/aa start mode:Guess the Statistic`) is a mode of Aux
 Anonymous that asks who in the voice channel a fact from the server's queue
 history is about. It is off on every server until someone with Manage Server

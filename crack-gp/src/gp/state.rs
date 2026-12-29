@@ -149,6 +149,9 @@ pub const GP_BLOCKED_COMMANDS: &[&str] = &[
     // Mutates nothing, but names the song a round is hiding (the floating
     // status spec, rule 7). Matched on `qualified_name`, so `np` is covered.
     "nowplaying",
+    // `addto` names the current song; `play` queues.
+    "playlist addto",
+    "playlist play",
 ];
 
 /// The subset of [`GP_BLOCKED_COMMANDS`] that would stall the game outright: the
