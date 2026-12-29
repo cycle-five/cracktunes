@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT * FROM playlist WHERE user_id = $1 and name = $2",
+  "query": "SELECT id, name FROM playlist\n         WHERE user_id = $1 AND lower(btrim(name)) = lower($2)\n         ORDER BY name = $2 DESC, id\n         LIMIT 1",
   "describe": {
     "columns": [
       {
@@ -12,16 +12,6 @@
         "ordinal": 1,
         "name": "name",
         "type_info": "Text"
-      },
-      {
-        "ordinal": 2,
-        "name": "user_id",
-        "type_info": "Int8"
-      },
-      {
-        "ordinal": 3,
-        "name": "privacy",
-        "type_info": "Text"
       }
     ],
     "parameters": {
@@ -32,10 +22,8 @@
     },
     "nullable": [
       false,
-      false,
-      true,
       false
     ]
   },
-  "hash": "04872c5cecb808147efa70fb9641e8fa3ce5fba5c3c4fe800107ec9ced4a9607"
+  "hash": "43e3d8c26737b586d666fdea3a040a9868c9b9335a3d80f7f1ce8c645f52de78"
 }

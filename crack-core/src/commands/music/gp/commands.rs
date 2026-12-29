@@ -1372,14 +1372,29 @@ pub async fn gp_saved(ctx: Context<'_>) -> Result<(), Error> {
         .map(crack_types::QueryType::VideoLink)
         .collect();
     let mut trace = crate::music::queue::PlayTrace::default();
-    crate::music::queue::queue_keyword_list(
+    let loaded = crate::music::queue::queue_keyword_list(
         ctx,
         queries,
         crack_music::music::guild_queue::Place::Back,
         &reply,
         &mut trace,
     )
-    .await?;
+    .await;
+    if let Err(err) = &loaded {
+        tracing::warn!("aa saved: queuing failed: {err}");
+        crate::config::note_command_failed(&ctx.command().qualified_name);
+    }
+    // The songs are queued by now: a lost edit must not fail the command.
+    if let Err(err) = crate::music::queue::say_list_end(
+        &courier::PoiseReplies(ctx),
+        &reply,
+        trace.list.as_ref(),
+        loaded.err(),
+    )
+    .await
+    {
+        tracing::warn!("aa saved: could not end the reply: {err}");
+    }
     Ok(())
 }
 

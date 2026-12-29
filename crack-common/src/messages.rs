@@ -1,3 +1,5 @@
+use crate::format::{cap, escape};
+
 pub const ADDED_QUEUE: &str = "📃 Added to queue!";
 pub const AUTOPAUSE_OFF: &str = "🤖 Autopause OFF!";
 pub const AUTOPAUSE_ON: &str = "🤖 Autopause ON!";
@@ -170,12 +172,145 @@ pub const PAGINATION_COMPLETE: &str =
 pub const PASSWORD_PWNED: &str = "⚠️ This password has been pwned!";
 pub const PASSWORD_SAFE: &str = "🔒 This password is safe!";
 pub const PAUSED: &str = "⏸️ Paused!";
-pub const PLAYLIST_CREATED: &str = "📃 Created playlist!";
 pub const PLAYLIST_DELETED: &str = "❌ Deleted playlist!";
 pub const PLAYLIST_ADD: &str = "📃 Added to playlist!";
 pub const PLAYLIST_REMOVE: &str = "❌ Removed from playlist!";
-pub const PLAYLIST_LIST_EMPTY: &str = "📃 You have no playlists currently.";
-pub const PLAYLIST_EMPTY: &str = "📃 This playlist has no songs!";
+pub const PLAYLIST_BAD_NAME: &str = "A playlist's name has 1 to 100 characters.";
+pub const PLAYLIST_NO_LASTING_LINK: &str =
+    "I can't save this one: it was uploaded as a file, so there's no link that lasts.";
+pub const PLAYLIST_NONE: &str = "You have no playlists yet. `/playlist create` makes one, and `/playlist loadspotify` saves one from Spotify.";
+pub const PLAYLIST_NOT_SPOTIFY: &str =
+    "That isn't a Spotify link. `/playlist addto` takes other links, and searches too.";
+pub const PLAYLIST_NOTHING_FOUND: &str = "I found no songs there.";
+
+const PLAYLIST_HOW_TO_ADD: &str =
+    "`/playlist addto` puts songs in: the one playing, a search or a link.";
+
+// The `/playlist` replies that name a list or a song. Each escapes what it is
+// given.
+
+#[must_use]
+pub fn playlist_created(name: &str) -> String {
+    let name = escape(name);
+    format!("📃 Made **{name}**. {PLAYLIST_HOW_TO_ADD}")
+}
+
+#[must_use]
+pub fn playlist_taken(name: &str) -> String {
+    format!("You already have a playlist called **{}**.", escape(name))
+}
+
+#[must_use]
+pub fn playlist_added(title: &str, name: &str) -> String {
+    format!("📃 Added **{}** to **{}**.", escape(title), escape(name))
+}
+
+#[must_use]
+pub fn playlist_made_and_added(name: &str, title: &str) -> String {
+    format!(
+        "📃 Made **{}** and added **{}**.",
+        escape(name),
+        escape(title)
+    )
+}
+
+#[must_use]
+pub fn playlist_already(title: &str, name: &str) -> String {
+    format!("**{}** is already in **{}**.", escape(title), escape(name))
+}
+
+#[must_use]
+pub fn playlist_added_many(added: usize, already: usize, name: &str) -> String {
+    let songs = if added == 1 { "song" } else { "songs" };
+    let text = format!("📃 Added {added} {songs} to **{}**.", escape(name));
+    match already {
+        0 => text,
+        1 => format!("{text} 1 was already there."),
+        _ => format!("{text} {already} were already there."),
+    }
+}
+
+#[must_use]
+pub fn playlist_all_there(songs: usize, name: &str) -> String {
+    format!("All {songs} songs are already in **{}**.", escape(name))
+}
+
+#[must_use]
+pub fn playlist_first_saved(kept: usize) -> String {
+    format!(
+        "⚠️ Took the first **{kept}** songs: that's the most I take from one playlist at a time."
+    )
+}
+
+#[must_use]
+pub fn playlist_left_out(songs: usize) -> String {
+    let noun = if songs == 1 { "song" } else { "songs" };
+    format!("⚠️ Left out {songs} {noun} with no lasting link.")
+}
+
+#[must_use]
+pub fn playlist_unknown(name: &str) -> String {
+    // As typed, so it may be far too long for one message.
+    let name = escape(&cap(name, 100));
+    format!("You don't have a playlist called **{name}**. `/playlist list` shows yours.")
+}
+
+#[must_use]
+pub fn playlist_no_songs(name: &str) -> String {
+    let name = escape(name);
+    format!("**{name}** has no songs yet. {PLAYLIST_HOW_TO_ADD}")
+}
+
+#[must_use]
+pub fn playlist_deleted(name: &str) -> String {
+    format!("🗑️ Deleted **{}**.", escape(name))
+}
+
+#[must_use]
+pub fn playlist_loaded(songs: usize, name: &str) -> String {
+    let name = escape(name);
+    let (noun, them) = if songs == 1 {
+        ("song", "it")
+    } else {
+        ("songs", "them")
+    };
+    format!("📃 Saved {songs} {noun} as **{name}**. `/playlist play` queues {them}.")
+}
+
+#[must_use]
+pub fn playlist_load_cut(kept: usize, total: usize) -> String {
+    format!(
+        "⚠️ Took the first **{kept} of {total}** songs: that's the most I take from one playlist at a time."
+    )
+}
+
+#[must_use]
+pub fn playlist_removed(title: &str, name: &str) -> String {
+    format!(
+        "🗑️ Removed **{}** from **{}**.",
+        escape(title),
+        escape(name)
+    )
+}
+
+#[must_use]
+pub fn playlist_no_such_song(name: &str) -> String {
+    let name = escape(name);
+    format!("**{name}** has no song like that. `/playlist get` shows what's in it.")
+}
+
+#[must_use]
+pub fn playlist_several_fit(songs: usize, name: &str) -> String {
+    let name = escape(name);
+    format!("That fits {songs} songs in **{name}**. Pick one from the suggestions, or give its number from `/playlist get`.")
+}
+
+#[must_use]
+pub fn playlist_changed(name: &str) -> String {
+    let name = escape(name);
+    format!("**{name}** changed just now, so nothing was removed. Try again.")
+}
+
 pub const PLAYLISTS: &str = "Playlists";
 pub const PLAY_FAILED_BLOCKED_DOMAIN: &str =
     "**is either not allowed in this server or is not supported!** \n\nTo explicitely allow this domain, ask a moderator to run the `/managesources` command. [Click to see a list of supported sources.](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md)";

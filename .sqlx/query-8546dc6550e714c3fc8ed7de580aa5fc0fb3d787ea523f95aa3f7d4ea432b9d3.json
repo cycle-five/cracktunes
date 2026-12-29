@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            DELETE FROM playlist\n            WHERE id = $1",
+  "query": "DELETE FROM playlist_track WHERE id = $1",
   "describe": {
     "columns": [],
     "parameters": {
@@ -10,5 +10,5 @@
     },
     "nullable": []
   },
-  "hash": "e4e59d69ebb04d9ea2e58f3d00871fbd26d36415d52155d2e20c3129d43ec554"
+  "hash": "8546dc6550e714c3fc8ed7de580aa5fc0fb3d787ea523f95aa3f7d4ea432b9d3"
 }

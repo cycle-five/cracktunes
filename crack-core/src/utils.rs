@@ -1,18 +1,13 @@
 use crate::http_utils::CacheHttpExt;
 use crate::messaging::courier::{self, Destination};
 use crate::messaging::discord::ToDiscord;
-use crate::messaging::format::{duration_text, TrackLabel, INLINE_TITLE_MAX};
+use crate::messaging::format::{duration_text, TrackLabel};
 use crate::messaging::messages::{SEARCH_RESULTS_NOT_POSTED, TRACK_UNTITLED};
 use crate::messaging::render::{RenderCx, Rendered};
 use crate::messaging::transport::{DiscordTransport, Transport};
 use crate::poise_ext::PoiseContextExt;
 use crate::{
-    db::Playlist,
-    messaging::{
-        interface::create_nav_btns,
-        message::CrackedMessage,
-        messages::{PLAYLISTS, PLAYLIST_EMPTY, PLAYLIST_LIST_EMPTY, QUEUE_PAGE, QUEUE_PAGE_OF},
-    },
+    messaging::{interface::create_nav_btns, message::CrackedMessage},
     Context as CrackContext, CrackedError, CrackedResult, Data, Error,
 };
 use ::serenity::small_fixed_array::FixedString;
@@ -22,8 +17,7 @@ use ::serenity::{
     futures::StreamExt,
 };
 use anyhow::Result;
-use crack_model::{Author, Card, Field, Footer, Row, Select, SelectOption};
-use crack_types::NewAuxMetadata;
+use crack_model::{Author, Card, Footer, Row, Select, SelectOption};
 use crack_types::QueryType;
 use poise::{
     serenity_prelude::{self as serenity, Context as SerenityContext},
@@ -35,7 +29,6 @@ use std::sync::Arc;
 use std::{
     cmp::{max, min},
     collections::HashMap,
-    fmt::Write,
     ops::Add,
     time::Duration,
 };
@@ -314,99 +307,10 @@ pub async fn edit_embed_response2(
     Ok(())
 }
 
-/// Creates an embed for the first N metadata in the queue.
-async fn build_queue_page_metadata(metadata: &[NewAuxMetadata], page: usize) -> String {
-    let start_idx = EMBED_PAGE_SIZE * page;
-    let queue: Vec<&NewAuxMetadata> = metadata
-        .iter()
-        .skip(start_idx)
-        .take(EMBED_PAGE_SIZE)
-        .collect();
-
-    if queue.is_empty() {
-        return String::from(PLAYLIST_EMPTY);
-    }
-
-    let mut description = String::new();
-
-    for (i, &t) in queue.iter().enumerate() {
-        let NewAuxMetadata(t) = t;
-        let label = TrackLabel::from_metadata(t);
-
-        // An unknown duration is left out, not shown as 00:00.
-        let _ = writeln!(
-            description,
-            "`{}.` {}{}",
-            i + start_idx + 1,
-            label.linked(INLINE_TITLE_MAX),
-            duration_text(label.duration)
-                .map(|d| format!(" • `{d}`"))
-                .unwrap_or_default(),
-        );
-    }
-
-    description
-}
-
 /// Calculate the number of pages needed to display all the tracks.
 pub fn calculate_num_pages<T>(tracks: &[T]) -> usize {
     let num_pages = ((tracks.len() as f64 - 1.0) / EMBED_PAGE_SIZE as f64).ceil() as usize;
     max(1, num_pages)
-}
-
-pub async fn build_playlist_list_embed(playlists: &[Playlist], page: usize) -> Card {
-    let content = if !playlists.is_empty() {
-        let start_idx = EMBED_PAGE_SIZE * page;
-        let playlists: Vec<&Playlist> = playlists.iter().skip(start_idx).take(10).collect();
-
-        let mut description = String::new();
-
-        for (i, &playlist) in playlists.iter().enumerate() {
-            let _ = writeln!(
-                description,
-                // "`{}.` [{}]({})",
-                "`{}.` {} ({})",
-                i + start_idx + 1,
-                playlist.name,
-                playlist.id
-            );
-        }
-
-        description
-    } else {
-        PLAYLIST_LIST_EMPTY.to_string()
-    };
-
-    Card {
-        title: Some(PLAYLISTS.to_owned()),
-        description: Some(content),
-        ..Card::default()
-    }
-}
-
-pub async fn build_tracks_embed_metadata(
-    playlist_name: String,
-    metadata_arr: &[NewAuxMetadata],
-    page: usize,
-) -> Card {
-    Card {
-        fields: vec![Field {
-            name: playlist_name,
-            value: build_queue_page_metadata(metadata_arr, page).await,
-            inline: false,
-        }],
-        footer: Some(Footer {
-            text: format!(
-                "{} {} {} {}",
-                QUEUE_PAGE,
-                page + 1,
-                QUEUE_PAGE_OF,
-                calculate_num_pages(metadata_arr),
-            ),
-            icon_url: None,
-        }),
-        ..Card::default()
-    }
 }
 
 /// Creates and sends a paged embed.
@@ -661,15 +565,6 @@ mod test {
     use super::*;
     use crack_types::get_human_readable_timestamp;
 
-    /// A playlist track with nothing known about it has a plain `(untitled)`
-    /// line: no empty link, no 00:00.
-    #[tokio::test]
-    async fn a_playlist_page_line_without_link_or_duration_is_plain() {
-        let blank = NewAuxMetadata(Default::default());
-        let page = build_queue_page_metadata(&[blank], 0).await;
-        assert_eq!(page, "`1.` **(untitled)**\n");
-    }
-
     #[test]
     fn newline_splitter_never_slices_inside_a_multibyte_char() {
         let content = "a·—\n".repeat(40);
@@ -775,30 +670,6 @@ mod test {
         }
     }
 
-    fn sample_playlists() -> Vec<Playlist> {
-        vec![
-            Playlist {
-                id: 7,
-                name: "mix".into(),
-                ..Default::default()
-            },
-            Playlist {
-                id: 9,
-                name: "two".into(),
-                ..Default::default()
-            },
-        ]
-    }
-
-    fn sample_tracks() -> Vec<NewAuxMetadata> {
-        vec![NewAuxMetadata(AuxMetadata {
-            title: Some("Song".into()),
-            source_url: Some("https://youtu.be/x".into()),
-            duration: Some(Duration::from_secs(61)),
-            ..Default::default()
-        })]
-    }
-
     #[test]
     fn song_select_menu_renders_as_before() {
         let options = vec![
@@ -836,38 +707,6 @@ mod test {
         assert_eq!(
             serde_json::to_string(&discord::embed(&card)).unwrap(),
             r#"{"title":"T","type":"rich","description":"desc","footer":{"text":"Page 2/5","icon_url":null},"author":{"name":"Au","url":null,"icon_url":null}}"#
-        );
-    }
-
-    #[tokio::test]
-    async fn an_empty_playlist_list_renders_as_before() {
-        let card = build_playlist_list_embed(&[], 0).await;
-        assert_eq!(
-            serde_json::to_string(&discord::embed(&card)).unwrap(),
-            "{\"title\":\"Playlists\",\"type\":\"rich\",\"description\":\"📃\u{2002}You have no playlists currently.\"}"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_playlist_list_renders_as_before() {
-        let card = build_playlist_list_embed(&sample_playlists(), 0).await;
-        assert_eq!(
-            serde_json::to_string(&discord::embed(&card)).unwrap(),
-            r#"{"title":"Playlists","type":"rich","description":"`1.` mix (7)\n`2.` two (9)\n"}"#
-        );
-    }
-
-    #[tokio::test]
-    async fn a_playlist_page_renders_as_before() {
-        let card = build_tracks_embed_metadata("My list".into(), &sample_tracks(), 0).await;
-        assert_eq!(
-            serde_json::to_string(&discord::embed(&card)).unwrap(),
-            r#"{"type":"rich","footer":{"text":"Page 1 of 1","icon_url":null},"fields":[{"name":"My list","value":"`1.` [**Song**](https://youtu.be/x) • `1:01`\n","inline":false}]}"#
-        );
-        let card = build_tracks_embed_metadata("My list".into(), &sample_tracks(), 3).await;
-        assert_eq!(
-            serde_json::to_string(&discord::embed(&card)).unwrap(),
-            "{\"type\":\"rich\",\"footer\":{\"text\":\"Page 4 of 1\",\"icon_url\":null},\"fields\":[{\"name\":\"My list\",\"value\":\"📃\u{2002}This playlist has no songs!\",\"inline\":false}]}"
         );
     }
 }

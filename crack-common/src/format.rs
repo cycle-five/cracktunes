@@ -62,7 +62,8 @@ impl TrackLabel {
 }
 
 /// A URL as a markdown link target: parentheses would end the link early.
-fn link_target(url: &Url) -> String {
+#[must_use]
+pub fn link_target(url: &Url) -> String {
     url.as_str().replace('(', "%28").replace(')', "%29")
 }
 

@@ -10,6 +10,24 @@ checks both.
 
 ## Unreleased
 
+## v0.65.0 (2026-12-28)
+
+### Added
+
+- **Playlists are back**: `/playlist create`, `addto`, `list`, `get`, `play`,
+  `remove`, `delete` and `loadspotify`. `addto` saves the song that's playing, a
+  search, a link to a song, album or playlist, or all of another of your lists.
+  `loadspotify` saves a Spotify playlist, album or track, and `play` queues a
+  whole list. `remove` takes one song out, by its number or by words from its
+  title or artist. Adding skips songs the list already has. Your lists are private,
+  only you see the replies, and they follow you across servers. A link adds,
+  and `play` queues, at most 300 songs at a time, unless the bot's owner sets a
+  different limit (#753).
+
+### Fixed
+
+- `/aa saved` now says which songs it couldn't find.
+
 ## v0.64.1 (2026-12-28)
 
 ### Fixed

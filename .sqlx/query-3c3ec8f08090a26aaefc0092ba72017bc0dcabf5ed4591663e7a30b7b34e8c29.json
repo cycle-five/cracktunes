@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT pt.id, m.source_url, m.title, m.track, m.artist, m.album, m.thumbnail, m.duration\n         FROM playlist_track pt\n         JOIN metadata m ON m.id = pt.metadata_id\n         WHERE pt.playlist_id = $1\n         ORDER BY pt.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 1,
+        "name": "source_url",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "title",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "track",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "artist",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "album",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "thumbnail",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "duration",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "3c3ec8f08090a26aaefc0092ba72017bc0dcabf5ed4591663e7a30b7b34e8c29"
+}

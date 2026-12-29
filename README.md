@@ -25,7 +25,7 @@ Everything below is optional, and the bot degrades rather than failing without i
 | variable | what you lose without it |
 | --- | --- |
 | `DATABASE_URL` | play history, track reactions, playlist storage, guild settings that survive a restart, Aux Anonymous (`/aa`) games that survive one too, and the autoplay cache |
-| `SLEEVENOTE_BASE_URL` | Spotify links in `/play`, `/aa submit`, `/spotify` and `/playlist loadspotify` |
+| `SLEEVENOTE_BASE_URL` | Spotify links in `/play`, `/aa submit`, `/spotify`, `/playlist addto` and `/playlist loadspotify` |
 | `MUSICATLAS_API_KEY` | musicatlas as autoplay's last resort, asked only when YouTube's Mix and Deezer both have nothing. It also needs `DATABASE_URL`, where its daily budget is counted |
 | `OPENAI_API_KEY` | ChatGPT commands |
 | `VIRUSTOTAL_API_KEY` | OSINT URL checking |
@@ -38,6 +38,18 @@ submitter. Saves need `DATABASE_URL`, persist immediately, and repeated clicks
 keep a single entry. The button is available while the song plays. After the
 game, `/aa saved` queues your list in full in your voice channel; the list
 follows your account across servers.
+
+`/playlist` keeps named lists of songs. `addto` adds the song that's playing,
+or what its `song` option finds (a search, or a link to a song, album or
+playlist), or all of another of your lists (`playlist`), and skips songs the
+list already has. `loadspotify` saves a Spotify playlist, album or track the
+same way. A new name makes the list. `create`, `list`, `get` and `delete`
+manage lists, `remove` takes one song out of a list (give its number from `get`,
+or words from its title or artist), and `play` queues one. Lists are private,
+only you see the replies, and they follow your account across servers. `addto`
+and `loadspotify` take at most 300 songs from a link, and `play` queues at most
+300 songs at a time, unless the bot's owner sets `playlist_limit`. Needs
+`DATABASE_URL`.
 
 Guess the Statistic (`/aa start mode:Guess the Statistic`) is a mode of Aux
 Anonymous that asks who in the voice channel a fact from the server's queue

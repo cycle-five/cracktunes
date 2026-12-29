@@ -493,14 +493,19 @@ fn found_of_info(resolved: &ResolvedTrack<'static>) -> Result<Found, CrackedErro
 }
 
 /// A found track from the yt-dlp source a link was already read with, which
-/// rides along so it is not read twice.
+/// rides along so it is not read twice. It plays in place of the link, so it
+/// gets the proxy fallback here.
 fn found_of_ytdl(ytdl: &YoutubeDl<'static>, metadata: &AuxMetadata) -> Found {
     let link = match &metadata.source_url {
         Some(url) => PlayLink::Url(url.clone()),
         None => PlayLink::Search(metadata.title.clone().unwrap_or_default()),
     };
+    let mut input: Input = ytdl.clone().into();
+    if let Some(url) = &metadata.source_url {
+        input = with_proxy_fallback(input, url.clone());
+    }
     Found {
-        source: PlaySource::warmed(link, warm_input(ytdl.clone().into())),
+        source: PlaySource::warmed(link, warm_input(input)),
         metadata: Some(metadata.clone()),
         via: Via::Link,
     }

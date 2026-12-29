@@ -2188,6 +2188,13 @@ fn gp_blocks_dedicate_and_jump() {
     assert!(GP_BLOCKED_COMMANDS.contains(&"shop jump"));
 }
 
+/// `addto` names the current song, which a round hides, and `play` queues.
+#[test]
+fn gp_blocks_playlist_addto_and_play() {
+    assert!(GP_BLOCKED_COMMANDS.contains(&"playlist addto"));
+    assert!(GP_BLOCKED_COMMANDS.contains(&"playlist play"));
+}
+
 // --- Playback lease ------------------------------------------------
 //
 // The primitives (`claim_playback`, `release_playback`, `lock_queue`) have
