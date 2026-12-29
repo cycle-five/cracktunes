@@ -52,7 +52,7 @@ pub async fn add(
         .slots
         .enter(user, cx.guild_id)
         .await
-        .map_err(unplayable)?;
+        .map_err(not_entered)?;
     let g = begin(cx).await?;
     add_with(cx, &g, &turn, &track, at, user, member_name).await
 }
@@ -115,6 +115,14 @@ pub(crate) async fn add_on(
     Ok(Added {
         title: track.title.clone(),
     })
+}
+
+/// Why the door did not let the member in, in its own words.
+fn not_entered(e: CrackedError) -> OpRefused {
+    match e {
+        CrackedError::GameInProgress => OpRefused::GameInProgress,
+        other => OpRefused::NotEntered(other),
+    }
 }
 
 /// An enqueue error as the refusal the member sees; the cause goes to the log.
@@ -288,6 +296,25 @@ mod test {
         assert!(matches!(
             add(&cx, song(1), At::End, "m").await,
             Err(OpRefused::GameInProgress)
+        ));
+    }
+
+    /// [`Slots::enter`](crate::music::shelf::Slots::enter) has no way to fail
+    /// yet, so the mapping is tried by itself.
+    #[test]
+    fn a_refusal_at_the_door_is_not_called_unplayable() {
+        for refused in [
+            CrackedError::Other("your queue is busy"),
+            CrackedError::NoDatabasePool,
+            CrackedError::GameInProgress,
+        ] {
+            let said = refused.to_string();
+            assert_eq!(CrackedError::from(not_entered(refused)).to_string(), said);
+        }
+        // A game still reads as one to a surface.
+        assert!(matches!(
+            not_entered(CrackedError::GameInProgress),
+            OpRefused::GameInProgress
         ));
     }
 

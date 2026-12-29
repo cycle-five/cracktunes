@@ -94,6 +94,8 @@ pub enum OpRefused {
         min: usize,
         max: usize,
     },
+    /// The member got no turn to add on; the error says why.
+    NotEntered(CrackedError),
     /// A bad argument, with the words the command always used.
     Invalid(&'static str),
     Failed(Failure),
@@ -122,6 +124,7 @@ impl From<OpRefused> for CrackedError {
                 min,
                 max,
             } => CrackedError::NotInRange(what, got as isize, min as isize, max as isize),
+            OpRefused::NotEntered(e) => e,
             OpRefused::Invalid(s) => CrackedError::Other(s),
             OpRefused::Failed(Failure::Pause) => CrackedError::Other(FAIL_PAUSE),
             OpRefused::Failed(Failure::Resume) => CrackedError::FailedResume,
