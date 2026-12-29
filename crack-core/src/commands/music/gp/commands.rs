@@ -1384,13 +1384,17 @@ pub async fn gp_saved(ctx: Context<'_>) -> Result<(), Error> {
         tracing::warn!("aa saved: queuing failed: {err}");
         crate::config::note_command_failed(&ctx.command().qualified_name);
     }
-    crate::music::queue::say_list_end(
+    // The songs are queued by now: a lost edit must not fail the command.
+    if let Err(err) = crate::music::queue::say_list_end(
         &courier::PoiseReplies(ctx),
         &reply,
         trace.list.as_ref(),
         loaded.err(),
     )
-    .await?;
+    .await
+    {
+        tracing::warn!("aa saved: could not end the reply: {err}");
+    }
     Ok(())
 }
 

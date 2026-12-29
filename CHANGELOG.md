@@ -18,8 +18,9 @@ checks both.
   `delete` and `loadspotify`. `addto` saves the song that's playing, `play`
   queues a whole list, and `loadspotify` saves a Spotify playlist, album or
   track as a new list. Your lists are private, only you see the replies, and
-  they follow you across servers. A list saves or queues at most 300 songs at
-  once, unless the bot's owner sets a different limit (#753).
+  they follow you across servers. `/playlist loadspotify` saves, and
+  `/playlist play` queues, at most 300 songs at a time, unless the bot's owner
+  sets a different limit (#753).
 
 ### Fixed
 

@@ -43,8 +43,9 @@ follows your account across servers.
 (a new name makes the list), `create`, `list`, `get` and `delete` manage them,
 `play` queues one, and `loadspotify` saves a Spotify playlist, album or track
 as a new list. Lists are private, only you see the replies, and they follow
-your account across servers. One list saves or queues at most 300 songs unless
-the bot's owner sets `playlist_limit`. Needs `DATABASE_URL`.
+your account across servers. `loadspotify` saves, and `play` queues, at most 300
+songs at a time unless the bot's owner sets `playlist_limit`. Needs
+`DATABASE_URL`.
 
 Guess the Statistic (`/aa start mode:Guess the Statistic`) is a mode of Aux
 Anonymous that asks who in the voice channel a fact from the server's queue
