@@ -101,6 +101,17 @@ pub struct PlayTrace {
     pub bought: bool,
 }
 
+impl PlayTrace {
+    /// The trace a shop play starts from.
+    #[must_use]
+    pub fn paid() -> Self {
+        Self {
+            bought: true,
+            ..Self::default()
+        }
+    }
+}
+
 /// What a list load ended with.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ListOutcome {
@@ -1264,6 +1275,17 @@ mod reserve_tests {
         assert!(entries
             .iter()
             .all(|e| e.requester == Some(Requester::User(USER))));
+    }
+
+    #[tokio::test]
+    async fn the_shops_play_is_bought() {
+        let data = test_music_data();
+        let turn = turn_for(&data.slots, USER, GUILD, &PlayTrace::paid()).await;
+        let turn = turn.unwrap();
+        assert_eq!(
+            (turn.owner(), turn.standing()),
+            (Requester::User(USER), Standing::Bought)
+        );
     }
 
     #[test]

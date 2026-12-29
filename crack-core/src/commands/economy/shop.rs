@@ -40,6 +40,7 @@ use crate::messaging::messages::{
 };
 use crate::messaging::render::Rendered;
 use crate::messaging::transport::DiscordTransport;
+use crate::music::queue::PlayTrace;
 use crate::{Context, Data, Error};
 use chrono::{DateTime, Utc};
 use crack_types::Mode;
@@ -922,7 +923,7 @@ async fn paid_play(
         PaidPlay::Dedicate => Mode::End,
         PaidPlay::Jump => Mode::Next,
     };
-    let played = play_core(ctx, mode, None, Some(song), true).await;
+    let played = play_core(ctx, mode, None, Some(song), PlayTrace::paid()).await;
     let verdict = play_settlement(&played);
     // An error after the song was queued still keeps the charge; it is
     // returned last so poise renders it exactly as `/play` would.

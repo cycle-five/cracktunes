@@ -10,9 +10,11 @@ use super::*;
 use crate::messaging::messages::{GP_ABORTED, GP_GAME_OVER, GP_WINDOW_WARNING};
 use crate::messaging::test_support::{FakePress, FakeTransport, Op, PressOp};
 use crate::messaging::transport::TransportError;
+use crate::music::PlaybackOwner;
 use crate::Data;
 use ::serenity::all::{MessageId, UserId};
 use crack_gp::gp::test_support::rng;
+use crack_music::music::view::{Requester, Standing};
 use std::{sync::Arc, time::Duration};
 
 fn playback(data: &Data, fake: &Arc<FakeTransport>) -> GpPlayback {
@@ -289,6 +291,23 @@ async fn a_song_that_fails_to_post_twice_aborts_the_game() {
     );
     assert_eq!(fake.texts().last().unwrap(), GP_ABORTED);
     assert!(!data.gp_is_active(G));
+}
+
+/// A game's song is nobody's: it goes in on the house's turn.
+#[tokio::test(start_paused = true)]
+async fn a_games_clip_is_queued_as_the_houses() {
+    let data = data();
+    let start = playing_with_title(&data, "Song", GpReveal::Song);
+    data.claim_playback(G, PlaybackOwner::Game).unwrap();
+    let fake = Arc::new(FakeTransport::default());
+    gp_play_track(&playback(&data, &fake), start).await.unwrap();
+    let queued: Vec<_> = data
+        .queue(G)
+        .entries()
+        .iter()
+        .map(|e| (e.standing, e.requester))
+        .collect();
+    assert_eq!(queued, [(Standing::House, Some(Requester::Auto))]);
 }
 
 #[tokio::test(start_paused = true)]
