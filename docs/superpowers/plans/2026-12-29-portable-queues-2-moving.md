@@ -99,6 +99,7 @@ Decisions:
 - When `add` fails, the shelf is as it was before `start` (a queue that fell off is back). A move that had already happened stays.
 - A person's `Turn` is neither `Clone` nor `Copy` and lives only inside `add`. `Turn::bought`, `house` and `resumed` stay as they are, and bought songs do not pass the door.
 - Without a database, `adding` runs `add` under the lease with an own turn, and `bring` is `Nothing`.
+- With a person's turn (`own`, `bought`) every entry's requester is the turn's owner, when it is added and when its place is filled, whatever the track says, so its owner can always lift it. `Turn::resumed` and `house` keep the requester each entry has: a song moved into someone else's block is still its requester's after a restart.
 - `Slots::enter` is deleted. `reserve_track`, `load_list`, `queue_resolved_list` and `ops::add` reserve inside `adding`; their lookups run after it returns.
 - Places still loading that a move put down are looked up by one background task per move, through the bot-wide resolver as `Kind::Fill`, with the same settling as a list load but no reply: `door::look_up(data, loading)`. `/stop` and `/leave` end them as they do any lookup.
 - A move runs in its own spawned task that `adding` and `bring` await, so a dropped command cannot cut it.
