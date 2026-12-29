@@ -347,7 +347,7 @@ async fn find_in(
     let list = sqlx::query_as!(
         Playlist,
         "SELECT id, name FROM playlist
-         WHERE user_id = $1 AND lower(name) = lower($2)
+         WHERE user_id = $1 AND lower(btrim(name)) = lower($2)
          ORDER BY name = $2 DESC, id
          LIMIT 1",
         user,
@@ -523,6 +523,23 @@ mod tests {
             duration: None,
         };
         assert!(nothing.query().is_none());
+    }
+
+    #[test]
+    fn only_a_bare_spotify_track_link_is_searched_for() {
+        for link in [
+            "https://open.spotify.com/track/7KA4W4McWYRpgf0fWsJZWB?si=x",
+            "https://open.spotify.com/track/",
+        ] {
+            let song = SavedSong {
+                link: Some(link.to_owned()),
+                ..SavedSong::from_hint(&hint())
+            };
+            match song.query() {
+                Some(QueryType::VideoLink(queued)) => assert_eq!(queued, link),
+                other => panic!("not a link: {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -760,5 +777,157 @@ mod tests {
             .is_some());
         assert!(gp_saved::load(&pool, 1).await.unwrap().is_empty());
         assert!(save().await.unwrap());
+    }
+
+    #[cfg_attr(
+        not(feature = "db-tests"),
+        ignore = "needs a postgres at DATABASE_URL; enable the db-tests feature"
+    )]
+    #[crack_test_macros::db_test(migrator = "MIGRATOR")]
+    async fn every_field_comes_back(pool: PgPool) {
+        let playing = SavedSong::from_playing(&AuxMetadata {
+            source_url: Some("http://example.com/song".into()),
+            title: Some("A title".into()),
+            track: Some("A track".into()),
+            artist: Some("An artist".into()),
+            album: Some("An album".into()),
+            thumbnail: Some("https://i.example/thumb.jpg".into()),
+            duration: Some(Duration::from_secs(200)),
+            start_time: Some(Duration::from_secs(30)),
+            ..Default::default()
+        })
+        .unwrap();
+        let saved = [SavedSong::from_hint(&hint()), playing];
+        Playlist::create(&pool, &saver(1), &name("Gym"), &saved)
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, songs) = Playlist::songs(&pool, 1, "Gym").await.unwrap().unwrap();
+        assert_eq!(songs, saved);
+        let meta = songs[1].metadata();
+        assert_eq!(meta.source_url.as_deref(), Some("http://example.com/song"));
+        assert_eq!(meta.title.as_deref(), Some("A title"));
+        assert_eq!(meta.track.as_deref(), Some("A track"));
+        assert_eq!(meta.artist.as_deref(), Some("An artist"));
+        assert_eq!(meta.album.as_deref(), Some("An album"));
+        assert_eq!(
+            meta.thumbnail.as_deref(),
+            Some("https://i.example/thumb.jpg")
+        );
+        assert_eq!(meta.duration, Some(Duration::from_secs(200)));
+        assert_eq!(meta.start_time, None);
+    }
+
+    #[cfg_attr(
+        not(feature = "db-tests"),
+        ignore = "needs a postgres at DATABASE_URL; enable the db-tests feature"
+    )]
+    #[crack_test_macros::db_test(migrator = "MIGRATOR")]
+    async fn the_exact_spelling_wins_then_the_oldest(pool: PgPool) {
+        // The newer row goes in first, so a scan meets it first and only the
+        // ordering can put the older one ahead.
+        let (older, newer) = (1000, 1001);
+        for (id, raw) in [(newer, "mix"), (older, "Mix")] {
+            sqlx::query("INSERT INTO playlist (id, name, user_id) VALUES ($1, $2, 1)")
+                .bind(id)
+                .bind(raw)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        for (wanted, id) in [("Mix", older), ("mix", newer), ("MIX", older)] {
+            let found = Playlist::find(&pool, 1, wanted).await.unwrap().unwrap();
+            assert_eq!(found.id, id, "{wanted}");
+        }
+    }
+
+    #[cfg_attr(
+        not(feature = "db-tests"),
+        ignore = "needs a postgres at DATABASE_URL; enable the db-tests feature"
+    )]
+    #[crack_test_macros::db_test(migrator = "MIGRATOR")]
+    async fn an_old_name_with_spaces_is_still_reached(pool: PgPool) {
+        let id = sqlx::query_scalar::<_, i32>(
+            "INSERT INTO playlist (name, user_id) VALUES ('Gym ', 1) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let old = Playlist {
+            id,
+            name: "Gym ".into(),
+        };
+        assert_eq!(
+            Playlist::find(&pool, 1, "gym").await.unwrap(),
+            Some(old.clone())
+        );
+        let (found, _) = Playlist::songs(&pool, 1, "gym").await.unwrap().unwrap();
+        assert_eq!(found, old);
+        assert_eq!(Playlist::delete(&pool, 1, "gym").await.unwrap(), Some(old));
+    }
+
+    #[cfg_attr(
+        not(feature = "db-tests"),
+        ignore = "needs a postgres at DATABASE_URL; enable the db-tests feature"
+    )]
+    #[crack_test_macros::db_test(migrator = "MIGRATOR")]
+    async fn a_shared_list_can_be_deleted(pool: PgPool) {
+        let made = Playlist::create(&pool, &saver(1), &name("Gym"), &[video("a")])
+            .await
+            .unwrap()
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO shared_playlist (playlist_id, shared_with_user_id) VALUES ($1, 2)",
+        )
+        .bind(i64::from(made.id))
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(Playlist::delete(&pool, 1, "Gym").await.unwrap(), Some(made));
+    }
+
+    #[cfg_attr(
+        not(feature = "db-tests"),
+        ignore = "needs a postgres at DATABASE_URL; enable the db-tests feature"
+    )]
+    #[crack_test_macros::db_test(migrator = "MIGRATOR")]
+    async fn a_song_can_be_in_two_lists(pool: PgPool) {
+        let add = |list: &'static str, title: &'static str| {
+            let pool = pool.clone();
+            async move {
+                Playlist::add(&pool, &saver(1), &name(list), &video(title))
+                    .await
+                    .unwrap()
+                    .1
+            }
+        };
+        assert_eq!(add("A", "a").await, Added::Created);
+        assert_eq!(add("B", "b").await, Added::Created);
+        assert_eq!(add("B", "a").await, Added::Added);
+        assert_eq!(add("C", "a").await, Added::Created);
+    }
+
+    #[cfg_attr(
+        not(feature = "db-tests"),
+        ignore = "needs a postgres at DATABASE_URL; enable the db-tests feature"
+    )]
+    #[crack_test_macros::db_test(migrator = "MIGRATOR")]
+    async fn lists_are_counted_and_ordered_by_name(pool: PgPool) {
+        Playlist::create(&pool, &saver(1), &name("Zed"), &[video("a"), video("b")])
+            .await
+            .unwrap()
+            .unwrap();
+        Playlist::create(&pool, &saver(1), &name("apple"), &[])
+            .await
+            .unwrap()
+            .unwrap();
+        let summary = |name: &str, songs| PlaylistSummary {
+            name: name.into(),
+            songs,
+        };
+        assert_eq!(
+            Playlist::summaries(&pool, 1).await.unwrap(),
+            vec![summary("apple", 0), summary("Zed", 2)]
+        );
     }
 }
