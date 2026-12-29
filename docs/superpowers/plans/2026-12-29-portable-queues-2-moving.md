@@ -159,10 +159,11 @@ Decisions:
 **Files:** `crack-core/src/music/resume.rs`, `crack-music/src/db/queue_snapshot.rs`, `crack-core/src/config.rs` (shutdown).
 
 Decisions:
-- `SnapshotTrack` gains `queue: Option<Uuid>` (`#[serde(default)]`): the id of the person's queue, for own songs, read with `Slots::peek` when the snapshot is taken.
+- `SnapshotTrack` gains `queue: Option<Uuid>` (`#[serde(default)]`): the id of the person's queue, for own songs, taken from the shelves when the snapshot is. 🪤 `Slots::peek` answers `None` for a shelf that is held (a write may hold it for seconds) as well as for one that is not there: the two must not be confused, or a restart starts a second queue with the same songs. The id has to be readable while a write runs; an own song whose queue is not known is marked so in the row, and is not taken for a row of v0.65.0.
 - Shutdown: `settle` every active shelf and `flush`, before the snapshots, on a 1 s budget of its own; then the snapshots with their 3 s as today, whatever became of the flush. `flush` writes several shelves at once (at most 8), so one slow write doesn't hold up the others.
 - Resuming a room (`ResumePlan::Resume`), before the songs go back, for each owner of own songs: open the shelf and
-  - with a queue id: `reactivate`. When that is refused, the owner has already taken it elsewhere, so their songs are left out;
+  - with a queue id: `reactivate`. When that is refused, the owner has already taken it elsewhere, so their songs are left out (a queue that is already active here again takes its songs);
+  - marked as not known: left out as well, since the shelf has them;
   - without one (written by v0.65.0): `start` a queue there; when the slot is busy, or the shelf can't be opened, the songs go back as a loose image.
 - The song that was playing goes back whoever's it is.
 - Not resuming a room needs nothing: the shelves load as parked.
