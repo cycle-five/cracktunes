@@ -6,8 +6,9 @@
 //! Memory is the truth: a shelf is loaded from the store once in a process and
 //! the store gets copies from then on. A change is made to a copy
 //! ([`SlotGuard`]); [`SlotGuard::commit`] keeps it in memory and writes it. A
-//! write that fails undoes nothing: the shelf stays unsaved until the next
-//! commit or [`Slots::flush`] writes it, and is lost if the process ends first.
+//! write that fails, or takes longer than [`WRITE_LIMIT`], undoes nothing: the
+//! shelf stays unsaved until the next commit or [`Slots::flush`] writes it, and
+//! is lost if the process ends first.
 //!
 //! # Lock order
 //!
@@ -32,12 +33,17 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
+    time::Duration,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use uuid::Uuid;
 
 /// How many queues a person has.
 pub const QUEUE_LIMIT: usize = 2;
+
+/// How long a write may take before it counts as failed. A person's shelf is
+/// held while it is written.
+const WRITE_LIMIT: Duration = Duration::from_secs(5);
 
 /// Where a queue's songs are.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -422,16 +428,16 @@ struct Person {
 
 /// Write `shelf`, the one `person` keeps. `false`: the store would not.
 async fn write(store: &dyn ShelfStore, person: &Person, shelf: &Shelf) -> bool {
-    match store.save(shelf).await {
-        Ok(()) => {
+    let error = match tokio::time::timeout(WRITE_LIMIT, store.save(shelf)).await {
+        Ok(Ok(())) => {
             person.unsaved.store(false, Ordering::SeqCst);
-            true
+            return true;
         },
-        Err(error) => {
-            tracing::warn!(user = %shelf.owner, %error, "a shelf is not stored; memory keeps it");
-            false
-        },
-    }
+        Ok(Err(error)) => error.to_string(),
+        Err(late) => late.to_string(),
+    };
+    tracing::warn!(user = %shelf.owner, %error, "a shelf is not stored; memory keeps it");
+    false
 }
 
 /// Everybody's shelves, one holder per person. Clones share the store, the
@@ -1083,6 +1089,38 @@ mod tests {
         assert_eq!(ids(&guard), [active, behind]);
         assert_eq!(parked(&guard, active), songs(&["a", "b"]));
         assert_eq!(guard.slot().unwrap().name.as_deref(), Some("now"));
+    }
+
+    /// A store whose writes never come back.
+    struct Hung;
+
+    #[async_trait::async_trait]
+    impl super::ShelfStore for Hung {
+        async fn load(&self, _owner: UserId) -> Result<Vec<StoredQueue>, CrackedError> {
+            Ok(Vec::new())
+        }
+
+        async fn save(&self, _shelf: &Shelf) -> Result<(), CrackedError> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_that_hangs_counts_as_failed_and_lets_the_shelf_go() {
+        const LONG: Duration = Duration::from_secs(60);
+        let slots = Slots::new(Arc::new(Hung), QUEUE_LIMIT);
+        let mut guard = slots.open(ME).await.unwrap();
+        let id = guard.create(None).unwrap().id;
+        let started = tokio::time::Instant::now();
+        let committed = tokio::time::timeout(LONG, guard.commit()).await;
+        assert!(!committed.expect("the write was waited for"));
+        assert_eq!(started.elapsed().as_secs(), 5);
+        drop(guard);
+
+        // A flush gives up the same way, and the shelf stays unsaved.
+        let flushed = tokio::time::timeout(LONG, slots.flush()).await;
+        assert_eq!(flushed.expect("the flush was waited for"), 1);
+        assert_eq!(ids(&slots.open(ME).await.unwrap()), [id]);
     }
 
     #[test]

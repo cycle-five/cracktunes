@@ -301,16 +301,19 @@ async fn a_move_stands_when_the_store_will_not_write() {
     assert_eq!(data.slots.flush().await, 0);
     assert_eq!(store.inner.stored(ANN)[0].guild_id, Some(THERE));
 
-    // Both writes of a move.
+    // A move's one write.
     let mut slot = data.slots.open(ANN).await.unwrap();
-    for through in [0, 1] {
-        store.arm(through);
-        let to = if through == 0 { HERE } else { THERE };
-        let moved = move_to(&data, &mut slot, actor(), to, None).await.unwrap();
-        assert!(moved.parked.is_none());
-        assert_eq!(active_in(&slot), Some(to));
-        assert_eq!(hers(&data, to, &slot).0, ["a1", "a2"]);
-    }
+    store.arm(0);
+    let moved = move_to(&data, &mut slot, actor(), HERE, None)
+        .await
+        .unwrap();
+    assert!(moved.parked.is_none());
+    assert_eq!(active_in(&slot), Some(HERE));
+    assert_eq!(hers(&data, HERE, &slot).0, ["a1", "a2"]);
+    assert_eq!(store.inner.stored(ANN)[0].guild_id, Some(THERE));
+    drop(slot);
+    assert_eq!(data.slots.flush().await, 0);
+    assert_eq!(store.inner.stored(ANN)[0].guild_id, Some(HERE));
 }
 
 /// What happens while a move writes the shelf.
@@ -434,12 +437,34 @@ async fn what_happens_in_the_old_server_while_a_move_writes_does_not_stop_it() {
 }
 
 #[tokio::test]
+async fn a_move_writes_once_its_songs_are_where_they_are_going() {
+    let (data, store, mut slot) = playing_here(&["a1", "a2"]).await;
+    add(&data, THERE, BOB, "c0").await;
+    let moving = move_to(&data, &mut slot, actor(), THERE, None);
+    let during = async {
+        assert_eq!(titles(&data, HERE), ["b0"]);
+        assert_eq!(titles(&data, THERE), ["c0", "a1", "a2"]);
+        // What is stored is still what it was before the move.
+        assert_eq!(store.inner.stored(ANN)[0].guild_id, Some(HERE));
+    };
+    held(&store, false, moving, during).await.unwrap();
+    assert_eq!(active_in(&slot), Some(THERE));
+    assert_eq!(store.inner.stored(ANN)[0].guild_id, Some(THERE));
+}
+
+#[tokio::test]
 async fn a_game_that_starts_at_the_target_leaves_the_queue_parked() {
     let (data, store, mut slot) = playing_here(&["a1"]).await;
     add_at(&data, HERE, ANN, "up", upload("up")).await;
+    // The move waits for the server it is going to, its songs lifted.
+    let busy = lease(&data, THERE).await;
     let moving = move_to(&data, &mut slot, actor(), THERE, None);
-    let during = async { data.claim_playback(THERE, PlaybackOwner::Game).unwrap() };
-    let moved = held(&store, false, moving, during).await.unwrap();
+    let during = async {
+        data.claim_playback(THERE, PlaybackOwner::Game).unwrap();
+        drop(busy);
+    };
+    let moved = tokio::join!(moving, during).0.unwrap();
+    assert_eq!(store.inner.stored(ANN)[0].guild_id, None);
     assert!(matches!(moved.parked, Some(CrackedError::GameInProgress)));
     assert_eq!((moved.put.ready, moved.stayed), (0, 1));
     assert_eq!(parked(&slot), ["a1"]);
@@ -490,27 +515,36 @@ async fn a_move_dropped_while_it_waits_for_the_server_changes_nothing() {
 
 #[tokio::test]
 async fn a_save_dropped_while_it_writes_has_parked_the_songs() {
-    for moving in [false, true] {
-        let (data, store, mut slot) = playing_here(&["a1", "a2"]).await;
-        let gate = store.hold();
-        if moving {
-            tokio::select! {
-                _ = move_to(&data, &mut slot, actor(), THERE, None) => panic!("not held"),
-                _ = gate.entered => {},
-            }
-        } else {
-            tokio::select! {
-                _ = save(&data, &mut slot, actor(), None) => panic!("not held"),
-                _ = gate.entered => {},
-            }
-        }
-        drop(slot);
-        assert_eq!(titles(&data, HERE), ["b0"]);
-        assert!(entries(&data, THERE).is_empty());
-        assert_eq!(parked(&data.slots.open(ANN).await.unwrap()), ["a1", "a2"]);
-        assert_eq!(data.slots.flush().await, 0);
-        assert_eq!(store.inner.stored(ANN)[0].songs.len(), 2);
+    let (data, store, mut slot) = playing_here(&["a1", "a2"]).await;
+    let gate = store.hold();
+    tokio::select! {
+        _ = save(&data, &mut slot, actor(), None) => panic!("not held"),
+        _ = gate.entered => {},
     }
+    drop(slot);
+    assert_eq!(titles(&data, HERE), ["b0"]);
+    assert_eq!(parked(&data.slots.open(ANN).await.unwrap()), ["a1", "a2"]);
+    assert_eq!(data.slots.flush().await, 0);
+    assert_eq!(store.inner.stored(ANN)[0].songs.len(), 2);
+}
+
+#[tokio::test]
+async fn a_move_dropped_while_it_writes_has_moved_the_songs() {
+    let (data, store, mut slot) = playing_here(&["a1", "a2"]).await;
+    add(&data, THERE, BOB, "c0").await;
+    let gate = store.hold();
+    tokio::select! {
+        _ = move_to(&data, &mut slot, actor(), THERE, None) => panic!("not held"),
+        _ = gate.entered => {},
+    }
+    drop(slot);
+    assert_eq!(titles(&data, HERE), ["b0"]);
+    assert_eq!(titles(&data, THERE), ["c0", "a1", "a2"]);
+    let slot = data.slots.open(ANN).await.unwrap();
+    assert_eq!(active_in(&slot), Some(THERE));
+    drop(slot);
+    assert_eq!(data.slots.flush().await, 0);
+    assert_eq!(store.inner.stored(ANN)[0].guild_id, Some(THERE));
 }
 
 /// The one loss a dropped move can make: the places still loading.

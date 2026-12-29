@@ -4,12 +4,13 @@
 //!
 //! The shelf is held throughout ([`SlotGuard`]) and its memory is the truth.
 //! A move changes a server's list and keeps the shelf under one lease, with
-//! nothing waited for in between, and writes the store after letting the lease
-//! go. A write that fails undoes nothing: the shelf is written again later.
+//! nothing waited for in between, and writes the store once, when it has done
+//! all it will and let go of every lease. A write that fails undoes nothing:
+//! the shelf is written again later.
 //!
 //! So a move dropped at any wait leaves each song either in a list or on the
-//! shelf. One exception: [`load`] holds the places still loading while it
-//! writes, and a load dropped then gives those up.
+//! shelf. One exception: [`load`] and [`move_to`] hold the places still loading
+//! while they write, and one dropped then gives those up.
 
 use super::{
     audit::Actor,
@@ -70,6 +71,18 @@ pub async fn save(
     actor: Actor,
     image: Option<bool>,
 ) -> Result<Moved, CrackedError> {
+    let moved = park_from_server(data, slot, actor, image).await?;
+    slot.commit().await;
+    Ok(moved)
+}
+
+/// [`save`] up to the write: the shelf is kept and not yet stored.
+async fn park_from_server(
+    data: &MusicData,
+    slot: &mut SlotGuard,
+    actor: Actor,
+    image: Option<bool>,
+) -> Result<Moved, CrackedError> {
     let guild = active_in(slot).ok_or(NothingActive)?;
     let owner = slot.owner();
     let guard = data.lock_queue(guild, PlaybackOwner::Free, actor).await?;
@@ -82,8 +95,6 @@ pub async fn save(
     let songs = taken.songs.len();
     slot.park(taken.songs)?;
     slot.keep();
-    drop(guard);
-    slot.commit().await;
     Ok(Moved {
         songs,
         stayed: taken.stayed,
@@ -104,6 +115,18 @@ pub async fn load(
     actor: Actor,
     guild: GuildId,
 ) -> Result<PutDown, CrackedError> {
+    let put = put_in_server(data, slot, actor, guild).await?;
+    slot.commit().await;
+    Ok(put)
+}
+
+/// [`load`] up to the write: the shelf is kept and not yet stored.
+async fn put_in_server(
+    data: &MusicData,
+    slot: &mut SlotGuard,
+    actor: Actor,
+    guild: GuildId,
+) -> Result<PutDown, CrackedError> {
     if active_in(slot).is_some() {
         return Err(SlotBusy.into());
     }
@@ -116,8 +139,6 @@ pub async fn load(
     let put = queue::put_down_in(&guard, room, &Turn::own(owner), &label, &songs);
     slot.keep();
     queue::end_image_in(&guard, room, owner);
-    drop(guard);
-    slot.commit().await;
     Ok(put)
 }
 
@@ -144,20 +165,24 @@ pub async fn move_to(
         Some(from) if from == guild => return Ok(moved),
         Some(_) => {
             let moving = slot.slot().map(|queue| queue.id);
-            moved.stayed = save(data, slot, actor.clone(), image).await?.stayed;
+            moved.stayed = park_from_server(data, slot, actor.clone(), image)
+                .await?
+                .stayed;
             // Used up: the queue now in the slot is another one.
             if slot.slot().map(|queue| queue.id) != moving {
+                slot.commit().await;
                 return Ok(moved);
             }
             true
         },
         None => false,
     };
-    match load(data, slot, actor, guild).await {
+    match put_in_server(data, slot, actor, guild).await {
         Ok(put) => moved.put = put,
         Err(refused) if saved => moved.parked = Some(refused),
         Err(refused) => return Err(refused),
     }
+    slot.commit().await;
     Ok(moved)
 }
 
