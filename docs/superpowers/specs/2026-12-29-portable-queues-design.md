@@ -66,7 +66,9 @@ Everything else is composed:
 | reclaim | end |
 
 `move` always passes through the account, so it never holds two servers' queues
-at once, and a crash half way leaves the songs parked, not lost. The song that is
+at once. The bot's memory is the truth and changes in one step; the database gets
+a copy. When a write fails, the queues stay as they are in memory and are written
+again later, so no move is ever undone. The song that is
 playing is never lifted: it finishes where it is, and is not in the queue that
 goes.
 
@@ -129,7 +131,9 @@ that was active is parked first.
   When the bot decides not to resume a room, each queue is parked and not thrown
   away. The 2 minutes start again for owners who are gone.
 - **Crash**: active queues are written down as they change, at most every 30
-  seconds, and are found parked after a crash.
+  seconds, and are found parked after a crash. What the database had not yet been
+  told is as it last heard: a queue may come back with a few songs already played,
+  never with fewer than it had then.
 - **No database**: a queue that would be parked stays where it is, as today.
 
 ## Defaults
