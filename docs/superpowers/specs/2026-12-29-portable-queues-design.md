@@ -60,7 +60,7 @@ Everything else is composed:
 | Behaviour | Made of |
 |---|---|
 | save to account | lift, park |
-| load here | end (an image of it here, if any), take, put_down |
+| load here | take, put_down, end (an image of it here, if any) |
 | move here | lift, park, take, put_down |
 | any of these, from a place where the queue is sticky | copy first |
 | reclaim | end |
@@ -102,8 +102,7 @@ moved. A server's setting is one of:
   clear as they can any songs today. A moderator can still lock one.
 
 The owner can reclaim an image of either kind. Only its owner or a moderator can
-end a locked one. Loading a queue into a server that has its image ends the image
-first. The queue is as its owner has it: songs the image has played meanwhile are
+end a locked one. Loading a queue into a server that has its image ends the image. The queue is as its owner has it: songs the image has played meanwhile are
 still in it.
 
 **Clearing the room.** `/clear`, `/stop` and `/leave` empty the server's list, as
