@@ -907,7 +907,7 @@ mod test {
             None,
         )
         .into_new_entry();
-        assert!(queue.fill(reserved.id(), new));
+        assert!(queue.fill(reserved.id(), new).is_some());
         queue.settled().await;
         let calls = fake.calls();
         let play = calls

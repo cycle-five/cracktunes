@@ -884,17 +884,14 @@ impl GuildQueue {
 
     /// Turn the pending entry `id` into `new`, keeping its id, place and
     /// standing.
-    /// `false`: there is no such pending entry (it was removed, or already
-    /// filled), and nothing is added.
-    pub(crate) fn fill(&self, id: Uuid, new: NewEntry) -> bool {
+    /// The entry as the queue now holds it. `None`: there is no such pending
+    /// entry (it was removed, or already filled), and nothing is added.
+    pub(crate) fn fill(&self, id: Uuid, new: NewEntry) -> Option<QueueEntry> {
         let mut st = self.st();
-        let Some(item) = st
+        let item = st
             .entries
             .iter_mut()
-            .find(|i| i.entry.id == id && !i.ready())
-        else {
-            return false;
-        };
+            .find(|i| i.entry.id == id && !i.ready())?;
         item.entry = QueueEntry {
             id,
             standing: item.entry.standing,
@@ -903,8 +900,17 @@ impl GuildQueue {
         item.asked = None;
         item.link = Some(new.source.link);
         item.warm = new.source.warm;
+        let entry = item.entry.clone();
         self.reconcile(&mut st, None);
-        true
+        Some(entry)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_standing(&self, id: Uuid, standing: crate::music::view::Standing) {
+        let mut st = self.st();
+        if let Some(item) = st.entries.iter_mut().find(|i| i.entry.id == id) {
+            item.entry.standing = standing;
+        }
     }
 
     /// Give up the pending entry `id`. Losing the last loading entry after
@@ -3159,7 +3165,7 @@ mod tests {
         let next = q.reserve(user(1), "next".into(), Place::Next);
         assert_eq!(ids(&q), vec![v[0], next.id(), v[1], back.id()]);
         assert_ne!(back.block(), next.block());
-        assert!(q.fill(back.id(), entry("c")));
+        assert!(q.fill(back.id(), entry("c")).is_some());
         assert_eq!(ids(&q), vec![v[0], next.id(), v[1], back.id()]);
         let filled = &q.entries()[3];
         assert_eq!((filled.title(), filled.pending), (Some("c"), false));
@@ -3348,7 +3354,7 @@ mod tests {
             None,
             None,
         );
-        assert!(q.fill(ids[0], song.into_new_entry()));
+        assert!(q.fill(ids[0], song.into_new_entry()).is_some());
         assert!(q.pending().iter().all(|(_, id)| *id != ids[0]));
     }
 
@@ -3368,7 +3374,7 @@ mod tests {
             None,
         )
         .matched(how);
-        assert!(q.fill(r.id(), track.into_new_entry()));
+        assert!(q.fill(r.id(), track.into_new_entry()).is_some());
         let entry = q.current().unwrap();
         assert_eq!(entry.id, r.id());
         assert_eq!(entry.matched, Some(how));
@@ -3399,7 +3405,7 @@ mod tests {
             vec!["a".into(), "b".into(), "c".into()],
             Place::Back,
         );
-        assert!(q.fill(rs[0].id(), entry("a")));
+        assert!(q.fill(rs[0].id(), entry("a")).is_some());
         q.settled().await;
         assert_eq!(play_of(&fake.calls()), vec![rs[0].id()]);
         assert!(q.skip_current(None).is_some());
@@ -3467,7 +3473,7 @@ mod tests {
         let c = rs.pop().unwrap();
         let b = rs.pop().unwrap();
         drop(b);
-        assert!(q.fill(c.id(), entry("c")));
+        assert!(q.fill(c.id(), entry("c")).is_some());
         q.settled().await;
         assert_eq!(q.blocks().len(), 1);
         let state: Vec<_> = q.entries().iter().map(|e| (e.id, e.pending)).collect();
@@ -3485,10 +3491,10 @@ mod tests {
             vec!["a".into(), "b".into(), "c".into()],
             Place::Back,
         );
-        assert!(q.fill(rs[2].id(), entry("c")));
+        assert!(q.fill(rs[2].id(), entry("c")).is_some());
         q.settled().await;
         assert!(play_of(&fake.calls()).is_empty());
-        assert!(q.fill(rs[0].id(), entry("a")));
+        assert!(q.fill(rs[0].id(), entry("a")).is_some());
         q.settled().await;
         assert_eq!(play_of(&fake.calls()), vec![rs[0].id()]);
         assert!(q.skip_current(None).is_some());
@@ -3498,7 +3504,7 @@ mod tests {
             q.current().is_some_and(|e| e.pending),
             "nothing is playing while c is held"
         );
-        assert!(q.fill(rs[1].id(), entry("b")));
+        assert!(q.fill(rs[1].id(), entry("b")).is_some());
         q.settled().await;
         assert_eq!(play_of(&fake.calls()), vec![rs[0].id(), rs[1].id()]);
         assert!(q.skip_current(None).is_some());
@@ -3520,11 +3526,11 @@ mod tests {
                 vec!["a".into(), "b".into(), "c".into()],
                 Place::Back,
             );
-            assert!(q.fill(rs[2].id(), entry("c")));
-            assert!(q.fill(rs[1].id(), entry("b")));
+            assert!(q.fill(rs[2].id(), entry("c")).is_some());
+            assert!(q.fill(rs[1].id(), entry("b")).is_some());
             q.settled().await;
             assert!(play_of(&fake.calls()).is_empty(), "{mode:?}");
-            assert!(q.fill(rs[0].id(), entry("a")));
+            assert!(q.fill(rs[0].id(), entry("a")).is_some());
             q.settled().await;
             assert!(q.skip_current(None).is_some());
             q.settled().await;
@@ -3546,7 +3552,7 @@ mod tests {
                 vec!["a".into(), "b".into(), "c".into()],
                 Place::Back,
             );
-            assert!(q.fill(rs[1].id(), entry("b")));
+            assert!(q.fill(rs[1].id(), entry("b")).is_some());
             q.settled().await;
             assert!(play_of(&fake.calls()).is_empty(), "{mode:?}: in list order");
             // Shuffle until a pending place precedes b.
@@ -3575,7 +3581,7 @@ mod tests {
                 vec!["a".into(), "b".into(), "c".into()],
                 Place::Back,
             );
-            assert!(q.fill(rs[1].id(), entry("b")));
+            assert!(q.fill(rs[1].id(), entry("b")).is_some());
             q.settled().await;
             assert!(play_of(&fake.calls()).is_empty(), "{mode:?}");
             // c goes in front of b.
@@ -3596,11 +3602,11 @@ mod tests {
                 vec!["a".into(), "b".into(), "c".into()],
                 Place::Back,
             );
-            assert!(q.fill(rs[2].id(), entry("c")));
+            assert!(q.fill(rs[2].id(), entry("c")).is_some());
             assert!(q.remove_by_id(rs[1].id()).is_some());
             q.settled().await;
             assert!(play_of(&fake.calls()).is_empty(), "{mode:?}: c waits for a");
-            assert!(q.fill(rs[0].id(), entry("a")));
+            assert!(q.fill(rs[0].id(), entry("a")).is_some());
             q.settled().await;
             assert_eq!(play_of(&fake.calls()), vec![rs[0].id()], "{mode:?}");
         }
@@ -3620,8 +3626,8 @@ mod tests {
         let c = rs.pop().unwrap();
         let b = rs.pop().unwrap();
         let a = rs.pop().unwrap();
-        assert!(q.fill(a.id(), entry("a")));
-        assert!(q.fill(c.id(), entry("c")));
+        assert!(q.fill(a.id(), entry("a")).is_some());
+        assert!(q.fill(c.id(), entry("c")).is_some());
         q.settled().await;
         assert_eq!(play_of(&fake.calls()), vec![a.id()]);
         fake.finish(a.id(), SECS(1));
@@ -3648,8 +3654,8 @@ mod tests {
         );
         let c = rs.pop().unwrap();
         let b = rs.pop().unwrap();
-        assert!(q.fill(b.id(), entry("b")));
-        assert!(q.fill(c.id(), entry("c")));
+        assert!(q.fill(b.id(), entry("b")).is_some());
+        assert!(q.fill(c.id(), entry("c")).is_some());
         q.settled().await;
         assert!(play_of(&fake.calls()).is_empty());
         drop(rs);
@@ -3686,7 +3692,7 @@ mod tests {
                 Place::Back,
             );
             for i in [2, 1, 0] {
-                assert!(q.fill(rs[i].id(), entry("t")));
+                assert!(q.fill(rs[i].id(), entry("t")).is_some());
             }
             q.settled().await;
             for _ in 0..2 {
@@ -3709,7 +3715,7 @@ mod tests {
         );
         assert!(q.is_pending(rs[0].id()));
         assert!(q.is_pending(rs[1].id()));
-        assert!(q.fill(rs[0].id(), entry("a")));
+        assert!(q.fill(rs[0].id(), entry("a")).is_some());
         assert!(!q.is_pending(rs[0].id()));
         assert!(q.remove_by_id(rs[1].id()).is_some());
         assert!(!q.is_pending(rs[1].id()));
@@ -3788,7 +3794,7 @@ mod tests {
         let r = q.reserve(user(1), "x".into(), Place::Back);
         fake.finish(a, SECS(1));
         q.settled().await;
-        assert!(q.fill(r.id(), entry("x")));
+        assert!(q.fill(r.id(), entry("x")).is_some());
         q.settled().await;
         assert_eq!(heard.ran_dry(), 0);
         fake.finish(r.id(), SECS(1));
@@ -3834,7 +3840,7 @@ mod tests {
         fake.finish(a, SECS(1));
         q.settled().await;
         assert!(q.set_paused(true));
-        assert!(q.fill(r.id(), entry("x")));
+        assert!(q.fill(r.id(), entry("x")).is_some());
         q.settled().await;
         let calls = fake.calls();
         let at = calls
@@ -3855,7 +3861,7 @@ mod tests {
         q.settled().await;
         assert!(q.set_paused(true));
         assert!(q.set_paused(false));
-        assert!(q.fill(r.id(), entry("x")));
+        assert!(q.fill(r.id(), entry("x")).is_some());
         q.settled().await;
         assert!(!fake.calls().iter().any(|c| matches!(c, FakeCall::Pause)));
         assert!(!q.paused());
@@ -4060,7 +4066,7 @@ mod tests {
         assert!(q.playback().await.is_none());
         assert!(q.set_paused(true), "armed");
         assert!(q.set_paused(false));
-        assert!(q.fill(r.id(), entry("x")));
+        assert!(q.fill(r.id(), entry("x")).is_some());
         q.settled().await;
         assert_eq!(play_of(&fake.calls()), vec![r.id()]);
         assert_eq!(q.current().map(|e| e.id), Some(r.id()));
@@ -4075,7 +4081,7 @@ mod tests {
         assert_eq!(play_of(&fake.calls()), vec![r]);
         assert_eq!(ids(&q), vec![r, p.id()]);
         assert!(!has_prepare(&fake.calls()));
-        assert!(q.fill(p.id(), entry("p")));
+        assert!(q.fill(p.id(), entry("p")).is_some());
         q.settled().await;
         assert!(fake.calls().contains(&FakeCall::Prepare { id: p.id() }));
     }
@@ -4088,7 +4094,7 @@ mod tests {
         q.settled().await;
         assert_eq!(play_of(&fake.calls()), vec![v[0]]);
         assert!(!has_prepare(&fake.calls()));
-        assert!(q.fill(p.id(), entry("p")));
+        assert!(q.fill(p.id(), entry("p")).is_some());
         q.settled().await;
         assert!(fake.calls().contains(&FakeCall::Prepare { id: p.id() }));
     }
@@ -4156,7 +4162,7 @@ mod tests {
         ));
         q.st().entries[1].entry.standing = Standing::Bought;
         // The track that was found says `Own` of itself.
-        assert!(q.fill(r.id(), entry("found")));
+        assert!(q.fill(r.id(), entry("found")).is_some());
         assert_eq!(q.entries()[1].standing, Standing::Bought);
         assert!(q.st().entries[1].asked.is_none(), "nothing left to look up");
     }
@@ -4175,20 +4181,20 @@ mod tests {
         // removed by id
         let r = q.reserve(user(1), "a".into(), Place::Back);
         assert!(q.remove_by_id(r.id()).is_some());
-        assert!(!q.fill(r.id(), entry("a")));
+        assert!(q.fill(r.id(), entry("a")).is_none());
         // emptied by stop_all
         let r = q.reserve(user(1), "b".into(), Place::Back);
         q.stop_all();
-        assert!(!q.fill(r.id(), entry("b")));
+        assert!(q.fill(r.id(), entry("b")).is_none());
         // skipped as the current entry
         let r = q.reserve(user(1), "c".into(), Place::Back);
         q.remove_at(0);
-        assert!(!q.fill(r.id(), entry("c")));
+        assert!(q.fill(r.id(), entry("c")).is_none());
         // removed behind a playing track
         let v = push(&q, &["d"]);
         let r = q.reserve(user(1), "e".into(), Place::Back);
         q.remove_at(1);
-        assert!(!q.fill(r.id(), entry("e")));
+        assert!(q.fill(r.id(), entry("e")).is_none());
         q.settled().await;
         assert_eq!(ids(&q), v);
         assert_eq!(play_of(&fake.calls()), v);
@@ -4213,7 +4219,7 @@ mod tests {
         let (q, _fake) = queue();
         let r = q.reserve(user(1), "p".into(), Place::Back);
         let id = r.id();
-        assert!(q.fill(id, entry("p")));
+        assert!(q.fill(id, entry("p")).is_some());
         drop(r);
         assert_eq!(ids(&q), vec![id]);
     }
@@ -4244,7 +4250,7 @@ mod tests {
         assert!(heard.ended().is_empty() && fake.calls().is_empty());
         assert!(q.st().departing.is_empty() && q.st().skipped.is_empty());
         // The place is still there to fill.
-        assert!(q.fill(r.id(), entry("x")));
+        assert!(q.fill(r.id(), entry("x")).is_some());
         q.settled().await;
         assert_eq!(play_of(&fake.calls()), vec![r.id()]);
     }
@@ -4308,7 +4314,7 @@ mod tests {
         assert_eq!(ids(&q), vec![a[0], p.id(), a[1], c[0]]);
         q.settled().await;
         assert!(!fake.calls().contains(&FakeCall::Prepare { id: p.id() }));
-        assert!(q.fill(p.id(), entry("b")));
+        assert!(q.fill(p.id(), entry("b")).is_some());
         q.settled().await;
         assert!(fake.calls().contains(&FakeCall::Prepare { id: p.id() }));
     }
@@ -4375,7 +4381,7 @@ mod tests {
             let (q, fake) = queue();
             let r = q.reserve(user(1), "x".into(), Place::Back);
             q.settled().await;
-            assert!(q.fill(r.id(), entry("x")));
+            assert!(q.fill(r.id(), entry("x")).is_some());
             q.settled().await;
             fake.playable(r.id());
             q.settled().await;
@@ -4407,7 +4413,7 @@ mod tests {
             let (q, fake) = queue();
             let first = q.reserve(user(1), "x".into(), Place::Back);
             let second = q.reserve(user(1), "y".into(), Place::Back);
-            assert!(q.fill(first.id(), entry("x")));
+            assert!(q.fill(first.id(), entry("x")).is_some());
             q.settled().await;
             fake.playable(first.id());
             q.settled().await;
@@ -4416,7 +4422,7 @@ mod tests {
             assert!(q.skip_current(None).is_some());
             q.settled().await;
             tokio::time::advance(SECS(2)).await;
-            assert!(q.fill(second.id(), entry("y")));
+            assert!(q.fill(second.id(), entry("y")).is_some());
             q.settled().await;
             tokio::time::advance(SECS(1)).await;
             fake.playable(second.id());
@@ -4447,13 +4453,13 @@ mod tests {
             let (q, fake) = queue();
             let first = q.reserve(user(1), "x".into(), Place::Back);
             let second = q.reserve(user(1), "y".into(), Place::Back);
-            assert!(q.fill(first.id(), entry("x")));
+            assert!(q.fill(first.id(), entry("x")).is_some());
             q.settled().await;
             tokio::time::advance(SECS(15)).await;
             fake.fail(first.id(), "refused");
             q.settled().await;
             tokio::time::advance(SECS(3)).await;
-            assert!(q.fill(second.id(), entry("y")));
+            assert!(q.fill(second.id(), entry("y")).is_some());
             q.settled().await;
             fake.playable(second.id());
             q.settled().await;
@@ -4467,7 +4473,7 @@ mod tests {
             let (q, fake) = queue();
             let r = q.reserve(user(1), "x".into(), Place::Back);
             assert!(q.set_paused(true));
-            assert!(q.fill(r.id(), entry("x")));
+            assert!(q.fill(r.id(), entry("x")).is_some());
             q.settled().await;
             tokio::time::advance(SECS(600)).await;
             assert!(q.set_paused(false));

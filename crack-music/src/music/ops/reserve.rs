@@ -101,10 +101,9 @@ pub async fn fill(
         return Ok(Filled::Gone);
     }
     let new = track.into_new_entry();
-    let entry = QueueEntry::new(r.id(), new.entry.meta.clone(), new.entry.requester);
-    if !guard.queue().fill(r.id(), new) {
+    let Some(entry) = guard.queue().fill(r.id(), new) else {
         return Ok(Filled::Gone);
-    }
+    };
     guard
         .record(Action::Add {
             tracks: vec![track_ref_of(&entry)],
@@ -127,6 +126,7 @@ mod test {
         audit::{AuditEvent, BotReason},
         player::PlaySource,
         queue::new_track,
+        view::Standing,
     };
     use serenity::all::UserId;
     use tokio::sync::mpsc;
@@ -184,6 +184,19 @@ mod test {
             [Action::Add { at: AddAt::Back, tracks }]
                 if tracks.len() == 1 && tracks[0].title.as_deref() == Some("real")
         ));
+    }
+
+    #[tokio::test]
+    async fn the_entry_a_fill_hands_back_is_the_queued_one() {
+        let (data, _rx) = data();
+        let g = guard(&data).await;
+        let r = reserve(&g, Requester::Auto, "x".into(), Place::Back).await;
+        g.queue().set_standing(r.id(), Standing::Bought);
+        drop(g);
+        let Filled::Queued(entry) = fill(&data, actor(), r, track("real")).await.unwrap() else {
+            panic!("not filled");
+        };
+        assert_eq!(entry.standing, Standing::Bought);
     }
 
     #[tokio::test]

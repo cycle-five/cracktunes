@@ -1398,9 +1398,11 @@ mod tests {
             Standing::Image { locked: true },
             Standing::Image { locked: false },
         ];
+        // One block, so the rows after the first are rebuilt as one run.
         let mut snapshot = snap(0, false, false, false);
         for (track, standing) in snapshot.tracks.iter_mut().zip(kinds) {
             track.standing = standing;
+            track.block = Some(Uuid::from_u128(3));
         }
         let data = Data::default();
         restore_now(&data, &snapshot).await;

@@ -13,6 +13,7 @@ const EXPIRING_HOSTS: [&str; 2] = ["cdn.discordapp.com", "media.discordapp.net"]
 
 /// One song as it is kept: in a saved list, or a parked queue.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SavedSong {
     pub(crate) link: Option<String>,
     pub(crate) title: Option<String>,
@@ -84,11 +85,19 @@ impl SavedSong {
         })
     }
 
-    /// A link with a title is queued as it is, with nothing to look up.
+    /// A link with a title is queued as it is, with nothing to look up. A
+    /// title alone is words someone typed, searched for as typed.
     /// `None`: the row holds neither a link nor a title.
     #[must_use]
     pub fn query(&self) -> Option<QueryType> {
         let link = present(&self.link);
+        let title_alone = link.is_none()
+            && present(&self.track).is_none()
+            && present(&self.artist).is_none()
+            && self.duration.is_none();
+        if title_alone {
+            return present(&self.title).map(|words| QueryType::Keywords(words.to_owned()));
+        }
         let spotify_id = link
             .and_then(|l| l.strip_prefix(SPOTIFY_TRACK))
             .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()));
@@ -201,6 +210,25 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_song_without_a_field_still_reads() {
+        let song: SavedSong = serde_json::from_str(r#"{"title":"Creep"}"#).unwrap();
+        assert_eq!(song.metadata().title.as_deref(), Some("Creep"));
+        assert_eq!(song.metadata().source_url, None);
+    }
+
+    #[test]
+    fn a_title_with_an_artist_or_a_length_is_still_a_song() {
+        for stored in [
+            r#"{"title":"Creep","artist":"Radiohead"}"#,
+            r#"{"title":"Creep","track":"Creep"}"#,
+            r#"{"title":"Creep","duration":{"secs":238,"nanos":0}}"#,
+        ] {
+            let song: SavedSong = serde_json::from_str(stored).unwrap();
+            assert!(matches!(song.query(), Some(QueryType::Song(_))), "{stored}");
+        }
+    }
+
+    #[test]
     fn what_was_asked_becomes_a_song() {
         let again = |query: &QueryType| SavedSong::of_asked(query).and_then(|s| s.query());
 
@@ -213,8 +241,8 @@ mod tests {
             other => panic!("not a link: {other:?}"),
         }
         match again(&QueryType::Keywords("creep radiohead".into())) {
-            Some(QueryType::Song(back)) => assert_eq!(back.search_text(), "creep radiohead"),
-            other => panic!("not searched for: {other:?}"),
+            Some(QueryType::Keywords(words)) => assert_eq!(words, "creep radiohead"),
+            other => panic!("not as typed: {other:?}"),
         }
         let source = crack_types::ytdl_for_url(reqwest::Client::new(), LINK).unwrap();
         match again(&QueryType::NewYoutubeDl((source, meta(LINK)))) {
