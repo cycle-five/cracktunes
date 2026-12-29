@@ -160,7 +160,7 @@ Decisions:
 
 Decisions:
 - `SnapshotTrack` gains `queue: Option<Uuid>` (`#[serde(default)]`): the id of the person's queue, for own songs, read with `Slots::peek` when the snapshot is taken.
-- Shutdown: `settle` every active shelf and `flush`, inside the present 3 s budget and before the snapshots; then the snapshots as today.
+- Shutdown: `settle` every active shelf and `flush`, before the snapshots, on a 1 s budget of its own; then the snapshots with their 3 s as today, whatever became of the flush. `flush` writes several shelves at once (at most 8), so one slow write doesn't hold up the others.
 - Resuming a room (`ResumePlan::Resume`), before the songs go back, for each owner of own songs: open the shelf and
   - with a queue id: `reactivate`. When that is refused, the owner has already taken it elsewhere, so their songs are left out;
   - without one (written by v0.65.0): `start` a queue there; when the slot is busy, or the shelf can't be opened, the songs go back as a loose image.
