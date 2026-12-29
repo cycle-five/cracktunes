@@ -13,7 +13,7 @@ use crate::messaging::format::{
 use crate::messaging::message::CrackedMessage;
 use crate::messaging::messages::{
     playlist_added, playlist_added_many, playlist_all_there, playlist_already, playlist_created,
-    playlist_deleted, playlist_first_saved, playlist_load_cut, playlist_loaded,
+    playlist_deleted, playlist_first_saved, playlist_left_out, playlist_load_cut, playlist_loaded,
     playlist_made_and_added, playlist_no_songs, playlist_taken, playlist_unknown, PLAYLISTS,
     PLAYLIST_NONE, PLAYLIST_NOTHING_FOUND, PLAYLIST_NOT_SPOTIFY, PLAYLIST_NO_LASTING_LINK,
     TRACK_UNTITLED,
@@ -30,6 +30,7 @@ use crack_music::music::lookup::Lookup;
 use crack_music::music::player::PlayLink;
 use crack_music::music::resolver::{Job, Kind, RunError};
 use crack_music::music::view::Requester;
+use crack_testing::ResolvedTrack;
 use crack_types::QueryType;
 use poise::serenity_prelude::{AutocompleteChoice, CreateAutocompleteResponse, GuildId};
 use songbird::input::AuxMetadata;
@@ -227,7 +228,9 @@ async fn delete(
 async fn loadspotify(
     ctx: Context<'_>,
     #[description = "Spotify link to a public playlist, album or track"] link: String,
-    #[description = "Playlist to save into; a new name makes one"] name: String,
+    #[description = "Playlist to save into; a new name makes one"]
+    #[autocomplete = "autocomplete_list"]
+    name: String,
 ) -> Result<(), Error> {
     let pool = open(ctx).await?;
     let name = ListName::parse(&name)?;
@@ -319,23 +322,14 @@ async fn look_up(ctx: Context<'_>, text: &str) -> Result<Gathered, Error> {
         },
         QueryType::PlaylistLink(url) => {
             // One more than the limit, to know whether anything is left out.
-            let mut tracks = timed_expand(
+            let tracks = timed_expand(
                 ExpandSource::YoutubePlaylist,
                 ctx.data()
                     .ct_client
                     .resolve_playlist_limit(url, limit.saturating_add(1)),
             )
             .await?;
-            let cut = youtube_cut(&mut tracks, limit);
-            let mut gathered = Gathered {
-                cut,
-                ..Gathered::default()
-            };
-            for track in tracks {
-                let link = track.get_url();
-                gathered.add(song_found(track.metadata, Some(&link)));
-            }
-            gathered
+            youtube_songs(tracks, limit)
         },
         _ => Gathered::listing(&query, text),
     };
@@ -399,8 +393,8 @@ async fn save(
     let (list, added) = Playlist::add(pool, &saver(ctx)?, name, &songs).await?;
     let title = first.metadata();
     say(ctx, added_reply(added, title_of(&title), &list.name)).await?;
-    if let Some(cut) = cut {
-        say(ctx, cut_reply(cut)).await?;
+    for note in notes(linkless, cut) {
+        say(ctx, note).await?;
     }
     if let Some(short) = shortfall {
         let message = CrackedMessage::SpotifyListingShort {
@@ -483,9 +477,29 @@ fn cut_reply(cut: Cut) -> String {
     }
 }
 
-/// Cut a YouTube listing, asked for one over the limit, back to the limit.
-fn youtube_cut<T>(tracks: &mut Vec<T>, limit: u64) -> Option<Cut> {
-    ListingCap::apply(tracks, limit).map(|cap| Cut::First(cap.kept))
+/// The songs of a YouTube listing, asked for one over the limit so that a cut
+/// shows.
+fn youtube_songs(mut tracks: Vec<ResolvedTrack<'_>>, limit: u64) -> Gathered {
+    let cut = ListingCap::apply(&mut tracks, limit).map(|cap| Cut::First(cap.kept));
+    let mut gathered = Gathered {
+        cut,
+        ..Gathered::default()
+    };
+    for track in tracks {
+        // A playlist entry's query is its link.
+        let link = match &track.query {
+            QueryType::VideoLink(link) => link.clone(),
+            _ => track.get_url(),
+        };
+        gathered.add(song_found(track.metadata, Some(&link)));
+    }
+    gathered
+}
+
+/// What is said after the result: the songs left out, then a cut.
+fn notes(linkless: usize, cut: Option<Cut>) -> Vec<String> {
+    let left_out = (linkless > 0).then(|| playlist_left_out(linkless));
+    left_out.into_iter().chain(cut.map(cut_reply)).collect()
 }
 
 /// A song from a lookup's metadata, with the found link when the metadata has

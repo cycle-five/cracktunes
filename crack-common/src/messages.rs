@@ -235,8 +235,14 @@ pub fn playlist_all_there(songs: usize, name: &str) -> String {
 #[must_use]
 pub fn playlist_first_saved(kept: usize) -> String {
     format!(
-        "⚠️ Saved the first **{kept}** songs: that's the most I take from one playlist at a time."
+        "⚠️ Took the first **{kept}** songs: that's the most I take from one playlist at a time."
     )
+}
+
+#[must_use]
+pub fn playlist_left_out(songs: usize) -> String {
+    let noun = if songs == 1 { "song" } else { "songs" };
+    format!("⚠️ Left out {songs} {noun} with no lasting link.")
 }
 
 #[must_use]
@@ -271,7 +277,7 @@ pub fn playlist_loaded(songs: usize, name: &str) -> String {
 #[must_use]
 pub fn playlist_load_cut(kept: usize, total: usize) -> String {
     format!(
-        "⚠️ **{kept} of {total}** songs saved: that's the most I take from one playlist at a time."
+        "⚠️ Took the first **{kept} of {total}** songs: that's the most I take from one playlist at a time."
     )
 }
 

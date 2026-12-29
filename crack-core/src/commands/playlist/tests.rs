@@ -1,12 +1,13 @@
 use super::{
-    added_reply, cut_reply, list_line, matching, playlist, song_found, song_line, song_lines,
-    songs_of, title_of, youtube_cut, Cut,
+    added_reply, cut_reply, list_line, matching, notes, playlist, song_found, song_line,
+    song_lines, songs_of, title_of, youtube_songs, Cut, Gathered,
 };
 use crate::db::playlist::{Added, PlaylistSummary, SavedSong};
 use crate::messaging::messages::{
     playlist_added, playlist_already, playlist_created, playlist_deleted, playlist_load_cut,
     playlist_loaded, playlist_made_and_added, playlist_no_songs, playlist_taken, playlist_unknown,
 };
+use crack_testing::ResolvedTrack;
 use crack_types::{Hint, QueryType};
 use songbird::input::AuxMetadata;
 use std::time::Duration;
@@ -53,7 +54,7 @@ fn it_registers_every_subcommand() {
             .any(|p| p.name == "name" && p.autocomplete_callback.is_some());
         assert_eq!(
             completes,
-            ["addto", "delete", "get", "play"].contains(&sub.name.as_ref()),
+            ["addto", "delete", "get", "loadspotify", "play"].contains(&sub.name.as_ref()),
             "{}",
             sub.name
         );
@@ -121,20 +122,77 @@ fn a_cut_says_the_total_only_when_it_is_known() {
             kept: 300,
             total: 412
         }),
-        "⚠️ **300 of 412** songs saved: that's the most I take from one playlist at a time."
+        "⚠️ Took the first **300 of 412** songs: that's the most I take from one playlist at a time."
     );
     assert_eq!(
         cut_reply(Cut::First(300)),
-        "⚠️ Saved the first **300** songs: that's the most I take from one playlist at a time."
+        "⚠️ Took the first **300** songs: that's the most I take from one playlist at a time."
     );
 }
 
+/// A playlist page entry. `own`: its metadata carries the link too.
+fn entry(title: &str, own: bool) -> ResolvedTrack<'static> {
+    let link = format!("https://youtu.be/{title}");
+    let meta = AuxMetadata {
+        title: Some(title.to_owned()),
+        source_url: own.then(|| link.clone()),
+        ..AuxMetadata::default()
+    };
+    ResolvedTrack::default()
+        .with_query(QueryType::VideoLink(link))
+        .with_metadata(meta)
+}
+
+fn saved(gathered: &Gathered) -> Vec<(Option<String>, Option<String>)> {
+    gathered
+        .songs
+        .iter()
+        .map(|song| (song.metadata().title, song.metadata().source_url))
+        .collect()
+}
+
+fn link(title: &str) -> (Option<String>, Option<String>) {
+    (
+        Some(title.to_owned()),
+        Some(format!("https://youtu.be/{title}")),
+    )
+}
+
 #[test]
-fn a_youtube_list_over_the_limit_is_cut() {
-    let mut songs = vec![1, 2, 3];
-    assert_eq!(youtube_cut(&mut songs, 3), None);
-    assert_eq!(youtube_cut(&mut songs, 2), Some(Cut::First(2)));
-    assert_eq!(songs, [1, 2]);
+fn a_youtube_list_over_the_limit_is_cut_in_order() {
+    let tracks = ["a", "b", "c"].map(|t| entry(t, true)).to_vec();
+    let gathered = youtube_songs(tracks, 2);
+    assert_eq!(saved(&gathered), [link("a"), link("b")]);
+    assert_eq!(gathered.cut, Some(Cut::First(2)));
+    assert_eq!(gathered.linkless, 0);
+}
+
+#[test]
+fn a_youtube_list_at_the_limit_is_whole() {
+    let tracks = ["a", "b"].map(|t| entry(t, true)).to_vec();
+    let gathered = youtube_songs(tracks, 2);
+    assert_eq!(saved(&gathered), [link("a"), link("b")]);
+    assert_eq!(gathered.cut, None);
+}
+
+#[test]
+fn a_youtube_entry_with_no_link_of_its_own_takes_the_entrys() {
+    let gathered = youtube_songs(vec![entry("a", false)], 2);
+    assert_eq!(saved(&gathered), [link("a")]);
+    assert_eq!(gathered.linkless, 0);
+}
+
+#[test]
+fn what_was_left_out_is_said_after_the_result() {
+    assert!(notes(0, None).is_empty());
+    assert_eq!(notes(1, None), ["⚠️ Left out 1 song with no lasting link."]);
+    assert_eq!(
+        notes(3, Some(Cut::First(2))),
+        [
+            "⚠️ Left out 3 songs with no lasting link.".to_owned(),
+            cut_reply(Cut::First(2))
+        ]
+    );
 }
 
 #[test]
@@ -288,7 +346,7 @@ fn one_song_and_many_songs() {
     );
     assert_eq!(
         playlist_load_cut(300, 412),
-        "⚠️ **300 of 412** songs saved: that's the most I take from one playlist at a time."
+        "⚠️ Took the first **300 of 412** songs: that's the most I take from one playlist at a time."
     );
 }
 
