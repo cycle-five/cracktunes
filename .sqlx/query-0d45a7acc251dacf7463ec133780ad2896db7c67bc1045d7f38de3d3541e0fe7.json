@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT * FROM playlist WHERE user_id = $1",
+  "query": "INSERT INTO playlist (name, user_id) VALUES ($1, $2) RETURNING id, name",
   "describe": {
     "columns": [
       {
@@ -12,29 +12,18 @@
         "ordinal": 1,
         "name": "name",
         "type_info": "Text"
-      },
-      {
-        "ordinal": 2,
-        "name": "user_id",
-        "type_info": "Int8"
-      },
-      {
-        "ordinal": 3,
-        "name": "privacy",
-        "type_info": "Text"
       }
     ],
     "parameters": {
       "Left": [
+        "Text",
         "Int8"
       ]
     },
     "nullable": [
       false,
-      false,
-      true,
       false
     ]
   },
-  "hash": "24d3756fec846bbc3985dc2370d683832eda88485c64297cc2c6b25412737863"
+  "hash": "0d45a7acc251dacf7463ec133780ad2896db7c67bc1045d7f38de3d3541e0fe7"
 }

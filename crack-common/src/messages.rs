@@ -174,6 +174,7 @@ pub const PLAYLIST_CREATED: &str = "📃 Created playlist!";
 pub const PLAYLIST_DELETED: &str = "❌ Deleted playlist!";
 pub const PLAYLIST_ADD: &str = "📃 Added to playlist!";
 pub const PLAYLIST_REMOVE: &str = "❌ Removed from playlist!";
+pub const PLAYLIST_BAD_NAME: &str = "A playlist's name has 1 to 100 characters.";
 pub const PLAYLIST_LIST_EMPTY: &str = "📃 You have no playlists currently.";
 pub const PLAYLIST_EMPTY: &str = "📃 This playlist has no songs!";
 pub const PLAYLISTS: &str = "Playlists";

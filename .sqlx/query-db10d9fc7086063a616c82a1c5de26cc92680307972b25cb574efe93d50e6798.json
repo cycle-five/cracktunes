@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT p.name, COUNT(pt.id) AS \"songs!\" FROM playlist p\n             LEFT JOIN playlist_track pt ON pt.playlist_id = p.id\n             WHERE p.user_id = $1\n             GROUP BY p.id\n             ORDER BY lower(p.name), p.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "songs!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "db10d9fc7086063a616c82a1c5de26cc92680307972b25cb574efe93d50e6798"
+}

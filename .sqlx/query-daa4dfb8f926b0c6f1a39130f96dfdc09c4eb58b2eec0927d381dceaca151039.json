@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS(SELECT 1 FROM playlist_track pt\n             JOIN metadata m ON m.id = pt.metadata_id\n             WHERE pt.playlist_id = $1 AND m.source_url = $2) AS \"exists!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "exists!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "daa4dfb8f926b0c6f1a39130f96dfdc09c4eb58b2eec0927d381dceaca151039"
+}

@@ -780,12 +780,10 @@ mod test {
             Playlist {
                 id: 7,
                 name: "mix".into(),
-                ..Default::default()
             },
             Playlist {
                 id: 9,
                 name: "two".into(),
-                ..Default::default()
             },
         ]
     }
