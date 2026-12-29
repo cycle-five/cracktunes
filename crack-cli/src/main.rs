@@ -149,6 +149,8 @@ fn playlist_limit_from_env_value(raw: Option<&str>) -> Result<Option<u64>, BadPl
     }
 }
 
+const QUEUE_STICKY_ENV: &str = "QUEUE_STICKY";
+
 const RESOLVE_CONCURRENCY_ENV: &str = "RESOLVE_CONCURRENCY";
 
 const FINISH_LYRICS_PACKS_DIR_ENV: &str = "FINISH_LYRICS_PACKS_DIR";
@@ -227,6 +229,13 @@ fn load_bot_config() -> Result<BotConfig, Error> {
         playlist_limit_from_env_value(env::var(PLAYLIST_LIMIT_ENV).ok().as_deref())?
     {
         config.playlist_limit = Some(limit);
+    }
+    // An unknown value is kept: the bot warns about it and uses `always`.
+    if let Some(sticky) = env::var(QUEUE_STICKY_ENV)
+        .ok()
+        .filter(|sticky| !sticky.trim().is_empty())
+    {
+        config.queue_sticky = Some(sticky);
     }
     if let Some(n) =
         resolve_concurrency_from_env_value(env::var(RESOLVE_CONCURRENCY_ENV).ok().as_deref())?
@@ -421,6 +430,19 @@ mod test {
         std::fs::remove_file(&path).unwrap();
         let config = loaded.expect("config should load");
         assert_eq!(config.get_playlist_limit(), 750);
+    }
+
+    #[test]
+    fn bot_config_reads_queue_sticky_from_toml() {
+        let path = env::temp_dir().join(format!(
+            "cracktunes-queue-sticky-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&path, "queue_sticky = \"off\"\n").unwrap();
+        let loaded = BotConfig::from_config_file(&path);
+        std::fs::remove_file(&path).unwrap();
+        let config = loaded.expect("config should load");
+        assert_eq!(config.queue_sticky.as_deref(), Some("off"));
     }
 
     #[test]

@@ -30,6 +30,7 @@ pub mod utils;
 //#![feature(linked_list_cursors)]
 use crate::handlers::event_log::LogEntry;
 use crate::music::query::DEFAULT_PLAYLIST_LIMIT;
+use crack_music::music::policy::{Rules, Sticky};
 
 /// The most tracks a playlist link may queue, however it is configured.
 pub const MAX_PLAYLIST_LIMIT: u64 = 1000;
@@ -228,6 +229,10 @@ pub struct BotConfig {
     /// Most entries pulled in when playing a playlist link. Unset or 0 means
     /// `DEFAULT_PLAYLIST_LIMIT`.
     pub playlist_limit: Option<u64>,
+    /// Whether a queue that leaves a server leaves a copy there: `off` or
+    /// `always`, which unset means too. `QUEUE_STICKY` overrides it.
+    #[serde(default)]
+    pub queue_sticky: Option<String>,
     /// How many lookups the whole bot runs at once. Unset means
     /// `DEFAULT_RESOLVE_CONCURRENCY`; the value is clamped to
     /// `1..=MAX_RESOLVE_CONCURRENCY`. `RESOLVE_CONCURRENCY` overrides it.
@@ -256,6 +261,7 @@ impl Default for BotConfig {
             log_prefix: Some(DEFAULT_LOG_PREFIX.to_string()),
             command_registration: Default::default(),
             playlist_limit: None,
+            queue_sticky: None,
             resolve_concurrency: None,
             finish_lyrics_packs_dir: None,
         }
@@ -298,6 +304,7 @@ impl Display for BotConfig {
             self.command_registration
         ));
         result.push_str(&format!("playlist_limit: {}\n", self.get_playlist_limit()));
+        result.push_str(&format!("queue_sticky: {:?}\n", self.queue_sticky));
         result.push_str(&format!(
             "resolve_concurrency: {}\n",
             self.get_resolve_concurrency()
@@ -334,6 +341,16 @@ impl BotConfig {
         match self.playlist_limit {
             Some(n) if n > 0 => n.min(MAX_PLAYLIST_LIMIT),
             _ => DEFAULT_PLAYLIST_LIMIT,
+        }
+    }
+
+    /// The values the rules for people's queues go by, as configured. It
+    /// warns about a `queue_sticky` it does not know, so ask once.
+    #[must_use]
+    pub fn queue_rules(&self) -> Rules {
+        Rules {
+            sticky: Sticky::from_setting(self.queue_sticky.as_deref()),
+            ..Rules::default()
         }
     }
 
@@ -374,6 +391,8 @@ pub struct DataInner {
     pub queue_locks: Arc<dashmap::DashMap<serenity::GuildId, Arc<tokio::sync::Mutex<()>>>>,
     /// Every person's queues; unavailable without a database.
     pub slots: crack_music::music::shelf::Slots,
+    /// The values the rules for people's queues go by; from `bot_settings`.
+    pub rules: Rules,
     /// Per-guild floating status message; see `messaging::status`.
     pub status_slots: dashmap::DashMap<
         serenity::GuildId,
@@ -515,6 +534,7 @@ impl DataInner {
     pub fn with_bot_settings(&self, bot_settings: BotConfig) -> Self {
         Self {
             resolver: resolver_over(&bot_settings, &self.ct_client, self.database_pool.as_ref()),
+            rules: bot_settings.queue_rules(),
             bot_settings,
             ..self.clone()
         }
@@ -680,6 +700,7 @@ impl Default for DataInner {
             playback_owners: Arc::default(),
             queue_locks: Arc::default(),
             slots: Default::default(),
+            rules: Default::default(),
             status_slots: Default::default(),
             queue_panels: Default::default(),
             failure_notices: Default::default(),
@@ -792,6 +813,7 @@ impl Data {
             queue_locks: self.queue_locks.clone(),
             queues: self.queues.clone(),
             slots: self.slots.clone(),
+            rules: self.rules,
             guild: self.guild_data(),
             surface: Arc::new(crate::music::core_surface::CoreSurface {
                 data: Arc::new(self.clone()),
@@ -1077,6 +1099,18 @@ msg_on_dc:     false
         assert_eq!(data.music_data().resolver.limit(), 7);
         let unset = DataInner::with_config(BotConfig::default());
         assert_eq!(unset.resolver.limit(), DEFAULT_RESOLVE_CONCURRENCY);
+    }
+
+    #[test]
+    fn the_production_data_runs_the_configured_queue_rules() {
+        let config = BotConfig {
+            queue_sticky: Some("off".into()),
+            ..BotConfig::default()
+        };
+        let data = Data(Arc::new(DataInner::with_config(config)));
+        assert_eq!(data.music_data().rules.sticky, Sticky::Off);
+        let unset = Data(Arc::new(DataInner::with_config(BotConfig::default())));
+        assert_eq!(unset.music_data().rules, Rules::default());
     }
 
     #[tokio::test]

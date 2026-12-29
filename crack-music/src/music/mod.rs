@@ -17,6 +17,7 @@ pub mod perms;
 pub mod play_order;
 pub mod player;
 pub mod playing;
+pub mod policy;
 pub mod query;
 pub mod resolver;
 pub(crate) use query::NewQueryType;
@@ -63,6 +64,8 @@ pub struct MusicData {
     pub queues: guild_queue::Queues,
     /// Every person's queues.
     pub slots: shelf::Slots,
+    /// The values the rules for those queues go by.
+    pub rules: policy::Rules,
 }
 
 impl std::fmt::Debug for MusicData {
