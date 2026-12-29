@@ -123,14 +123,12 @@ pub fn label_of(query: &QueryType) -> String {
 /// its source said of it, anything else only its label.
 #[must_use]
 pub fn held_of(query: &QueryType) -> Held {
-    let label = label_of(query);
-    match query {
-        QueryType::Song(song) => Held {
-            label,
-            meta: song.metadata(),
-        },
-        _ => label.into(),
+    let mut held = Held::from(label_of(query));
+    if let QueryType::Song(song) = query {
+        held.meta = song.metadata();
     }
+    held.asked = Some(query.clone());
+    held
 }
 
 /// What a `/play` learned while its track resolved, for the reply and the
@@ -2813,5 +2811,11 @@ mod list_tests {
         assert_eq!(outcome.queued, 0);
         assert_eq!(outcome.missing.len(), 3);
         assert!(entries(&data).is_empty());
+    }
+
+    #[test]
+    fn a_held_place_remembers_what_was_asked() {
+        let asked = held_of(&QueryType::Keywords("creep".into())).asked;
+        assert!(matches!(asked, Some(QueryType::Keywords(words)) if words == "creep"));
     }
 }

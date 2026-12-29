@@ -2,18 +2,14 @@
 //! one owner take turns on the user row, so two commands at once cannot both
 //! make a list.
 use super::User;
-use crate::http_utils;
+use crate::saved_song::present;
 use crack_common::{errors::CrackedError, messages::PLAYLIST_BAD_NAME, CrackedResult};
-use crack_types::{ytdl_for_url, Hint, QueryType};
-use songbird::input::AuxMetadata;
 use sqlx::{PgConnection, PgExecutor, PgPool, Postgres, Transaction};
 use std::{collections::HashSet, time::Duration};
-use url::Url;
 
 const NAME_MAX_CHARS: usize = 100;
-const SPOTIFY_TRACK: &str = "https://open.spotify.com/track/";
-/// Hosts of uploaded files, whose links expire.
-const EXPIRING_HOSTS: [&str; 2] = ["cdn.discordapp.com", "media.discordapp.net"];
+
+pub use crate::saved_song::SavedSong;
 
 /// PlaylistTrack db structure.
 #[derive(Debug, Default)]
@@ -69,131 +65,6 @@ pub struct Playlist {
 pub struct PlaylistSummary {
     pub name: String,
     pub songs: i64,
-}
-
-/// One song of a list.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SavedSong {
-    link: Option<String>,
-    title: Option<String>,
-    track: Option<String>,
-    artist: Option<String>,
-    album: Option<String>,
-    cover: Option<String>,
-    duration: Option<Duration>,
-}
-
-impl SavedSong {
-    #[must_use]
-    pub fn from_hint(song: &Hint) -> Self {
-        let meta = song.metadata();
-        Self {
-            link: song
-                .spotify_id
-                .as_ref()
-                .map(|id| format!("{SPOTIFY_TRACK}{id}")),
-            title: meta.title,
-            track: meta.track,
-            artist: meta.artist,
-            album: meta.album,
-            cover: meta.thumbnail,
-            duration: meta.duration,
-        }
-    }
-
-    /// `None`: it has no link that lasts.
-    #[must_use]
-    pub fn from_playing(meta: &AuxMetadata) -> Option<Self> {
-        let link = meta.source_url.as_deref()?;
-        let url = Url::parse(link).ok()?;
-        if !matches!(url.scheme(), "http" | "https")
-            || url.host_str().is_some_and(|h| EXPIRING_HOSTS.contains(&h))
-        {
-            return None;
-        }
-        Some(Self {
-            link: Some(link.to_owned()),
-            title: meta.title.clone(),
-            track: meta.track.clone(),
-            artist: meta.artist.clone(),
-            album: meta.album.clone(),
-            cover: meta.thumbnail.clone(),
-            duration: meta.duration,
-        })
-    }
-
-    /// A link with a title is queued as it is, with nothing to look up.
-    /// `None`: the row holds neither a link nor a title.
-    #[must_use]
-    pub fn query(&self) -> Option<QueryType> {
-        let link = present(&self.link);
-        let spotify_id = link
-            .and_then(|l| l.strip_prefix(SPOTIFY_TRACK))
-            .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()));
-        match (link, spotify_id) {
-            (Some(link), None) => Some(self.link_query(link)),
-            _ => self.hint(spotify_id).map(QueryType::Song),
-        }
-    }
-
-    #[must_use]
-    pub fn metadata(&self) -> AuxMetadata {
-        AuxMetadata {
-            source_url: self.link.clone(),
-            title: self.title.clone(),
-            track: self.track.clone(),
-            artist: self.artist.clone(),
-            album: self.album.clone(),
-            thumbnail: self.cover.clone(),
-            duration: self.duration,
-            ..AuxMetadata::default()
-        }
-    }
-
-    fn link_query(&self, link: &str) -> QueryType {
-        let source = present(&self.title)
-            .and_then(|_| ytdl_for_url(http_utils::get_client_old().clone(), link).ok());
-        match source {
-            Some(ytdl) => QueryType::NewYoutubeDl((ytdl, self.metadata())),
-            None => QueryType::VideoLink(link.to_owned()),
-        }
-    }
-
-    fn hint(&self, spotify_id: Option<&str>) -> Option<Hint> {
-        let title = present(&self.track).or_else(|| present(&self.title))?;
-        Some(Hint {
-            title: title.to_owned(),
-            artists: self.artists(),
-            album: self.album.clone(),
-            duration: self.duration,
-            cover: self.cover.clone(),
-            spotify_id: spotify_id.map(str::to_owned),
-        })
-    }
-
-    /// The main artist first. It is read off the `Artist - Track` title, as an
-    /// artist's own name may hold a comma. The others stay one entry.
-    fn artists(&self) -> Vec<String> {
-        let Some(all) = present(&self.artist) else {
-            return Vec::new();
-        };
-        let split = present(&self.track).and_then(|track| {
-            let main = self.title.as_deref()?.strip_suffix(track)?;
-            let main = main.strip_suffix(" - ")?;
-            let rest = all.strip_prefix(main)?;
-            if rest.is_empty() {
-                Some(vec![main.to_owned()])
-            } else {
-                let others = rest.strip_prefix(", ")?;
-                Some(vec![main.to_owned(), others.to_owned()])
-            }
-        });
-        split.unwrap_or_else(|| vec![all.to_owned()])
-    }
-}
-
-fn present(text: &Option<String>) -> Option<&str> {
-    text.as_deref().filter(|t| !t.is_empty())
 }
 
 /// What an `add` did. `created`: the list is new.

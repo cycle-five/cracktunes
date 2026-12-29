@@ -9,7 +9,7 @@ use crate::music::{
     ops::add_at,
     player::PlaySource,
     playing::PlayingTrack,
-    view::{QueueEntry, QueueView, Requester, SeekOutcome, TrackGone},
+    view::{QueueEntry, QueueView, Requester, SeekOutcome, Standing, TrackGone},
     QueueGuard,
 };
 use crack_common::errors::CrackedError;
@@ -232,7 +232,7 @@ pub struct SavedRun {
     pub saved_block: Option<uuid::Uuid>,
     pub owner: Requester,
     pub label: String,
-    pub tracks: Vec<ResolvedTrack<'static>>,
+    pub tracks: Vec<(ResolvedTrack<'static>, Standing)>,
 }
 
 /// Queue `runs` at the back in the order given, each in its block: the first
@@ -252,9 +252,17 @@ pub async fn enqueue_saved_runs(
     let mut added = Vec::new();
     for run in runs {
         let mut built = Vec::with_capacity(run.tracks.len());
-        for resolved in &run.tracks {
+        for (resolved, standing) in &run.tracks {
             match build_track(resolved, &http_client) {
-                Ok(track) => built.push(track.0),
+                Ok(track) => {
+                    let mut new = track.0;
+                    // `Own` is also what a row with no standing reads as: the
+                    // entry's own default stands, `House` for autoplay's.
+                    if *standing != Standing::Own {
+                        new.entry.standing = *standing;
+                    }
+                    built.push(new);
+                },
                 Err(e) => tracing::warn!("Failed to enqueue {}: {e}", resolved.get_url()),
             }
         }

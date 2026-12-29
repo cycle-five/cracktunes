@@ -1,6 +1,7 @@
 //! A guild's music queue as rows, written at shutdown and claimed on the way
 //! back up (#595). See `music::resume`.
 
+use crate::music::view::Standing;
 use serde::{Deserialize, Serialize};
 use sqlx::{types::Json, PgPool};
 use uuid::Uuid;
@@ -30,6 +31,9 @@ pub struct SnapshotTrack {
     /// Who the block belongs to, encoded as `requester` is (1 is autoplay).
     #[serde(default)]
     pub block_owner: Option<i64>,
+    /// Rows without it read as `Own`; a restore makes autoplay's `House`.
+    #[serde(default)]
+    pub standing: Standing,
 }
 
 /// A guild's queue at shutdown.
@@ -144,6 +148,7 @@ mod tests {
             block: None,
             block_label: None,
             block_owner: None,
+            standing: Standing::Own,
         }
     }
 

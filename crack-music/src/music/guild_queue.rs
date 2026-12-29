@@ -22,6 +22,7 @@ use crate::music::{
     },
     voice::{Voice, Voices},
 };
+use crack_types::QueryType;
 use dashmap::DashMap;
 use futures::FutureExt;
 use rand::RngExt;
@@ -217,6 +218,9 @@ struct Skipped {
 pub struct Held {
     pub label: String,
     pub meta: AuxMetadata,
+    /// What was asked for, to look up again elsewhere. `None`: only the label
+    /// is known.
+    pub asked: Option<QueryType>,
 }
 
 /// A place known only by its label, such as a link or some words: the label is
@@ -229,6 +233,7 @@ impl From<String> for Held {
                 ..AuxMetadata::default()
             },
             label,
+            asked: None,
         }
     }
 }
@@ -250,6 +255,8 @@ struct Item {
     /// When the place was taken, for a track that was pending first; see
     /// [`State::cold_start`].
     reserved_at: Option<tokio::time::Instant>,
+    /// [`Held::asked`], while the entry is pending.
+    asked: Option<QueryType>,
 }
 
 impl Item {
@@ -258,17 +265,18 @@ impl Item {
     }
 
     /// A place held in `block` for a track still being resolved, shown as
-    /// `meta`.
-    fn pending(meta: AuxMetadata, block: Uuid, owner: Requester) -> Self {
+    /// `held` says.
+    fn pending(held: Held, block: Uuid, owner: Requester) -> Self {
         Self {
             entry: QueueEntry {
                 pending: true,
-                ..QueueEntry::new(Uuid::new_v4(), Some(meta), Some(owner))
+                ..QueueEntry::new(Uuid::new_v4(), Some(held.meta), Some(owner))
             },
             block,
             link: None,
             warm: None,
             reserved_at: Some(tokio::time::Instant::now()),
+            asked: held.asked,
         }
     }
 }
@@ -790,10 +798,11 @@ impl GuildQueue {
         };
         let slot = st.slot(index, owner);
         let block = Uuid::new_v4();
-        let item = Item::pending(held.meta, block, owner);
+        let label = held.label.clone();
+        let item = Item::pending(held, block, owner);
         let id = item.entry.id;
         st.blocks
-            .push(Block::new(block, owner, held.label, false, false));
+            .push(Block::new(block, owner, label, false, false));
         st.entries.insert(slot, item);
         st.sync_turns();
         self.reconcile(&mut st, None);
@@ -833,7 +842,7 @@ impl GuildQueue {
         st.blocks.push(Block::new(block, owner, label, false, true));
         let mut ids = Vec::with_capacity(held.len());
         for (offset, held) in held.into_iter().enumerate() {
-            let item = Item::pending(held.meta, block, owner);
+            let item = Item::pending(held, block, owner);
             ids.push(item.entry.id);
             st.entries.insert(slot + offset, item);
         }
@@ -873,7 +882,8 @@ impl GuildQueue {
             .collect()
     }
 
-    /// Turn the pending entry `id` into `new`, keeping its id and place.
+    /// Turn the pending entry `id` into `new`, keeping its id, place and
+    /// standing.
     /// `false`: there is no such pending entry (it was removed, or already
     /// filled), and nothing is added.
     pub(crate) fn fill(&self, id: Uuid, new: NewEntry) -> bool {
@@ -885,7 +895,12 @@ impl GuildQueue {
         else {
             return false;
         };
-        item.entry = QueueEntry { id, ..new.entry };
+        item.entry = QueueEntry {
+            id,
+            standing: item.entry.standing,
+            ..new.entry
+        };
+        item.asked = None;
         item.link = Some(new.source.link);
         item.warm = new.source.warm;
         self.reconcile(&mut st, None);
@@ -996,6 +1011,7 @@ impl GuildQueue {
                     link: Some(n.source.link),
                     warm: n.source.warm,
                     reserved_at: None,
+                    asked: None,
                 },
             );
         }
@@ -1127,6 +1143,7 @@ impl GuildQueue {
             link: Some(played.link),
             warm: None,
             reserved_at: None,
+            asked: None,
         });
         st.sync_turns();
         self.reconcile(&mut st, stop);
@@ -1910,7 +1927,7 @@ impl Queues {
 mod tests {
     use super::*;
     use crate::music::player::{FakeCall, FakePlayer};
-    use crate::music::view::Ending;
+    use crate::music::view::{Ending, Standing};
     use serenity::async_trait;
     use songbird::input::AuxMetadata;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -4122,6 +4139,34 @@ mod tests {
         q.settled().await;
         assert!(heard.ended().is_empty() && fake.calls().is_empty());
         assert!(q.st().departing.is_empty() && q.st().skipped.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_filled_place_keeps_its_standing() {
+        let (q, _fake) = queue();
+        push(&q, &["a"]);
+        let held = Held {
+            asked: Some(QueryType::Keywords("words".into())),
+            ..Held::from("words")
+        };
+        let r = q.reserve(user(1), held, Place::Back);
+        assert!(matches!(
+            q.st().entries[1].asked,
+            Some(QueryType::Keywords(_))
+        ));
+        q.st().entries[1].entry.standing = Standing::Bought;
+        // The track that was found says `Own` of itself.
+        assert!(q.fill(r.id(), entry("found")));
+        assert_eq!(q.entries()[1].standing, Standing::Bought);
+        assert!(q.st().entries[1].asked.is_none(), "nothing left to look up");
+    }
+
+    #[test]
+    fn a_new_entry_is_its_users_or_nobodys() {
+        let standing = |who| QueueEntry::new(Uuid::new_v4(), None, who).standing;
+        assert_eq!(standing(Some(user(7))), Standing::Own);
+        assert_eq!(standing(Some(Requester::Auto)), Standing::House);
+        assert_eq!(standing(None), Standing::House);
     }
 
     #[tokio::test]

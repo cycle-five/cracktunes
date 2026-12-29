@@ -65,6 +65,7 @@ pub(crate) fn keep(entry: QueueEntry) -> Option<SnapshotTrack> {
         return None;
     }
     let requester = entry.requester_id().map(|u| u.get() as i64);
+    let standing = entry.standing;
     let meta = entry.meta?;
     let url = meta.source_url.filter(|u| !u.is_empty())?;
     Some(SnapshotTrack {
@@ -77,6 +78,7 @@ pub(crate) fn keep(entry: QueueEntry) -> Option<SnapshotTrack> {
         block: None,
         block_label: None,
         block_owner: None,
+        standing,
     })
 }
 
@@ -257,7 +259,7 @@ fn run_of(t: &SnapshotTrack) -> SavedRun {
         saved_block: t.block,
         owner,
         label,
-        tracks: vec![resolved(t)],
+        tracks: vec![(resolved(t), t.standing)],
     }
 }
 
@@ -268,7 +270,7 @@ fn runs_of(tracks: &[SnapshotTrack]) -> Vec<SavedRun> {
     for t in tracks {
         match runs.last_mut() {
             Some(last) if t.block.is_some() && last.saved_block == t.block => {
-                last.tracks.push(resolved(t));
+                last.tracks.push((resolved(t), t.standing));
             },
             _ => runs.push(run_of(t)),
         }
@@ -453,7 +455,7 @@ mod tests {
         audit::{Actor, BotReason},
         queue, PlaybackOwner,
     };
-    use crack_music::music::view::Requester;
+    use crack_music::music::view::{Requester, Standing};
     use serenity::all::{GenericChannelId, MessageId, UserId};
     use uuid::Uuid;
 
@@ -612,6 +614,7 @@ mod tests {
                         block: Some(blocks[0].id),
                         block_label: Some("t0".into()),
                         block_owner: Some(100),
+                        standing: Standing::Own,
                     },
                     SnapshotTrack {
                         url: "https://www.youtube.com/watch?v=b".into(),
@@ -624,6 +627,7 @@ mod tests {
                         block: Some(blocks[1].id),
                         block_label: Some("t1".into()),
                         block_owner: Some(1),
+                        standing: Standing::House,
                     },
                 ]
             );
@@ -775,6 +779,7 @@ mod tests {
             block: None,
             block_label: None,
             block_owner: None,
+            standing: Standing::Own,
         }
     }
 
@@ -813,6 +818,7 @@ mod tests {
                 block: None,
                 block_label: None,
                 block_owner: None,
+                standing: Standing::Own,
             })
         );
     }
@@ -901,6 +907,7 @@ mod tests {
             block: None,
             block_label: None,
             block_owner: None,
+            standing: Standing::Own,
         }
     }
 
@@ -1356,5 +1363,52 @@ mod tests {
         })
         .await
         .expect("the playback read is bounded");
+    }
+
+    /// The standing of each entry of the restored queue.
+    async fn standings(data: &Data) -> Vec<Standing> {
+        let queue = data.queue(GUILD);
+        queue
+            .view()
+            .await
+            .entries
+            .iter()
+            .map(|e| e.standing)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_old_snapshot_row_is_its_owners() {
+        let old = r#"[
+            {"url":"https://www.youtube.com/watch?v=a","title":"a","artist":null,
+             "duration_secs":200,"requester":100},
+            {"url":"https://www.youtube.com/watch?v=b","title":"b","artist":null,
+             "duration_secs":200,"requester":1}]"#;
+        let mut snapshot = snap(0, false, false, false);
+        snapshot.tracks = serde_json::from_str(old).unwrap();
+        let data = Data::default();
+        restore_now(&data, &snapshot).await;
+        assert_eq!(standings(&data).await, [Standing::Own, Standing::House]);
+    }
+
+    #[tokio::test]
+    async fn a_bought_song_is_still_bought_after_a_restart() {
+        let kinds = [
+            Standing::Bought,
+            Standing::Image { locked: true },
+            Standing::Image { locked: false },
+        ];
+        let mut snapshot = snap(0, false, false, false);
+        for (track, standing) in snapshot.tracks.iter_mut().zip(kinds) {
+            track.standing = standing;
+        }
+        let data = Data::default();
+        restore_now(&data, &snapshot).await;
+        assert_eq!(standings(&data).await, kinds);
+        // And it is written down again, as the database keeps it.
+        let saved = snapshot_call(&data, GUILD, VC).await.expect("a queue");
+        let json = serde_json::to_string(&saved.tracks).unwrap();
+        let back: Vec<SnapshotTrack> = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.iter().map(|t| t.standing).collect::<Vec<_>>(), kinds);
     }
 }
