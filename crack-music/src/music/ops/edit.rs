@@ -5,6 +5,7 @@ use crate::music::{
     audit::TrackRef,
     queue::{clear_from, remove_at, shuffle_behind_current},
     remote::{MoveRefused, TrackSummary},
+    view::{QueueEntry, Standing},
 };
 use crack_common::{
     format::{http_url, INLINE_TITLE_MAX},
@@ -73,7 +74,39 @@ pub fn removed_embed(first: &TrackSummary, thumbnail: Option<&str>) -> Card {
 /// as `/remove` takes them, 0 being the playing track), `Id` is by track id.
 pub async fn remove(cx: &OpCx, target: Target) -> Result<Done<Removed>, OpRefused> {
     let g = begin(cx).await?;
-    remove_on(&g, target).await
+    remove_on(&g, target).await.map_err(|e| named(cx, e))
+}
+
+/// A locked refusal with its owner's name, from the server's member list.
+fn named(cx: &OpCx, refused: OpRefused) -> OpRefused {
+    let OpRefused::Locked {
+        owner: Some(owner),
+        name: None,
+    } = refused
+    else {
+        return refused;
+    };
+    let name = cx.cache.guild(cx.guild_id).and_then(|guild| {
+        guild
+            .members
+            .get(&owner)
+            .map(|member| member.display_name().to_owned())
+    });
+    OpRefused::Locked {
+        owner: Some(owner),
+        name,
+    }
+}
+
+/// Refuse when `entry` is part of a locked image.
+fn unlocked(entry: &QueueEntry) -> Result<(), OpRefused> {
+    if entry.standing == (Standing::Image { locked: true }) {
+        return Err(OpRefused::Locked {
+            owner: entry.requester_id(),
+            name: None,
+        });
+    }
+    Ok(())
 }
 
 #[expect(
@@ -118,6 +151,7 @@ pub async fn remove_on(g: &QueueGuard, target: Target) -> Result<Done<Removed>, 
                 max: len,
             });
         }
+        queue[start..=until].iter().try_for_each(unlocked)?;
         let first = queue[start].clone();
         // Removing repeatedly at `start` shifts each later track down into
         // it, so this reaches the same tracks as a drain of the range.
@@ -169,7 +203,7 @@ pub(crate) async fn shuffle_on(g: &QueueGuard) -> Result<Done<Shuffled>, OpRefus
 /// dashboard's move). `Moved.to` is the position used.
 pub async fn move_track(cx: &OpCx, target: Target, to: usize) -> Result<Done<Moved>, OpRefused> {
     let g = begin(cx).await?;
-    move_on(&g, target, to).await
+    move_on(&g, target, to).await.map_err(|e| named(cx, e))
 }
 
 #[expect(
@@ -190,17 +224,24 @@ pub(crate) async fn move_on(
             if !(to > 0 && to < len) {
                 return Err(OpRefused::Invalid("Index for `to` out of bounds"));
             }
+            unlocked(&g.queue().entries()[at])?;
             crate::music::queue::move_track(g, at, to).await;
             to
         },
-        Target::Id(id) => crate::music::queue::move_track_by_id(g, id, to)
-            .await
-            .map_err(|e| match e {
-                MoveRefused::Absent => OpRefused::Absent,
-                MoveRefused::NowPlaying => OpRefused::NowPlaying,
-                MoveRefused::NotPlaying => OpRefused::NotConnected,
-                MoveRefused::GameInProgress => OpRefused::GameInProgress,
-            })?,
+        Target::Id(id) => {
+            // The playing track is refused as playing, locked or not.
+            if let Some(entry) = g.queue().entries().iter().skip(1).find(|e| e.id == id) {
+                unlocked(entry)?;
+            }
+            crate::music::queue::move_track_by_id(g, id, to)
+                .await
+                .map_err(|e| match e {
+                    MoveRefused::Absent => OpRefused::Absent,
+                    MoveRefused::NowPlaying => OpRefused::NowPlaying,
+                    MoveRefused::NotPlaying => OpRefused::NotConnected,
+                    MoveRefused::GameInProgress => OpRefused::GameInProgress,
+                })?
+        },
         Target::Range(..) => return Err(OpRefused::Invalid("A move takes one track")),
     };
     Ok(Done {

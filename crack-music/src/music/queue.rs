@@ -12,6 +12,7 @@ use crate::music::{
     view::{QueueEntry, QueueView, Requester, SeekOutcome, Standing, TrackGone},
     QueueGuard,
 };
+use crate::saved_song::SavedSong;
 use crack_common::errors::CrackedError;
 use crack_testing::{Matched, ResolvedTrack};
 use crack_types::ytdl_for_url;
@@ -19,6 +20,7 @@ use serenity::all::{ChannelId, UserId};
 use songbird::input::AuxMetadata;
 use std::time::Duration;
 
+pub use crate::music::guild_queue::{Lifted, PutDown};
 pub use crate::music::songbird_player::{play_clip_beside_queue, play_theme_beside_queue};
 
 fn view_in(channel: Option<ChannelId>, entries: Vec<QueueEntry>) -> QueueView {
@@ -425,6 +427,84 @@ pub async fn clear_from(guard: &QueueGuard, from: usize) {
     if removed > 0 {
         guard.record(Action::Clear { removed }).await;
     }
+}
+
+/// Take `owner`'s own waiting songs out of the queue, in play order. The one
+/// that is playing stays.
+///
+/// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
+/// guild.
+pub async fn lift(guard: &QueueGuard, owner: UserId) -> Lifted {
+    let (lifted, gone) = guard.queue().lift(owner);
+    if !gone.is_empty() {
+        guard
+            .record(Action::Lift {
+                owner,
+                tracks: gone.iter().map(track_ref_of).collect(),
+            })
+            .await;
+    }
+    lifted
+}
+
+/// The songs [`lift`] would take, copied: they stay where they are, as an
+/// image of `owner`'s queue. `locked` holds for any image of theirs already
+/// there.
+///
+/// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
+/// guild.
+pub async fn copy(guard: &QueueGuard, owner: UserId, locked: bool) -> Lifted {
+    let (copied, marked) = guard.queue().copy(owner, locked);
+    if !marked.is_empty() {
+        guard
+            .record(Action::Image {
+                owner,
+                tracks: marked.iter().map(track_ref_of).collect(),
+                locked,
+            })
+            .await;
+    }
+    copied
+}
+
+/// Remove the waiting songs of `owner`'s image; returns how many.
+///
+/// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
+/// guild.
+pub async fn end_image(guard: &QueueGuard, owner: UserId) -> usize {
+    let gone = guard.queue().end_image(owner);
+    if !gone.is_empty() {
+        guard
+            .record(Action::EndImage {
+                owner,
+                tracks: gone.iter().map(track_ref_of).collect(),
+            })
+            .await;
+    }
+    gone.len()
+}
+
+/// Queue `songs` at the back as `owner`'s, in one block labelled `label`.
+/// Nothing is looked up: the caller fills the places returned.
+///
+/// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
+/// guild.
+pub async fn put_down(
+    guard: &QueueGuard,
+    owner: UserId,
+    label: &str,
+    songs: &[SavedSong],
+) -> PutDown {
+    let (put, added) = guard.queue().put_down(owner, label, songs);
+    if !added.is_empty() {
+        guard
+            .record(Action::PutDown {
+                owner,
+                tracks: added.iter().map(track_ref_of).collect(),
+            })
+            .await;
+    }
+    put
 }
 
 /// Drop `count` tracks after the currently-playing one. Used by `/skip`.

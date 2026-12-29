@@ -106,6 +106,10 @@ pub const TRACK_FAILED_SEEK: &str = "couldn't seek in it";
 pub const FAIL_NO_TRACK_PLAYING: &str = "No track playing";
 pub const OP_TRACK_ABSENT: &str = "That track is no longer queued";
 pub const OP_TRACK_PLAYING: &str = "That track is playing";
+/// Around the owner's name.
+pub const QUEUE_LOCKED_PREFIX: &str = "That's **";
+pub const QUEUE_LOCKED_SUFFIX: &str = "**'s queue, and it's locked here.";
+pub const QUEUE_LOCKED_UNNAMED: &str = "That's someone's queue, and it's locked here.";
 pub const BUTTON_OUT_OF_DATE: &str = "This button is out of date.";
 pub const NP_BUTTONS_DISABLED: &str = "The now-playing buttons are turned off in this server.";
 pub const OP_TRACK_STALE: &str = "That track is no longer playing";

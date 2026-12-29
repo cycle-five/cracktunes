@@ -18,7 +18,7 @@ use crate::music::{
     queue::preload_from_metadata,
     view::{
         BlockView, EndKind, Left, Playback, QueueEntry, QueueView, Requester, SeekOutcome,
-        SignalKind, TrackEnded, TrackGone, TrackSignal, Watch,
+        SignalKind, Standing, TrackEnded, TrackGone, TrackSignal, Watch,
     },
     voice::{Voice, Voices},
 };
@@ -38,6 +38,9 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
+
+mod lift;
+pub use lift::{Lifted, PutDown};
 
 /// One entry to add: what readers see, and how to play it.
 pub struct NewEntry {
@@ -1296,45 +1299,47 @@ impl GuildQueue {
     /// Returns how many were reordered; fewer than two changes nothing.
     /// `linear` shuffles every upcoming entry; `round_robin` shuffles inside
     /// each block (a block with one upcoming entry has nothing to shuffle).
+    /// An entry of a locked image keeps its place, and the others are
+    /// shuffled around it.
     pub(crate) fn shuffle_upcoming(&self) -> usize {
         let mut st = self.st();
-        let shuffled = match st.mode {
-            PlayMode::Linear => {
-                let upcoming = st.entries.len().saturating_sub(1);
-                if upcoming < 2 {
-                    return 0;
-                }
-                fisher_yates(&mut st.entries.make_contiguous()[1..], rand::rng());
-                for b in &mut st.blocks {
-                    b.ordered = false;
-                }
-                upcoming
-            },
+        let free: Vec<(usize, Uuid)> = st
+            .entries
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter(|(_, item)| item.entry.standing != (Standing::Image { locked: true }))
+            .map(|(at, item)| (at, item.block))
+            .collect();
+        // The storage slots that trade places with each other.
+        let groups: Vec<Vec<usize>> = match st.mode {
+            PlayMode::Linear => vec![free.iter().map(|(at, _)| *at).collect()],
             PlayMode::RoundRobin => {
-                // The storage slots each block holds, in first-seen order.
-                let mut slots: Vec<(Uuid, Vec<usize>)> = Vec::new();
-                for (at, item) in st.entries.iter().enumerate().skip(1) {
-                    let block = item.block;
-                    match slots.iter_mut().find(|(b, _)| *b == block) {
+                let mut blocks: Vec<(Uuid, Vec<usize>)> = Vec::new();
+                for &(at, block) in &free {
+                    match blocks.iter_mut().find(|(b, _)| *b == block) {
                         Some((_, held)) => held.push(at),
-                        None => slots.push((block, vec![at])),
+                        None => blocks.push((block, vec![at])),
                     }
                 }
-                let mut shuffled = 0;
-                let mut rng = rand::rng();
-                for (block, held) in slots.iter().filter(|(_, held)| held.len() >= 2) {
-                    st.unorder(*block);
-                    fisher_yates_swaps(held.len(), &mut rng, |a, b| {
-                        st.entries.swap(held[a], held[b]);
-                    });
-                    shuffled += held.len();
-                }
-                if shuffled == 0 {
-                    return 0;
-                }
-                shuffled
+                blocks.into_iter().map(|(_, held)| held).collect()
             },
         };
+        let mut shuffled = 0;
+        let mut rng = rand::rng();
+        for held in groups.iter().filter(|held| held.len() >= 2) {
+            for &at in held {
+                let block = st.entries[at].block;
+                st.unorder(block);
+            }
+            fisher_yates_swaps(held.len(), &mut rng, |a, b| {
+                st.entries.swap(held[a], held[b]);
+            });
+            shuffled += held.len();
+        }
+        if shuffled == 0 {
+            return 0;
+        }
         self.reconcile(&mut st, None);
         shuffled
     }
@@ -1702,13 +1707,6 @@ impl GuildQueue {
     }
 }
 
-fn fisher_yates<T, R>(values: &mut [T], rng: R)
-where
-    R: rand::Rng + Sized,
-{
-    fisher_yates_swaps(values.len(), rng, |a, b| values.swap(a, b));
-}
-
 /// The swaps of a Fisher-Yates shuffle of `len` places.
 fn fisher_yates_swaps<R>(len: usize, mut rng: R, mut swap: impl FnMut(usize, usize))
 where
@@ -1933,7 +1931,7 @@ impl Queues {
 mod tests {
     use super::*;
     use crate::music::player::{FakeCall, FakePlayer};
-    use crate::music::view::{Ending, Standing};
+    use crate::music::view::Ending;
     use serenity::async_trait;
     use songbird::input::AuxMetadata;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -4317,6 +4315,13 @@ mod tests {
         assert!(q.fill(p.id(), entry("b")).is_some());
         q.settled().await;
         assert!(fake.calls().contains(&FakeCall::Prepare { id: p.id() }));
+    }
+
+    fn fisher_yates<T, R>(values: &mut [T], rng: R)
+    where
+        R: rand::Rng + Sized,
+    {
+        fisher_yates_swaps(values.len(), rng, |a, b| values.swap(a, b));
     }
 
     #[test]
