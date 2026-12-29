@@ -1,6 +1,6 @@
 use super::{
-    added_reply, cut_reply, list_line, matching, notes, pick, playlist, song_found, song_line,
-    song_lines, songs_of, suggestions, title_of, youtube_songs, Cut, Gathered, Pick,
+    added_reply, cut_reply, list_line, matching, notes, pick, playlist, say_on, song_found,
+    song_line, song_lines, songs_of, suggestions, title_of, youtube_songs, Cut, Gathered, Pick,
 };
 use crate::db::playlist::{Added, PlaylistSummary, SavedSong};
 use crate::messaging::messages::{
@@ -9,6 +9,7 @@ use crate::messaging::messages::{
     playlist_no_such_song, playlist_removed, playlist_several_fit, playlist_taken,
     playlist_unknown,
 };
+use crate::messaging::test_support::{FakeReplies, ReplyOp};
 use crack_testing::ResolvedTrack;
 use crack_types::{Hint, QueryType};
 use songbird::input::AuxMetadata;
@@ -360,7 +361,9 @@ fn replies_escape_names_and_titles() {
     let (n, t) = ("**\\@n**", "**\\*t\\***");
     assert_eq!(
         playlist_created(name),
-        format!("📃 Made {n}. Play a song and use `/playlist addto` to put it in.")
+        format!(
+            "📃 Made {n}. `/playlist addto` puts songs in: the one playing, a search or a link."
+        )
     );
     assert_eq!(
         playlist_taken(name),
@@ -381,7 +384,7 @@ fn replies_escape_names_and_titles() {
     );
     assert_eq!(
         playlist_no_songs(name),
-        format!("{n} has no songs yet. Play one and use `/playlist addto`.")
+        format!("{n} has no songs yet. `/playlist addto` puts songs in: the one playing, a search or a link.")
     );
     assert_eq!(playlist_deleted(name), format!("🗑️ Deleted {n}."));
     assert!(playlist_loaded(2, name).contains(n));
@@ -606,4 +609,39 @@ fn an_exact_title_ignores_extra_spaces() {
     let songs = titled_all(&["Too  Bad Again", "Too   Bad"]);
     assert_eq!(pick(&songs, "too bad"), Pick::One(1));
     assert_eq!(pick(&songs, " too    bad "), Pick::One(1));
+}
+
+#[test]
+fn a_number_never_matches_inside_words() {
+    let songs = [
+        titled("One", None),
+        titled("Two", None),
+        titled("Sugar", Some("Maroon 5")),
+        titled("Summer of 1999", None),
+    ];
+    assert_eq!(pick(&songs, "5"), Pick::None);
+    assert_eq!(pick(&songs, "1999"), Pick::None);
+    let called = titled_all(&["Intro", "1999"]);
+    assert_eq!(pick(&called, "1999"), Pick::One(1));
+}
+
+#[test]
+fn marks_alone_match_only_an_exact_title() {
+    let songs = titled_all(&["Jay-Z ** \u{1F525}", "Other - Song"]);
+    for wanted in ["-", "**", "\u{1F525}", "- **"] {
+        assert_eq!(pick(&songs, wanted), Pick::None, "{wanted}");
+    }
+    let called = titled_all(&["a - b", "-"]);
+    assert_eq!(pick(&called, "-"), Pick::One(1));
+}
+
+/// The lists are private: what `say` sends is the caller's alone.
+#[tokio::test]
+async fn replies_are_sent_privately() {
+    let replies = FakeReplies::default();
+    say_on(&replies, "a list".to_owned()).await.unwrap();
+    assert!(matches!(
+        replies.ops().as_slice(),
+        [ReplyOp::Send { ephemeral: true, text }] if text.contains("a list")
+    ));
 }

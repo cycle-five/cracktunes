@@ -6,7 +6,7 @@ use crate::commands::{cmd_check_music, voice_or_join_author};
 use crate::config::note_command_failed;
 use crate::db::playlist::{Added, ListName, Playlist, PlaylistSummary, SavedSong, Saver};
 use crate::errors::CrackedError;
-use crate::messaging::courier::{self, PoiseReplies};
+use crate::messaging::courier::{self, PoiseReplies, ReplySink};
 use crate::messaging::format::{
     cap, clip, duration_text, escape, http_url, link_target, TrackLabel, INLINE_TITLE_MAX,
 };
@@ -19,6 +19,7 @@ use crate::messaging::messages::{
     PLAYLIST_NONE, PLAYLIST_NOTHING_FOUND, PLAYLIST_NOT_SPOTIFY, PLAYLIST_NO_LASTING_LINK,
     TRACK_UNTITLED,
 };
+use crate::messaging::render::RenderCx;
 use crate::music::query::{spotify_query, ListingCap, ListingShortfall};
 use crate::music::queue::{label_of, queue_keyword_list, say_list_end, PlayTrace};
 use crate::poise_ext::ContextExt as _;
@@ -299,27 +300,25 @@ enum Pick {
     None,
 }
 
-/// A number is a place as `get` shows it. Anything else, a number with no such
-/// place included, is words from the title or artist, in any order.
+/// A number is a place as `get` shows it, else an exact title. Anything else is
+/// an exact title, or words from the title or artist, in any order.
 fn pick(songs: &[SavedSong], wanted: &str) -> Pick {
     let wanted = one_spaced(wanted);
-    let place = wanted.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
-    if let Some(at) = place.filter(|at| *at < songs.len()) {
-        return Pick::One(at);
+    let number = wanted.parse::<usize>().ok();
+    if let Some(at) = number.and_then(|n| n.checked_sub(1)) {
+        if at < songs.len() {
+            return Pick::One(at);
+        }
     }
-    if wanted.is_empty() {
-        return Pick::None;
-    }
+    // A number or a few marks are inside too many titles to remove a song by.
+    let by_words = number.is_none() && wanted.chars().any(char::is_alphanumeric);
     let mut fits: Vec<usize> = (0..songs.len())
-        .filter(|&at| has_words(&songs[at].metadata(), &wanted))
-        .collect();
-    let exact: Vec<usize> = fits
-        .iter()
-        .copied()
         .filter(|&at| is_called(&songs[at].metadata(), &wanted))
         .collect();
-    if !exact.is_empty() {
-        fits = exact;
+    if fits.is_empty() && by_words {
+        fits = (0..songs.len())
+            .filter(|&at| has_words(&songs[at].metadata(), &wanted))
+            .collect();
     }
     match fits.as_slice() {
         [] => Pick::None,
@@ -724,7 +723,13 @@ fn saver(ctx: Context<'_>) -> Result<Saver, CrackedError> {
 }
 
 async fn say(ctx: Context<'_>, text: String) -> Result<(), Error> {
-    courier::reply_as(ctx, CrackedMessage::Other(text), true).await?;
+    say_on(&PoiseReplies(ctx), text).await
+}
+
+/// Every `say` is the caller's alone.
+async fn say_on(sink: &impl ReplySink, text: String) -> Result<(), Error> {
+    let message = CrackedMessage::Other(text);
+    courier::reply_on(sink, &message, &RenderCx::now(), true).await?;
     Ok(())
 }
 

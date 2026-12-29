@@ -183,13 +183,16 @@ pub const PLAYLIST_NOT_SPOTIFY: &str =
     "That isn't a Spotify link. `/playlist addto` takes other links, and searches too.";
 pub const PLAYLIST_NOTHING_FOUND: &str = "I found no songs there.";
 
+const PLAYLIST_HOW_TO_ADD: &str =
+    "`/playlist addto` puts songs in: the one playing, a search or a link.";
+
 // The `/playlist` replies that name a list or a song. Each escapes what it is
 // given.
 
 #[must_use]
 pub fn playlist_created(name: &str) -> String {
     let name = escape(name);
-    format!("📃 Made **{name}**. Play a song and use `/playlist addto` to put it in.")
+    format!("📃 Made **{name}**. {PLAYLIST_HOW_TO_ADD}")
 }
 
 #[must_use]
@@ -255,7 +258,7 @@ pub fn playlist_unknown(name: &str) -> String {
 #[must_use]
 pub fn playlist_no_songs(name: &str) -> String {
     let name = escape(name);
-    format!("**{name}** has no songs yet. Play one and use `/playlist addto`.")
+    format!("**{name}** has no songs yet. {PLAYLIST_HOW_TO_ADD}")
 }
 
 #[must_use]

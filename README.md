@@ -25,7 +25,7 @@ Everything below is optional, and the bot degrades rather than failing without i
 | variable | what you lose without it |
 | --- | --- |
 | `DATABASE_URL` | play history, track reactions, playlist storage, guild settings that survive a restart, Aux Anonymous (`/aa`) games that survive one too, and the autoplay cache |
-| `SLEEVENOTE_BASE_URL` | Spotify links in `/play`, `/aa submit`, `/spotify` and `/playlist loadspotify` |
+| `SLEEVENOTE_BASE_URL` | Spotify links in `/play`, `/aa submit`, `/spotify`, `/playlist addto` and `/playlist loadspotify` |
 | `MUSICATLAS_API_KEY` | musicatlas as autoplay's last resort, asked only when YouTube's Mix and Deezer both have nothing. It also needs `DATABASE_URL`, where its daily budget is counted |
 | `OPENAI_API_KEY` | ChatGPT commands |
 | `VIRUSTOTAL_API_KEY` | OSINT URL checking |

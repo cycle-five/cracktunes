@@ -1166,4 +1166,22 @@ mod tests {
             .unwrap());
         assert_eq!(held(&pool, 1, "Gym").await, ["a"]);
     }
+
+    #[cfg_attr(
+        not(feature = "db-tests"),
+        ignore = "needs a postgres at DATABASE_URL; enable the db-tests feature"
+    )]
+    #[crack_test_macros::db_test(migrator = "MIGRATOR")]
+    async fn two_removes_at_once_take_out_one_song(pool: PgPool) {
+        // Each would hold the song at place 0 again, were it removed twice.
+        let songs = [video("a"), video("b"), video("c")];
+        for round in 0..20 {
+            let list = format!("list {round}");
+            made(&pool, 1, &list, &songs).await;
+            let remove = || Playlist::remove(&pool, 1, &list, 0, &songs[0]);
+            let (first, second) = tokio::join!(remove(), remove());
+            assert_ne!(first.unwrap(), second.unwrap(), "{list}");
+            assert_eq!(held(&pool, 1, &list).await, ["b", "c"], "{list}");
+        }
+    }
 }
