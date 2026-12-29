@@ -16,6 +16,7 @@ any server. The commands existed until v0.4.0 and were always meant to return.
 | `/playlist addto <name> [song] [playlist]` | Adds to a list, making it if needed: the song that's playing, or what `song` finds (a search, or a link to a song, album or playlist), or all of another of your lists |
 | `/playlist list` | Shows your lists and how many songs each has |
 | `/playlist get <name>` | Shows the songs in a list |
+| `/playlist remove <name> <song>` | Takes one song out of a list |
 | `/playlist play <name>` | Queues a list |
 | `/playlist delete <name>` | Deletes a list |
 | `/playlist loadspotify <link> <name>` | Saves a Spotify playlist, album or track into a list, making it if needed |
@@ -53,6 +54,12 @@ autocompletes from the caller's own lists.
   live on Discord's CDN, whose links expire.
 - Without a database every command answers with the usual "no database" error.
 
+- **`remove` takes one song at a time**, by its number in `/playlist get`, or by
+  words in its title or artist when they fit only one song. Its suggestions are
+  the songs of the list named in the same command. It checks under the lock that
+  the song at that place is still the one that was meant, and removes nothing
+  otherwise.
+
 ## How a saved Spotify song plays
 
 It is stored with its Spotify link, title, artists, album, cover and length,
@@ -81,12 +88,12 @@ the list looks nothing up for it either.
 
 ## Not in this change
 
-Sharing lists, saving the whole queue as a list (#205), removing one song from
-a list, renaming a list.
+Sharing lists, saving the whole queue as a list (#205), renaming a list.
 
 ## Added after the first TuneTitan test (2026-12-29)
 
 The owner made a list with `create`, then `loadspotify` refused to load into
 it. They asked to add a playlist to an existing one, and to add a song by
 searching for it. `loadspotify` now adds to a list that exists, and `addto`
-takes `song` and `playlist`.
+takes `song` and `playlist`. `remove` came with it: a search can find the wrong
+song, and the only way to undo that was to delete the list.
