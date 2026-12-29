@@ -1331,6 +1331,7 @@ mod match_cache_tests {
                 )
                 .await
                 .unwrap(),
+            &crack_music::music::turn::Turn::house(),
             found.into_track(None),
         )
         .await;

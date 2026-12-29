@@ -16,6 +16,7 @@ use crate::music::{
     },
     playing::{QueueListener, TrackListener},
     queue::preload_from_metadata,
+    turn::Turn,
     view::{
         BlockView, EndKind, Left, Playback, QueueEntry, QueueView, Requester, SeekOutcome,
         SignalKind, Standing, TrackEnded, TrackGone, TrackSignal, Watch,
@@ -784,6 +785,30 @@ impl GuildQueue {
         self.insert_new_block(&mut st, at, block, new)
     }
 
+    /// [`reserve_on`](Self::reserve_on) for `owner`'s own song.
+    #[cfg(test)]
+    pub(crate) fn reserve(
+        self: &Arc<Self>,
+        owner: Requester,
+        held: Held,
+        at: Place,
+    ) -> Reservation {
+        self.reserve_on(&Turn::resumed(owner, Standing::Own), held, at)
+    }
+
+    /// [`reserve_many_on`](Self::reserve_many_on) for `owner`'s own songs.
+    #[cfg(test)]
+    pub(crate) fn reserve_many(
+        self: &Arc<Self>,
+        owner: Requester,
+        label: String,
+        held: Vec<Held>,
+        at: Place,
+    ) -> Vec<Reservation> {
+        let turn = Turn::resumed(owner, Standing::Own);
+        self.reserve_many_on(&turn, label, held, at)
+    }
+
     /// Hold a place for a track still being resolved: a new block of its own
     /// owned by `owner`, labelled as `held` is, with one pending entry at the
     /// back or in the `Next` slot. The block is not `loading` (the spec's
@@ -791,12 +816,8 @@ impl GuildQueue {
     /// loading flag would keep the block alive after the entry is removed or
     /// failed. The place is given up when the
     /// reservation is dropped without a fill.
-    pub(crate) fn reserve(
-        self: &Arc<Self>,
-        owner: Requester,
-        held: Held,
-        at: Place,
-    ) -> Reservation {
+    pub(crate) fn reserve_on(self: &Arc<Self>, turn: &Turn, held: Held, at: Place) -> Reservation {
+        let owner = turn.owner();
         let mut st = self.st();
         let index = match at {
             Place::Back => st.entries.len(),
@@ -805,7 +826,8 @@ impl GuildQueue {
         let slot = st.slot(index, owner);
         let block = Uuid::new_v4();
         let label = held.label.clone();
-        let item = Item::pending(held, block, owner);
+        let mut item = Item::pending(held, block, owner);
+        turn.stamp(&mut item.entry);
         let id = item.entry.id;
         st.blocks
             .push(Block::new(block, owner, label, false, false));
@@ -824,13 +846,13 @@ impl GuildQueue {
     /// Hold a place for every track of a list still being resolved: one new
     /// block labelled `label` owned by `owner`, with one pending entry per
     /// element of `held` (shown as it says), together and in order: at the
-    /// back, or where [`reserve`](Self::reserve) puts a `Next` place. Every
+    /// back, or where [`reserve_on`](Self::reserve_on) puts a `Next` place. Every
     /// reservation is at `at`, in the same block; each gives its place up
     /// when dropped without a fill. `held` empty: nothing is reserved and
     /// no block is made.
-    pub(crate) fn reserve_many(
+    pub(crate) fn reserve_many_on(
         self: &Arc<Self>,
-        owner: Requester,
+        turn: &Turn,
         label: String,
         held: Vec<Held>,
         at: Place,
@@ -838,6 +860,7 @@ impl GuildQueue {
         if held.is_empty() {
             return Vec::new();
         }
+        let owner = turn.owner();
         let mut st = self.st();
         let index = match at {
             Place::Back => st.entries.len(),
@@ -848,7 +871,8 @@ impl GuildQueue {
         st.blocks.push(Block::new(block, owner, label, false, true));
         let mut ids = Vec::with_capacity(held.len());
         for (offset, held) in held.into_iter().enumerate() {
-            let item = Item::pending(held, block, owner);
+            let mut item = Item::pending(held, block, owner);
+            turn.stamp(&mut item.entry);
             ids.push(item.entry.id);
             st.entries.insert(slot + offset, item);
         }

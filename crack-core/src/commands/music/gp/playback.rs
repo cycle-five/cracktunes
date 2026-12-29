@@ -29,6 +29,7 @@ use crack_gp::gp::{
     GpPlayed, GpTrackStart, GpWindowClosed, GpWindowOpened, WrongPromptCard, WrongPromptClipState,
     GP_DEAD_LINK, GP_REVEAL_PAUSE_SECS, GP_WARNING_SECS,
 };
+use crack_music::music::turn::Turn;
 use crack_music::music::{
     playing::{PlayingTrack, TrackListener},
     view::{EndKind, Ending, SignalKind, TrackSignal, Watch},
@@ -629,7 +630,8 @@ pub async fn gp_play_track(pb: &GpPlayback, start: GpTrackStart) -> Result<(), E
         // The preload time is computed from metadata already in hand rather
         // than derived by songbird, which would spawn yt-dlp here, under the
         // guard -- see `preload_time`.
-        enqueue_playing_back(&guard, songbird_track, preload_time(&start.track)).await
+        let preload = preload_time(&start.track);
+        enqueue_playing_back(&guard, &Turn::house(), songbird_track, preload).await
         // The guard drops with this block, before the seek below. Both are slow
         // legs -- the enqueue above no longer is, now that it does not run
         // yt-dlp -- and `lease.rs` forbids holding exclusion across either.

@@ -768,22 +768,24 @@ pub async fn play_internal(
     file: Option<serenity::Attachment>,
     query_or_url: Option<String>,
 ) -> Result<(), Error> {
-    play_core(ctx, mode, file, query_or_url)
+    play_core(ctx, mode, file, query_or_url, false)
         .await
         .map(|_| ())
         .map_err(|failed| failed.err)
 }
 
 /// [`play_internal`]'s body, saying whether it queued anything: the paid
-/// shop plays settle their charge on it.
+/// shop plays settle their charge on it. `bought`: this is one of those.
 //#[tracing::instrument(skip(ctx))]
 pub async fn play_core(
     ctx: Context<'_>,
     mode: Mode,
     file: Option<serenity::Attachment>,
     query_or_url: Option<String>,
+    bought: bool,
 ) -> Result<PlayOutcome, PlayError> {
     let mut watch = QueueWatch::default();
+    watch.trace.bought = bought;
     match play_body(ctx, mode, file, query_or_url, &mut watch).await {
         Ok(outcome) => Ok(outcome),
         Err(err) => Err(PlayError {
@@ -1641,6 +1643,7 @@ mod tests {
             queued: None,
             removed: true,
             list: None,
+            ..PlayTrace::default()
         };
         // Someone else's track (a new id) landed in the same window.
         assert_eq!(
@@ -1651,6 +1654,7 @@ mod tests {
             queued: Some((Uuid::from_u128(5), Place::Back)),
             removed: false,
             list: None,
+            ..PlayTrace::default()
         };
         assert_eq!(
             play_outcome(&filled, &ids(&[1]), &ids(&[1])),

@@ -25,6 +25,7 @@ use ::serenity::{
 };
 use crack_metrics::EndOutcome;
 use crack_music::db::track_match::{promptly, TrackMatch};
+use crack_music::music::turn::Turn;
 use crack_music::music::{
     guild_queue::Owed,
     lookup::Lookup,
@@ -536,7 +537,7 @@ async fn queue_autoplay_pick(
         return Ok(None);
     }
     Ok(Some(
-        enqueue_track_back(&guard, found.into_track(None)).await,
+        enqueue_track_back(&guard, &Turn::house(), found.into_track(None)).await,
     ))
 }
 
@@ -582,6 +583,7 @@ fn autoplay_off_notice(has_recommender: bool) -> &'static str {
 mod tests {
     use super::*;
     use crack_music::music::lookup::ScriptedBackend;
+    use crack_music::music::view::Standing;
 
     #[test]
     fn end_outcome_from_end_kind() {
@@ -637,6 +639,8 @@ mod tests {
 
         assert_eq!(track.title(), Some("Want You Bad"));
         assert_eq!(track.requester, Some(Requester::Auto));
+        assert_eq!(track.standing, Standing::House);
+        assert_eq!(data.queue(guild_id).blocks()[0].owner, Requester::Auto);
         assert_eq!(data.queue(guild_id).current().map(|e| e.id), Some(track.id));
         let asked = backend.lookups();
         assert_eq!(asked.len(), 1);

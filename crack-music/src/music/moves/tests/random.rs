@@ -16,6 +16,7 @@ use crate::{
         player::PlaySource,
         queue::{self, new_track, PutDown},
         shelf::{NotParked, SlotGuard, Slots, SwitchRefused, Whereabouts},
+        turn::Turn,
         view::{QueueEntry, Requester, Standing},
         MusicData, PlaybackOwner,
     },
@@ -369,7 +370,9 @@ impl World {
             self.note(format!("autoplay {name} in {g}"));
             let guard = lease(&self.data, guild(g)).await;
             let track = ready(&name, link(&name));
-            let id = queue::enqueue_track_back(&guard, track).await.id;
+            let id = queue::enqueue_track_back(&guard, &turn(Requester::Auto), track)
+                .await
+                .id;
             self.names.insert(id, name.clone());
             self.servers[g].waiting.push(Song {
                 name,
@@ -393,9 +396,13 @@ impl World {
         let songs = if list { 3 } else { 1 };
         let form = self.pick(100);
         let guard = lease(&self.data, guild(g)).await;
+        let added_on = if paid {
+            Turn::bought(user(p))
+        } else {
+            turn(Requester::User(user(p)))
+        };
         for _ in 0..songs {
             let name = self.new_name();
-            let owner = Requester::User(user(p));
             let kind = if paid { Kind::Paid } else { Kind::Own };
             let mut place = None;
             let mut lasting = true;
@@ -406,7 +413,7 @@ impl World {
                 } else {
                     Place::Back
                 };
-                let reservation = ops::reserve(&guard, owner, held, at).await;
+                let reservation = ops::reserve(&guard, &added_on, held, at).await;
                 let id = reservation.id();
                 place = Some(id);
                 self.lookups.push((reservation, name.clone(), p, g));
@@ -421,10 +428,9 @@ impl World {
                 } else {
                     "play: upload"
                 });
-                queue::enqueue_track_back(&guard, track).await.id
+                queue::enqueue_track_back(&guard, &added_on, track).await.id
             };
             if paid {
-                guard.queue().set_standing(id, Standing::Bought);
                 self.count("play: paid");
             }
             if list {

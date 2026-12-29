@@ -4,7 +4,10 @@
 use super::{begin, CrackedError, Done, GuildId, OpCx, OpRefused, QueueGuard, Settle};
 use crate::{
     db::play_log_writer::MetadataMsg,
-    music::queue::{enqueue_resolved_track_next, enqueue_resolved_tracks_back},
+    music::{
+        queue::{enqueue_resolved_track_next, enqueue_resolved_tracks_back},
+        turn::Turn,
+    },
 };
 use crack_common::messages::ADD_UNPLAYABLE;
 use crack_testing::ResolvedTrack;
@@ -43,8 +46,15 @@ pub async fn add(
     if !public {
         return Err(OpRefused::Invalid(ADD_UNPLAYABLE));
     }
+    // Before the lease, as the lock order says.
+    let turn = cx
+        .data
+        .slots
+        .enter(user, cx.guild_id)
+        .await
+        .map_err(unplayable)?;
     let g = begin(cx).await?;
-    add_with(cx, &g, &track, at, user, member_name).await
+    add_with(cx, &g, &turn, &track, at, user, member_name).await
 }
 
 /// [`add`] past the lease and the call lookup, so a test can run all of it on
@@ -52,6 +62,7 @@ pub async fn add(
 async fn add_with(
     cx: &OpCx,
     g: &QueueGuard,
+    turn: &Turn,
     track: &SavedTrack,
     at: At,
     user: UserId,
@@ -60,7 +71,7 @@ async fn add_with(
     // A member queued something: autoplay's buffered picks no longer apply,
     // as for /play (Ruling 49).
     cx.data.autoplay_buffer.clear(cx.guild_id);
-    let added = add_on(g, track, at, user).await?;
+    let added = add_on(g, turn, track, at, user).await?;
     let channel = g.voice().channel().await;
     if let Some(tx) = &cx.data.play_log_writer {
         let msg = play_log_message(track, user, member_name, cx.guild_id, channel);
@@ -79,6 +90,7 @@ async fn add_with(
 /// The add itself, under `guard`. No Discord, no database.
 pub(crate) async fn add_on(
     guard: &QueueGuard,
+    turn: &Turn,
     track: &SavedTrack,
     at: At,
     user: UserId,
@@ -87,7 +99,7 @@ pub(crate) async fn add_on(
     let http = crate::http_utils::get_client_old().clone();
     match at {
         At::End => {
-            let inserted = enqueue_resolved_tracks_back(guard, vec![resolved], http)
+            let inserted = enqueue_resolved_tracks_back(guard, turn, vec![resolved], http)
                 .await
                 .map_err(unplayable)?;
             if inserted.count() == 0 {
@@ -95,7 +107,7 @@ pub(crate) async fn add_on(
             }
         },
         At::Next => {
-            enqueue_resolved_track_next(guard, resolved, http)
+            enqueue_resolved_track_next(guard, turn, resolved, http)
                 .await
                 .map_err(unplayable)?;
         },
@@ -131,11 +143,16 @@ pub(crate) fn play_log_message(
 
 #[cfg(test)]
 mod test {
-    use super::super::test_support::{guard, ids_of, queue_of, recorded, GUILD};
+    use super::super::test_support::{guard, ids_of, queue_of, recorded, turn, GUILD};
     use super::*;
     use crate::music::audit::{Action, AddAt};
+    use crate::music::view::{Requester, Standing};
     use crate::music::MusicData;
     use serenity::all::UserId;
+
+    fn member() -> Turn {
+        turn(Requester::User(UserId::new(42)))
+    }
 
     fn song(n: u32) -> SavedTrack {
         SavedTrack {
@@ -160,7 +177,7 @@ mod test {
     async fn end_appends_as_the_member_and_records_one_back_add() {
         let (data, ids, mut rx) = queue_of(3).await;
         let g = guard(&data).await;
-        let added = add_on(&g, &song(7), At::End, UserId::new(42))
+        let added = add_on(&g, &member(), &song(7), At::End, UserId::new(42))
             .await
             .unwrap();
         assert_eq!(
@@ -185,7 +202,7 @@ mod test {
     async fn next_lands_right_behind_the_playing_track() {
         let (data, ids, mut rx) = queue_of(3).await;
         let g = guard(&data).await;
-        add_on(&g, &song(8), At::Next, UserId::new(42))
+        add_on(&g, &member(), &song(8), At::Next, UserId::new(42))
             .await
             .unwrap();
         let now = ids_of(&data).await;
@@ -208,7 +225,7 @@ mod test {
         for n in [0, 1] {
             let (data, ids, _rx) = queue_of(n).await;
             let g = guard(&data).await;
-            add_on(&g, &song(9), At::Next, UserId::new(42))
+            add_on(&g, &member(), &song(9), At::Next, UserId::new(42))
                 .await
                 .unwrap();
             let now = ids_of(&data).await;
@@ -323,9 +340,17 @@ mod test {
             data: data.clone(),
             ..super::super::test_support::cx_offline()
         };
-        let done = add_with(&cx, &g, &song(1), At::End, UserId::new(42), "lothrop")
-            .await
-            .unwrap();
+        let done = add_with(
+            &cx,
+            &g,
+            &member(),
+            &song(1),
+            At::End,
+            UserId::new(42),
+            "lothrop",
+        )
+        .await
+        .unwrap();
         assert_eq!(done.outcome().title.as_deref(), Some("Song 1"));
         let left = cx
             .data
@@ -337,5 +362,28 @@ mod test {
         assert_eq!(msg.username.as_deref(), Some("lothrop"));
         assert_eq!(msg.user_id, Some(UserId::new(42)));
         assert!(log.try_recv().is_err(), "exactly one write");
+    }
+
+    #[tokio::test]
+    async fn a_dashboard_add_is_the_members_own() {
+        let channel = serenity::all::ChannelId::new(5);
+        let cx = OpCx {
+            data: super::super::test_support::test_music_data_in(channel),
+            ..super::super::test_support::cx_offline()
+        };
+        // An address, so that nothing is looked up.
+        let track = SavedTrack {
+            url: "https://93.184.216.34/a.mp3".into(),
+            ..song(1)
+        };
+        let _ = add(&cx, track, At::End, "m").await.unwrap();
+        let queue = cx.data.queues.get(GUILD);
+        let entry = &queue.entries()[0];
+        let member = Requester::User(UserId::new(9));
+        assert_eq!(
+            (entry.requester, entry.standing),
+            (Some(member), Standing::Own)
+        );
+        assert_eq!(queue.blocks()[0].owner, member);
     }
 }

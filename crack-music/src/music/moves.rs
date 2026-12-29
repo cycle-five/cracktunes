@@ -15,6 +15,7 @@ use super::{
     audit::Actor,
     queue::{self, PutDown},
     shelf::{NothingActive, SlotBusy, SlotGuard, Whereabouts},
+    turn::Turn,
     MusicData, PlaybackOwner,
 };
 use crack_common::{errors::CrackedError, messages::SAVED_QUEUE_LABEL};
@@ -112,7 +113,7 @@ pub async fn load(
     // The last wait before the list changes; none until the shelf is kept.
     let room = guard.room().await;
     let songs = slot.take(guild)?;
-    let put = queue::put_down_in(&guard, room, owner, &label, &songs);
+    let put = queue::put_down_in(&guard, room, &Turn::own(owner), &label, &songs);
     slot.keep();
     queue::end_image_in(&guard, room, owner);
     drop(guard);

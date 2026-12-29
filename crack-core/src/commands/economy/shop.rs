@@ -922,7 +922,7 @@ async fn paid_play(
         PaidPlay::Dedicate => Mode::End,
         PaidPlay::Jump => Mode::Next,
     };
-    let played = play_core(ctx, mode, None, Some(song)).await;
+    let played = play_core(ctx, mode, None, Some(song), true).await;
     let verdict = play_settlement(&played);
     // An error after the song was queued still keeps the charge; it is
     // returned last so poise renders it exactly as `/play` would.

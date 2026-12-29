@@ -8,7 +8,8 @@ use crate::music::{
     audit::{track_ref_of, Action, Actor, AddAt},
     guild_queue::{Held, Place, Reservation},
     queue::QueuedTrack,
-    view::{QueueEntry, Requester},
+    turn::Turn,
+    view::QueueEntry,
     MusicData, PlaybackOwner, QueueGuard,
 };
 use crack_common::errors::CrackedError;
@@ -39,11 +40,11 @@ pub enum Filled {
     GameInProgress,
 }
 
-/// Hold a place for `owner`'s request, shown as `held` until the track is
-/// known. Records a `Reserve`.
-pub async fn reserve(guard: &QueueGuard, owner: Requester, held: Held, at: Place) -> Reservation {
+/// Hold a place for a request made on `turn`, shown as `held` until the track
+/// is known. Records a `Reserve`.
+pub async fn reserve(guard: &QueueGuard, turn: &Turn, held: Held, at: Place) -> Reservation {
     let label = held.label.clone();
-    let reservation = guard.queue().reserve(owner, held, at);
+    let reservation = guard.queue().reserve_on(turn, held, at);
     guard
         .record(Action::Reserve {
             label,
@@ -54,17 +55,17 @@ pub async fn reserve(guard: &QueueGuard, owner: Requester, held: Held, at: Place
 }
 
 /// Hold a place for each of `held` in one new block labelled `label`,
-/// owned by `owner`, at the back or next (`at`). Records one `Reserve` per place, as
+/// owned by `turn`'s owner, at the back or next (`at`). Records one `Reserve` per place, as
 /// [`reserve`] does for one.
 pub async fn reserve_many(
     guard: &QueueGuard,
-    owner: Requester,
+    turn: &Turn,
     label: String,
     held: Vec<Held>,
     at: Place,
 ) -> Vec<Reservation> {
     let labels: Vec<String> = held.iter().map(|h| h.label.clone()).collect();
-    let reservations = guard.queue().reserve_many(owner, label, held, at);
+    let reservations = guard.queue().reserve_many_on(turn, label, held, at);
     for label in labels {
         guard
             .record(Action::Reserve {
@@ -120,13 +121,15 @@ pub async fn fail(r: Reservation) {
 
 #[cfg(test)]
 mod test {
-    use super::super::test_support::{guard, ids_of, recorded, test_music_data, titled, GUILD};
+    use super::super::test_support::{
+        guard, ids_of, recorded, test_music_data, titled, turn, GUILD,
+    };
     use super::*;
     use crate::music::{
         audit::{AuditEvent, BotReason},
         player::PlaySource,
         queue::new_track,
-        view::Standing,
+        view::{Requester, Standing},
     };
     use serenity::all::UserId;
     use tokio::sync::mpsc;
@@ -160,7 +163,7 @@ mod test {
         let g = guard(&data).await;
         let r = reserve(
             &g,
-            Requester::User(UserId::new(9)),
+            &turn(Requester::User(UserId::new(9))),
             "my label".into(),
             Place::Back,
         )
@@ -190,7 +193,7 @@ mod test {
     async fn the_entry_a_fill_hands_back_is_the_queued_one() {
         let (data, _rx) = data();
         let g = guard(&data).await;
-        let r = reserve(&g, Requester::Auto, "x".into(), Place::Back).await;
+        let r = reserve(&g, &turn(Requester::Auto), "x".into(), Place::Back).await;
         g.queue().set_standing(r.id(), Standing::Bought);
         drop(g);
         let Filled::Queued(entry) = fill(&data, actor(), r, track("real")).await.unwrap() else {
@@ -203,7 +206,7 @@ mod test {
     async fn fill_after_removal_queues_nothing() {
         let (data, mut rx) = data();
         let g = guard(&data).await;
-        let r = reserve(&g, Requester::Auto, "x".into(), Place::Next).await;
+        let r = reserve(&g, &turn(Requester::Auto), "x".into(), Place::Next).await;
         g.queue().stop_all();
         drop(g);
         recorded(&mut rx);
@@ -219,7 +222,7 @@ mod test {
     async fn fail_gives_the_place_up_silently() {
         let (data, mut rx) = data();
         let g = guard(&data).await;
-        let r = reserve(&g, Requester::Auto, "x".into(), Place::Back).await;
+        let r = reserve(&g, &turn(Requester::Auto), "x".into(), Place::Back).await;
         recorded(&mut rx);
         fail(r).await;
         assert!(ids_of(&data).await.is_empty());
@@ -230,7 +233,7 @@ mod test {
     async fn fill_while_a_game_owns_playback_is_refused_and_cleans_up() {
         let (data, mut rx) = data();
         let g = guard(&data).await;
-        let r = reserve(&g, Requester::Auto, "x".into(), Place::Back).await;
+        let r = reserve(&g, &turn(Requester::Auto), "x".into(), Place::Back).await;
         drop(g);
         recorded(&mut rx);
         data.claim_playback(GUILD, PlaybackOwner::Game).unwrap();
@@ -250,7 +253,7 @@ mod test {
         let g = guard(&data).await;
         let rs = reserve_many(
             &g,
-            Requester::Auto,
+            &turn(Requester::Auto),
             "2 tracks".into(),
             vec!["a".into(), "b".into()],
             Place::Back,
@@ -276,7 +279,7 @@ mod test {
         let g = guard(&data).await;
         let rs = reserve_many(
             &g,
-            Requester::Auto,
+            &turn(Requester::Auto),
             "2 tracks".into(),
             vec!["a".into(), "b".into()],
             Place::Next,

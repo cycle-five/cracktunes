@@ -6,6 +6,8 @@ use crate::music::{
     player::{FakePlayer, PlaySource},
     queue::{enqueue_track_back, new_track},
     shelf::{MemoryShelfStore, Slots, QUEUE_LIMIT},
+    turn::Turn,
+    view::{Requester, Standing},
     PlaybackOwner,
 };
 use crate::music::{surface::Surface, MusicData};
@@ -16,6 +18,11 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex};
 
 pub const GUILD: GuildId = GuildId::new(1);
+
+/// The turn a test adds `owner`'s songs on: it changes nothing about them.
+pub fn turn(owner: Requester) -> Turn {
+    Turn::resumed(owner, Standing::Own)
+}
 
 pub fn titled(title: &str) -> AuxMetadata {
     AuxMetadata {
@@ -83,6 +90,7 @@ pub async fn queue_on(data: &MusicData, n: usize) -> Vec<uuid::Uuid> {
     for i in 0..n {
         let h = enqueue_track_back(
             &guard,
+            &turn(Requester::Auto),
             new_track(
                 PlaySource::url(format!("https://example.invalid/{i}")),
                 Some(titled(&format!("t{i}"))),

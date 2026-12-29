@@ -22,6 +22,7 @@ use crate::music::perms::ensure_can_join;
 use crate::music::queue::{self, enqueue_saved_runs, SavedRun};
 use crate::music::PlaybackOwner;
 use crate::Data;
+use crack_music::music::turn::Turn;
 use crack_music::music::view::{BlockView, Playback, QueueEntry, Requester, SeekOutcome};
 use crack_music::music::voice::VoiceState;
 use crack_testing::ResolvedTrack;
@@ -246,10 +247,6 @@ fn resolved(t: &SnapshotTrack) -> ResolvedTrack<'static> {
 /// with no block of its own is owned by its requester (autoplay without one)
 /// and labelled by its title, else its link.
 fn run_of(t: &SnapshotTrack) -> SavedRun {
-    let owner = match t.block_owner.or(t.requester) {
-        Some(id) if id > 1 => Requester::User(UserId::new(id as u64)),
-        _ => Requester::Auto,
-    };
     let label = t
         .block_label
         .clone()
@@ -257,10 +254,18 @@ fn run_of(t: &SnapshotTrack) -> SavedRun {
         .unwrap_or_else(|| t.url.clone());
     SavedRun {
         saved_block: t.block,
-        owner,
         label,
-        tracks: vec![(resolved(t), t.standing)],
+        tracks: vec![(resolved(t), turn_of(t))],
     }
+}
+
+/// The turn `t` goes back on: its block's owner, else its requester.
+fn turn_of(t: &SnapshotTrack) -> Turn {
+    let owner = match t.block_owner.or(t.requester) {
+        Some(id) if id > 1 => Requester::User(UserId::new(id as u64)),
+        _ => Requester::Auto,
+    };
+    Turn::resumed(owner, t.standing)
 }
 
 /// `tracks` as runs: neighbours of one saved block share a run, a track with
@@ -270,7 +275,7 @@ fn runs_of(tracks: &[SnapshotTrack]) -> Vec<SavedRun> {
     for t in tracks {
         match runs.last_mut() {
             Some(last) if t.block.is_some() && last.saved_block == t.block => {
-                last.tracks.push((resolved(t), t.standing));
+                last.tracks.push((resolved(t), turn_of(t)));
             },
             _ => runs.push(run_of(t)),
         }
@@ -450,7 +455,7 @@ pub async fn queue_resume_guild(data: &Data, ctx: &SerenityContext, guild: &Guil
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::music::ops::test_support::GUILD;
+    use crate::music::ops::test_support::{turn, GUILD};
     use crate::music::{
         audit::{Actor, BotReason},
         queue, PlaybackOwner,
@@ -549,7 +554,10 @@ mod tests {
                 Some(meta(i, *url)),
                 who.map(UserId::new),
             );
-            queue::enqueue_playing_back(&guard, t, None).await;
+            let added_on = turn(who.map_or(Requester::Auto, |id| {
+                Requester::from_stored(UserId::new(id))
+            }));
+            queue::enqueue_playing_back(&guard, &added_on, t, None).await;
         }
         data
     }
@@ -1129,7 +1137,8 @@ mod tests {
                 .iter()
                 .map(|n| resolved(&saved(*n, Some(*who))))
                 .collect();
-            queue::enqueue_resolved_tracks_back(&guard, tracks, reqwest::Client::new())
+            let added_on = turn(Requester::from_stored(UserId::new(*who as u64)));
+            queue::enqueue_resolved_tracks_back(&guard, &added_on, tracks, reqwest::Client::new())
                 .await
                 .unwrap();
         }
@@ -1325,7 +1334,7 @@ mod tests {
                 .lock_queue(GUILD, PlaybackOwner::Free, Actor::bot(BotReason::Autopause))
                 .await
                 .unwrap();
-            let held = reserve(&guard, who(200), "soon".into(), Place::Back).await;
+            let held = reserve(&guard, &turn(who(200)), "soon".into(), Place::Back).await;
             drop(guard);
             queued_blocks(&data, &[(300, &[2])]).await;
             assert_eq!(

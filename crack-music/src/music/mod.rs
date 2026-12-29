@@ -26,6 +26,7 @@ pub mod search;
 pub mod shelf;
 pub mod songbird_player;
 pub mod surface;
+pub mod turn;
 pub mod view;
 pub mod voice;
 

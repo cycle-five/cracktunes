@@ -77,6 +77,7 @@ mod test {
         for i in 0..n {
             crate::music::queue::enqueue_track_back(
                 &guard,
+                &crate::music::ops::test_support::turn(crate::music::view::Requester::Auto),
                 crate::music::queue::new_track(
                     crate::music::player::PlaySource::url(format!("https://example.invalid/{i}")),
                     None,

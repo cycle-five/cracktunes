@@ -21,6 +21,8 @@ use crack_music::music::guild_queue::{Place, Reservation};
 use crack_music::music::lookup::{source_of, Lookup, Via};
 use crack_music::music::ops::{self, Filled};
 use crack_music::music::resolver::{Job, Kind, RunError};
+use crack_music::music::shelf::Slots;
+use crack_music::music::turn::Turn;
 use crack_music::music::view::{QueueEntry, Requester};
 use crack_music::music::MusicData;
 use crack_testing::ResolvedTrack;
@@ -95,6 +97,8 @@ pub struct PlayTrace {
     pub removed: bool,
     /// What a list load ended with, when this `/play` was a list.
     pub list: Option<ListOutcome>,
+    /// The play was paid for in the shop: its songs are bought for this room.
+    pub bought: bool,
 }
 
 /// What a list load ended with.
@@ -188,8 +192,22 @@ pub enum PlayedInto {
     GameInProgress,
 }
 
+/// The turn `user`'s play adds its songs on: the shop's when `trace` says it
+/// was paid for, else their own.
+async fn turn_for(
+    slots: &Slots,
+    user: UserId,
+    guild: GuildId,
+    trace: &PlayTrace,
+) -> Result<Turn, CrackedError> {
+    if trace.bought {
+        return Ok(Turn::bought(user));
+    }
+    slots.enter(user, guild).await
+}
+
 /// Hold a place in the queue for `query_type`, labelled with it, until the
-/// track is known. The lease is held for this and no longer.
+/// track is known, on `turn`. The lease is held for this and no longer.
 ///
 /// Dropping the reservation unfilled gives the place up.
 ///
@@ -197,6 +215,7 @@ pub enum PlayedInto {
 /// A game owns playback, or the command is not in a guild.
 pub async fn reserve_track(
     ctx: CrackContext<'_>,
+    turn: &Turn,
     query_type: &QueryType,
     at: Place,
 ) -> Result<Reservation, CrackedError> {
@@ -208,18 +227,13 @@ pub async fn reserve_track(
         .data()
         .lock_queue(guild_id, PlaybackOwner::Free, Actor::from_ctx(&ctx))
         .await?;
-    Ok(hold(&guard, ctx.author().id, query_type, at).await)
+    Ok(hold(&guard, turn, query_type, at).await)
 }
 
 /// The reservation itself, under a lease already held: one pending entry
-/// labelled with `query_type`, asked for by `user`.
-async fn hold(
-    guard: &QueueGuard,
-    user: serenity::all::UserId,
-    query_type: &QueryType,
-    at: Place,
-) -> Reservation {
-    ops::reserve(guard, Requester::User(user), held_of(query_type), at).await
+/// labelled with `query_type`, on `turn`.
+async fn hold(guard: &QueueGuard, turn: &Turn, query_type: &QueryType, at: Place) -> Reservation {
+    ops::reserve(guard, turn, held_of(query_type), at).await
 }
 
 /// Put what a resolve produced into the place `r` holds, or give the place up
@@ -360,7 +374,9 @@ pub async fn reserve_and_resolve(
     reply: &poise::ReplyHandle<'_>,
     trace: &mut PlayTrace,
 ) -> Result<(), CrackedError> {
-    let r = reserve_track(ctx, query_type, at).await?;
+    let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
+    let turn = turn_for(&ctx.data().slots, ctx.author().id, guild_id, trace).await?;
+    let r = reserve_track(ctx, &turn, query_type, at).await?;
     let queued = (r.id(), r.at());
     let pending = CrackedMessage::QueuedPending {
         label: label_of(query_type),
@@ -398,7 +414,8 @@ struct ListJob<'a> {
     data: &'a MusicData,
     guild: GuildId,
     actor: Actor,
-    owner: Requester,
+    /// What the places are added on.
+    turn: Turn,
     /// Who asked, and their name, for every lookup of the load.
     user: UserId,
     username: String,
@@ -451,13 +468,14 @@ where
         data,
         guild,
         actor,
-        owner,
+        turn,
         user,
         username,
         queries,
         mode,
         at,
     } = job;
+    let owner = turn.owner();
     let total = queries.len();
     let mut outcome = ListOutcome {
         queued: 0,
@@ -480,7 +498,7 @@ where
     // or filled, and the block when the last of them is.
     let reservations = ops::reserve_many(
         &guard,
-        owner,
+        &turn,
         truncate_label(&format!("{total} tracks")),
         queries.iter().map(held_of).collect(),
         at,
@@ -723,12 +741,13 @@ pub async fn queue_keyword_list(
     let user = ctx.author().id;
     // Once per command, not per track.
     let username = ctx.author().name.to_string();
+    let turn = turn_for(&ctx.data().slots, user, guild_id, trace).await?;
     let data = ctx.data().music_data();
     let job = ListJob {
         data: &data,
         guild: guild_id,
         actor: Actor::from_ctx(&ctx),
-        owner: Requester::User(user),
+        turn,
         user,
         username,
         queries,
@@ -776,6 +795,7 @@ pub async fn queue_resolved_list(
     let total = tracks.len();
 
     ctx.send_resolved_metadata_write_msgs(&tracks);
+    let turn = turn_for(&ctx.data().slots, user_id, guild_id, trace).await?;
 
     // One block for the whole playlist; it stops loading when this ends, on
     // any path out.
@@ -789,7 +809,7 @@ pub async fn queue_resolved_list(
         .data()
         .lock_queue(guild_id, PlaybackOwner::Free, Actor::from_ctx(&ctx))
         .await?;
-    let inserted = load.add(&guard, tracks, client).await?;
+    let inserted = load.add(&guard, &turn, tracks, client).await?;
     let queued = inserted.count();
     note_started(std::iter::repeat_n(Source::Youtube, queued), guild_id);
     drop(guard);
@@ -1170,12 +1190,17 @@ mod reserve_tests {
     //! it does not.
     use super::*;
     use crate::commands::music::doplay::{queued_outcome, PlayOutcome};
-    use crack_music::music::ops::test_support::{test_music_data, titled, GUILD};
+    use crack_music::music::ops::test_support::{test_music_data, titled, turn, GUILD};
     use crack_music::music::player::PlaySource;
     use crack_music::music::queue::new_track;
+    use crack_music::music::view::Standing;
     use serenity::all::UserId;
 
     const USER: UserId = UserId::new(9);
+
+    fn mine() -> Turn {
+        turn(Requester::User(USER))
+    }
 
     fn actor() -> Actor {
         Actor::web(USER, "test")
@@ -1200,7 +1225,7 @@ mod reserve_tests {
         let data = test_music_data();
         let query = QueryType::Keywords("some obscure song".to_owned());
         let guard = lease(&data).await;
-        let r = hold(&guard, USER, &query, Place::Back).await;
+        let r = hold(&guard, &mine(), &query, Place::Back).await;
         drop(guard);
         let view = data.queues.get(GUILD).view().await;
         assert_eq!(view.entries.len(), 1);
@@ -1209,6 +1234,36 @@ mod reserve_tests {
         assert_eq!(entry.id, r.id());
         assert_eq!(entry.title(), Some("some obscure song"));
         assert_eq!(entry.requester, Some(Requester::User(USER)));
+    }
+
+    /// What `user`'s play adds on: `bought` is the shop's mark.
+    async fn played_on(data: &MusicData, bought: bool) -> Turn {
+        let trace = PlayTrace {
+            bought,
+            ..PlayTrace::default()
+        };
+        turn_for(&data.slots, USER, GUILD, &trace).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_paid_play_is_bought_and_its_neighbours_are_not() {
+        let data = test_music_data();
+        for (bought, title) in [(false, "a"), (true, "b"), (false, "c")] {
+            let turn = played_on(&data, bought).await;
+            let guard = lease(&data).await;
+            let query = QueryType::Keywords(title.to_owned());
+            let r = hold(&guard, &turn, &query, Place::Back).await;
+            drop(guard);
+            settle(&data, actor(), r, Ok(resolved(title)))
+                .await
+                .unwrap();
+        }
+        let entries = data.queues.get(GUILD).entries();
+        let standings: Vec<_> = entries.iter().map(|e| e.standing).collect();
+        assert_eq!(standings, [Standing::Own, Standing::Bought, Standing::Own]);
+        assert!(entries
+            .iter()
+            .all(|e| e.requester == Some(Requester::User(USER))));
     }
 
     #[test]
@@ -1232,7 +1287,13 @@ mod reserve_tests {
     async fn a_failed_resolve_leaves_no_entry() {
         let data = test_music_data();
         let guard = lease(&data).await;
-        let r = hold(&guard, USER, &QueryType::Keywords("k".into()), Place::Back).await;
+        let r = hold(
+            &guard,
+            &mine(),
+            &QueryType::Keywords("k".into()),
+            Place::Back,
+        )
+        .await;
         drop(guard);
         let failed = settle(&data, actor(), r, Err(CrackedError::Other("no luck"))).await;
         assert_eq!(
@@ -1247,8 +1308,20 @@ mod reserve_tests {
     async fn a_resolved_track_fills_the_place_it_held() {
         let data = test_music_data();
         let guard = lease(&data).await;
-        let first = hold(&guard, USER, &QueryType::Keywords("a".into()), Place::Back).await;
-        let second = hold(&guard, USER, &QueryType::Keywords("b".into()), Place::Back).await;
+        let first = hold(
+            &guard,
+            &mine(),
+            &QueryType::Keywords("a".into()),
+            Place::Back,
+        )
+        .await;
+        let second = hold(
+            &guard,
+            &mine(),
+            &QueryType::Keywords("b".into()),
+            Place::Back,
+        )
+        .await;
         let (first_id, second_id) = (first.id(), second.id());
         drop(guard);
         // The second resolves first. It keeps its id, and being the only
@@ -1270,7 +1343,13 @@ mod reserve_tests {
         let data = test_music_data();
         let before = data.queues.get(GUILD).view().await.ids();
         let guard = lease(&data).await;
-        let r = hold(&guard, USER, &QueryType::Keywords("k".into()), Place::Back).await;
+        let r = hold(
+            &guard,
+            &mine(),
+            &QueryType::Keywords("k".into()),
+            Place::Back,
+        )
+        .await;
         let id = r.id();
         // While it resolves the reservation is in the queue, which counts.
         drop(guard);
@@ -1347,11 +1426,15 @@ mod backend_tests {
     use super::*;
     use crate::messaging::test_support::{FakeReplies, ReplyOp};
     use crack_music::music::lookup::ScriptedBackend;
-    use crack_music::music::ops::test_support::{test_music_data, GUILD};
+    use crack_music::music::ops::test_support::{test_music_data, turn, GUILD};
     use crack_music::music::resolver::{Outcome, Resolver};
     use std::sync::{Arc, Mutex};
 
     const USER: UserId = UserId::new(9);
+
+    fn mine() -> Turn {
+        turn(Requester::User(USER))
+    }
 
     fn actor() -> Actor {
         Actor::web(USER, "test")
@@ -1384,7 +1467,7 @@ mod backend_tests {
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
             .unwrap();
-        let r = hold(&guard, USER, query, Place::Back).await;
+        let r = hold(&guard, &mine(), query, Place::Back).await;
         drop(guard);
         let logs = Mutex::new(Vec::new());
         let played = lookup_and_settle(
@@ -1446,7 +1529,7 @@ mod backend_tests {
             .await
             .unwrap();
         let query = QueryType::Keywords("song".into());
-        let r = hold(&guard, USER, &query, Place::Next).await;
+        let r = hold(&guard, &mine(), &query, Place::Next).await;
         drop(guard);
         let played = lookup_and_settle(
             &data,
@@ -1478,7 +1561,7 @@ mod backend_tests {
                 .lock_queue(GUILD, PlaybackOwner::Free, actor())
                 .await
                 .unwrap();
-            let r = hold(&guard, USER, &query, Place::Next).await;
+            let r = hold(&guard, &mine(), &query, Place::Next).await;
             drop(guard);
             let ask = Ask {
                 guild: GUILD,
@@ -1514,7 +1597,7 @@ mod backend_tests {
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
             .unwrap();
-        let r = hold(&guard, USER, query, Place::Back).await;
+        let r = hold(&guard, &mine(), query, Place::Back).await;
         drop(guard);
         let id = r.id();
         let played = lookup_and_settle(
@@ -1573,7 +1656,7 @@ mod backend_tests {
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
             .unwrap();
-        let r = hold(&guard, USER, &query, Place::Back).await;
+        let r = hold(&guard, &mine(), &query, Place::Back).await;
         drop(guard);
         let replies = FakeReplies::default();
         let play = lookup_and_settle(
@@ -1617,10 +1700,13 @@ mod list_tests {
     use super::*;
     use crate::messaging::test_support::{FakeReplies, ReplyOp};
     use crack_music::music::lookup::{Found, LookupError, ScriptedBackend};
-    use crack_music::music::ops::test_support::{fake_player, queue_on, test_music_data, GUILD};
+    use crack_music::music::ops::test_support::{
+        fake_player, queue_on, test_music_data, turn, GUILD,
+    };
     use crack_music::music::play_order::PlayMode;
     use crack_music::music::player::FakeCall;
     use crack_music::music::resolver::Resolver;
+    use crack_music::music::view::Standing;
     use serenity::async_trait;
     use std::future::Future;
     use std::pin::Pin;
@@ -1631,6 +1717,10 @@ mod list_tests {
     use uuid::Uuid;
 
     const USER: UserId = UserId::new(9);
+
+    fn mine() -> Turn {
+        turn(Requester::User(USER))
+    }
 
     fn actor() -> Actor {
         Actor::web(USER, "test")
@@ -1732,12 +1822,37 @@ mod list_tests {
             data,
             guild: GUILD,
             actor: actor(),
-            owner: Requester::User(USER),
+            turn: mine(),
             user: USER,
             username: "tester".to_owned(),
             queries,
             mode: PlayMode::Linear,
             at: Place::Back,
+        }
+    }
+
+    /// A list load is `/playlist play`, `/aa saved` and a `/play` of a list.
+    #[tokio::test]
+    async fn a_list_is_the_players_own_unless_paid_for() {
+        for (bought, standing) in [(false, Standing::Own), (true, Standing::Bought)] {
+            let script = Arc::new(Probe::new(ScriptedBackend::new()));
+            let data = over(test_music_data(), &script, 2);
+            let trace = PlayTrace {
+                bought,
+                ..PlayTrace::default()
+            };
+            let turn = turn_for(&data.slots, USER, GUILD, &trace).await.unwrap();
+            let job = ListJob {
+                turn,
+                ..job(&data, queries(3))
+            };
+            let replies = FakeReplies::default();
+            let (outcome, result) = load_list(&replies, &7, job, |_, _, _| {}, || async {}).await;
+            result.unwrap();
+            assert_eq!(outcome.queued, 3);
+            let queue = data.queues.get(GUILD);
+            assert!(queue.entries().iter().all(|e| e.standing == standing));
+            assert_eq!(queue.blocks()[0].owner, Requester::User(USER));
         }
     }
 
@@ -2234,7 +2349,7 @@ mod list_tests {
                 .lock_queue(GUILD, PlaybackOwner::Free, actor())
                 .await
                 .unwrap();
-            let r = hold(&guard, USER, &query, Place::Back).await;
+            let r = hold(&guard, &mine(), &query, Place::Back).await;
             drop(guard);
             let replies = FakeReplies::default();
             let played = lookup_and_settle(

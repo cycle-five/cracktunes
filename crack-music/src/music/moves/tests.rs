@@ -124,7 +124,7 @@ async fn lease(data: &MusicData, guild: GuildId) -> crate::music::QueueGuard {
 async fn add_at(data: &MusicData, guild: GuildId, who: UserId, name: &str, url: String) {
     let guard = lease(data, guild).await;
     let track = new_track(PlaySource::url(url), Some(titled(name)), Some(who));
-    queue::enqueue_track_back(&guard, track).await;
+    queue::enqueue_track_back(&guard, &turn(Requester::User(who)), track).await;
 }
 
 async fn add(data: &MusicData, guild: GuildId, who: UserId, name: &str) {
@@ -184,7 +184,7 @@ async fn playing_here(songs: &[&str]) -> (MusicData, Arc<Flaky>, SlotGuard) {
 async fn hold_place(data: &MusicData, guild: GuildId, words: &str) -> Reservation {
     let guard = lease(data, guild).await;
     let held = held_of(&QueryType::Keywords(words.to_owned()));
-    ops::reserve(&guard, Requester::User(ANN), held, Place::Back).await
+    ops::reserve(&guard, &turn(Requester::User(ANN)), held, Place::Back).await
 }
 
 /// The lookup for `place` answers.

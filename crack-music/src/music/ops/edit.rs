@@ -286,6 +286,7 @@ mod test {
         play_order::PlayMode,
         player::PlaySource,
         queue::{enqueue_track_back, new_track},
+        view::Requester,
         MusicData,
     };
     use serenity::all::UserId;
@@ -340,7 +341,8 @@ mod test {
                 Some(titled(title)),
                 Some(UserId::new(who)),
             );
-            ids.push(enqueue_track_back(&g, track).await.id);
+            let added_on = turn(Requester::User(UserId::new(who)));
+            ids.push(enqueue_track_back(&g, &added_on, track).await.id);
         }
         drop(g);
         while rx.try_recv().is_ok() {}

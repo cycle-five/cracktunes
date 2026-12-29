@@ -7,6 +7,7 @@ use crate::{
         held::held_of,
         player::{PlayLink, PlaySource},
         queue::new_track,
+        turn::Turn,
         view::{QueueEntry, Requester, Standing},
     },
     saved_song::SavedSong,
@@ -148,18 +149,22 @@ impl GuildQueue {
         self.reconcile(st, None);
     }
 
-    /// Queue `songs` as `owner`'s, in one block at the back that plays in
+    /// Queue `songs` on `turn`, in one block at the back that plays in
     /// their order; also the entries added. A song whose link and title are
     /// known goes in ready, any other as a place held for it. One that holds
     /// nothing is left out.
     pub(crate) fn put_down(
         self: &Arc<Self>,
-        owner: UserId,
+        turn: &Turn,
         label: &str,
         songs: &[SavedSong],
     ) -> (PutDown, Vec<QueueEntry>) {
         let block = Uuid::new_v4();
-        let requester = Requester::User(owner);
+        let requester = turn.owner();
+        let user = match requester {
+            Requester::User(user) => Some(user),
+            Requester::Auto => None,
+        };
         let mut put = PutDown::default();
         let mut items = Vec::with_capacity(songs.len());
         for query in songs.iter().filter_map(SavedSong::query) {
@@ -170,8 +175,7 @@ impl GuildQueue {
                 _ => None,
             };
             if let Some((link, meta)) = ready {
-                let new =
-                    new_track(PlaySource::url(link), Some(meta), Some(owner)).into_new_entry();
+                let new = new_track(PlaySource::url(link), Some(meta), user).into_new_entry();
                 put.ready += 1;
                 items.push(Item {
                     entry: new.entry,
@@ -195,6 +199,9 @@ impl GuildQueue {
         }
         if items.is_empty() {
             return (put, Vec::new());
+        }
+        for item in &mut items {
+            turn.stamp(&mut item.entry);
         }
         let added = items.iter().map(|i| i.entry.clone()).collect();
         let mut st = self.st();
@@ -258,13 +265,15 @@ mod tests {
     }
 
     async fn add(g: &QueueGuard, who: UserId, title: &str) -> Uuid {
-        queue::enqueue_track_back(g, track(who, title)).await.id
+        queue::enqueue_track_back(g, &turn(Requester::User(who)), track(who, title))
+            .await
+            .id
     }
 
     /// A place held for `who` while `words` are looked up.
     async fn hold(g: &QueueGuard, who: UserId, words: &str) -> Reservation {
         let held = held_of(&QueryType::Keywords(words.to_owned()));
-        ops::reserve(g, Requester::User(who), held, Place::Back).await
+        ops::reserve(g, &turn(Requester::User(who)), held, Place::Back).await
     }
 
     fn entries(data: &MusicData) -> Vec<QueueEntry> {
@@ -432,8 +441,14 @@ mod tests {
                 .iter()
                 .map(held_of)
                 .collect::<Vec<_>>();
-            let _list =
-                ops::reserve_many(&g, Requester::User(ANN), "l".into(), held, Place::Back).await;
+            let _list = ops::reserve_many(
+                &g,
+                &turn(Requester::User(ANN)),
+                "l".into(),
+                held,
+                Place::Back,
+            )
+            .await;
             let b = add(&g, BOB, "b0").await;
             // A ready song takes the front from a loading one of another block.
             assert_eq!(played(&data).await, [b], "{mode}");
@@ -449,14 +464,24 @@ mod tests {
         add(&g, BOB, "b0").await;
         let upload = "https://cdn.discordapp.com/attachments/1/2/a.mp3";
         let source = PlaySource::direct(upload);
-        queue::enqueue_track_back(&g, new_track(source, Some(titled("up")), Some(ANN))).await;
+        queue::enqueue_track_back(
+            &g,
+            &turn(Requester::User(ANN)),
+            new_track(source, Some(titled("up")), Some(ANN)),
+        )
+        .await;
         let node = PlaySource {
             link: PlayLink::Lavalink(link("gated")),
             warm: None,
         };
-        queue::enqueue_track_back(&g, new_track(node, Some(titled("gated")), Some(ANN))).await;
+        queue::enqueue_track_back(
+            &g,
+            &turn(Requester::User(ANN)),
+            new_track(node, Some(titled("gated")), Some(ANN)),
+        )
+        .await;
         // Nothing is known of what was asked for.
-        let _place = ops::reserve(&g, Requester::User(ANN), "?".into(), Place::Back).await;
+        let _place = ops::reserve(&g, &turn(Requester::User(ANN)), "?".into(), Place::Back).await;
         let lifted = queue::lift(&g, ANN).await;
         assert_eq!(lifted.stayed, 2);
         assert_eq!(song_titles(&lifted.songs), ["gated"]);
@@ -596,7 +621,13 @@ mod tests {
             let (data, _rx) = server(mode);
             let g = guard(&data).await;
             add(&g, BOB, "playing").await;
-            queue::put_down(&g, ANN, "l", &linked(&["a1", "a2", "a3"])).await;
+            queue::put_down(
+                &g,
+                &turn(Requester::User(ANN)),
+                "l",
+                &linked(&["a1", "a2", "a3"]),
+            )
+            .await;
             queue::copy(&g, ANN, false).await;
             let ids: Vec<Uuid> = entries(&data).iter().map(|e| e.id).collect();
             let mut orders = std::collections::HashSet::new();
@@ -619,7 +650,12 @@ mod tests {
         let g = guard(&data).await;
         add(&g, BOB, "b0").await;
         let source = PlaySource::direct("https://cdn.discordapp.com/attachments/1/2/a.mp3");
-        queue::enqueue_track_back(&g, new_track(source, Some(titled("up")), Some(ANN))).await;
+        queue::enqueue_track_back(
+            &g,
+            &turn(Requester::User(ANN)),
+            new_track(source, Some(titled("up")), Some(ANN)),
+        )
+        .await;
         add(&g, ANN, "a1").await;
         let copied = queue::copy(&g, ANN, true).await;
         assert_eq!(
@@ -692,7 +728,8 @@ mod tests {
             let b = add(&g, BOB, "b0").await;
             add(&g, BOB, "b1").await;
             recorded(&mut rx);
-            let put = queue::put_down(&g, ANN, "Ann's queue", &saved()).await;
+            let put =
+                queue::put_down(&g, &turn(Requester::User(ANN)), "Ann's queue", &saved()).await;
             assert_eq!(put.ready, 1, "{mode}");
             let queries: Vec<&QueryType> = put.loading.iter().map(|(_, q)| q).collect();
             assert!(
@@ -749,19 +786,19 @@ mod tests {
         for mode in MODES {
             let (data, mut rx) = server(mode);
             let g = guard(&data).await;
-            let put = queue::put_down(&g, ANN, "l", &[]).await;
+            let put = queue::put_down(&g, &turn(Requester::User(ANN)), "l", &[]).await;
             assert_eq!((put.ready, put.loading.len()), (0, 0));
             assert!(data.queues.get(GUILD).blocks().is_empty());
             assert!(recorded(&mut rx).is_empty());
 
-            queue::put_down(&g, ANN, "l", &saved()[..1]).await;
+            queue::put_down(&g, &turn(Requester::User(ANN)), "l", &saved()[..1]).await;
             assert_eq!(played(&data).await, [entries(&data)[0].id], "{mode}");
 
             // A later song of a list does not start ahead of its first.
             let (data, _rx) = server(mode);
             let g = guard(&data).await;
             let songs = [saved()[1].clone(), saved()[0].clone()];
-            let mut put = queue::put_down(&g, ANN, "l", &songs).await;
+            let mut put = queue::put_down(&g, &turn(Requester::User(ANN)), "l", &songs).await;
             assert_eq!(played(&data).await, Vec::<Uuid>::new(), "{mode}");
             drop(g);
             let (place, _) = put.loading.remove(0);
@@ -827,7 +864,13 @@ mod tests {
             let (data, _rx) = server(mode);
             let g = guard(&data).await;
             let first = add(&g, BOB, "b0").await;
-            queue::put_down(&g, BOB, "l", &linked(&["b1", "a1", "b2", "a2", "b3"])).await;
+            queue::put_down(
+                &g,
+                &turn(Requester::User(BOB)),
+                "l",
+                &linked(&["b1", "a1", "b2", "a2", "b3"]),
+            )
+            .await;
             let q = data.queues.get(GUILD);
             for at in [2, 4] {
                 q.set_standing(q.stored()[at].id, Standing::Image { locked: true });
