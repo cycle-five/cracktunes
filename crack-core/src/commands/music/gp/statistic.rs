@@ -21,8 +21,8 @@ use crack_gp::{
     db::stats,
     gp::{
         gp_post, gp_rendered, now, parse_stat_id, user_refs, GpCard, StatCard, StatGame, StatGuess,
-        GP_MAX_ROUNDS, GP_MAX_TIMER_SECS, GP_MIN_TIMER_SECS, GP_POINTS_FOOLED_ALL,
-        GP_REVEAL_PAUSE_SECS, STAT_DEFAULT_ROUNDS, STAT_DEFAULT_TIMER_SECS, STAT_NOT_ALLOWED,
+        GP_MAX_ROUNDS, GP_MAX_TIMER_SECS, GP_MIN_TIMER_SECS, GP_REVEAL_PAUSE_SECS,
+        STAT_DEFAULT_ROUNDS, STAT_DEFAULT_TIMER_SECS, STAT_NOT_ALLOWED,
     },
 };
 use dashmap::mapref::entry::Entry;
@@ -395,7 +395,7 @@ pub(crate) async fn handle_stat_component(
     mci: &ComponentInteraction,
 ) -> Result<(), Error> {
     let text = match stat_guess(data, ctx, mci) {
-        Ok(guess) => guess_text(guess),
+        Ok(guess) => guess_text(guess).to_string(),
         Err(e) => e.to_string(),
     };
     let press = DiscordPress {
@@ -440,16 +440,10 @@ fn stat_guess(
     game.guess(number, mci.user.id, voice, UserId::new(guessed), &present)
 }
 
-fn guess_text(guess: StatGuess) -> String {
+fn guess_text(guess: StatGuess) -> &'static str {
     match guess {
-        StatGuess::Recorded => {
-            "🤫 Guess locked in. You can change it until the round closes.".into()
-        },
-        StatGuess::Changed => "🔁 Guess changed.".into(),
-        StatGuess::AboutYou => format!(
-            "🙈 This one is about you! Keep a straight face: you get {GP_POINTS_FOOLED_ALL} points if they guess and nobody gets it."
-        ),
-        StatGuess::NotYou => "📊 It isn't you. Pick someone else.".into(),
+        StatGuess::Recorded => "🤫 Guess locked in. You can change it until the round closes.",
+        StatGuess::Changed => "🔁 Guess changed.",
     }
 }
 
@@ -508,8 +502,10 @@ mod tests {
         assert_eq!(fake.ops(), [Op::Send(TC.get())]);
         assert!(!body(&fake, 0).contains("<@"), "{}", body(&fake, 0));
         guess(&data, 1, A, B).unwrap();
-        assert_eq!(fake.ops().len(), 1, "C has not guessed");
         guess(&data, 1, C, A).unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(fake.ops().len(), 1, "B, who it is about, has not guessed");
+        guess(&data, 1, B, B).unwrap();
         // Everyone is in, so the answer does not wait for the timer.
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(fake.ops()[1..], [Op::Edit(TC.get(), 1000)]);
@@ -628,11 +624,6 @@ mod tests {
             session(&data, &fake, 3),
             Err(CrackedError::GameAlreadyRunning)
         ));
-    }
-
-    #[test]
-    fn a_player_hears_when_it_is_about_them() {
-        assert!(guess_text(StatGuess::AboutYou).contains("100 points"));
     }
 
     pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./test_migrations");

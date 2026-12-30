@@ -3,7 +3,7 @@
 //! saved form and its writer are in [`gp_persist`](super::gp_persist).
 
 use super::gp::{
-    gp_after_close, gp_play_track, gp_post, gp_resume_wrong_prompt,
+    gp_after_close, gp_open_wrong_prompt_ballot, gp_play_track, gp_post,
     gp_resume_wrong_prompt_submission, gp_spawn_window_timer_secs, now, GpCard, GpGame, GpPhase,
     GpPlayback, GP_RESUME_WINDOW_SECS,
 };
@@ -94,7 +94,7 @@ pub async fn gp_resume_guild(data: &Data, ctx: &SerenityContext, guild: &Guild) 
     // last time the bot wrote or stamped the game stands in.
     let alive_until = match game.phase {
         GpPhase::Submitting => game.rounds[game.current_round].closes_at.unwrap_or(0),
-        GpPhase::Discussing | GpPhase::Voting => game
+        GpPhase::Voting => game
             .wrong_prompt_window()
             .map_or(0, |window| window.closes_at),
         _ => now() - loaded.last_seen_secs_ago,
@@ -234,7 +234,7 @@ pub async fn gp_resume_guild(data: &Data, ctx: &SerenityContext, guild: &Guild) 
                 tracing::warn!("gp: restarting the song in {guild_id}: {e}");
             }
         },
-        GpPhase::Discussing | GpPhase::Voting => {
+        GpPhase::Voting => {
             let window = data.gp_games.get(&guild_id).and_then(|game| {
                 (game.phase == phase
                     && game.current_round == current_round
@@ -245,7 +245,7 @@ pub async fn gp_resume_guild(data: &Data, ctx: &SerenityContext, guild: &Guild) 
             let Some(window) = window else {
                 return;
             };
-            if let Err(e) = gp_resume_wrong_prompt(pb, window, phase).await {
+            if let Err(e) = gp_open_wrong_prompt_ballot(pb, window).await {
                 tracing::warn!("gp: resuming the Wrong Prompt round in {guild_id}: {e}");
             }
         },

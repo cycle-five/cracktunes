@@ -375,22 +375,22 @@ pub enum WrongPromptCard {
         total_rounds: usize,
         track_idx: usize,
         total_tracks: usize,
+        title: String,
+        url: String,
         state: WrongPromptClipState,
-    },
-    Discussion {
-        round_idx: usize,
-        total_rounds: usize,
-        vote_at: i64,
     },
     Voting {
         round_idx: usize,
         total_rounds: usize,
         closes_at: i64,
-        ballot_id: Option<String>,
+        /// The titles that can be voted for, in playing order.
+        songs: Vec<String>,
+        ballot_id: String,
     },
     Ballot {
         select_id: String,
-        track_indices: Vec<usize>,
+        /// Each song's index in the round and its title.
+        songs: Vec<(usize, String)>,
     },
     Results(WrongPromptRevealView),
     Final {
@@ -425,7 +425,6 @@ pub struct WrongPromptRevealView {
 
 #[derive(Debug, Clone)]
 pub struct WrongPromptSongView {
-    pub track_idx: usize,
     pub title: String,
     pub submitter: UserId,
     pub votes: Option<usize>,
@@ -446,7 +445,6 @@ pub fn wrong_prompt_results(result: &GpRoundResult) -> Option<WrongPromptRevealV
             .iter()
             .enumerate()
             .map(|(track_idx, song)| WrongPromptSongView {
-                track_idx,
                 title: song.title.clone(),
                 submitter: song.submitter,
                 votes: if song.failed {
@@ -460,6 +458,9 @@ pub fn wrong_prompt_results(result: &GpRoundResult) -> Option<WrongPromptRevealV
         scores: result.scores.clone(),
     })
 }
+
+/// Discord's limit on a menu option's label.
+const SELECT_LABEL_MAX: usize = 100;
 
 fn wrong_prompt_title(round_idx: usize, total_rounds: usize) -> String {
     format!("Wrong Prompt · Round {}/{total_rounds}", round_idx + 1)
@@ -520,67 +521,62 @@ impl WrongPromptCard {
                 total_rounds,
                 track_idx,
                 total_tracks,
+                title: song,
+                url,
                 state,
             } => {
                 let title = format!(
-                    "{} · Clip {}/{total_tracks}",
+                    "{} · Song {}/{total_tracks}",
                     wrong_prompt_title(*round_idx, *total_rounds),
                     track_idx + 1,
                 );
                 let (description, colour) = match state {
                     WrongPromptClipState::Playing => ("Listen for the odd pick.", colour::BLURPLE),
-                    WrongPromptClipState::Played => ("Clip ended.", colour::DARKER_GREY),
-                    WrongPromptClipState::Failed => {
-                        ("This clip is unavailable for voting.", colour::DARKER_GREY)
-                    },
+                    WrongPromptClipState::Played => ("Played.", colour::DARKER_GREY),
+                    WrongPromptClipState::Failed => (
+                        "This song didn’t play, so it can’t be voted for.",
+                        colour::DARKER_GREY,
+                    ),
                 };
-                wrong_prompt_card(title, description.into(), colour)
+                wrong_prompt_card(
+                    title,
+                    format!("{}\n\n{description}", song_link(song, url)),
+                    colour,
+                )
             },
-            Self::Discussion {
-                round_idx,
-                total_rounds,
-                vote_at,
-            } => wrong_prompt_card(
-                wrong_prompt_title(*round_idx, *total_rounds),
-                format!(
-                    "Which clip came from the other prompt? Compare what you heard and keep your prompt wording private.\n\nVoting opens <t:{vote_at}:R>."
-                ),
-                colour::BLURPLE,
-            ),
             Self::Voting {
                 round_idx,
                 total_rounds,
                 closes_at,
+                songs,
                 ballot_id,
             } => {
-                let title = wrong_prompt_title(*round_idx, *total_rounds);
-                match ballot_id {
-                    Some(id) => wrong_prompt_card(
-                        title,
-                        format!(
-                            "Which clip came from the other prompt? Open your private ballot to vote.\n\nVoting closes <t:{closes_at}:R>."
-                        ),
-                        colour::BLURPLE,
-                    )
-                    .with_rows(wrong_prompt_button(id, "Vote")),
-                    None => wrong_prompt_card(title, "Voting is closed.".into(), colour::DARKER_GREY),
-                }
+                let songs = songs
+                    .iter()
+                    .map(|title| format!("- **{}**", clip(&song_name(title), 84)))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                wrong_prompt_card(
+                    wrong_prompt_title(*round_idx, *total_rounds),
+                    format!(
+                        "Which song came from the other prompt? Talk it over, but keep your prompt to yourself.\n\n{songs}\n\nVoting closes <t:{closes_at}:R>, or as soon as everyone has voted."
+                    ),
+                    colour::BLURPLE,
+                )
+                .with_rows(wrong_prompt_button(ballot_id, "Vote"))
             },
-            Self::Ballot {
-                select_id,
-                track_indices,
-            } => wrong_prompt_card(
+            Self::Ballot { select_id, songs } => wrong_prompt_card(
                 "Your ballot".into(),
-                "Choose the clip you think came from the other prompt.".into(),
+                "Choose the song you think came from the other prompt.".into(),
                 colour::BLURPLE,
             )
             .with_rows(vec![Row::Select(Select {
                 id: select_id.clone(),
-                placeholder: Some("Pick a clip".into()),
-                options: track_indices
+                placeholder: Some("Pick a song".into()),
+                options: songs
                     .iter()
-                    .map(|idx| SelectOption {
-                        label: format!("Clip {}", idx + 1),
+                    .map(|(idx, title)| SelectOption {
+                        label: ballot_label(songs, *idx, title),
                         value: idx.to_string(),
                         default: false,
                     })
@@ -600,6 +596,20 @@ impl WrongPromptCard {
                 colour::DARKER_GREY,
             ),
         }
+    }
+}
+
+/// A song's title as a menu option. Options show markdown as typed, so it is not
+/// escaped. Two songs with one title are told apart by when they played.
+fn ballot_label(songs: &[(usize, String)], idx: usize, title: &str) -> String {
+    if title.trim().is_empty() {
+        // Discord refuses a menu with a blank option.
+        format!("Untitled (song {})", idx + 1)
+    } else if songs.iter().filter(|(_, other)| other == title).count() > 1 {
+        let nth = format!(" (song {})", idx + 1);
+        clip(title, SELECT_LABEL_MAX - nth.chars().count()) + &nth
+    } else {
+        clip(title, SELECT_LABEL_MAX)
     }
 }
 
@@ -625,10 +635,7 @@ fn wrong_prompt_reveal_embed(result: &WrongPromptRevealView) -> Card {
             } else {
                 ""
             };
-            format!(
-                "**Clip {}** · {title} · {submitter} · {votes}{odd}",
-                song.track_idx + 1
-            )
+            format!("**{title}** · {submitter} · {votes}{odd}")
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -1422,9 +1429,8 @@ pub fn gp_status_embed(status: &GpStatusView) -> Card {
         } => {
             let (label, detail) = match phase {
                 GpPhase::Submitting => ("Submissions open", format!("{count} songs submitted.")),
-                GpPhase::Playing => ("Playing clips", format!("{count} clips in this round.")),
-                GpPhase::Discussing => ("Discussion", format!("{count} eligible clips.")),
-                GpPhase::Voting => ("Voting open", format!("{count} eligible clips.")),
+                GpPhase::Playing => ("Playing songs", format!("{count} songs in this round.")),
+                GpPhase::Voting => ("Voting open", format!("{count} songs to choose from.")),
                 GpPhase::Finished => ("Finished", String::new()),
             };
             let description = match closes_at {
@@ -1466,6 +1472,31 @@ mod tests {
             card.description.as_deref(),
             Some("<@1>, <@2> share the win with **3 points** each."),
         );
+    }
+
+    #[test]
+    fn wrong_prompt_ballots_name_the_songs() {
+        let titles = ["Dancing Queen", "*Intro*", "Intro", "Intro"];
+        let voting = WrongPromptCard::Voting {
+            round_idx: 0,
+            total_rounds: 3,
+            closes_at: 45,
+            songs: titles.map(String::from).to_vec(),
+            ballot_id: "id".into(),
+        };
+        let body = format!("{:?}", voting.render().cards);
+        assert!(body.contains("**Dancing Queen**"), "{body}");
+
+        let mut songs: Vec<(usize, String)> =
+            titles.map(String::from).into_iter().enumerate().collect();
+        songs.push((4, "x".repeat(150)));
+        let label = |i: usize| ballot_label(&songs, songs[i].0, &songs[i].1);
+        assert_eq!(label(0), "Dancing Queen");
+        assert_eq!(label(1), "*Intro*");
+        assert_eq!(label(2), "Intro (song 3)");
+        assert_eq!(label(3), "Intro (song 4)");
+        assert_eq!(label(4).chars().count(), SELECT_LABEL_MAX);
+        assert_eq!(ballot_label(&songs, 5, " "), "Untitled (song 6)");
     }
 
     #[test]

@@ -115,7 +115,7 @@ fn answer(
         (WrongPromptAction::Ballot, ComponentInteractionDataKind::Button) => {
             WrongPromptCard::Ballot {
                 select_id: component_id(WrongPromptAction::Vote, guild, generation),
-                track_indices: gp.gp_wrong_prompt_choices(guild, generation, user, now())?,
+                songs: gp.gp_wrong_prompt_choices(guild, generation, user, now())?,
             }
         },
         (WrongPromptAction::Vote, ComponentInteractionDataKind::StringSelect { values }) => {
@@ -161,53 +161,12 @@ pub async fn gp_resume_wrong_prompt_submission(
     gp_open_round(&pb, opened).await
 }
 
-pub async fn gp_resume_wrong_prompt(
+/// Post the ballot, on the last song's end or after a restart, and close it at
+/// its deadline. The last vote closes it sooner.
+pub async fn gp_open_wrong_prompt_ballot(
     pb: GpPlayback,
     window: GpWrongPromptWindow,
-    phase: GpPhase,
 ) -> Result<(), Error> {
-    match phase {
-        GpPhase::Discussing => {
-            let remaining = seconds_until(window.closes_at);
-            if !remaining.is_zero() {
-                if let Err(err) = gp_send(
-                    &pb,
-                    window.text_channel,
-                    GpCard::WrongPrompt(WrongPromptCard::Discussion {
-                        round_idx: window.round_idx,
-                        total_rounds: window.total_rounds,
-                        vote_at: window.closes_at,
-                    }),
-                )
-                .await
-                {
-                    tracing::warn!(
-                        "gp: posting the Wrong Prompt discussion in {}: {err}",
-                        pb.guild_id
-                    );
-                }
-            }
-            tokio::spawn(async move {
-                tokio::time::sleep(seconds_until(window.closes_at)).await;
-                let guild = pb.guild_id;
-                let ballot =
-                    pb.data
-                        .gp_data()
-                        .gp_open_wrong_prompt_ballot(guild, window.generation, now());
-                if let Some(ballot) = ballot {
-                    if let Err(err) = post_ballot(pb, ballot).await {
-                        tracing::warn!("gp: opening the Wrong Prompt ballot in {guild}: {err}");
-                    }
-                }
-            });
-        },
-        GpPhase::Voting => post_ballot(pb, window).await?,
-        _ => {},
-    }
-    Ok(())
-}
-
-async fn post_ballot(pb: GpPlayback, window: GpWrongPromptWindow) -> Result<(), Error> {
     let guild = pb.guild_id;
     if seconds_until(window.closes_at).is_zero() {
         tokio::spawn(finish_ballot(pb, window.generation, window.closes_at));
@@ -221,11 +180,8 @@ async fn post_ballot(pb: GpPlayback, window: GpWrongPromptWindow) -> Result<(), 
         round_idx: window.round_idx,
         total_rounds: window.total_rounds,
         closes_at: window.closes_at,
-        ballot_id: Some(component_id(
-            WrongPromptAction::Ballot,
-            guild,
-            window.generation,
-        )),
+        songs: window.songs,
+        ballot_id: component_id(WrongPromptAction::Ballot, guild, window.generation),
     });
     let message = match gp_send(&pb, window.text_channel, card).await {
         Ok(message) => message,

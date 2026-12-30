@@ -650,13 +650,13 @@ Each round the bot posts a prompt, and everyone secretly sends a song for it wit
 **Scoring:** +100 for each right guess · +100 if nobody guesses your song · +10 for each 👍 · +50 if the room votes to hear your song in full.
 
 **🕵️ Wrong Prompt** (4 to 25 players)
-Press **Join** before it starts, or run `/aa join` later to come in from the next round. Each round, press **See my prompt** to read your prompt in private. Everyone gets the same prompt except one player, who gets a different but similar one, and nobody is told who. Send a song for your prompt with `/aa submit`. The songs play as anonymous numbered clips, then you get 20 seconds to discuss and 20 seconds to vote in private: which clip came from the other prompt? The end of the round shows both prompts and the votes. Keep your prompt's wording to yourself! Send no song and you're out until you `/aa join` again.
-**Scoring:** +1 for a vote on the right clip · +2 for the player with the other prompt if they aren't caught (to catch them, their clip needs more votes than any other).
+Press **Join** before it starts, or run `/aa join` later to come in from the next round. Each round, press **See my prompt** to read your prompt in private. Everyone gets the same prompt except one player, who gets a different but similar one, and nobody is told who. Send a song for your prompt with `/aa submit`. The songs play without saying who sent them, then voting opens straight away: which song came from the other prompt? Your vote is private. Voting ends when everyone has voted, or after 45 seconds. The end of the round shows both prompts and the votes. Keep your prompt's wording to yourself! Send no song and you're out until you `/aa join` again.
+**Scoring:** +1 for a vote for the right song · +2 for the player with the other prompt if they aren't caught (to catch them, their song needs more votes than any other).
 A round is replayed with a fresh pair of prompts if too few songs could be heard, the other prompt's player sent nothing, or nobody voted.
 
 **📊 Guess the Statistic** (3 to 25 players, no songs to send)
-Each round shows a fact from this server's queue history about one person in the voice channel. Pick who it is from the dropdown. It is off until someone who can manage the server runs `/aa statistic allow:true`, because it shows who queued what.
-**Scoring:** +100 for each right guess · +100 to the person it was about if they were guessed at and nobody got it.
+Each round shows a fact from this server's queue history about one person in the voice channel. Pick who it is from the dropdown. It might be you, and you can pick yourself. It is off until someone who can manage the server runs `/aa statistic allow:true`, because it shows who queued what.
+**Scoring:** +100 for each right guess · +100 to the person it was about if others guessed and none of them got it.
 
 **Commands**
 • `/aa start` sets up a game. Options, all optional: `mode`, `category`, `rounds`, `timer`, `clips`, `clip_start`, `clip_length`, `reveal`, `results`
