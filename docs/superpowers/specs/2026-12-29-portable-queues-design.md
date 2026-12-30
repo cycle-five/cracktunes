@@ -79,6 +79,13 @@ waits its turn and starts from its place then. Somebody else's song, an upload, 
 paid one and a game's stay. With a copy left behind, the room's copy plays on.
 `/clear` lets the current song finish, so that one stays too.
 
+It goes when its owner takes the queue somewhere, and is saved when the room
+ends (`/stop`, `/leave`, a kick, a game). When the owner has only left voice,
+nobody hears it elsewhere, so after the 2 minutes the waiting songs are saved
+and the song finishes in the room (the owner, 2026-12-30). Taking the queue
+somewhere before it ends still brings it, from where it is then. Once it has
+ended it was played, and isn't in the saved queue.
+
 **Rules stay out of the operations.** When something happens (a `/play`, someone
 leaving), one place, the policy, decides which operations to run, from settings
 and plain facts. It touches no queue itself. The 2 minutes, the limit, add or
@@ -99,7 +106,7 @@ When the slot's queue is used up, the next queue takes the slot, parked. It does
 not start by itself.
 
 **Leaving.** Two minutes after someone leaves the bot's voice channel, their
-queue is parked. Coming back in time changes nothing. Joining the bot's channel in another server never starts music by
+queue is parked; a song of theirs that is playing finishes. Coming back in time changes nothing. Joining the bot's channel in another server never starts music by
 itself.
 
 **Sticky.** It applies however the queue leaves: after the 2 minutes, saved, or
