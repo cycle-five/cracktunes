@@ -1132,4 +1132,23 @@ mod tests {
         let places: Vec<_> = lifted.songs.iter().map(|s| s.at).collect();
         assert_eq!(places, [at, at]);
     }
+
+    #[tokio::test]
+    async fn a_place_past_the_songs_end_is_dropped() {
+        let (data, _rx) = server(PlayMode::Linear);
+        let g = guard(&data).await;
+        add(&g, BOB, "playing").await;
+        let song = |title: &str, at: u64| SavedSong {
+            link: Some(link(title)),
+            title: Some(title.to_owned()),
+            duration: Some(std::time::Duration::from_secs(60)),
+            at: Some(std::time::Duration::from_secs(at)),
+            ..SavedSong::default()
+        };
+        let songs = [song("inside", 59), song("end", 60), song("past", 61)];
+        queue::put_down(&g, &turn(Requester::User(ANN)), "l", &songs).await;
+        let places: Vec<_> = entries(&data).iter().map(|e| e.start_at).collect();
+        let inside = Some(std::time::Duration::from_secs(59));
+        assert_eq!(places, [None, inside, None, None]);
+    }
 }

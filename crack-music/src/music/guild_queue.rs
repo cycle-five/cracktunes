@@ -1651,7 +1651,10 @@ impl GuildQueue {
                     },
                 }
             });
-            seek.await.unwrap_or(SeekOutcome::Failed)
+            seek.await.unwrap_or_else(|error| {
+                tracing::warn!(%id, %error, "the seek did not finish");
+                SeekOutcome::Failed
+            })
         };
         match limit {
             Some(limit) => tokio::time::timeout(limit, run)
@@ -1837,6 +1840,9 @@ impl GuildQueue {
         match event {
             PlayerEvent::Ended(id, ending) => {
                 if Self::starts_over(&st, id, &ending) {
+                    if let EndKind::Failed { reason, error } = &ending.kind {
+                        tracing::warn!(%id, ?reason, %error, "could not start at its place; playing from the top");
+                    }
                     self.start_over(&mut st);
                     return;
                 }
@@ -1927,10 +1933,10 @@ impl GuildQueue {
             return false;
         };
         // A track readied ahead may say `Playable` before its seek is done.
-        st.playing == Some(id)
-            && st.clock.as_ref().is_some_and(|c| {
-                c.id == id && c.starting && (!c.playable || *reason == FailReason::Seek)
-            })
+        // The clock times the current entry and no other.
+        st.clock.as_ref().is_some_and(|c| {
+            c.id == id && c.starting && (!c.playable || *reason == FailReason::Seek)
+        })
     }
 
     /// Play the current entry again, from the top, as the same entry.
@@ -5113,6 +5119,31 @@ mod tests {
         q.settled().await;
         assert_eq!(heard.ids(), [a]);
         assert_eq!(starts(&fake).len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_length_of_zero_is_no_length() {
+        let (q, fake) = queue();
+        let mut new = entry("live");
+        new.entry.meta.as_mut().expect("meta").duration = Some(Duration::ZERO);
+        let new = vec![new];
+        let id = q.push_back(NewBlock::of(&new), new).1[0].id;
+        fake.playable(id);
+        pass(&q, 30).await;
+        assert_eq!(at(&q), 30);
+    }
+
+    /// Only the current song is started again.
+    #[tokio::test]
+    async fn a_song_taken_away_before_it_started_is_not_played_again() {
+        let (q, fake, _heard, _signals, a) = placed().await;
+        let b = push_at(&q, "b", 80);
+        q.skip_current(None).expect("skipped");
+        q.settled().await;
+        fake.fail(a, "403");
+        q.settled().await;
+        assert_eq!(starts(&fake), [(a, Some(SECS(60))), (b, Some(SECS(80)))]);
+        assert_eq!(ids(&q), [b]);
     }
 
     /// A player whose seek confirms twenty seconds late.
