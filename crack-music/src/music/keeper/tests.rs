@@ -457,3 +457,128 @@ fn the_listeners_are_those_in_the_bots_channel() {
     guild.voice_states.insert(voice(ME, ROOM));
     assert_eq!(listening(&guild, ME), Some(HashSet::from([ANN, ME])));
 }
+
+/// The server's lease is never let go: nothing there is saved, and the others
+/// are not held up.
+#[tokio::test(start_paused = true)]
+async fn a_stuck_server_does_not_stop_the_others() {
+    let mut world = ann_playing(Sticky::Off).await;
+    world.play(BOB, THERE, "b0").await;
+    world.play(BOB, THERE, "b1").await;
+    world.room.holds(THERE, &[BOB]);
+    world.tick().await;
+    world.room.holds(HERE, &[]);
+    world.room.holds(THERE, &[]);
+    world.after(10).await;
+    let stuck = world
+        .data
+        .lock_queue(HERE, PlaybackOwner::Free, actor())
+        .await
+        .unwrap();
+    advance(Duration::from_secs(120)).await;
+    let tick = world.keeper.tick(Instant::now());
+    tokio::time::timeout(Duration::from_secs(60), tick)
+        .await
+        .expect("the park is bounded");
+    settle_tasks().await;
+    assert_eq!(world.active_in(BOB), None);
+    assert_eq!(world.active_in(ANN), Some(HERE));
+    assert_eq!(world.titles(HERE), ["a0", "a1", "a2"], "nothing changed");
+    drop(stuck);
+    world.after(10).await;
+    assert_eq!(world.active_in(ANN), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queue_that_moved_since_it_was_listed_is_not_timed_by_its_old_server() {
+    let mut world = ann_playing(Sticky::Off).await;
+    let id = world.data.slots.peek(ANN).unwrap().slot().unwrap().id;
+    world.play(ANN, THERE, "x").await;
+    world.room.holds(HERE, &[]);
+    let mut rooms = HashMap::new();
+    for _ in 0..2 {
+        advance(Duration::from_secs(200)).await;
+        world
+            .keeper
+            .look_at(ANN, HERE, id, Instant::now(), &mut rooms)
+            .await
+            .unwrap();
+    }
+    assert_eq!(world.active_in(ANN), Some(THERE));
+}
+
+/// Claims playback for a game as it answers about [`HERE`], so that the park
+/// that follows is refused.
+struct GameStarts {
+    data: MusicData,
+    room: Arc<Room>,
+    armed: AtomicBool,
+}
+
+impl Listeners for GameStarts {
+    fn of(&self, guild: GuildId) -> Option<HashSet<UserId>> {
+        if guild == HERE && self.armed.load(Ordering::SeqCst) {
+            let _ = self.data.claim_playback(HERE, PlaybackOwner::Game);
+        }
+        self.room.of(guild)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_persons_error_does_not_end_the_tick() {
+    let mut world = world();
+    // Eight who will be refused and eight who will not, so that whatever the
+    // order, somebody comes after a refusal.
+    let refused: Vec<UserId> = (1..=8).map(|n| UserId::new(1000 + n)).collect();
+    let others: Vec<(UserId, GuildId)> = (1..=8)
+        .map(|n| (UserId::new(2000 + n), GuildId::new(10 + n)))
+        .collect();
+    for &who in &refused {
+        world.play(who, HERE, "r0").await;
+        world.play(who, HERE, "r1").await;
+    }
+    world.room.holds(HERE, &refused);
+    for &(who, guild) in &others {
+        world.play(who, guild, "o0").await;
+        world.play(who, guild, "o1").await;
+        world.room.holds(guild, &[who]);
+    }
+    let listeners = Arc::new(GameStarts {
+        data: world.data.clone(),
+        room: world.room.clone(),
+        armed: AtomicBool::new(false),
+    });
+    world.keeper = Keeper::new(world.data.clone(), listeners.clone());
+    world.tick().await;
+    world.room.holds(HERE, &[]);
+    for &(_, guild) in &others {
+        world.room.holds(guild, &[]);
+    }
+    world.after(10).await;
+    listeners.armed.store(true, Ordering::SeqCst);
+    world.after(120).await;
+    for &(who, _) in &others {
+        assert_eq!(world.active_in(who), None);
+    }
+    for &who in &refused {
+        assert_eq!(world.active_in(who), Some(HERE));
+    }
+}
+
+/// What was seen of a queue goes with it: back in the same server, its owner
+/// has not been seen there.
+#[tokio::test(start_paused = true)]
+async fn what_was_seen_of_a_queue_that_moved_is_forgotten() {
+    let mut world = ann_playing(Sticky::Off).await;
+    let id = world.data.slots.peek(ANN).unwrap().slot().unwrap().id;
+    world.room.holds(HERE, &[]);
+    world.after(10).await;
+    world.play(ANN, THERE, "x").await;
+    world.after(10).await;
+    // Back, from outside voice.
+    world.play(ANN, HERE, "y").await;
+    assert_eq!(world.data.slots.peek(ANN).unwrap().slot().unwrap().id, id);
+    world.after(10).await;
+    world.after(600).await;
+    assert_eq!(world.active_in(ANN), Some(HERE));
+}

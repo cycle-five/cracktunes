@@ -24,6 +24,10 @@ const EVERY: Duration = Duration::from_secs(10);
 /// How often, at most, the songs last known of one person are written.
 const WRITE_EVERY: Duration = Duration::from_secs(30);
 
+/// How long saving one queue may wait for its server. The queues are looked at
+/// one after another.
+const PARK_LIMIT: Duration = Duration::from_secs(5);
+
 /// Who is there to hear the bot.
 pub trait Listeners: Send + Sync {
     /// Who is in the bot's channel; `None`: the bot is in none, or unknown.
@@ -204,7 +208,13 @@ impl Keeper {
             if policy::has_left(&self.data.rules, presence.away_for(now)) {
                 let actor = Actor::bot(BotReason::Left);
                 let image = policy::image(&self.data.rules);
-                moves::park_from_server(&self.data, &mut slot, actor, image).await?;
+                let park = moves::park_from_server(&self.data, &mut slot, actor, image);
+                // Dropped at either of its waits, it has changed nothing.
+                let Ok(parked) = tokio::time::timeout(PARK_LIMIT, park).await else {
+                    tracing::warn!(%user, %guild, "a server is stuck; a queue there is not saved");
+                    return Ok(());
+                };
+                parked?;
                 drop(slot);
                 self.away.remove(&(user, guild, id));
                 self.data.slots.write_later(user);
