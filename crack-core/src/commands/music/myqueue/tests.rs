@@ -116,6 +116,7 @@ fn an_empty_play_says_what_came() {
     let say = |text: &str, note: Option<&str>| BringSay::Say {
         text: text.to_owned(),
         note: note.map(str::to_owned),
+        resume: false,
     };
     let songs = |count, stayed| Brought::Songs { count, stayed };
     for (brought, paused, expected) in [
@@ -132,10 +133,19 @@ fn an_empty_play_says_what_came() {
             songs(0, 2),
             false,
             say(
-                "Nothing could be brought here: 2 uploaded files stayed behind.",
+                "Nothing could be brought here.",
+                Some("2 uploaded files stayed behind."),
+            ),
+        ),
+        (
+            Brought::EmptyInFront,
+            false,
+            say(
+                "Your current queue is empty. `/myqueue switch` brings back a saved one.",
                 None,
             ),
         ),
+        (Brought::EmptyInFront, true, BringSay::Resume),
         (
             Brought::AlreadyHere,
             false,
@@ -154,6 +164,14 @@ fn an_empty_play_says_what_came() {
             expected,
             "{brought:?} {paused}"
         );
+    }
+    // Songs brought to a paused room are not left unheard, however they were
+    // asked for.
+    for asked in [Asked::Play, Asked::MyQueue] {
+        let BringSay::Say { resume, .. } = bring_say(songs(2, 0), true, asked) else {
+            panic!("the songs are told of");
+        };
+        assert!(resume, "{asked:?}");
     }
     // `/myqueue here` is about the caller's queue: with none to bring, the
     // room's music is left alone.

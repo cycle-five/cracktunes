@@ -11,10 +11,11 @@ use crate::messaging::message::CrackedMessage;
 use crate::messaging::messages::{
     brought_here, myqueue_choice, myqueue_cleared, myqueue_header, myqueue_made_named,
     myqueue_more, myqueue_other_saved, myqueue_removed, myqueue_renamed, myqueue_saved_songs,
-    myqueue_switched, nothing_brought, queue_made_room, uploads_stayed, MYQUEUE_ALREADY_CURRENT,
+    myqueue_switched, queue_made_room, uploads_stayed, MYQUEUE_ALREADY_CURRENT,
     MYQUEUE_ALREADY_SAVED, MYQUEUE_BAD_NAME, MYQUEUE_ELSEWHERE, MYQUEUE_HERE, MYQUEUE_MADE,
     MYQUEUE_NONE, MYQUEUE_NOTHING_TO_SAVE, MYQUEUE_NO_SUCH_SONG, MYQUEUE_SAVED, MYQUEUE_SAVE_FIRST,
-    MYQUEUE_TITLE, PLAY_NOTHING_SAVED, QUEUE_PLAYING_HERE, SHELF_NO_SUCH_QUEUE,
+    MYQUEUE_TITLE, NOTHING_BROUGHT, PLAY_NOTHING_SAVED, PLAY_QUEUE_EMPTY, QUEUE_PLAYING_HERE,
+    SHELF_NO_SUCH_QUEUE,
 };
 use crate::messaging::render::RenderCx;
 use crate::music::from_ctx::{ActorFromCtx, OpCxFromCtx};
@@ -186,8 +187,10 @@ pub(crate) enum Asked {
 }
 
 /// `/play` with nothing asked for, and `/myqueue here`: join the caller, bring
-/// their queue, and say what came. A paused room whose queue this is resumes,
-/// and so does one `/play` finds nothing to bring to.
+/// their queue, and say what came. With nothing to bring to a room that is not
+/// paused, it says so without joining. A paused room resumes when songs are
+/// brought to it, when the caller's queue is there, and when `/play` finds
+/// nothing to bring.
 pub(crate) async fn bring_here(ctx: Context<'_>, asked: Asked) -> Result<(), Error> {
     let guild = guild_of(ctx)?;
     let private = asked == Asked::MyQueue
@@ -205,24 +208,33 @@ pub(crate) async fn bring_here(ctx: Context<'_>, asked: Asked) -> Result<(), Err
     if !data.slots.available() {
         return Err(CrackedError::NoDatabasePool.into());
     }
+    let user = ctx.author().id;
+    // A paused room is one the bot is in: there is no join to spare it.
+    if !ctx.is_paused().await.unwrap_or_default() {
+        if let Some(nothing) = door::nothing_to_bring(&data, user, guild).await? {
+            if let BringSay::Say { text, .. } = bring_say(nothing, false, asked) {
+                courier::reply_as(ctx, CrackedMessage::Other(text), private).await?;
+            }
+            return Ok(());
+        }
+    }
     voice_or_join_author(ctx).await?;
 
-    let user = ctx.author().id;
     let from = door::active_elsewhere(&data, user, guild);
     let was_idle = ctx.data().queue(guild).is_empty();
     let mode = crate::music::effective_play_mode(&ctx.data(), guild).await;
     let actor = Actor::from_ctx(&ctx);
     let brought = bring_in_mode(&data, user, guild, actor, mode).await?;
-    let paused = matches!(brought, Brought::AlreadyHere | Brought::Nothing)
-        && ctx.is_paused().await.unwrap_or_default();
+    let paused = ctx.is_paused().await.unwrap_or_default();
 
-    let (text, note) = match bring_say(brought, paused, asked) {
+    let (text, note, resume) = match bring_say(brought, paused, asked) {
         BringSay::Resume if asked == Asked::Play => return resume_internal(ctx).await,
         BringSay::Resume => return resume_privately(ctx).await,
-        BringSay::Say { text, note } => (text, note),
+        BringSay::Say { text, note, resume } => (text, note, resume),
     };
-    // All of it stayed behind: that is for them.
-    let private = private || matches!(brought, Brought::Songs { count: 0, .. });
+    if resume {
+        resume_quietly(ctx).await;
+    }
     let reply = courier::reply_as(ctx, CrackedMessage::Other(text), private).await?;
     tell_privately(&PoiseReplies(ctx), note.into_iter().collect()).await;
 
@@ -250,6 +262,19 @@ pub(crate) async fn bring_here(ctx: Context<'_>, asked: Asked) -> Result<(), Err
         redraw_queue(ctx, server).await;
     }
     Ok(())
+}
+
+/// `/resume` with no reply of its own: the songs brought are told of.
+async fn resume_quietly(ctx: Context<'_>) {
+    let resumed = async {
+        let cx = OpCx::from_ctx(&ctx)?;
+        let done = ops::resume(&cx).await.map_err(CrackedError::from)?;
+        done.settle_now(&cx).await;
+        Ok::<_, CrackedError>(())
+    };
+    if let Err(error) = resumed.await {
+        tracing::warn!(%error, "songs were brought to a room that stays paused");
+    }
 }
 
 /// `/resume`, answered to the caller alone.
@@ -283,24 +308,39 @@ async fn bring_in_mode(
 enum BringSay {
     /// As `/resume`.
     Resume,
-    /// `note` is for the caller alone.
-    Say { text: String, note: Option<String> },
+    /// `note` is for the caller alone. `resume`: the room is paused and songs
+    /// came, so it plays again.
+    Say {
+        text: String,
+        note: Option<String>,
+        resume: bool,
+    },
 }
 
 fn bring_say(brought: Brought, paused: bool, asked: Asked) -> BringSay {
     let (text, note) = match brought {
         Brought::AlreadyHere if paused => return BringSay::Resume,
         // `/play` alone, with no queue to bring, is still "play".
-        Brought::Nothing if paused && asked == Asked::Play => return BringSay::Resume,
+        Brought::Nothing | Brought::EmptyInFront if paused && asked == Asked::Play => {
+            return BringSay::Resume
+        },
         Brought::AlreadyHere => (QUEUE_PLAYING_HERE.to_owned(), None),
         Brought::Nothing => (PLAY_NOTHING_SAVED.to_owned(), None),
-        Brought::Songs { count: 0, stayed } => (nothing_brought(stayed), None),
+        Brought::EmptyInFront => (PLAY_QUEUE_EMPTY.to_owned(), None),
+        Brought::Songs { count: 0, stayed } => {
+            (NOTHING_BROUGHT.to_owned(), Some(uploads_stayed(stayed)))
+        },
         Brought::Songs { count, stayed } => (
             brought_here(count),
             (stayed > 0).then(|| uploads_stayed(stayed)),
         ),
     };
-    BringSay::Say { text, note }
+    let came = matches!(brought, Brought::Songs { count, .. } if count > 0);
+    BringSay::Say {
+        text,
+        note,
+        resume: paused && came,
+    }
 }
 
 /// The queues of `shelf` as seen from `here`; `None`: there is none.

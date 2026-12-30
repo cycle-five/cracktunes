@@ -371,11 +371,11 @@ pub fn brought_here(count: usize) -> String {
     format!("Brought your {} here.", songs_of(count))
 }
 
-/// The same when every song had to stay where it was.
-#[must_use]
-pub fn nothing_brought(stayed: usize) -> String {
-    format!("Nothing could be brought here: {}", uploads_stayed(stayed))
-}
+/// The reply to an empty `/play` whose every song stayed where it was.
+pub const NOTHING_BROUGHT: &str = "Nothing could be brought here.";
+/// The reply to an empty `/play` with an empty queue in front of a saved one.
+pub const PLAY_QUEUE_EMPTY: &str =
+    "Your current queue is empty. `/myqueue switch` brings back a saved one.";
 
 pub const QUEUE_PLAYING_HERE: &str = "Your queue is already playing here.";
 pub const PLAY_NOTHING_SAVED: &str = "There's nothing to play. Try `/play` with a song.";

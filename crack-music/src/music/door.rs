@@ -91,6 +91,8 @@ pub enum Brought {
     AlreadyHere,
     /// There was nothing to bring.
     Nothing,
+    /// The queue in front has no songs, and one saved behind it has.
+    EmptyInFront,
 }
 
 /// Where the slot is, seen from `guild`.
@@ -559,6 +561,53 @@ pub async fn make_room(data: &MusicData, user: UserId) -> Vec<PersonQueue> {
     fell_off
 }
 
+/// Why an empty `/play` in `guild` would have nothing to bring, so that the
+/// bot need not join to say it: [`Brought::Nothing`] or
+/// [`Brought::EmptyInFront`]. `None`: there is something, or a queue that is
+/// here already. The shelf is made to agree with the lists first.
+///
+/// # Errors
+///
+/// The shelf cannot be read.
+pub async fn nothing_to_bring(
+    data: &MusicData,
+    user: UserId,
+    guild: GuildId,
+) -> Result<Option<Brought>, CrackedError> {
+    if !data.slots.available() {
+        return Ok(Some(Brought::Nothing));
+    }
+    let mut slot = data.slots.open(user).await?;
+    if settle(data, &mut slot) {
+        slot.keep();
+        data.slots.write_later(user);
+    }
+    Ok(nothing_in(data, &slot, guild))
+}
+
+/// [`nothing_to_bring`] of a shelf that is held and settled.
+fn nothing_in(data: &MusicData, slot: &SlotGuard, guild: GuildId) -> Option<Brought> {
+    let at = slot_at(slot, guild);
+    if at == SlotAt::Empty {
+        return Some(Brought::Nothing);
+    }
+    let front_empty = slot.slot().is_some_and(|queue| queue.len() == 0);
+    let behind = slot.queues().skip(1).any(|queue| queue.len() > 0);
+    match at {
+        SlotAt::Parked if front_empty && behind => Some(Brought::EmptyInFront),
+        SlotAt::Parked if front_empty => Some(Brought::Nothing),
+        // Only the playing song is left there, and no upload to tell of.
+        SlotAt::Elsewhere if front_empty && !behind => {
+            let (there, _) = active(slot)?;
+            let list = data.queues.existing(there)?;
+            list.own_waiting(slot.owner())
+                .is_empty()
+                .then_some(Brought::Nothing)
+        },
+        _ => None,
+    }
+}
+
 /// An empty `/play`: bring `user`'s queue to `guild`.
 ///
 /// # Errors
@@ -599,7 +648,9 @@ async fn fetch(
     let answer = match on_bring(slot_at(&slot, guild)) {
         OnBring::ResumeHere => Brought::AlreadyHere,
         OnBring::Nothing => Brought::Nothing,
-        OnBring::LoadHere if !has_songs(&slot) => Brought::Nothing,
+        OnBring::LoadHere if !has_songs(&slot) => {
+            nothing_in(data, &slot, guild).unwrap_or(Brought::Nothing)
+        },
         OnBring::LoadHere | OnBring::MoveHere => {
             let (back, mut moved) = travel(data, slot, actor.clone(), guild).await?;
             slot = back;

@@ -1,7 +1,7 @@
 mod emptied;
 mod mine;
 
-use super::{adding, bring, empty, look_up, make_room, settle, Brought, Entered};
+use super::{adding, bring, empty, look_up, make_room, nothing_to_bring, settle, Brought, Entered};
 use crate::{
     music::{
         audit::Actor,
@@ -985,4 +985,56 @@ async fn a_store_that_hangs_delays_no_play_stop_or_emptied_room() {
             assert!(rows[0].1.ends_with(&["b".to_owned()]), "{who}: {rows:?}");
         }
     }
+}
+
+/// An empty `/play` can tell that there is nothing to bring before the bot
+/// joins anybody, and tells from what is true now.
+#[tokio::test]
+async fn what_there_is_nothing_to_bring_for() {
+    let (data, _) = world();
+    let ask = |guild| nothing_to_bring(&data, ANN, guild);
+    // No queue.
+    assert_eq!(ask(HERE).await.unwrap(), Some(Brought::Nothing));
+    // Playing here, or with songs waiting elsewhere or saved: something.
+    played(&data, ANN, HERE, "a0").await;
+    played(&data, ANN, HERE, "a1").await;
+    assert_eq!(ask(HERE).await.unwrap(), None);
+    assert_eq!(ask(THERE).await.unwrap(), None);
+    parked(&data, ANN).await;
+    assert_eq!(ask(THERE).await.unwrap(), None);
+
+    // An empty queue in front of a saved one.
+    crate::music::mine::create(&data, ANN, Some("new".into()))
+        .await
+        .unwrap();
+    assert_eq!(ask(HERE).await.unwrap(), Some(Brought::EmptyInFront));
+    let brought = bring(&data, ANN, HERE, actor()).await.unwrap();
+    assert_eq!(brought, Brought::EmptyInFront);
+}
+
+/// The shelf says a queue plays in the other server; its songs have all gone.
+#[tokio::test]
+async fn a_queue_that_is_used_up_is_nothing_to_bring() {
+    let (data, _) = world();
+    played(&data, ANN, THERE, "a0").await;
+    let guard = data
+        .lock_queue(THERE, PlaybackOwner::Free, actor())
+        .await
+        .unwrap();
+    let id = guard.queue().entries()[0].id;
+    queue::remove_by_id(&guard, id).await;
+    drop(guard);
+    let nothing = nothing_to_bring(&data, ANN, HERE).await.unwrap();
+    assert_eq!(nothing, Some(Brought::Nothing));
+    assert!(shelf(&data, ANN).await.is_empty(), "retired");
+}
+
+/// Only the song that is playing is left there: a move would bring none.
+#[tokio::test]
+async fn a_queue_with_only_the_playing_song_is_nothing_to_bring() {
+    let (data, _) = world();
+    played(&data, ANN, THERE, "a0").await;
+    let nothing = nothing_to_bring(&data, ANN, HERE).await.unwrap();
+    assert_eq!(nothing, Some(Brought::Nothing));
+    assert_eq!(titles(&data, THERE), ["a0"]);
 }
