@@ -126,15 +126,25 @@ impl State {
     }
 
     /// Where `owner`'s waiting entries are stored, in play order: all they
-    /// asked for but the one that is playing.
+    /// asked for but the one that is playing. In the order [`Self::noted`] has
+    /// them, where it does; what came since is last.
     fn waiting_of(&self, owner: UserId) -> Vec<usize> {
-        self.order()
+        let mut waiting: Vec<usize> = self
+            .order()
             .into_iter()
             .filter(|&at| {
                 let entry = &self.entries[at].entry;
                 entry.requester == Some(Requester::User(owner)) && self.playing != Some(entry.id)
             })
-            .collect()
+            .collect();
+        if !self.noted.is_empty() {
+            waiting.sort_by_key(|&at| {
+                let id = self.entries[at].entry.id;
+                let at = self.noted.iter().position(|noted| *noted == id);
+                at.unwrap_or(usize::MAX)
+            });
+        }
+        waiting
     }
 }
 
@@ -319,6 +329,7 @@ impl GuildQueue {
         if let Some(clock) = &mut st.clock {
             clock.stop(looping);
         }
+        st.note_order();
         st.dropped = Some(Dropped {
             by: by.clone(),
             room,

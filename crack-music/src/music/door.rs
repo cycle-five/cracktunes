@@ -40,7 +40,7 @@
 
 use crate::music::{
     audit::{self, track_ref_of, Action, Actor, AuditEvent, BotReason},
-    guild_queue::{GuildQueue, Halt, Reservation},
+    guild_queue::{Emptying, GuildQueue, Reservation},
     lookup::{source_of, Lookup},
     moves,
     ops::{self, Filled},
@@ -461,9 +461,10 @@ pub struct Saved {
     /// What the list held when it began. `None`: nothing is saved without a
     /// database, and everything goes as it did.
     there: Option<HashSet<Uuid>>,
-    /// Keeps the list from starting another song, until this is dropped: after
-    /// what removes the rest, or without it.
-    halt: Option<Halt>,
+    /// Keeps the list's order for what is saved from it and, unless the
+    /// playing song finishes, keeps it from starting another: until this is
+    /// dropped, after what removes the rest or without it.
+    emptying: Option<Emptying>,
 }
 
 impl Saved {
@@ -511,9 +512,8 @@ pub async fn empty(
     let queue = data.queues.existing(guild);
     let entries = queue.as_ref().map(|q| q.entries()).unwrap_or_default();
     saved.there = Some(entries.iter().map(|e| e.id).collect());
-    if playing != Playing::Finishes {
-        saved.halt = queue.as_ref().map(GuildQueue::halt);
-    }
+    let halts = playing != Playing::Finishes;
+    saved.emptying = queue.as_ref().map(|queue| queue.emptying(halts));
     let mut owners = queue.as_ref().map(|q| q.own_owners()).unwrap_or_default();
     // Whoever's song plays comes last, so that taking it starts nothing of
     // another's that is about to be saved.

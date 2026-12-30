@@ -1955,7 +1955,10 @@ impl World {
                     // still loading that is not the clearer's.
                     let left = self.entries(g);
                     assert!(left.len() <= 1, "{left:?}");
-                    let keep = left.first().map(|e| self.name_of(e));
+                    // A copy that plays may share its name with one that waits, and
+                    // goes.
+                    let silent = self.servers[g].playing.is_none();
+                    let keep = left.first().filter(|_| silent).map(|e| self.name_of(e));
                     let server = &mut self.servers[g];
                     let waiting = std::mem::take(&mut server.waiting);
                     let (stays, goes): (Vec<_>, Vec<_>) = waiting
@@ -2388,13 +2391,26 @@ impl World {
         }
     }
 
-    /// Each person's locked songs in each server, in play order.
-    fn locked(&self) -> BTreeMap<(usize, Option<UserId>), Vec<Uuid>> {
+    /// Each person's locked songs in each server, in play order. In
+    /// `round_robin`, apart for each owner of the blocks they are in: how the
+    /// songs of one person's block fall among another's changes as the others'
+    /// songs leave.
+    fn locked(&self) -> BTreeMap<(usize, Option<UserId>, Option<UserId>), Vec<Uuid>> {
         let mut locked: BTreeMap<_, Vec<Uuid>> = BTreeMap::new();
         for g in 0..GUILDS {
+            let queue = self.data.queues.get(guild(g));
+            let blocks = queue.blocks();
             for e in self.entries(g).iter().skip(1) {
                 if e.standing == (Standing::Image { locked: true }) {
-                    let theirs = locked.entry((g, e.requester_id())).or_default();
+                    let turn = (self.mode == PlayMode::RoundRobin).then(|| {
+                        let block = queue.block_of(e.id);
+                        let of = blocks.iter().find(|b| Some(b.id) == block);
+                        match of.expect("has one").owner {
+                            Requester::User(user) => user,
+                            Requester::Auto => UserId::new(1),
+                        }
+                    });
+                    let theirs = locked.entry((g, e.requester_id(), turn)).or_default();
                     theirs.push(e.id);
                 }
             }

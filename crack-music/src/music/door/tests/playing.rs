@@ -728,3 +728,44 @@ async fn standing_down_stores_the_exact_place() {
     let first = rows[0].songs.first().expect("songs");
     assert_eq!(first.at, Some(secs(67)));
 }
+
+/// Round robin, with Bob's `b2` dragged among Ann's songs: how Bob's play then
+/// hangs on hers being there. Behind `x`, which is nobody's.
+async fn dragged_among_anothers(data: &MusicData) {
+    data.queues.get(HERE).set_mode(PlayMode::RoundRobin);
+    autoplays_pick(data).await;
+    for name in ["a1", "a2", "a3"] {
+        song(data, ANN, HERE, name).await;
+    }
+    for name in ["b1", "b2"] {
+        song(data, BOB, HERE, name).await;
+    }
+    let from = titles(data, HERE).iter().position(|t| t == "b2");
+    let to = titles(data, HERE).iter().position(|t| t == "a2");
+    data.queues
+        .get(HERE)
+        .move_entry(from.expect("b2"), to.expect("a2"));
+    assert_eq!(titles(data, HERE), ["x", "a1", "b1", "b2", "a2", "a3"]);
+}
+
+/// Everybody's songs are saved in the order the list had, though they leave it
+/// one person after another.
+#[tokio::test]
+async fn a_room_that_ends_keeps_everyones_order() {
+    for how in ["kick", "stop"] {
+        let (data, _) = world();
+        dragged_among_anothers(&data).await;
+        match how {
+            "stop" => {
+                let cx = by(&data, UserId::new(300));
+                drop(ops::stop(&cx).await.expect("stopped"));
+            },
+            _ => {
+                let by = Actor::bot(BotReason::Kicked);
+                disconnect(&data, HERE, by).await.expect("left");
+            },
+        }
+        let kept = places(&data, BOB).await;
+        assert_eq!(kept, places_of(&[("b1", 0), ("b2", 0)]), "{how}");
+    }
+}

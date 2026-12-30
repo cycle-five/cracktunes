@@ -369,9 +369,14 @@ struct State {
     /// A pause was asked for while nothing was current but entries were
     /// loading: the next entry to start is paused as it starts.
     hold: bool,
-    /// How many [`Halt`]s are held. While any is, no entry starts that was not
-    /// playing already.
+    /// How many [`Emptying`]s are held, and how many of them halt the list:
+    /// while one does, no entry starts that was not playing already.
+    emptying: usize,
     halted: usize,
+    /// The play order as it was when the list began to be emptied, or was
+    /// dropped. What leaves it one person after another is saved in this order:
+    /// in `round_robin`, taking one person's songs can turn another's around.
+    noted: Vec<Uuid>,
     /// Set once the bot has left and the list is kept only so that its songs
     /// can be saved. It is then frozen: the player is told nothing and heard
     /// no more, and a place is not given up.
@@ -435,6 +440,14 @@ impl State {
             .map(|i| self.owner_of(i.block))
             .collect();
         play_order(&owners, &self.turns, self.mode)
+    }
+
+    /// Keep the play order, unless one is kept already.
+    fn note_order(&mut self) {
+        if self.noted.is_empty() {
+            let order = self.order().into_iter();
+            self.noted = order.map(|at| self.entries[at].entry.id).collect();
+        }
     }
 
     /// The storage index a new block of `owner` goes in at play-order
@@ -560,20 +573,29 @@ pub enum Owed {
     Empty,
 }
 
-/// Nothing starts in a list while this is held: see [`GuildQueue::halt`].
+/// Held while a list's songs are saved before it is emptied: see
+/// [`GuildQueue::emptying`].
 #[derive(Debug)]
-pub(crate) struct Halt(Arc<GuildQueue>);
+pub(crate) struct Emptying {
+    queue: Arc<GuildQueue>,
+    halts: bool,
+}
 
-impl Drop for Halt {
+impl Drop for Emptying {
     fn drop(&mut self) {
         // A poisoned lock must not turn a drop into a second panic.
         let mut st = self
-            .0
+            .queue
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        st.halted = st.halted.saturating_sub(1);
-        self.0.reconcile(&mut st, None);
+        st.halted = st.halted.saturating_sub(usize::from(self.halts));
+        st.emptying = st.emptying.saturating_sub(1);
+        // A dropped list keeps its order: it is saved from later.
+        if st.emptying == 0 && st.dropped.is_none() {
+            st.noted.clear();
+        }
+        self.queue.reconcile(&mut st, None);
     }
 }
 
@@ -628,12 +650,19 @@ impl GuildQueue {
         self.state.lock().expect("queue state poisoned")
     }
 
-    /// Let what plays play on, and start nothing after it until what is
-    /// returned is dropped: for a room whose songs are being saved before it is
-    /// emptied.
-    pub(crate) fn halt(self: &Arc<Self>) -> Halt {
-        self.st().halted += 1;
-        Halt(self.clone())
+    /// For a room whose songs are being saved before it is emptied: until what
+    /// is returned is dropped, they are saved in the order they are in now.
+    /// With `halts`, what plays plays on and nothing starts after it.
+    pub(crate) fn emptying(self: &Arc<Self>, halts: bool) -> Emptying {
+        let mut st = self.st();
+        st.note_order();
+        st.emptying += 1;
+        st.halted += usize::from(halts);
+        drop(st);
+        Emptying {
+            queue: self.clone(),
+            halts,
+        }
     }
 
     // ---- reads ----
