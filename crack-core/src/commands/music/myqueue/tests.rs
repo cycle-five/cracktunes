@@ -1,6 +1,6 @@
 use super::{
     bring_in_mode, bring_say, cleared_reply, created_reply, myqueue, queue_choices, queue_name,
-    removed_reply, renamed_reply, saved_reply, say_on, show_lines, switched_reply, BringSay,
+    removed_reply, renamed_reply, saved_reply, say_on, show_lines, switched_reply, Asked, BringSay,
 };
 use crate::commands::commands_to_register;
 use crate::messaging::test_support::{FakeReplies, ReplyOp};
@@ -144,12 +144,27 @@ fn an_empty_play_says_what_came() {
         (Brought::AlreadyHere, true, BringSay::Resume),
         (
             Brought::Nothing,
-            true,
+            false,
             say("There's nothing to play. Try `/play` with a song.", None),
         ),
+        (Brought::Nothing, true, BringSay::Resume),
     ] {
-        assert_eq!(bring_say(brought, paused), expected, "{brought:?} {paused}");
+        assert_eq!(
+            bring_say(brought, paused, Asked::Play),
+            expected,
+            "{brought:?} {paused}"
+        );
     }
+    // `/myqueue here` is about the caller's queue: with none to bring, the
+    // room's music is left alone.
+    assert_eq!(
+        bring_say(Brought::Nothing, true, Asked::MyQueue),
+        say("There's nothing to play. Try `/play` with a song.", None)
+    );
+    assert_eq!(
+        bring_say(Brought::AlreadyHere, true, Asked::MyQueue),
+        BringSay::Resume
+    );
 }
 
 #[test]

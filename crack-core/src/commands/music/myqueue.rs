@@ -186,7 +186,8 @@ pub(crate) enum Asked {
 }
 
 /// `/play` with nothing asked for, and `/myqueue here`: join the caller, bring
-/// their queue, and say what came.
+/// their queue, and say what came. A paused room whose queue this is resumes,
+/// and so does one `/play` finds nothing to bring to.
 pub(crate) async fn bring_here(ctx: Context<'_>, asked: Asked) -> Result<(), Error> {
     let guild = guild_of(ctx)?;
     let private = asked == Asked::MyQueue
@@ -212,9 +213,10 @@ pub(crate) async fn bring_here(ctx: Context<'_>, asked: Asked) -> Result<(), Err
     let mode = crate::music::effective_play_mode(&ctx.data(), guild).await;
     let actor = Actor::from_ctx(&ctx);
     let brought = bring_in_mode(&data, user, guild, actor, mode).await?;
-    let paused = brought == Brought::AlreadyHere && ctx.is_paused().await.unwrap_or_default();
+    let paused = matches!(brought, Brought::AlreadyHere | Brought::Nothing)
+        && ctx.is_paused().await.unwrap_or_default();
 
-    let (text, note) = match bring_say(brought, paused) {
+    let (text, note) = match bring_say(brought, paused, asked) {
         BringSay::Resume if asked == Asked::Play => return resume_internal(ctx).await,
         BringSay::Resume => return resume_privately(ctx).await,
         BringSay::Say { text, note } => (text, note),
@@ -285,9 +287,11 @@ enum BringSay {
     Say { text: String, note: Option<String> },
 }
 
-fn bring_say(brought: Brought, paused: bool) -> BringSay {
+fn bring_say(brought: Brought, paused: bool, asked: Asked) -> BringSay {
     let (text, note) = match brought {
         Brought::AlreadyHere if paused => return BringSay::Resume,
+        // `/play` alone, with no queue to bring, is still "play".
+        Brought::Nothing if paused && asked == Asked::Play => return BringSay::Resume,
         Brought::AlreadyHere => (QUEUE_PLAYING_HERE.to_owned(), None),
         Brought::Nothing => (PLAY_NOTHING_SAVED.to_owned(), None),
         Brought::Songs { count: 0, stayed } => (nothing_brought(stayed), None),

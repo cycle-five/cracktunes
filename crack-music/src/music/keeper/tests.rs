@@ -582,3 +582,49 @@ async fn what_was_seen_of_a_queue_that_moved_is_forgotten() {
     world.after(600).await;
     assert_eq!(world.active_in(ANN), Some(HERE));
 }
+
+/// Stops the clock as it is first asked who is listening, once armed.
+struct Ending {
+    data: MusicData,
+    room: Arc<Room>,
+    armed: AtomicBool,
+}
+
+impl Listeners for Ending {
+    fn of(&self, guild: GuildId) -> Option<HashSet<UserId>> {
+        if self.armed.load(Ordering::SeqCst) {
+            self.data.slots.stop_the_clock();
+        }
+        self.room.of(guild)
+    }
+}
+
+/// The shutdown may begin while a tick is under way.
+#[tokio::test(start_paused = true)]
+async fn a_tick_under_way_saves_nobody_more_once_the_clock_stops() {
+    let mut world = world();
+    let people: Vec<(UserId, GuildId)> = (1..=4)
+        .map(|n| (UserId::new(1000 + n), GuildId::new(10 + n)))
+        .collect();
+    for &(who, guild) in &people {
+        world.play(who, guild, "a0").await;
+        world.play(who, guild, "a1").await;
+        world.room.holds(guild, &[who]);
+    }
+    let listeners = Arc::new(Ending {
+        data: world.data.clone(),
+        room: world.room.clone(),
+        armed: AtomicBool::new(false),
+    });
+    world.keeper = Keeper::new(world.data.clone(), listeners.clone());
+    world.tick().await;
+    for &(_, guild) in &people {
+        world.room.holds(guild, &[]);
+    }
+    world.after(10).await;
+    listeners.armed.store(true, Ordering::SeqCst);
+    world.after(120).await;
+    // Whoever was being looked at when it stopped, and no other.
+    let saved = people.iter().filter(|p| world.active_in(p.0).is_none());
+    assert_eq!(saved.count(), 1);
+}

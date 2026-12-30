@@ -141,6 +141,10 @@ impl Keeper {
         // Each server is asked once.
         let mut rooms = HashMap::new();
         for (user, guild, id) in active {
+            // The shutdown may begin while this tick is under way.
+            if self.data.slots.clock_stopped() {
+                break;
+            }
             if let Err(error) = self.look_at(user, guild, id, now, &mut rooms).await {
                 tracing::warn!(%user, %guild, %error, "a queue was not saved");
             }

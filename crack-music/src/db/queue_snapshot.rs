@@ -284,7 +284,6 @@ mod tests {
         struct Before {
             url: String,
             requester: Option<i64>,
-            standing: Standing,
         }
         let mut t = track(3, Some(7));
         t.queue = Some(Uuid::from_u128(9));
@@ -292,10 +291,7 @@ mod tests {
         t.playing = true;
         let written = serde_json::to_string(&t).unwrap();
         let back: Before = serde_json::from_str(&written).unwrap();
-        assert_eq!(
-            (back.url, back.requester, back.standing),
-            (t.url.clone(), t.requester, t.standing)
-        );
+        assert_eq!((back.url, back.requester), (t.url.clone(), t.requester));
         assert_eq!(serde_json::from_str::<SnapshotTrack>(&written).unwrap(), t);
         let old = r#"{"url":"u","title":null,"artist":null,"duration_secs":null,"requester":7}"#;
         let row: SnapshotTrack = serde_json::from_str(old).unwrap();

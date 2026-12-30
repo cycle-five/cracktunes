@@ -109,10 +109,11 @@ fn note_queue(slots: &Slots, guild: GuildId, steady: bool, row: &mut SnapshotTra
         return;
     };
     match slots.in_slot(owner) {
-        InSlot::Read(Some((there, id))) if there == guild => row.queue = Some(id),
-        _ if !steady && slots.available() => row.note = QueueNote::Unknown,
-        InSlot::Read(_) => row.note = QueueNote::Beside,
+        // Nothing of theirs is on a shelf.
         InSlot::Unread => {},
+        InSlot::Read(Some((there, id))) if there == guild => row.queue = Some(id),
+        InSlot::Read(_) if !steady => row.note = QueueNote::Unknown,
+        InSlot::Read(_) => row.note = QueueNote::Beside,
     }
 }
 
@@ -262,6 +263,9 @@ pub async fn queue_shutdown(data: &Data, budget: Duration) {
 
 /// How long a snapshot waits for a server's lease.
 const LEASE_WAIT: Duration = Duration::from_secs(1);
+
+/// How long a resume waits for a server's lease, people's shelves held.
+const RESUME_LEASE_WAIT: Duration = Duration::from_secs(10);
 
 pub const QUEUE_RESUME_WINDOW_SECS: i64 = 300;
 pub const QUEUE_RESUME_MIN_SEEK: Duration = Duration::from_secs(5);
@@ -416,9 +420,11 @@ where
     let claims = claims(&snapshot.tracks);
     // Before the lease: no shelf is waited for under one.
     let mut homecoming = homecoming::hold(&data.music_data(), &claims).await;
-    let guard = data
-        .lock_queue(guild, PlaybackOwner::Free, Actor::bot(BotReason::Resume))
-        .await?;
+    let lease = data.lock_queue(guild, PlaybackOwner::Free, Actor::bot(BotReason::Resume));
+    // Given up, nothing has changed: the queues stay parked.
+    let guard = tokio::time::timeout(RESUME_LEASE_WAIT, lease)
+        .await
+        .map_err(|_| CrackedError::Other("the server's queue stayed busy"))??;
     // All of them before anything is added.
     let goes: HashMap<_, _> = claims
         .iter()

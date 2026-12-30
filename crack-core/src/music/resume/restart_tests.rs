@@ -276,16 +276,13 @@ async fn a_queue_loaded_here_already_is_not_doubled() {
 const OLD_ROWS: &str = r#"[
     {"url":"https://www.youtube.com/watch?v=b0","title":"b0","artist":null,
      "duration_secs":200,"requester":200,"thumbnail":null,
-     "block":"00000000-0000-0000-0000-000000000001","block_label":"b","block_owner":200,
-     "standing":{"kind":"own"}},
+     "block":"00000000-0000-0000-0000-000000000001","block_label":"b","block_owner":200},
     {"url":"https://www.youtube.com/watch?v=b1","title":"b1","artist":null,
      "duration_secs":200,"requester":200,"thumbnail":null,
-     "block":"00000000-0000-0000-0000-000000000001","block_label":"b","block_owner":200,
-     "standing":{"kind":"own"}},
+     "block":"00000000-0000-0000-0000-000000000001","block_label":"b","block_owner":200},
     {"url":"https://www.youtube.com/watch?v=a0","title":"a0","artist":null,
      "duration_secs":200,"requester":100,"thumbnail":null,
-     "block":"00000000-0000-0000-0000-000000000002","block_label":"a","block_owner":100,
-     "standing":{"kind":"own"}}
+     "block":"00000000-0000-0000-0000-000000000002","block_label":"a","block_owner":100}
 ]"#;
 
 fn old_snapshot() -> QueueSnapshot {
@@ -468,7 +465,105 @@ async fn two_rooms_sharing_owners_resume_at_once() {
     tokio::time::timeout(Duration::from_secs(5), both)
         .await
         .expect("no deadlock");
-    assert_eq!(titles(&new, HERE).len() + titles(&new, THERE).len(), 6);
+    let image = Standing::Image { locked: false };
+    for (who, songs) in [(ANN, 1), (BOB, 2)] {
+        // Theirs in the room their queue is active in, an image in the other.
+        let own_in = active(&new, who).await.expect("a queue").0;
+        for guild in [HERE, THERE] {
+            let theirs: Vec<Standing> = new
+                .queue(guild)
+                .entries()
+                .iter()
+                .filter(|e| e.requester_id() == Some(who))
+                .map(|e| e.standing)
+                .collect();
+            let expected = if guild == own_in {
+                Standing::Own
+            } else {
+                image
+            };
+            assert_eq!(theirs, vec![expected; songs], "{who} in {guild}");
+        }
+    }
+}
+
+/// What is bought for a room, and a copy left in one, is the room's: whatever
+/// its requester did with their queue.
+#[tokio::test]
+async fn bought_and_image_rows_go_back_when_their_requester_has_left() {
+    let store = Arc::new(Store::default());
+    let old = three_playing(&store).await;
+    let mut snapshot = shut_down(&old, HERE).await;
+    for (name, standing) in [("paid", Standing::Bought), ("copy", image())] {
+        let mut row = snapshot.tracks[1].clone();
+        row.url = format!("https://www.youtube.com/watch?v={name}");
+        row.title = Some(name.to_owned());
+        row.standing = standing;
+        row.queue = None;
+        snapshot.tracks.push(row);
+    }
+    let new = process(&store);
+    bring(&new, THERE).await;
+    settle_tasks().await;
+    resume(&new, HERE, &snapshot).await;
+    assert_eq!(titles(&new, HERE), ["b0", "a0", "a1", "c0", "paid", "copy"]);
+    assert_eq!(standings(&new, HERE)[4..], [Standing::Bought, image()]);
+}
+
+fn image() -> Standing {
+    Standing::Image { locked: false }
+}
+
+/// A server that stays busy holds nobody's shelf for long.
+#[tokio::test(start_paused = true)]
+async fn a_resume_whose_lease_never_comes_gives_up_and_changes_nothing() {
+    let store = Arc::new(Store::default());
+    let old = three_playing(&store).await;
+    let snapshot = shut_down(&old, HERE).await;
+    let new = process(&store);
+    let before = shelf(&new, ANN).await;
+    let stuck = new
+        .lock_queue(HERE, PlaybackOwner::Free, Actor::bot(BotReason::Autopause))
+        .await
+        .unwrap();
+    let restored = restore(&new, HERE, &snapshot, |_, _| async { SeekOutcome::Done });
+    let restored = tokio::time::timeout(Duration::from_secs(60), restored)
+        .await
+        .expect("the wait is bounded");
+    assert!(restored.is_err());
+    assert_eq!(new.slots.peek(ANN), Some(before), "let go, as it was");
+    drop(stuck);
+    assert!(titles(&new, HERE).is_empty());
+}
+
+/// Shutdown writes what was taken out of a list without the door knowing.
+#[tokio::test]
+async fn shutting_down_notes_a_song_taken_out_past_the_door() {
+    let store = Arc::new(Store::default());
+    let data = process(&store);
+    play(&data, ANN, HERE, &["a0", "a1", "a2"]).await;
+    let guard = data
+        .lock_queue(HERE, PlaybackOwner::Free, Actor::bot(BotReason::Autopause))
+        .await
+        .unwrap();
+    let a1 = guard.queue().entries()[1].id;
+    assert!(queue::remove_by_id(&guard, a1).await);
+    drop(guard);
+    shelf_shutdown(&data, Duration::from_secs(1)).await;
+    assert_eq!(parked(&process(&store), ANN).await, ["a2"]);
+}
+
+/// Shutdown writes again what the store would not take.
+#[tokio::test]
+async fn shutting_down_writes_a_shelf_whose_save_failed() {
+    let store = Arc::new(Store::default());
+    let data = process(&store);
+    play(&data, ANN, HERE, &["a0", "a1"]).await;
+    store.inner.fail_next_save();
+    play(&data, ANN, HERE, &["a2"]).await;
+    assert_eq!(parked(&process(&store), ANN).await, ["a1"], "not stored");
+    shelf_shutdown(&data, Duration::from_secs(1)).await;
+    assert_eq!(parked(&process(&store), ANN).await, ["a1", "a2"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -530,6 +625,15 @@ async fn a_room_whose_lease_is_held_is_still_written_down() {
     .unwrap();
     drop(guard);
     assert_eq!(notes(&other).await, [unsaid]);
+    let _lease = other
+        .lock_queue(HERE, PlaybackOwner::Free, Actor::bot(BotReason::Autopause))
+        .await
+        .unwrap();
+    assert_eq!(
+        notes(&other).await,
+        [unsaid],
+        "the lease makes no difference"
+    );
 }
 
 /// ANN is in the bot's channel until she leaves.
