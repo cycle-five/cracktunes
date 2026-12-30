@@ -10,9 +10,7 @@ use crate::{
         render::RenderCx,
         transport::{DiscordPress, Press, Transport},
     },
-    music::queue::{
-        build_anonymous_track, build_track, enqueue_playing_back, preload_time, stop_queue,
-    },
+    music::queue::{build_anonymous_track, build_track, enqueue_playing_back, preload_time},
     music::PlaybackOwner,
     CrackedResult, Data, Error,
 };
@@ -231,26 +229,24 @@ pub(super) async fn gp_abort(pb: &GpPlayback, text_channel: GenericChannelId, re
     // by the time we get here and `Free` is what must be passed. Locking as
     // `Game` would be refused, and a refusal is silent -- the queue would
     // simply play on under a game that no longer exists.
-    match pb
-        .data
-        .lock_queue(
-            pb.guild_id,
-            PlaybackOwner::Free,
-            crate::music::audit::Actor::bot(crate::music::audit::BotReason::Game),
-        )
-        .await
-    {
-        Ok(guard) => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "gp_abort is cleanup as the game owner: it stops the queue of a game that failed"
-            )]
-            stop_queue(&guard).await;
-        },
-        Err(e) => tracing::warn!(
+    // 🪤 ORDER MATTERS: lock as whoever holds the lease *at this line*.
+    // `gp_remove` above already released it, so the guild is `Free` by the time
+    // we get here and `Free` is what must be passed. Locking as `Game` would be
+    // refused, and a refusal only logs -- the queue would simply play on under
+    // a game that no longer exists. A `/play` may have got in since the release,
+    // so its songs are saved first.
+    let stopped = super::commands::stop_for_game(
+        &pb.data.music_data(),
+        pb.guild_id,
+        PlaybackOwner::Free,
+        crate::music::audit::Actor::bot(crate::music::audit::BotReason::Game),
+    )
+    .await;
+    if let Err(e) = stopped {
+        tracing::warn!(
             "gp: could not lock the queue to abort in {}: {e}",
             pb.guild_id
-        ),
+        );
     }
     // Both the guard and the call lock are dropped above, before the Discord
     // round trip below: `stop()` fires `End` inline on songbird's event task,

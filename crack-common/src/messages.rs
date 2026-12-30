@@ -337,6 +337,15 @@ pub fn brought_along(count: usize) -> String {
     format!("Brought your {} along.", songs_of(count))
 }
 
+/// What an emptied room adds to its reply.
+#[must_use]
+pub fn queues_saved(people: usize) -> String {
+    match people {
+        1 => "Saved 1 person's queue for later.".to_owned(),
+        n => format!("Saved {n} people's queues for later."),
+    }
+}
+
 /// Told to the person whose oldest queue, of `count` songs, fell off their
 /// full shelf. It names nothing, so it may be seen by others.
 #[must_use]

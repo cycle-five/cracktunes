@@ -1,29 +1,34 @@
-//! Leaving voice discards the queue, and it does so without the queue lease:
+//! Leaving voice discards the queue, and it does so without the queue lease
+//! and without waiting for anyone's shelf:
 //! `/leave` must work even during a `/gp` game. This is the one way out, so
 //! the discard is recorded like any other queue change. See `music::audit`.
 
 use crate::music::{
     audit::{emit, Action, Actor, AuditEvent},
-    MusicData,
+    door, MusicData,
 };
 use serenity::all::GuildId;
 use songbird::error::JoinError;
 
-/// Leave, then record what it discarded (only if the leave succeeded). Returns the
-/// leave's result unchanged, so each caller keeps its own handling.
+/// Leave, then drop the list, saving everyone's songs from it, and record what
+/// was discarded (only if the leave succeeded). `actor`'s own queue is
+/// destroyed when a person asked for this. Returns how many others' songs were
+/// saved, or the leave's error, so each caller keeps its own handling.
 pub async fn disconnect(
     data: &MusicData,
     guild_id: GuildId,
     actor: Actor,
-) -> Result<(), JoinError> {
+) -> Result<usize, JoinError> {
     // The leave reads what is registered (connected or not) before it removes
     // it: what is registered is what is discarded.
     let discarded = data.queues.len_of(guild_id);
     let result = data.voices.of(guild_id).leave().await;
     // Only a leave that happened is recorded: a failed one (gateway down) leaves
     // the Call and its queue in place.
+    let mut saved = 0;
     if let Ok(voice) = &result {
-        data.queues.discard(guild_id);
+        // Before the lookups end: theirs are places still to be saved.
+        saved = door::leave(data, guild_id, &actor, *voice);
         // The queue is gone: lookups still out for its places end with it.
         data.resolver.cancel_guild(guild_id);
         if discarded > 0 {
@@ -39,7 +44,7 @@ pub async fn disconnect(
             );
         }
     }
-    result.map(|_| ())
+    result.map(|_| saved)
 }
 
 #[cfg(test)]

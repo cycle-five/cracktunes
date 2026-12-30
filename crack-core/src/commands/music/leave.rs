@@ -35,7 +35,7 @@ pub async fn leave_internal(ctx: Context<'_>) -> Result<(), Error> {
     let cx = OpCx::from_ctx(&ctx)?;
     match ops::leave(&cx).await {
         Ok(done) => {
-            let _ = courier::reply(ctx, CrackedMessage::Leaving).await?;
+            let _ = courier::reply(ctx, done.outcome().message()).await?;
             done.settle_now(&cx).await;
         },
         // Not being in a call is a reply, not an error.

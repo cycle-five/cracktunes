@@ -3,6 +3,7 @@
 //! [`QueueGuard`] and records what it did.
 //!
 //! 🔑 The primitives edit the list and record; they never wait on the player.
+use crate::music::door::Saved;
 use crate::music::{
     audit::{track_ref_of, Action, AddAt},
     guild_queue::{GuildQueue, NewBlock, NewEntry, Place},
@@ -447,6 +448,20 @@ pub fn new_track(
 /// error message rather than a corrupted `/gp` round.
 pub async fn clear_from(guard: &QueueGuard, from: usize) {
     let removed = guard.queue().drain(from..usize::MAX);
+    record_clear(guard, removed).await;
+}
+
+/// [`clear_from`] after [`door::empty`](crate::music::door::empty): the songs
+/// that arrived since stay.
+pub async fn clear_from_saved(guard: &QueueGuard, from: usize, saved: &Saved) -> usize {
+    let removed = guard
+        .queue()
+        .drain_if(from..usize::MAX, |entry| !saved.stays(entry));
+    record_clear(guard, removed).await;
+    removed
+}
+
+async fn record_clear(guard: &QueueGuard, removed: usize) {
     if removed > 0 {
         guard.record(Action::Clear { removed }).await;
     }
@@ -727,6 +742,18 @@ pub async fn remove_by_id(guard: &QueueGuard, id: uuid::Uuid) -> bool {
 /// The playing track is stopped by the queue's own task, after this returns.
 pub async fn stop_queue(guard: &QueueGuard) {
     let removed = guard.queue().stop_all();
+    record_stop(guard, removed).await;
+}
+
+/// [`stop_queue`] after [`door::empty`](crate::music::door::empty): the songs
+/// that arrived since stay.
+pub async fn stop_queue_saved(guard: &QueueGuard, saved: &Saved) -> usize {
+    let removed = guard.queue().stop_if(|entry| !saved.stays(entry));
+    record_stop(guard, removed).await;
+    removed
+}
+
+async fn record_stop(guard: &QueueGuard, removed: usize) {
     if removed > 0 {
         guard.record(Action::Stop { removed }).await;
     }

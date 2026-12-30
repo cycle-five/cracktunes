@@ -1,3 +1,5 @@
+mod emptied;
+
 use super::{adding, bring, look_up, make_room, settle, Brought, Entered};
 use crate::{
     music::{
@@ -861,13 +863,20 @@ async fn a_dropped_play_does_not_cut_a_move() {
 async fn a_kick_while_a_song_resolves_leaves_nothing_behind() {
     let (data, _) = world();
     let place = play_loading(&data, ANN, HERE, "slow").await;
-    data.queues.discard(HERE);
+    data.queues.discard(
+        HERE,
+        &Actor::bot(crate::music::audit::BotReason::Kicked),
+        None,
+    );
     let track = new_track(PlaySource::url(link("slow")), Some(titled("slow")), None);
     let filled = ops::fill(&data, actor(), place, track).await.unwrap();
     assert!(matches!(filled, Filled::Gone), "{filled:?}");
     assert!(entries(&data, HERE).is_empty());
     played(&data, ANN, THERE, "x").await;
-    assert_eq!(shelf(&data, ANN).await, [kept(Some(THERE), &[])]);
+    assert_eq!(
+        shelf(&data, ANN).await,
+        [kept(Some(THERE), &[]), kept(None, &["slow"])]
+    );
     assert_eq!(titles(&data, THERE), ["x"]);
 }
 

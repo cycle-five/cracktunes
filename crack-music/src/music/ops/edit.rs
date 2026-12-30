@@ -3,7 +3,8 @@
 use super::{begin, Done, OpCx, OpRefused, QueueGuard, Settle, Target};
 use crate::music::{
     audit::TrackRef,
-    queue::{clear_from, remove_by_id, shuffle_behind_current},
+    door::{self, Saved},
+    queue::{clear_from, clear_from_saved, remove_by_id, shuffle_behind_current},
     remote::{MoveRefused, TrackSummary},
     view::{QueueEntry, Standing},
 };
@@ -13,6 +14,7 @@ use crack_common::{
     messages::REMOVED_QUEUE,
 };
 use crack_model::{Card, Field};
+use serenity::all::UserId;
 
 /// What a remove took out: the first track (and its thumbnail, for the
 /// embed) and how many went. No songbird types: crack-web reads this.
@@ -36,6 +38,8 @@ pub struct Moved {
 #[derive(Debug)]
 pub struct Cleared {
     pub removed: usize,
+    /// How many other people's queues were saved.
+    pub saved: usize,
 }
 
 impl Shuffled {
@@ -46,7 +50,7 @@ impl Shuffled {
 
 impl Cleared {
     pub fn message(&self) -> CrackedMessage {
-        CrackedMessage::Clear
+        CrackedMessage::Clear.saving(self.saved)
     }
 }
 
@@ -256,8 +260,46 @@ pub(crate) async fn move_on(
 
 /// Drop everything behind the playing track.
 pub async fn clear(cx: &OpCx) -> Result<Done<Cleared>, OpRefused> {
-    let g = begin(cx).await?;
-    clear_on(&g).await
+    let mut g = begin(cx).await?;
+    if !cx.data.slots.available() {
+        return clear_on(&g).await;
+    }
+    // Refused before anything is saved.
+    if g.queue().len() <= 1 {
+        return Err(OpRefused::QueueEmpty);
+    }
+    // A shelf is held before a lease: let go while they are saved.
+    drop(g);
+    let how = door::emptied_by(&cx.actor);
+    let saved = door::empty(&cx.data, cx.guild_id, how, cx.actor.clone()).await;
+    g = begin(cx).await?;
+    clear_saved_on(&g, &saved, cx.actor.user()).await
+}
+
+/// [`clear_on`] once [`door::empty`] has saved what it saves.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "music::ops is where these are orchestrated"
+)]
+async fn clear_saved_on(
+    g: &QueueGuard,
+    saved: &Saved,
+    member: Option<UserId>,
+) -> Result<Done<Cleared>, OpRefused> {
+    // A front still loading is not playing, so a clearer's own goes with the
+    // rest of their queue.
+    let theirs = g.queue().entries().first().is_some_and(|front| {
+        front.pending && front.standing == Standing::Own && front.requester_id() == member
+    });
+    let removed = clear_from_saved(g, usize::from(!theirs), saved).await;
+    Ok(Done {
+        outcome: Cleared {
+            removed,
+            saved: saved.people,
+        },
+        settle: Settle::QueueMessages,
+        connected: true,
+    })
 }
 
 #[expect(
@@ -271,7 +313,10 @@ pub(crate) async fn clear_on(g: &QueueGuard) -> Result<Done<Cleared>, OpRefused>
     }
     clear_from(g, 1).await;
     Ok(Done {
-        outcome: Cleared { removed: len - 1 },
+        outcome: Cleared {
+            removed: len - 1,
+            saved: 0,
+        },
         settle: Settle::QueueMessages,
         connected: true,
     })

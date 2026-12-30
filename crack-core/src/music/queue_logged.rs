@@ -2941,7 +2941,10 @@ mod list_tests {
                 let data = base.clone();
                 move |_| {
                     // `/leave`: the queue leaves the map; the loader still holds it.
-                    data.queues.discard(GUILD);
+                    let by = crack_music::music::audit::Actor::bot(
+                        crack_music::music::audit::BotReason::Kicked,
+                    );
+                    data.queues.discard(GUILD, &by, None);
                     Box::pin(async {})
                 }
             })),

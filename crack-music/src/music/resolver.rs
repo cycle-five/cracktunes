@@ -23,6 +23,7 @@ use crack_metrics::LookupKind;
 use futures::FutureExt;
 use serenity::all::GuildId;
 use std::{
+    collections::HashSet,
     collections::{BTreeMap, HashMap, VecDeque},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -469,11 +470,12 @@ impl State {
         settled
     }
 
-    fn cancel_guild(&mut self, guild: GuildId, now: Instant) -> usize {
+    fn cancel_guild(&mut self, guild: GuildId, keep: &HashSet<Uuid>, now: Instant) -> usize {
+        let ours = |job: &Job| job.guild == guild && !job.place.is_some_and(|p| keep.contains(&p));
         let waiting: Vec<JobId> = self
             .waiting
             .iter()
-            .filter(|(_, w)| w.job.guild == guild)
+            .filter(|(_, w)| ours(&w.job))
             .map(|(id, _)| *id)
             .collect();
         let mut count = waiting.len();
@@ -481,7 +483,7 @@ impl State {
             // Dropping the entry drops the grant sender: its `run` sees that.
             self.end(id, Outcome::Cancelled, now);
         }
-        for r in self.running.values_mut().filter(|r| r.job.guild == guild) {
+        for r in self.running.values_mut().filter(|r| ours(&r.job)) {
             if let Some(cancel) = r.cancel.take() {
                 let _ = cancel.send(());
                 count += 1;
@@ -647,7 +649,12 @@ impl Resolver {
     /// them to stop (their `run` returns [`RunError::Cancelled`] and their slot
     /// is freed then). How many jobs were told.
     pub fn cancel_guild(&self, guild: GuildId) -> usize {
-        self.lock().cancel_guild(guild, Instant::now())
+        self.cancel_guild_except(guild, &HashSet::new())
+    }
+
+    /// [`Self::cancel_guild`], but the lookups for the places in `keep` go on.
+    pub fn cancel_guild_except(&self, guild: GuildId, keep: &HashSet<Uuid>) -> usize {
+        self.lock().cancel_guild(guild, keep, Instant::now())
     }
 
     /// The track of `place` plays soon now, so its lookup must not wait as the

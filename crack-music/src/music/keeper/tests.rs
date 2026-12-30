@@ -306,7 +306,8 @@ async fn a_game_changes_nothing_and_keeps_the_time() {
 async fn a_queue_is_not_retired_during_a_game() {
     let mut world = ann_playing(Sticky::Off).await;
     let _ = world.data.claim_playback(HERE, PlaybackOwner::Game);
-    world.data.queues.discard(HERE);
+    let by = crate::music::audit::Actor::bot(crate::music::audit::BotReason::Kicked);
+    world.data.queues.discard(HERE, &by, None);
     world.after(10).await;
     assert_eq!(world.active_in(ANN), Some(HERE));
 }

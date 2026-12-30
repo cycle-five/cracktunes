@@ -9,6 +9,7 @@
 //! player, and the player's order is the order of the changes.
 
 use crate::music::{
+    audit::Actor,
     ops::TRACK_INFO_TIMEOUT,
     play_order::{play_order, PlayMode},
     player::{
@@ -27,11 +28,11 @@ use crack_types::QueryType;
 use dashmap::DashMap;
 use futures::FutureExt;
 use rand::RngExt;
-use serenity::all::{GuildId, UserId};
+use serenity::all::{ChannelId, GuildId, UserId};
 use songbird::input::AuxMetadata;
 use std::{
     any::Any,
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ops::Range,
     panic::AssertUnwindSafe,
     sync::{
@@ -361,6 +362,10 @@ struct State {
     /// A pause was asked for while nothing was current but entries were
     /// loading: the next entry to start is paused as it starts.
     hold: bool,
+    /// Set once the bot has left and the list is kept only so that its songs
+    /// can be saved. It is then frozen: the player is told nothing and heard
+    /// no more, and a place is not given up.
+    dropped: Option<Dropped>,
     /// The requesters with a turn, in the order each first had an item.
     turns: Vec<Requester>,
     /// The track the queue started while it was playing nothing, not yet
@@ -372,6 +377,16 @@ struct State {
     /// began if nothing had been heard by then. A place taken while music
     /// played is timed from here, not from when it was taken.
     idle_since: Option<tokio::time::Instant>,
+}
+
+/// How a list came to be dropped, and whose songs were saved from it since.
+#[derive(Debug, Clone)]
+pub(crate) struct Dropped {
+    /// Who made the bot leave.
+    pub(crate) by: Actor,
+    /// The channel it left.
+    pub(crate) room: Option<ChannelId>,
+    pub(crate) saved: HashSet<UserId>,
 }
 
 /// How long a stopped track's `Ended` is still expected. A player that never
@@ -993,6 +1008,10 @@ impl GuildQueue {
     }
 
     fn fail_in(&self, st: &mut State, id: Uuid) -> bool {
+        // A place in a dropped list is still to be saved, as what was asked.
+        if st.dropped.is_some() {
+            return false;
+        }
         let Some(at) = st
             .entries
             .iter()
@@ -1337,6 +1356,15 @@ impl GuildQueue {
 
     /// Remove play-order `range` (clamped); returns how many were removed.
     pub(crate) fn drain(&self, range: Range<usize>) -> usize {
+        self.drain_if(range, |_| true)
+    }
+
+    /// [`Self::drain`], of those `doomed` says.
+    pub(crate) fn drain_if(
+        &self,
+        range: Range<usize>,
+        doomed: impl Fn(&QueueEntry) -> bool,
+    ) -> usize {
         let mut st = self.st();
         let len = st.entries.len();
         let (start, end) = (range.start.min(len), range.end.min(len));
@@ -1347,7 +1375,9 @@ impl GuildQueue {
         let order = st.order();
         let doomed: Vec<Uuid> = order[start..end]
             .iter()
-            .map(|&at| st.entries[at].entry.id)
+            .map(|&at| &st.entries[at].entry)
+            .filter(|entry| doomed(entry))
+            .map(|entry| entry.id)
             .collect();
         let mut stop = None;
         for id in doomed.iter().rev() {
@@ -1363,7 +1393,7 @@ impl GuildQueue {
         }
         st.sync_turns();
         self.reconcile(&mut st, stop);
-        end - start
+        doomed.len()
     }
 
     /// Returns how many were reordered; fewer than two changes nothing.
@@ -1443,10 +1473,20 @@ impl GuildQueue {
 
     /// Empty the queue; returns how many were queued.
     pub(crate) fn stop_all(&self) -> usize {
+        self.stop_if(|_| true)
+    }
+
+    /// Remove the entries `doomed` says, wherever they are; returns how many.
+    pub(crate) fn stop_if(&self, doomed: impl Fn(&QueueEntry) -> bool) -> usize {
         let mut st = self.st();
         let len = st.entries.len();
         let mut stop = None;
+        let mut removed = 0;
         for index in (0..len).rev() {
+            if !doomed(&st.entries[index].entry) {
+                continue;
+            }
+            removed += 1;
             if index == 0 {
                 st.sync_turns();
             }
@@ -1458,7 +1498,7 @@ impl GuildQueue {
         st.dry = false;
         st.hold = false;
         self.reconcile(&mut st, stop);
-        len
+        removed
     }
 
     /// Play in `mode` from now on (once any game is over, when one owns
@@ -1622,6 +1662,9 @@ impl GuildQueue {
     /// current)` if `stop`; `Play(new current)`; `ForgetPrepared`;
     /// `Prepare(play-order [1])`.
     fn reconcile(&self, st: &mut State, stop: Option<Uuid>) {
+        if st.dropped.is_some() {
+            return;
+        }
         if let Some(old) = stop {
             self.send(Cmd::Stop(old));
         }
@@ -1717,6 +1760,9 @@ impl GuildQueue {
     /// A player event, handled under the lock; maybe an announcement.
     fn on_event(&self, event: PlayerEvent) {
         let mut st = self.st();
+        if st.dropped.is_some() {
+            return;
+        }
         match event {
             PlayerEvent::Ended(id, ending) => {
                 // A failed track's wait goes on: `reconcile` hands it over.
@@ -1843,6 +1889,8 @@ async fn listen(queue: Weak<GuildQueue>, mut announcements: mpsc::UnboundedRecei
             Announce::Barrier(done) => {
                 let _ = done.send(());
             },
+            // The bot has left: nobody is told of what the list did.
+            _ if queue.st().dropped.is_some() => {},
             Announce::RanDry => {
                 let listeners = queue.st().listeners.clone();
                 for listener in listeners {
@@ -1930,6 +1978,8 @@ pub(crate) fn panic_message(panic: &(dyn Any + Send)) -> &str {
 pub struct Queues {
     voices: Voices,
     map: Arc<DashMap<GuildId, Arc<GuildQueue>>>,
+    /// The dropped lists whose songs are not all saved yet.
+    leaving: Arc<DashMap<GuildId, Vec<Arc<GuildQueue>>>>,
     factory: PlayerFactory,
     #[cfg(any(test, feature = "test-support"))]
     fakes: Option<crate::music::player::FakePlayers>,
@@ -1941,6 +1991,7 @@ impl Queues {
         Self {
             voices,
             map: Arc::default(),
+            leaving: Arc::default(),
             factory,
             #[cfg(any(test, feature = "test-support"))]
             fakes: None,
@@ -2001,9 +2052,44 @@ impl Queues {
         self.map.get(&guild).map(|q| q.clone())
     }
 
-    /// Drop the guild's queue. Publishes nothing.
-    pub fn discard(&self, guild: GuildId) {
+    /// Drop the guild's queue, keeping nothing: for where no shelf can be.
+    pub(crate) fn remove(&self, guild: GuildId) {
         self.map.remove(&guild);
+    }
+
+    /// Drop the guild's queue, which `by` made the bot leave in `room`.
+    /// Publishes nothing. The list is kept, frozen, among [`Self::leaving`]
+    /// until [`Self::forget`]: there is no moment at which its songs are in
+    /// neither. Returns it, with whose songs are in it.
+    pub fn discard(
+        &self,
+        guild: GuildId,
+        by: &Actor,
+        room: Option<ChannelId>,
+    ) -> Option<(Arc<GuildQueue>, Vec<UserId>)> {
+        let queue = self.existing(guild)?;
+        let owners = queue.freeze(by, room);
+        self.leaving.entry(guild).or_default().push(queue.clone());
+        self.map
+            .remove_if(&guild, |_, now| Arc::ptr_eq(now, &queue));
+        Some((queue, owners))
+    }
+
+    /// The guild's dropped lists that are still kept.
+    #[must_use]
+    pub fn leaving(&self, guild: GuildId) -> Vec<Arc<GuildQueue>> {
+        self.leaving
+            .get(&guild)
+            .map_or_else(Vec::new, |q| q.clone())
+    }
+
+    /// Let go of a dropped list.
+    pub(crate) fn forget(&self, queue: &Arc<GuildQueue>) {
+        let guild = queue.guild();
+        if let Some(mut kept) = self.leaving.get_mut(&guild) {
+            kept.retain(|q| !Arc::ptr_eq(q, queue));
+        }
+        self.leaving.remove_if(&guild, |_, kept| kept.is_empty());
     }
 }
 
@@ -2912,7 +2998,8 @@ mod tests {
         q.add_listener(heard.clone());
         push(&q, &["a", "b"]);
         assert_eq!(queues.len_of(G), 2);
-        queues.discard(G);
+        let by = Actor::bot(crate::music::audit::BotReason::Kicked);
+        queues.discard(G, &by, None);
         assert_eq!(queues.len_of(G), 0);
         assert!(!Arc::ptr_eq(&q, &queues.get(G)));
         drop(q);

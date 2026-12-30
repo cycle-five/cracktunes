@@ -1,24 +1,34 @@
 //! Ops that end playback: stop everything, or leave voice.
 use super::{begin, Done, OpCx, OpRefused, QueueGuard, Settle};
-use crate::music::{disconnect::disconnect, queue::stop_queue, MusicData};
+use crate::music::{
+    disconnect::disconnect,
+    door::{self, Saved},
+    queue::stop_queue_saved,
+    MusicData,
+};
 use crack_common::message::CrackedMessage;
 use songbird::error::JoinError;
 
 #[derive(Debug)]
 pub struct Stopped {
     pub removed: usize,
+    /// How many other people's queues were saved.
+    pub saved: usize,
 }
 #[derive(Debug)]
-pub struct Left;
+pub struct Left {
+    /// How many other people's queues were saved.
+    pub saved: usize,
+}
 
 impl Stopped {
     pub fn message(&self) -> CrackedMessage {
-        CrackedMessage::Stop
+        CrackedMessage::Stop.saving(self.saved)
     }
 }
 impl Left {
     pub fn message(&self) -> CrackedMessage {
-        CrackedMessage::Leaving
+        CrackedMessage::Leaving.saving(self.saved)
     }
 }
 
@@ -29,30 +39,44 @@ pub async fn stop(cx: &OpCx) -> Result<Done<Stopped>, OpRefused> {
     // queue is emptied, so the End that `stop_queue` fires does not refill it.
     // `set_autoplay` is a settings write, not Discord HTTP: the lease may
     // be held across it.
-    let g = begin(cx).await?;
+    let mut g = begin(cx).await?;
     cx.data.set_autoplay(cx.guild_id, false).await;
-    stop_on(&g, &cx.data).await
+    let mut saved = Saved::default();
+    if cx.data.slots.available() {
+        // A shelf is held before a lease: let go while they are saved.
+        drop(g);
+        let how = door::emptied_by(&cx.actor);
+        saved = door::empty(&cx.data, cx.guild_id, how, cx.actor.clone()).await;
+        g = begin(cx).await?;
+    }
+    stop_on(&g, &cx.data, &saved).await
 }
 
 #[expect(
     clippy::disallowed_methods,
     reason = "music::ops is where these are orchestrated"
 )]
-pub(crate) async fn stop_on(g: &QueueGuard, data: &MusicData) -> Result<Done<Stopped>, OpRefused> {
-    let removed = g.queue().len();
-    if removed > 0 {
-        stop_queue(g).await;
-    }
-    // Then the lookups still out for this server end: the queue is already
-    // empty, so nothing they were for can start playing meanwhile. 🪤 An empty
+pub(crate) async fn stop_on(
+    g: &QueueGuard,
+    data: &MusicData,
+    saved: &Saved,
+) -> Result<Done<Stopped>, OpRefused> {
+    let removed = stop_queue_saved(g, saved).await;
+    // Then the lookups still out for this server end, but for those of songs
+    // that stay: the rest are gone, so nothing they were for can start playing
+    // meanwhile. 🪤 An empty
     // queue may still have one: autoplay's pick holds no place while it is
     // looked up, and it would start after the `/stop`.
-    let cancelled = data.resolver.cancel_guild(g.guild_id());
-    if removed == 0 && cancelled == 0 {
+    let staying = g.queue().pending().into_iter().map(|(_, id)| id).collect();
+    let cancelled = data.resolver.cancel_guild_except(g.guild_id(), &staying);
+    if removed == 0 && cancelled == 0 && !saved.had_songs() {
         return Err(OpRefused::NothingPlaying);
     }
     Ok(Done {
-        outcome: Stopped { removed },
+        outcome: Stopped {
+            removed,
+            saved: saved.people,
+        },
         settle: Settle::Finished,
         connected: true,
     })
@@ -62,10 +86,10 @@ pub(crate) async fn stop_on(g: &QueueGuard, data: &MusicData) -> Result<Done<Sto
 /// `/gp` game. `disconnect` records the discard itself. Settles `Finished`.
 pub async fn leave(cx: &OpCx) -> Result<Done<Left>, OpRefused> {
     match disconnect(&cx.data, cx.guild_id, cx.actor.clone()).await {
-        Ok(()) => {
+        Ok(saved) => {
             tracing::info!("Driver successfully removed.");
             Ok(Done {
-                outcome: Left,
+                outcome: Left { saved },
                 settle: Settle::Finished,
                 connected: false,
             })
@@ -81,7 +105,10 @@ pub async fn leave(cx: &OpCx) -> Result<Done<Left>, OpRefused> {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::music::{audit::Action, ops::test_support::*};
+    use crate::music::{
+        audit::{Action, Actor},
+        ops::test_support::*,
+    };
     use crack_common::errors::CrackedError;
     use std::sync::Arc;
 
@@ -89,7 +116,7 @@ mod test {
     async fn stop_empties_the_queue_and_settles_finished() {
         let (data, _, mut rx) = queue_of(3).await;
         let g = guard(&data).await;
-        let d = stop_on(&g, &data).await.unwrap();
+        let d = stop_on(&g, &data, &Saved::default()).await.unwrap();
         assert_eq!(
             (d.outcome().removed, d.settle().clone()),
             (3, Settle::Finished)
@@ -147,7 +174,7 @@ mod test {
         let other = hanging_lookup(&data, serenity::all::GuildId::new(77));
         tokio::task::yield_now().await;
         let g = guard(&data).await;
-        let _ = stop_on(&g, &data).await.unwrap();
+        let _ = stop_on(&g, &data, &Saved::default()).await.unwrap();
         let (result, left) = ours.await.unwrap();
         assert!(matches!(result, Err(RunError::Cancelled)));
         assert_eq!(left, 0, "the queue was cleared before the cancel");
@@ -170,11 +197,14 @@ mod test {
         let pick = hanging_lookup(&data, GUILD);
         tokio::task::yield_now().await;
         let g = guard(&data).await;
-        let stopped = stop_on(&g, &data).await.unwrap();
+        let stopped = stop_on(&g, &data, &Saved::default()).await.unwrap();
         assert_eq!(stopped.outcome().removed, 0);
         assert!(matches!(pick.await.unwrap().0, Err(RunError::Cancelled)));
         assert!(
-            matches!(stop_on(&g, &data).await, Err(OpRefused::NothingPlaying)),
+            matches!(
+                stop_on(&g, &data, &Saved::default()).await,
+                Err(OpRefused::NothingPlaying)
+            ),
             "nothing is left to stop"
         );
     }
@@ -184,9 +214,62 @@ mod test {
         let (data, _, _) = queue_of(0).await;
         let g = guard(&data).await;
         assert!(matches!(
-            stop_on(&g, &data).await,
+            stop_on(&g, &data, &Saved::default()).await,
             Err(OpRefused::NothingPlaying)
         ));
+    }
+
+    /// A song that arrived once everyone's were saved stays, and so does the
+    /// lookup for it.
+    #[tokio::test(start_paused = true)]
+    async fn stopping_leaves_a_song_asked_for_after_the_others_were_saved() {
+        use crate::music::{
+            door,
+            guild_queue::Place,
+            lookup::{Lookup, ScriptedBackend},
+            policy::Emptied,
+            resolver::{Job, Kind, Resolver},
+            view::Requester,
+        };
+        let data = crate::music::MusicData {
+            resolver: Resolver::new(4, Arc::new(ScriptedBackend::new().hanging("q"))),
+            ..test_music_data_in(serenity::all::ChannelId::new(5))
+        };
+        let member = serenity::all::UserId::new(9);
+        queue_on(&data, 2).await;
+        let how = Emptied::ByMember(member);
+        let saved = door::empty(&data, GUILD, how, Actor::web(member, "test")).await;
+        let g = guard(&data).await;
+        let late = turn(Requester::User(serenity::all::UserId::new(8)));
+        let place = crate::music::ops::reserve(&g, &late, "q".into(), Place::Back).await;
+        let resolver = data.resolver.clone();
+        let job = Job {
+            guild: GUILD,
+            owner: late.owner(),
+            kind: Kind::Single,
+            block: Some(place.block()),
+            place: Some(place.id()),
+            label: "q".to_owned(),
+        };
+        let lookup = tokio::spawn(async move {
+            let query = crack_types::QueryType::Keywords("q".to_owned());
+            resolver
+                .run(
+                    job,
+                    Lookup {
+                        query,
+                        starts_now: false,
+                    },
+                )
+                .await
+        });
+        tokio::task::yield_now().await;
+        let stopped = stop_on(&g, &data, &saved).await.unwrap();
+        assert_eq!(stopped.outcome().removed, 2);
+        assert_eq!(ids_of(&data).await, [place.id()]);
+        tokio::task::yield_now().await;
+        assert!(!lookup.is_finished(), "its lookup was cancelled");
+        lookup.abort();
     }
 
     #[tokio::test]
@@ -215,8 +298,12 @@ mod test {
 
     #[test]
     fn outcomes_say_what_the_commands_always_said() {
-        assert_eq!(Stopped { removed: 1 }.message(), CrackedMessage::Stop);
-        assert_eq!(Left.message(), CrackedMessage::Leaving);
+        let stopped = Stopped {
+            removed: 1,
+            saved: 0,
+        };
+        assert_eq!(stopped.message(), CrackedMessage::Stop);
+        assert_eq!(Left { saved: 0 }.message(), CrackedMessage::Leaving);
     }
 
     #[test]

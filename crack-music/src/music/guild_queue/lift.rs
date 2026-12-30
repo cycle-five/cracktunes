@@ -1,9 +1,10 @@
 //! One person's songs as a whole: lifted out of a guild's queue, copied and
 //! left as an image, and put down into another.
 
-use super::{Block, GuildQueue, Item, Place, Reservation, State};
+use super::{Block, Dropped, GuildQueue, Item, Place, Reservation, State};
 use crate::{
     music::{
+        audit::Actor,
         held::held_of,
         player::{PlayLink, PlaySource},
         queue::new_track,
@@ -13,8 +14,8 @@ use crate::{
     saved_song::SavedSong,
 };
 use crack_types::QueryType;
-use serenity::all::UserId;
-use std::sync::Arc;
+use serenity::all::{ChannelId, UserId};
+use std::{collections::HashSet, sync::Arc};
 use uuid::Uuid;
 
 /// The songs of one person taken or copied from a queue.
@@ -83,6 +84,23 @@ impl State {
     }
 }
 
+/// Whether `item` is a song of `owner`'s own.
+fn is_own(item: &Item, owner: UserId) -> bool {
+    item.entry.requester == Some(Requester::User(owner)) && item.entry.standing == Standing::Own
+}
+
+fn owners_in(st: &State) -> Vec<UserId> {
+    let mut owners = Vec::new();
+    for item in &st.entries {
+        if let Some(Requester::User(user)) = item.entry.requester {
+            if item.entry.standing == Standing::Own && !owners.contains(&user) {
+                owners.push(user);
+            }
+        }
+    }
+    owners
+}
+
 impl GuildQueue {
     /// Take `owner`'s own waiting songs out; also the entries that left.
     pub(crate) fn lift(&self, owner: UserId) -> (Lifted, Vec<QueueEntry>) {
@@ -107,14 +125,72 @@ impl GuildQueue {
         (lifted, gone)
     }
 
+    /// Whoever has songs of their own here.
+    pub(crate) fn own_owners(&self) -> Vec<UserId> {
+        owners_in(&self.st())
+    }
+
+    /// Freeze the list for good, as `by` made the bot leave `room`; returns
+    /// whoever has songs of their own in it. Both at once, so a song added
+    /// later finds the list frozen.
+    pub(super) fn freeze(&self, by: &Actor, room: Option<ChannelId>) -> Vec<UserId> {
+        let mut st = self.st();
+        st.dropped = Some(Dropped {
+            by: by.clone(),
+            room,
+            saved: HashSet::new(),
+        });
+        owners_in(&st)
+    }
+
+    /// How this list was dropped; `None` while it is its server's.
+    pub(crate) fn dropped(&self) -> Option<Dropped> {
+        self.st().dropped.clone()
+    }
+
+    /// Note that `owner`'s songs from this dropped list are on their shelf.
+    pub(crate) fn mark_saved(&self, owner: UserId) {
+        if let Some(dropped) = &mut self.st().dropped {
+            dropped.saved.insert(owner);
+        }
+    }
+
+    /// Take every entry of `owner`'s own out of a dropped list, the playing
+    /// one too, and return what [`Self::lift`] would have taken. With `keep`,
+    /// the places still being looked up are marked as moved. `None`: there is
+    /// nothing of theirs here.
+    pub(crate) fn take_left(&self, owner: UserId, keep: bool) -> Option<(Lifted, Vec<QueueEntry>)> {
+        let mut st = self.st();
+        if !owners_in(&st).contains(&owner) {
+            return None;
+        }
+        let mut lifted = Lifted::default();
+        let mut gone = Vec::new();
+        for at in st.waiting_of(owner) {
+            let item = &st.entries[at];
+            if item.entry.standing != Standing::Own {
+                continue;
+            }
+            match item.song() {
+                Some(song) => {
+                    lifted.songs.push(song);
+                    gone.push(item.entry.clone());
+                },
+                None => lifted.stayed += 1,
+            }
+        }
+        if keep {
+            st.mark_moved(&gone);
+        }
+        st.entries.retain(|item| !is_own(item, owner));
+        Some((lifted, gone))
+    }
+
     /// `owner`'s own songs here. `None`: none of them waits, loads or plays.
     /// Else those waiting that could be taken elsewhere, in play order.
     pub(crate) fn own_songs(&self, owner: UserId) -> Option<Vec<SavedSong>> {
         let st = self.st();
-        let own = |item: &Item| {
-            item.entry.requester == Some(Requester::User(owner))
-                && item.entry.standing == Standing::Own
-        };
+        let own = |item: &Item| is_own(item, owner);
         if !st.entries.iter().any(own) {
             return None;
         }

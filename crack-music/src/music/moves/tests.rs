@@ -1,7 +1,7 @@
 use super::{load, move_to, reclaim, save, Moved};
 use crate::{
     music::{
-        audit::Actor,
+        audit::{Actor, BotReason},
         guild_queue::{Place, Reservation},
         held::held_of,
         ops::{self, test_support::*, Filled},
@@ -343,7 +343,10 @@ impl Meanwhile {
                 player.finish(playing, std::time::Duration::from_secs(1));
             },
             Self::Game => data.claim_playback(guild, PlaybackOwner::Game).unwrap(),
-            Self::Leave => data.queues.discard(guild),
+            Self::Leave => {
+                let by = Actor::bot(BotReason::Kicked);
+                data.queues.discard(guild, &by, None);
+            },
         }
         data.queues.get(guild).settled().await;
     }
@@ -403,8 +406,8 @@ async fn what_happens_while_a_save_writes_loses_and_doubles_nothing() {
 
 #[tokio::test]
 async fn what_happens_while_a_load_writes_loses_and_doubles_nothing() {
-    // The bot leaving the server it loads into is not here: see
-    // `Whereabouts::Active`.
+    // The bot leaving the server it loads into is not here: the lease is held
+    // across the load, and nothing waits under it.
     for meanwhile in [Meanwhile::Skip, Meanwhile::Finish, Meanwhile::Game] {
         for fail in [false, true] {
             let (data, store, mut slot) = saved(Some(true)).await;

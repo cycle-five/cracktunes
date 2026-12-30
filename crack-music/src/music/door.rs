@@ -6,6 +6,9 @@
 //! shelf is kept, so that nothing moves the queue in between. Nothing is looked
 //! up meanwhile: a turn, a shelf and a lease all end with the call.
 //!
+//! Songs go back to their shelves here too, when a server's list is emptied
+//! ([`empty`]) or the bot has left.
+//!
 //! What adds songs gets its turn here and cannot keep it:
 //!
 //! ```no_run
@@ -36,26 +39,28 @@
 //! ```
 
 use crate::music::{
-    audit::{Actor, BotReason},
-    guild_queue::Reservation,
+    audit::{self, track_ref_of, Action, Actor, AuditEvent, BotReason},
+    guild_queue::{GuildQueue, Reservation},
     lookup::{source_of, Lookup},
     moves,
     ops::{self, Filled},
-    policy::{self, on_add, on_bring, OnAdd, OnBring, SlotAt},
+    policy::{self, on_add, on_bring, Emptied, Fate, OnAdd, OnBring, SlotAt},
     resolver::{Job, Kind, RunError},
     shelf::{PersonQueue, SlotGuard, Whereabouts},
     turn::Turn,
-    view::Requester,
+    view::{QueueEntry, Requester, Standing},
     MusicData, PlaybackOwner, QueueGuard,
 };
 use crack_common::{errors::CrackedError, messages::MOVE_FAILED};
 use crack_types::QueryType;
-use futures::{stream::FuturesUnordered, StreamExt};
-use serenity::all::{GuildId, UserId};
+use futures::{future::join_all, stream::FuturesUnordered, StreamExt};
+use serenity::all::{ChannelId, GuildId, UserId};
 use std::{
     collections::{HashMap, HashSet},
+    sync::Arc,
     time::Duration,
 };
+use uuid::Uuid;
 
 /// How many places behind the front of the queue a song counts as playing
 /// soon: it is looked up ahead of everything that plays later.
@@ -98,17 +103,103 @@ fn slot_at(slot: &SlotGuard, guild: GuildId) -> SlotAt {
     }
 }
 
+/// The server and id of the slot's queue, when it is active.
+fn active(slot: &SlotGuard) -> Option<(GuildId, Uuid)> {
+    let queue = slot.slot()?;
+    match queue.at {
+        Whereabouts::Active { guild, .. } => Some((guild, queue.id)),
+        Whereabouts::Parked { .. } => None,
+    }
+}
+
+/// Who emptied a list by doing something: the person, else it emptied itself.
+#[must_use]
+pub fn emptied_by(actor: &Actor) -> Emptied {
+    actor.user().map_or(Emptied::ByItself, Emptied::ByMember)
+}
+
+/// Save the slot's queue from the dropped `lists` of its server that have its
+/// songs: parked, or destroyed when its owner made the bot leave. Kept and
+/// written at once, as the songs are out of the lists. `None`: none has any,
+/// and nothing changed; else how many songs were parked.
+pub(crate) fn take_from(
+    data: &MusicData,
+    slot: &mut SlotGuard,
+    lists: &[Arc<GuildQueue>],
+) -> Option<usize> {
+    let (guild, id) = active(slot)?;
+    let owner = slot.owner();
+    let mut songs = Vec::new();
+    let (mut found, mut destroy) = (false, false);
+    for list in lists {
+        let Some(dropped) = list.dropped() else {
+            continue;
+        };
+        let park = policy::on_emptied(emptied_by(&dropped.by), owner) == Fate::Park;
+        let Some((lifted, gone)) = list.take_left(owner, park) else {
+            continue;
+        };
+        found = true;
+        if !park {
+            destroy = true;
+            continue;
+        }
+        if gone.is_empty() {
+            continue;
+        }
+        list.mark_saved(owner);
+        audit::emit(
+            data.audit_tx.as_ref(),
+            AuditEvent {
+                at: chrono::Utc::now(),
+                guild_id: guild,
+                voice_channel: dropped.room,
+                actor: dropped.by,
+                action: Action::Lift {
+                    owner,
+                    tracks: gone.iter().map(track_ref_of).collect(),
+                },
+            },
+        );
+        songs.extend(lifted.songs);
+    }
+    if !found {
+        return None;
+    }
+    let count = songs.len();
+    if destroy {
+        slot.destroy(id);
+    } else {
+        // The slot is active, so there is one to park.
+        let _ = slot.park(songs);
+    }
+    slot.keep();
+    data.slots.write_later(owner);
+    Some(count)
+}
+
+/// [`take_from`] every dropped list of the server the slot is active in.
+pub(crate) fn take_left(data: &MusicData, slot: &mut SlotGuard) -> Option<usize> {
+    let (guild, _) = active(slot)?;
+    take_from(data, slot, &data.queues.leaving(guild))
+}
+
 /// Make the slot agree with the server's list: refresh the last known songs,
-/// or retire the queue when none of its songs waits or plays there. `true`:
-/// the shelf changed. The change is the caller's to keep.
+/// or retire the queue when none of its songs waits or plays there. When the
+/// bot has left, the queue is saved from the list it left, which is kept for
+/// that ([`take_left`]). `true`: the shelf changed. The change is the caller's
+/// to keep. It waits for nothing.
 pub(crate) fn settle(data: &MusicData, slot: &mut SlotGuard) -> bool {
-    let Some(Whereabouts::Active { guild, .. }) = slot.slot().map(|queue| &queue.at) else {
+    let Some((guild, _)) = active(slot) else {
         return false;
     };
+    if take_left(data, slot).is_some() {
+        return true;
+    }
     let owner = slot.owner();
     let songs = data
         .queues
-        .existing(*guild)
+        .existing(guild)
         .and_then(|queue| queue.own_songs(owner));
     match songs {
         Some(songs) => slot.seen(songs),
@@ -178,6 +269,10 @@ async fn beside_the_slot<T>(
 ) -> Result<Entered<T>, CrackedError> {
     let guard = data.lock_queue(guild, PlaybackOwner::Free, actor).await?;
     let value = add(&guard, &Turn::own(user)).await?;
+    // Without a shelf, what went into a list the bot has left is lost.
+    if data.slots.available() && guard.queue().dropped().is_some() {
+        return Err(CrackedError::NotConnected);
+    }
     Ok(Entered {
         value,
         brought: 0,
@@ -252,8 +347,12 @@ async fn through<T>(
         slot.start(None, guild)?;
     }
     let value = add(&guard, &Turn::own(user)).await?;
-    // Nothing in a queue just started: the shelf stays as it was.
-    if !started || guard.queue().own_songs(user).is_some() {
+    if guard.queue().dropped().is_some() {
+        // The bot left after the lease was taken, and nobody else will look
+        // for what was just added: it goes to the shelf from here.
+        take_from(data, &mut slot, std::slice::from_ref(guard.queue()));
+    } else if !started || guard.queue().own_songs(user).is_some() {
+        // Nothing in a queue just started: the shelf stays as it was.
         settle(data, &mut slot);
         slot.keep();
     }
@@ -262,6 +361,161 @@ async fn through<T>(
         brought: moved.count,
         stayed: moved.stayed,
     })
+}
+
+/// What [`empty`] did.
+#[derive(Debug, Default)]
+pub struct Saved {
+    /// How many people's songs were saved, not counting whoever emptied the
+    /// room.
+    pub people: usize,
+    /// What the list held when it began. `None`: nothing is saved without a
+    /// database, and everything goes as it did.
+    there: Option<HashSet<Uuid>>,
+}
+
+impl Saved {
+    /// Whether what removes the rest of the list leaves `entry`: a person's own
+    /// song that arrived since.
+    #[must_use]
+    pub fn stays(&self, entry: &QueueEntry) -> bool {
+        entry.standing == Standing::Own
+            && entry.requester_id().is_some()
+            && self.there.as_ref().is_some_and(|t| !t.contains(&entry.id))
+    }
+
+    /// Whether the list held anything when it began.
+    #[must_use]
+    pub fn had_songs(&self) -> bool {
+        self.there.as_ref().is_some_and(|there| !there.is_empty())
+    }
+}
+
+/// Before `guild`'s list is emptied, put everyone's songs away: one person at a
+/// time, their shelf and then the lease, parked or destroyed as the policy
+/// says. No image is left. The songs stay in the list only for whoever
+/// emptied it, whose queue is gone: removing them is the caller's.
+///
+/// The lease is taken as whoever owns playback: a game that is starting stops
+/// what was there.
+pub async fn empty(data: &MusicData, guild: GuildId, how: Emptied, actor: Actor) -> Saved {
+    let mut saved = Saved::default();
+    if !data.slots.available() {
+        return saved;
+    }
+    let queue = data.queues.existing(guild);
+    let entries = queue.as_ref().map(|q| q.entries()).unwrap_or_default();
+    saved.there = Some(entries.iter().map(|e| e.id).collect());
+    for owner in queue.map(|q| q.own_owners()).unwrap_or_default() {
+        // A shelf that is not in memory has no active queue.
+        let Some(mut slot) = data.slots.open_loaded(owner).await else {
+            continue;
+        };
+        if active(&slot).is_none_or(|(there, _)| there != guild) {
+            continue;
+        }
+        if settle(data, &mut slot) {
+            slot.keep();
+        }
+        if let Some((there, id)) = active(&slot).filter(|(there, _)| *there == guild) {
+            match policy::on_emptied(how, owner) {
+                Fate::Destroy => {
+                    slot.destroy(id);
+                    slot.keep();
+                },
+                Fate::Park => {
+                    let as_ = data.playback_owner(there);
+                    let actor = actor.clone();
+                    match moves::park_from_server_as(data, &mut slot, actor, None, as_).await {
+                        Ok(moved) if moved.songs > 0 => saved.people += 1,
+                        Ok(_) => {},
+                        Err(error) => {
+                            tracing::warn!(%owner, %guild, %error, "a queue was not saved");
+                        },
+                    }
+                },
+            }
+        }
+        drop(slot);
+        data.slots.write_later(owner);
+    }
+    saved
+}
+
+/// Save what `owner` has in `list`, which the bot has left, and leave nothing
+/// of theirs in it.
+fn part(data: &MusicData, slot: &mut SlotGuard, list: &Arc<GuildQueue>) {
+    let here = active(slot).is_some_and(|(guild, _)| guild == list.guild());
+    if here && settle(data, slot) {
+        slot.keep();
+        data.slots.write_later(slot.owner());
+    }
+    // What is left of theirs belongs to no active queue, and goes with the
+    // room: a queue they start later must not be saved from it.
+    let _ = list.take_left(slot.owner(), false);
+}
+
+/// The bot has left `room` in `guild`, as `actor` made it: drop the list, and
+/// save everyone's songs from it, or destroy the queue of whoever that was.
+/// Returns how many others' songs were saved.
+///
+/// It waits for nothing. A shelf that is held is seen to once it is let go, by
+/// its holder or a task here, for [`policy::LEFT_FOR`] at most.
+pub(crate) fn leave(
+    data: &MusicData,
+    guild: GuildId,
+    actor: &Actor,
+    room: Option<ChannelId>,
+) -> usize {
+    if !data.slots.available() {
+        data.queues.remove(guild);
+        return 0;
+    }
+    let Some((list, owners)) = data.queues.discard(guild, actor, room) else {
+        return 0;
+    };
+    let mut held = Vec::new();
+    for owner in owners {
+        match data.slots.try_loaded(owner) {
+            Ok(Some(mut slot)) => part(data, &mut slot, &list),
+            // Not in memory: no queue of theirs is active.
+            Ok(None) => {
+                let _ = list.take_left(owner, false);
+            },
+            Err(_) => held.push(owner),
+        }
+    }
+    let saved = list.dropped().map(|d| d.saved).unwrap_or_default();
+    // Those still held count if they have something to save.
+    let waiting = held.iter().filter(|owner| {
+        !saved.contains(owner)
+            && list
+                .own_songs(**owner)
+                .is_some_and(|songs| !songs.is_empty())
+    });
+    let people = saved
+        .iter()
+        .chain(waiting)
+        .filter(|&&owner| actor.user() != Some(owner))
+        .count();
+    if held.is_empty() {
+        data.queues.forget(&list);
+        return people;
+    }
+    let data = data.clone();
+    tokio::spawn(async move {
+        let (data_, list_) = (&data, &list);
+        let all = join_all(held.into_iter().map(|owner| async move {
+            if let Some(mut slot) = data_.slots.open_loaded(owner).await {
+                part(data_, &mut slot, list_);
+            }
+        }));
+        if tokio::time::timeout(policy::LEFT_FOR, all).await.is_err() {
+            tracing::error!(%guild, "a shelf stayed held: songs of a list the bot left are lost");
+        }
+        data.queues.forget(&list);
+    });
+    people
 }
 
 /// Cut `user`'s shelf to its limit, once their active queue has a song that

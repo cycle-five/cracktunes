@@ -10,7 +10,7 @@ use crate::{
     messaging::message::CrackedMessage,
     messaging::messages::GP_SCOREBOARD,
     messaging::{courier, transport::DiscordTransport},
-    music::queue::{force_skip_top_track, stop_queue},
+    music::queue::{force_skip_top_track, stop_queue, stop_queue_saved},
     music::PlaybackOwner,
     poise_ext::PoiseContextExt,
     Context, CrackedResult, Error,
@@ -25,7 +25,10 @@ use crack_gp::gp::{
     GP_MAX_TIMER_SECS, GP_MIN_CLIP_LENGTH_SECS, GP_MIN_TIMER_SECS, GP_PARK_GRACE_SECS,
     STAT_NOT_ALLOWED,
 };
-use crack_music::intake::{classify, resolve_one};
+use crack_music::{
+    intake::{classify, resolve_one},
+    music::{audit::Actor, door, policy::Emptied, MusicData},
+};
 use poise::ChoiceParameter;
 use std::{borrow::Cow, sync::Arc, time::Duration};
 
@@ -634,27 +637,16 @@ pub async fn gp_start(
     // above `data.gp_start` gives. Locking as `Game` cannot be refused (`as_`
     // matches both `Free` and `Game`), so this `?` cannot orphan the game that
     // was just created.
-    let guard = data
-        .lock_queue(
-            guild_id,
-            PlaybackOwner::Game,
-            crate::music::audit::Actor::from_ctx(&ctx),
-        )
-        .await?;
-    let cleared_queue = {
-        let non_empty = !data.queue(guild_id).is_empty();
-        if non_empty {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "/gp start stops any leftover queue as the game owner before the first round"
-            )]
-            stop_queue(&guard).await;
-        }
-        non_empty
-    };
-    // Released before the Discord round trip below -- `stop_queue` fires `End`
-    // inline on songbird's event task, which must not wait out a send.
-    drop(guard);
+    // The lease is released before the Discord round trip below -- `stop_queue`
+    // fires `End` inline on songbird's event task, which must not wait out a
+    // send.
+    let cleared_queue = stop_for_game(
+        &data.music_data(),
+        guild_id,
+        PlaybackOwner::Game,
+        crate::music::audit::Actor::from_ctx(&ctx),
+    )
+    .await?;
 
     // Best effort: the game exists and owns playback by now, so a lobby card
     // that cannot be edited must not stop its first round from opening.
@@ -677,6 +669,27 @@ pub async fn gp_start(
 
     let pb = gp_playback(ctx, guild_id);
     gp_open_round(&pb, opened).await
+}
+
+/// Stop what is left in `guild`'s list for a game, as `as_`, once everyone's
+/// songs are on their shelves. `true`: there was something.
+pub(super) async fn stop_for_game(
+    data: &MusicData,
+    guild: GuildId,
+    as_: PlaybackOwner,
+    actor: Actor,
+) -> Result<bool, CrackedError> {
+    let had = data.queues.len_of(guild) > 0;
+    let saved = door::empty(data, guild, Emptied::ByItself, actor.clone()).await;
+    let guard = data.lock_queue(guild, as_, actor).await?;
+    if !guard.queue().is_empty() {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a game stops any leftover queue as the owner of playback"
+        )]
+        stop_queue_saved(&guard, &saved).await;
+    }
+    Ok(had)
 }
 
 /// Join the game being set up, or one that has started (from its next round).
@@ -1419,4 +1432,64 @@ pub async fn gp_statistic(
     // In the channel for everyone: it is their history.
     courier::reply_as(ctx, GpCard::Line(text.into()).into(), false).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stop_for_game;
+    use crate::music::PlaybackOwner;
+    use ::serenity::all::{ChannelId, GuildId, UserId};
+    use crack_music::{
+        music::{
+            audit::{Actor, BotReason},
+            door,
+            ops::test_support::test_music_data_in,
+            player::PlaySource,
+            queue,
+            shelf::Whereabouts,
+        },
+        saved_song::SavedSong,
+    };
+
+    /// A starting game, which owns playback already: everyone's songs go to
+    /// their shelves, the host's too, and the list is empty.
+    #[tokio::test]
+    async fn a_game_saves_everyones_queue_and_stops_what_was_there() {
+        const GUILD: GuildId = GuildId::new(1);
+        let data = test_music_data_in(ChannelId::new(5));
+        let people = [UserId::new(1), UserId::new(2)];
+        let by = Actor::bot(BotReason::Game);
+        for (n, who) in people.into_iter().enumerate() {
+            for song in 0..=n {
+                let url = format!("https://example.invalid/{n}-{song}");
+                let meta = songbird::input::AuxMetadata {
+                    title: Some(url.clone()),
+                    source_url: Some(url.clone()),
+                    ..Default::default()
+                };
+                let track = queue::new_track(PlaySource::url(url), Some(meta), Some(who));
+                door::adding(&data, who, GUILD, by.clone(), async |guard, turn| {
+                    queue::enqueue_track_back(guard, turn, track).await;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }
+        }
+        data.claim_playback(GUILD, PlaybackOwner::Game).unwrap();
+        let had = stop_for_game(&data, GUILD, PlaybackOwner::Game, by.clone()).await;
+        assert!(had.unwrap());
+        assert_eq!(data.queues.len_of(GUILD), 0);
+        // The first one's only song was playing: there is nothing of it left.
+        for (who, songs) in [(people[0], None), (people[1], Some(2))] {
+            let slot = data.slots.open(who).await.unwrap();
+            let parked = slot.slot().map(|queue| match &queue.at {
+                Whereabouts::Parked { songs, .. } => songs.iter().map(SavedSong::metadata).count(),
+                Whereabouts::Active { .. } => panic!("still active"),
+            });
+            assert_eq!(parked, songs, "{who}");
+        }
+        let had = stop_for_game(&data, GUILD, PlaybackOwner::Game, by).await;
+        assert!(!had.unwrap(), "nothing was there");
+    }
 }

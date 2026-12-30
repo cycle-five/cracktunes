@@ -10,6 +10,10 @@ use std::time::Duration;
 /// queue where it is.
 const AWAY_AFTER: Duration = Duration::from_secs(120);
 
+/// How long a list the bot has left is kept for a shelf that is held. Its
+/// songs not saved by then are lost.
+pub const LEFT_FOR: Duration = Duration::from_secs(60);
+
 /// Where a person's slot is, seen from the server they are asking in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlotAt {

@@ -11,6 +11,8 @@
 use super::{actor, lease, link, upload, Flaky};
 use crate::{
     music::{
+        audit::{Actor, BotReason},
+        disconnect::disconnect,
         door::{self, Brought},
         guild_queue::{Place, Reservation},
         held::held_of,
@@ -131,6 +133,20 @@ const EXERCISED: &[&str] = &[
     "game on",
     "game off",
     "a person in two servers",
+    "clear",
+    "clear: saved",
+    "clear: nothing to clear",
+    "clear: game",
+    "stop",
+    "stop: saved",
+    "stop: nothing playing",
+    "stop: game",
+    "leave",
+    "leave: saved",
+    "leave: destroyed",
+    "kick",
+    "kick: saved",
+    "kick: during a game",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -248,6 +264,7 @@ struct World {
     data: MusicData,
     store: Arc<Flaky>,
     rng: StdRng,
+    mode: PlayMode,
     limit: usize,
     /// People's songs go in through the door only.
     door: bool,
@@ -328,6 +345,7 @@ impl World {
         }
         Self {
             data,
+            mode,
             store,
             rng: StdRng::seed_from_u64(seed),
             limit,
@@ -1559,6 +1577,150 @@ impl World {
         self.note(format!("game in {g}: {}", self.game[g]));
     }
 
+    /// Whose queue an emptied `g` saves or destroys: those active there with
+    /// a song in it, each with what a save takes. Read before the list goes.
+    fn leaving(&self, g: usize) -> Vec<(usize, Vec<Kept>)> {
+        (0..PEOPLE)
+            .filter(|&p| self.active(p) == Some(g) && self.has_own(p, g))
+            .map(|p| (p, self.to_take(p, g).0))
+            .collect()
+    }
+
+    /// What an emptied room, emptied by `member`, does to them: their own is
+    /// destroyed, the others' parked with no image. How many others' songs
+    /// were saved.
+    fn emptied(
+        &mut self,
+        g: usize,
+        member: Option<usize>,
+        leaving: Vec<(usize, Vec<Kept>)>,
+    ) -> usize {
+        let mut saved = 0;
+        for (p, taken) in leaving {
+            if member == Some(p) {
+                let queue = self.shelves[p].remove(0);
+                // What it took to get there is still in the list, or was
+                // played: the songs go with the list.
+                drop(queue);
+                self.count("leave: destroyed");
+                continue;
+            }
+            saved += usize::from(!taken.is_empty());
+            self.saved(p, g, taken, None);
+        }
+        saved
+    }
+
+    /// Every song left in `g` goes with the room.
+    fn swept(&mut self, g: usize) {
+        let server = std::mem::take(&mut self.servers[g]);
+        let names = server.playing.into_iter().chain(server.waiting);
+        self.gone.extend(names.map(|song| song.name));
+    }
+
+    /// `/clear`, `/stop`, `/leave` or a kick.
+    async fn empty_step(&mut self) {
+        let (p, g) = (self.pick(PEOPLE), self.pick(GUILDS));
+        let how = self.pick(4);
+        let cx = ops::OpCx {
+            data: self.data.clone(),
+            guild_id: guild(g),
+            actor: Actor::web(user(p), "test"),
+            ..cx_offline()
+        };
+        let songs = self.entries(g).len();
+        // The names must be known before the list goes.
+        let leaving = self.leaving(g);
+        match how {
+            0 => {
+                self.note(format!("{p} clears {g}"));
+                let cleared = ops::clear(&cx).await;
+                if self.game[g] {
+                    assert!(matches!(cleared, Err(OpRefused::GameInProgress)));
+                    self.count("clear: game");
+                } else if songs <= 1 {
+                    assert!(matches!(cleared, Err(OpRefused::QueueEmpty)));
+                    self.count("clear: nothing to clear");
+                } else {
+                    let saved = self.emptied(g, Some(p), leaving);
+                    let done = cleared.expect("cleared");
+                    assert_eq!(done.outcome().saved, saved, "saved");
+                    // Only what plays stays; with nothing playing, a front
+                    // still loading that is not the clearer's.
+                    let left = self.entries(g);
+                    assert!(left.len() <= 1, "{left:?}");
+                    let keep = left.first().map(|e| self.name_of(e));
+                    let server = &mut self.servers[g];
+                    let waiting = std::mem::take(&mut server.waiting);
+                    let (stays, goes): (Vec<_>, Vec<_>) = waiting
+                        .into_iter()
+                        .partition(|s| Some(&s.name) == keep.as_ref());
+                    server.waiting = stays;
+                    self.gone.extend(goes.into_iter().map(|s| s.name));
+                    self.count("clear");
+                    if saved > 0 {
+                        self.count("clear: saved");
+                    }
+                }
+            },
+            1 => {
+                self.note(format!("{p} stops {g}"));
+                let stopped = ops::stop(&cx).await;
+                if self.game[g] {
+                    assert!(matches!(stopped, Err(OpRefused::GameInProgress)));
+                    self.count("stop: game");
+                } else if songs == 0 {
+                    assert!(matches!(stopped, Err(OpRefused::NothingPlaying)));
+                    self.count("stop: nothing playing");
+                } else {
+                    let saved = self.emptied(g, Some(p), leaving);
+                    assert_eq!(stopped.expect("stopped").outcome().saved, saved);
+                    assert!(self.entries(g).is_empty());
+                    self.swept(g);
+                    self.count("stop");
+                    if saved > 0 {
+                        self.count("stop: saved");
+                    }
+                }
+            },
+            _ => {
+                let member = (how == 2).then_some(p);
+                let saved = if member.is_some() {
+                    self.note(format!("{p} makes the bot leave {g}"));
+                    let left = ops::leave(&cx).await.expect("left");
+                    left.outcome().saved
+                } else {
+                    self.note(format!("the bot is kicked from {g}"));
+                    let by = Actor::bot(BotReason::Kicked);
+                    disconnect(&self.data, guild(g), by).await.expect("left")
+                };
+                assert_eq!(saved, self.emptied(g, member, leaving));
+                self.swept(g);
+                assert!(self.data.queues.leaving(guild(g)).is_empty());
+                // The bot comes back, to a list made anew. The offline voice
+                // is one for every server.
+                self.data.voices.move_offline(Some(ChannelId::new(5)));
+                let queue = self.data.queues.get(guild(g));
+                queue.set_mode(self.mode);
+                queue.seed_shuffles(self.trace.seed * 16 + g as u64);
+                if member.is_some() {
+                    self.count("leave");
+                    if saved > 0 {
+                        self.count("leave: saved");
+                    }
+                } else {
+                    if self.game[g] {
+                        self.count("kick: during a game");
+                    }
+                    self.count("kick");
+                    if saved > 0 {
+                        self.count("kick: saved");
+                    }
+                }
+            },
+        }
+    }
+
     async fn step(&mut self) {
         match self.pick(100) {
             0..24 => self.play().await,
@@ -1577,7 +1739,8 @@ impl World {
                 let p = self.pick(PEOPLE);
                 self.make_room(p).await;
             },
-            88..97 => self.shelf_step().await,
+            88..94 => self.shelf_step().await,
+            94..97 => self.empty_step().await,
             _ => self.game_step().await,
         }
     }

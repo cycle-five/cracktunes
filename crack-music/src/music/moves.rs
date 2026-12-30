@@ -14,6 +14,7 @@
 
 use super::{
     audit::Actor,
+    door,
     queue::{self, PutDown},
     shelf::{NothingActive, SlotBusy, SlotGuard, Whereabouts},
     turn::Turn,
@@ -83,11 +84,27 @@ pub(crate) async fn park_from_server(
     actor: Actor,
     image: Option<bool>,
 ) -> Result<Moved, CrackedError> {
+    park_from_server_as(data, slot, actor, image, PlaybackOwner::Free).await
+}
+
+/// [`park_from_server`] with the lease taken as `as_`.
+pub(crate) async fn park_from_server_as(
+    data: &MusicData,
+    slot: &mut SlotGuard,
+    actor: Actor,
+    image: Option<bool>,
+    as_: PlaybackOwner,
+) -> Result<Moved, CrackedError> {
     let guild = active_in(slot).ok_or(NothingActive)?;
     let owner = slot.owner();
-    let guard = data.lock_queue(guild, PlaybackOwner::Free, actor).await?;
+    let guard = data.lock_queue(guild, as_, actor).await?;
     // The last wait before the list changes; none until the shelf is kept.
     let room = guard.room().await;
+    // The bot may have left while the lease was waited for: the songs are then
+    // in the list it left, and this lease is on an empty one.
+    if let Some(songs) = door::take_left(data, slot) {
+        return Ok(Moved { songs, stayed: 0 });
+    }
     let taken = match image {
         None => queue::lift_in(&guard, room, owner),
         Some(locked) => queue::copy_in(&guard, room, owner, locked),
@@ -144,6 +161,11 @@ async fn put_in_server(
     let put = queue::put_down_in(&guard, room, &Turn::own(owner), &label, &songs);
     slot.keep();
     queue::end_image_in(&guard, room, owner, true);
+    // The bot left after the lease was taken, and nobody else will look for
+    // what was just put down: back to the shelf.
+    if guard.queue().dropped().is_some() {
+        door::take_from(data, slot, std::slice::from_ref(guard.queue()));
+    }
     Ok(put)
 }
 

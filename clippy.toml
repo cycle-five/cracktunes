@@ -105,6 +105,8 @@ disallowed-methods = [
     { path = "crack_music::music::queue::remove_at", reason = "orchestrate through music::ops" },
     { path = "crack_music::music::queue::stop_queue", reason = "orchestrate through music::ops" },
     { path = "crack_music::music::queue::clear_from", reason = "orchestrate through music::ops" },
+    { path = "crack_music::music::queue::stop_queue_saved", reason = "orchestrate through music::ops" },
+    { path = "crack_music::music::queue::clear_from_saved", reason = "orchestrate through music::ops" },
     { path = "crack_music::music::queue::drain_after_current", reason = "orchestrate through music::ops" },
     { path = "crack_music::music::queue::shuffle_behind_current", reason = "orchestrate through music::ops" },
     { path = "crack_music::music::queue::move_track", reason = "orchestrate through music::ops" },

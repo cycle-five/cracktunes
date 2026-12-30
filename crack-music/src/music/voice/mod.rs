@@ -422,10 +422,16 @@ impl Voice {
         self.voices.lent.remove(&self.guild);
         match &self.voices.backing {
             Backing::Manager(manager) => manager.remove(self.guild).await.map(|()| channel),
-            // Tests: the one standalone call is not registered anywhere, so
-            // there is nothing to remove.
+            // Tests: the one standalone call is not registered anywhere. One
+            // that reports a channel leaves it; one in none has no call.
             #[cfg(any(test, feature = "test-support"))]
-            Backing::Offline { .. } => Err(JoinError::NoCall),
+            Backing::Offline { channel: now, .. } => {
+                let left = now
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                left.map(|_| channel).ok_or(JoinError::NoCall)
+            },
         }
     }
 

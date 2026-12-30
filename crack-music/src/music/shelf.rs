@@ -48,9 +48,9 @@ const STORE_LIMIT: Duration = Duration::from_secs(5);
 /// Where a queue's songs are.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Whereabouts {
-    /// In that server's list, which holds the songs. If the bot leaves, the
-    /// list goes and this is retired when next looked at, until an emptied
-    /// room parks queues.
+    /// In that server's list, which holds the songs. If the bot leaves, they
+    /// are parked from the list it left
+    /// ([`Queues::discard`](crate::music::guild_queue::Queues::discard)).
     Active {
         guild: GuildId,
         /// The songs as last known on the shelf, stored so that a new process
@@ -557,6 +557,10 @@ async fn write(store: &dyn ShelfStore, person: &Person, shelf: &Shelf) -> bool {
     false
 }
 
+/// Somebody holds the shelf.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Held;
+
 /// Everybody's shelves, one holder per person. Clones share the store, the
 /// shelves and the locks. The default has no store.
 ///
@@ -673,16 +677,28 @@ impl Slots {
     /// Hold `user`'s shelf if it is in memory and nobody does. It loads
     /// nothing and waits for nobody.
     pub(crate) fn try_open(&self, user: UserId) -> Option<SlotGuard> {
-        let store = self.store.clone()?;
-        let person = self.people.get(&user)?.clone();
-        let kept = person.shelf.clone().try_lock_owned().ok()?;
-        let shelf = kept.as_ref()?.clone();
-        Some(SlotGuard {
+        self.try_loaded(user).ok().flatten()
+    }
+
+    /// [`Self::try_open`], telling a held shelf from one that is not in memory.
+    ///
+    /// # Errors
+    ///
+    /// [`Held`] when somebody holds it.
+    pub(crate) fn try_loaded(&self, user: UserId) -> Result<Option<SlotGuard>, Held> {
+        let Some(store) = self.store.clone() else {
+            return Ok(None);
+        };
+        let Some(person) = self.people.get(&user).map(|p| p.clone()) else {
+            return Ok(None);
+        };
+        let kept = person.shelf.clone().try_lock_owned().map_err(|_| Held)?;
+        Ok(kept.as_ref().cloned().map(|shelf| SlotGuard {
             shelf,
             store,
             person,
             kept,
-        })
+        }))
     }
 
     /// A copy of `user`'s shelf in memory. It loads nothing and waits for
