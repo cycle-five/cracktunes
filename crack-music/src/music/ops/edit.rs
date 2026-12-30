@@ -4,6 +4,7 @@ use super::{begin, Done, OpCx, OpRefused, QueueGuard, Settle, Target};
 use crate::music::{
     audit::TrackRef,
     door::{self, Saved},
+    policy::Playing,
     queue::{clear_from, clear_from_saved, remove_by_id, shuffle_behind_current},
     remote::{MoveRefused, TrackSummary},
     view::{QueueEntry, Standing},
@@ -271,7 +272,8 @@ pub async fn clear(cx: &OpCx) -> Result<Done<Cleared>, OpRefused> {
     // A shelf is held before a lease: let go while they are saved.
     drop(g);
     let how = door::emptied_by(&cx.actor);
-    let saved = door::empty(&cx.data, cx.guild_id, how, cx.actor.clone()).await;
+    let actor = cx.actor.clone();
+    let saved = door::empty(&cx.data, cx.guild_id, how, Playing::Finishes, actor).await;
     g = begin(cx).await?;
     clear_saved_on(&g, &saved, cx.actor.user()).await
 }

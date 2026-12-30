@@ -44,7 +44,7 @@ use crate::music::{
     lookup::{source_of, Lookup},
     moves,
     ops::{self, Filled},
-    policy::{self, on_add, on_bring, Emptied, Fate, OnAdd, OnBring, SlotAt},
+    policy::{self, on_add, on_bring, Emptied, Fate, OnAdd, OnBring, Playing, SlotAt},
     resolver::{Job, Kind, RunError},
     shelf::{InSlot, PersonQueue, SlotGuard, Whereabouts},
     turn::Turn,
@@ -196,14 +196,70 @@ pub(crate) fn take_left(data: &MusicData, slot: &mut SlotGuard) -> Option<usize>
     take_from(data, slot, &data.queues.leaving(guild))
 }
 
+/// The dropped `list` still has the song the slot's queue was finishing there:
+/// save it, first in the queue, unless whoever made the bot leave was its
+/// owner, who is done with it.
+fn take_finishing(data: &MusicData, slot: &mut SlotGuard, list: &Arc<GuildQueue>, id: Uuid) {
+    let owner = slot.owner();
+    let Some(dropped) = list.dropped() else {
+        return;
+    };
+    let park = policy::on_emptied(emptied_by(&dropped.by), owner) == Fate::Park;
+    let fetched = list.fetch_playing(owner, id).filter(|_| park);
+    let song = fetched.map(|(song, gone)| {
+        list.mark_saved(owner);
+        if let Some(entry) = gone {
+            audit::emit(
+                data.audit_tx.as_ref(),
+                AuditEvent {
+                    at: chrono::Utc::now(),
+                    guild_id: list.guild(),
+                    voice_channel: dropped.room,
+                    actor: dropped.by,
+                    action: Action::Lift {
+                        owner,
+                        tracks: vec![track_ref_of(&entry)],
+                    },
+                },
+            );
+        }
+        song
+    });
+    slot.fetched(song);
+    slot.keep();
+    data.slots.write_later(owner);
+}
+
+/// See to the song the slot's parked queue is finishing: saved if the bot has
+/// left its room, forgotten once it has ended. `true`: the shelf changed.
+fn settle_finishing(data: &MusicData, slot: &mut SlotGuard) -> bool {
+    let Some((guild, id)) = slot.finishing() else {
+        return false;
+    };
+    let mut left = data.queues.leaving(guild).into_iter();
+    if let Some(list) = left.find(|list| list.is_playing(id)) {
+        take_finishing(data, slot, &list, id);
+        return true;
+    }
+    let playing = data
+        .queues
+        .existing(guild)
+        .is_some_and(|queue| queue.is_playing(id));
+    if !playing {
+        slot.forget_finishing();
+    }
+    !playing
+}
+
 /// Make the slot agree with the server's list: refresh the last known songs,
 /// or retire the queue when none of its songs waits or plays there. When the
 /// bot has left, the queue is saved from the list it left, which is kept for
-/// that ([`take_left`]). `true`: the shelf changed. The change is the caller's
-/// to keep. It waits for nothing.
+/// that ([`take_left`]). A parked queue is seen to for the song it is
+/// finishing. `true`: the shelf changed. The change is the caller's to keep. It
+/// waits for nothing.
 pub(crate) fn settle(data: &MusicData, slot: &mut SlotGuard) -> bool {
     let Some((guild, _)) = active(slot) else {
-        return false;
+        return settle_finishing(data, slot);
     };
     if take_left(data, slot).is_some() {
         return true;
@@ -252,7 +308,7 @@ async fn travel(
         // Written whoever is still waiting.
         data.slots.write_later(slot.owner());
         let (moved, _) = moved?;
-        let count = moved.put.ready + moved.put.loading.len();
+        let count = moved.put.ready + moved.put.loading.len() + moved.put.kept;
         look_up(&data, moved.put.loading);
         match moved.parked {
             Some(refused) => Err(refused),
@@ -408,12 +464,19 @@ impl Saved {
 
 /// Before `guild`'s list is emptied, put everyone's songs away: one person at a
 /// time, their shelf and then the lease, parked or destroyed as the policy
-/// says. No image is left. The songs stay in the list only for whoever
+/// says, and `playing` says what becomes of the playing song of anyone but
+/// whoever emptied it. No image is left. The songs stay in the list only for whoever
 /// emptied it, whose queue is gone: removing them is the caller's.
 ///
 /// The lease is taken as whoever owns playback: a game that is starting stops
 /// what was there.
-pub async fn empty(data: &MusicData, guild: GuildId, how: Emptied, actor: Actor) -> Saved {
+pub async fn empty(
+    data: &MusicData,
+    guild: GuildId,
+    how: Emptied,
+    playing: Playing,
+    actor: Actor,
+) -> Saved {
     let mut saved = Saved::default();
     if !data.slots.available() {
         return saved;
@@ -421,12 +484,21 @@ pub async fn empty(data: &MusicData, guild: GuildId, how: Emptied, actor: Actor)
     let queue = data.queues.existing(guild);
     let entries = queue.as_ref().map(|q| q.entries()).unwrap_or_default();
     saved.there = Some(entries.iter().map(|e| e.id).collect());
-    for owner in queue.map(|q| q.own_owners()).unwrap_or_default() {
+    let mut owners = queue.as_ref().map(|q| q.own_owners()).unwrap_or_default();
+    // Whoever's song plays comes last, so that taking it starts nothing of
+    // another's that is about to be saved.
+    if let Some(last) = queue.and_then(|q| q.playing_requester()) {
+        owners.retain(|owner| *owner != last);
+        owners.push(last);
+    }
+    for owner in owners {
         // A shelf that is not in memory has no active queue.
         let Some(mut slot) = data.slots.open_loaded(owner).await else {
             continue;
         };
-        if active(&slot).is_none_or(|(there, _)| there != guild) {
+        // Neither their queue's room nor where it is finishing a song.
+        let here = active(&slot).is_some_and(|(there, _)| there == guild);
+        if !here && slot.finishing().is_none_or(|(there, _)| there != guild) {
             continue;
         }
         if settle(data, &mut slot) {
@@ -441,11 +513,32 @@ pub async fn empty(data: &MusicData, guild: GuildId, how: Emptied, actor: Actor)
                 Fate::Park => {
                     let as_ = data.playback_owner(there);
                     let actor = actor.clone();
-                    match moves::park_from_server_as(data, &mut slot, actor, None, as_).await {
+                    let park =
+                        moves::park_from_server_as(data, &mut slot, actor, None, playing, as_);
+                    match park.await {
                         Ok(moved) if moved.songs > 0 => saved.people += 1,
                         Ok(_) => {},
                         Err(error) => {
                             tracing::warn!(%owner, %guild, %error, "a queue was not saved");
+                        },
+                    }
+                },
+            }
+        } else if slot.finishing().is_some_and(|(there, _)| there == guild)
+            && playing != Playing::Finishes
+        {
+            // The room a saved queue was finishing a song in is ending.
+            match policy::on_emptied(how, owner) {
+                Fate::Destroy => {
+                    slot.forget_finishing();
+                    slot.keep();
+                },
+                Fate::Park => {
+                    let as_ = data.playback_owner(guild);
+                    match moves::fetch_finishing(data, &mut slot, actor.clone(), as_).await {
+                        Ok(came) => saved.people += usize::from(came),
+                        Err(error) => {
+                            tracing::warn!(%owner, %guild, %error, "a song was not saved");
                         },
                     }
                 },
@@ -460,7 +553,9 @@ pub async fn empty(data: &MusicData, guild: GuildId, how: Emptied, actor: Actor)
 /// Save what `owner` has in `list`, which the bot has left, and leave nothing
 /// of theirs in it.
 fn part(data: &MusicData, slot: &mut SlotGuard, list: &Arc<GuildQueue>) {
-    let here = active(slot).is_some_and(|(guild, _)| guild == list.guild());
+    let there = active(slot).map(|(guild, _)| guild);
+    let there = there.or_else(|| slot.finishing().map(|(guild, _)| guild));
+    let here = there == Some(list.guild());
     if here && settle(data, slot) {
         slot.keep();
         data.slots.write_later(slot.owner());
@@ -602,12 +697,13 @@ fn nothing_in(data: &MusicData, slot: &SlotGuard, guild: GuildId) -> Option<Brou
     if at == SlotAt::Empty {
         return Some(Brought::Nothing);
     }
-    let front_empty = slot.slot().is_some_and(|queue| queue.len() == 0);
+    let front_empty =
+        slot.slot().is_some_and(|queue| queue.len() == 0) && slot.finishing().is_none();
     let behind = slot.queues().skip(1).any(|queue| queue.len() > 0);
     match at {
         SlotAt::Parked if front_empty && behind => Some(Brought::EmptyInFront),
         SlotAt::Parked if front_empty => Some(Brought::Nothing),
-        // Only the playing song is left there, and no upload to tell of.
+        // Nothing of it there can be brought, and no upload waits to be told of.
         SlotAt::Elsewhere if front_empty && !behind => {
             let (there, _) = active(slot)?;
             let list = data.queues.existing(there)?;
@@ -653,7 +749,8 @@ async fn fetch(
     let has_songs = |slot: &SlotGuard| {
         matches!(
             slot.slot().map(|queue| &queue.at),
-            Some(Whereabouts::Parked { songs, .. }) if !songs.is_empty()
+            Some(Whereabouts::Parked { songs, finishing, .. })
+                if !songs.is_empty() || finishing.is_some()
         )
     };
     let answer = match on_bring(slot_at(&slot, guild)) {

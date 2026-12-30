@@ -1390,6 +1390,7 @@ mod match_cache_tests {
             },
             left: Left::Departing,
             skipped_by: None,
+            moved: false,
         };
         for still_there in [true, false] {
             handler.tracks_ended(std::slice::from_ref(&gone)).await;

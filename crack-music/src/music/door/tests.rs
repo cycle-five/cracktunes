@@ -1,5 +1,6 @@
 mod emptied;
 mod mine;
+mod playing;
 
 use super::{adding, bring, empty, look_up, make_room, nothing_to_bring, settle, Brought, Entered};
 use crate::{
@@ -28,6 +29,7 @@ use async_trait::async_trait;
 use crack_common::errors::CrackedError;
 use crack_types::QueryType;
 use serenity::all::{ChannelId, GuildId, UserId};
+use songbird::input::AuxMetadata;
 use std::{future::Future, sync::Arc, time::Duration};
 use uuid::Uuid;
 
@@ -145,11 +147,11 @@ async fn a_first_song_starts_a_queue_and_the_next_joins_it() {
     assert_eq!((entered.brought, entered.stayed), (0, 0));
     played(&data, ANN, HERE, "b").await;
     assert_eq!(titles(&data, HERE), ["a", "b"]);
-    // "a" is playing: `b` is what waits.
-    assert_eq!(shelf(&data, ANN).await, [kept(Some(HERE), &["b"])]);
+    // "a" is playing, and is the queue's too.
+    assert_eq!(shelf(&data, ANN).await, [kept(Some(HERE), &["a", "b"])]);
     assert_eq!(
         stored(&store, ANN).await,
-        [(Some(HERE), vec!["b".to_owned()])]
+        [(Some(HERE), vec!["a".to_owned(), "b".to_owned()])]
     );
     let requester = entries(&data, HERE)[1].requester;
     assert_eq!(requester, Some(Requester::User(ANN)));
@@ -165,12 +167,12 @@ async fn a_parked_queue_moves_back_when_songs_are_asked_for() {
     assert_eq!(titles(&data, THERE), ["x"]);
     assert_eq!(
         shelf(&data, ANN).await,
-        [kept(Some(THERE), &[]), kept(None, &["a"])]
+        [kept(Some(THERE), &["x"]), kept(None, &["a"])]
     );
 }
 
-/// Review focus: the queue moves, then the song is at its end; the song
-/// playing where it was finishes there.
+/// Review focus: the queue moves, the playing song first; where a copy stays,
+/// it plays on there.
 #[tokio::test]
 async fn a_song_asked_for_elsewhere_brings_the_queue_and_follows_it() {
     for sticky in [Sticky::Off, Sticky::Always] {
@@ -179,18 +181,19 @@ async fn a_song_asked_for_elsewhere_brings_the_queue_and_follows_it() {
             played(&data, ANN, HERE, name).await;
         }
         let entered = played(&data, ANN, THERE, "x").await;
-        assert_eq!((entered.brought, entered.stayed), (2, 0), "{sticky:?}");
-        assert_eq!(titles(&data, THERE), ["a1", "a2", "x"], "{sticky:?}");
-        assert_eq!(shelf(&data, ANN).await, [kept(Some(THERE), &["a2", "x"])]);
+        assert_eq!((entered.brought, entered.stayed), (3, 0), "{sticky:?}");
+        assert_eq!(titles(&data, THERE), ["a0", "a1", "a2", "x"], "{sticky:?}");
+        assert_eq!(
+            shelf(&data, ANN).await,
+            [kept(Some(THERE), &["a0", "a1", "a2", "x"])]
+        );
         let left = titles(&data, HERE);
         match sticky {
-            Sticky::Off => assert_eq!(left, ["a0"]),
+            Sticky::Off => assert!(left.is_empty(), "{left:?}"),
             Sticky::Always => {
                 assert_eq!(left, ["a0", "a1", "a2"]);
                 let image = Standing::Image { locked: false };
-                assert!(entries(&data, HERE)[1..]
-                    .iter()
-                    .all(|e| e.standing == image));
+                assert!(entries(&data, HERE).iter().all(|e| e.standing == image));
             },
         }
     }
@@ -202,7 +205,7 @@ async fn a_song_asked_for_elsewhere_brings_the_queue_and_follows_it() {
 async fn two_plays_at_once_in_two_servers_leave_one_queue_with_every_song() {
     let (data, _) = world();
     played(&data, BOB, HERE, "b0").await;
-    played(&data, BOB, THERE, "b1").await;
+    played(&data, UserId::new(300), THERE, "c0").await;
     played(&data, ANN, HERE, "a").await;
     // Each server's lease held for a moment, so the two overlap.
     let here = data
@@ -278,7 +281,7 @@ async fn a_loading_place_that_moves_is_filled_in_the_new_server() {
     assert_eq!(
         brought,
         Brought::Songs {
-            count: 1,
+            count: 2,
             stayed: 0
         }
     );
@@ -293,9 +296,9 @@ async fn a_loading_place_that_moves_is_filled_in_the_new_server() {
     })
     .await;
     let there = entries(&data, THERE);
-    assert_eq!(there.len(), 1);
-    assert_eq!(there[0].requester, Some(Requester::User(ANN)));
-    assert_eq!(titles(&data, HERE), ["a0"]);
+    assert_eq!(there.len(), 2);
+    assert_eq!(there[1].requester, Some(Requester::User(ANN)));
+    assert!(titles(&data, HERE).is_empty());
 }
 
 #[tokio::test]
@@ -305,7 +308,7 @@ async fn a_moved_song_that_cannot_be_found_gives_its_place_up() {
     played(&data, ANN, HERE, "a0").await;
     let _place = play_loading(&data, ANN, HERE, "gone").await;
     bring(&data, ANN, THERE, actor()).await.unwrap();
-    until("the place", || entries(&data, THERE).is_empty()).await;
+    until("the place", || titles(&data, THERE) == ["a0"]).await;
 }
 
 #[tokio::test]
@@ -332,14 +335,10 @@ async fn an_empty_play_does_what_the_slot_asks_for() {
     assert_eq!(titles(&data, HERE), ["b0"]);
     // Parked.
     parked(&data, ANN).await;
-    assert_eq!(shelf(&data, ANN).await, [kept(None, &["c"])]);
-    let one = Brought::Songs {
-        count: 1,
-        stayed: 0,
-    };
-    assert_eq!(ask(HERE).await.unwrap(), one);
-    assert_eq!(titles(&data, HERE), ["b0", "c"]);
-    assert_eq!(shelf(&data, ANN).await, [kept(Some(HERE), &["c"])]);
+    assert_eq!(shelf(&data, ANN).await, [kept(None, &["a", "c"])]);
+    assert_eq!(ask(HERE).await.unwrap(), two);
+    assert_eq!(titles(&data, HERE), ["b0", "a", "c"]);
+    assert_eq!(shelf(&data, ANN).await, [kept(Some(HERE), &["a", "c"])]);
 }
 
 /// A parked queue with no songs, as a new one is.
@@ -404,7 +403,10 @@ async fn settle_goes_by_who_asked_and_leaves_out_what_was_bought() {
     drop(guard);
     let mut slot = data.slots.open(ANN).await.unwrap();
     settle(&data, &mut slot);
-    assert_eq!(kept_of(&slot.slot().unwrap().at), kept(Some(HERE), &["b"]));
+    assert_eq!(
+        kept_of(&slot.slot().unwrap().at),
+        kept(Some(HERE), &["a", "b"])
+    );
 
     let queue = data.queues.get(HERE);
     for entry in queue.entries() {
@@ -513,15 +515,28 @@ async fn an_empty_queue_in_the_slot_is_the_one_that_starts() {
     assert_eq!(slot.queues().count(), 2);
 }
 
-/// Only the song playing is left elsewhere: that queue is used up, and the one
-/// behind it is what there is to bring.
+/// Only a song with seconds left is elsewhere: it stays, that queue is used
+/// up, and the one behind it is what there is to bring.
 #[tokio::test]
 async fn a_queue_used_up_by_the_move_lets_the_next_one_be_brought() {
     let (data, _) = world();
     played(&data, BOB, HERE, "b0").await;
     played(&data, ANN, HERE, "old").await;
     parked(&data, ANN).await;
-    played(&data, ANN, THERE, "now").await;
+    let now = AuxMetadata {
+        duration: Some(Duration::from_secs(200)),
+        ..titled("now")
+    };
+    let track = new_track(PlaySource::url(link("now")), Some(now), Some(ANN));
+    adding(&data, ANN, THERE, actor(), async |guard, turn| {
+        queue::enqueue_track_back(guard, turn, track).await;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let queue = data.queues.get(THERE);
+    let id = queue.current().expect("plays").id;
+    queue.seek(id, Duration::from_secs(195), None).await;
     let brought = bring(&data, ANN, HERE, actor()).await.unwrap();
     assert_eq!(
         brought,
@@ -538,20 +553,22 @@ async fn a_queue_used_up_by_the_move_lets_the_next_one_be_brought() {
 #[tokio::test]
 async fn what_stays_behind_is_counted_even_when_nothing_comes() {
     let (data, _) = world();
-    played(&data, ANN, HERE, "a0").await;
-    let upload = "https://cdn.discordapp.com/attachments/1/2/u.mp3";
-    let track = new_track(PlaySource::url(upload.to_owned()), Some(titled("u")), None);
-    adding(&data, ANN, HERE, actor(), async |guard, turn| {
-        Ok(queue::enqueue_track_back(guard, turn, track).await.id)
-    })
-    .await
-    .unwrap();
+    // The one playing is an upload too, and stays with the other.
+    for name in ["u0", "u1"] {
+        let upload = format!("https://cdn.discordapp.com/attachments/1/2/{name}.mp3");
+        let track = new_track(PlaySource::url(upload), Some(titled(name)), None);
+        adding(&data, ANN, HERE, actor(), async |guard, turn| {
+            Ok(queue::enqueue_track_back(guard, turn, track).await.id)
+        })
+        .await
+        .unwrap();
+    }
     let brought = bring(&data, ANN, THERE, actor()).await.unwrap();
     assert_eq!(
         brought,
         Brought::Songs {
             count: 0,
-            stayed: 1
+            stayed: 2
         }
     );
 }
@@ -583,7 +600,7 @@ async fn a_bot_gone_by_the_time_of_the_lease_takes_nothing() {
         assert!(matches!(refused, CrackedError::NotConnected), "{refused}");
         assert_eq!(titles(&data, THERE), ["b0"], "moving: {moving}");
         let left = if moving {
-            vec![kept(None, &["a1"])]
+            vec![kept(None, &["a0", "a1"])]
         } else {
             Vec::new()
         };
@@ -617,7 +634,7 @@ async fn a_bot_that_left_and_came_back_while_the_lease_was_waited_for_loses_noth
     assert_eq!(titles(&data, HERE), ["x"]);
     assert_eq!(
         shelf(&data, ANN).await,
-        [kept(Some(HERE), &[]), kept(None, &["a1"])]
+        [kept(Some(HERE), &["x"]), kept(None, &["a0", "a1"])]
     );
 }
 
@@ -860,11 +877,11 @@ async fn a_move_stays_when_the_add_fails() {
     })
     .await;
     assert!(failed.is_err());
-    assert_eq!(titles(&data, THERE), ["a1"]);
-    assert_eq!(shelf(&data, ANN).await, [kept(Some(THERE), &["a1"])]);
+    assert_eq!(titles(&data, THERE), ["a0", "a1"]);
+    assert_eq!(shelf(&data, ANN).await, [kept(Some(THERE), &["a0", "a1"])]);
     assert_eq!(
         stored(&store, ANN).await,
-        [(Some(THERE), vec!["a1".to_owned()])]
+        [(Some(THERE), vec!["a0".to_owned(), "a1".to_owned()])]
     );
 }
 
@@ -883,9 +900,9 @@ async fn a_dropped_play_does_not_cut_a_move() {
     let waited = tokio::time::timeout(SOON, play(&data, ANN, THERE, "x")).await;
     assert!(waited.is_err(), "it did not wait for the lease");
     drop(there);
-    until("the move", || titles(&data, THERE) == ["b0", "a1"]).await;
+    until("the move", || titles(&data, THERE) == ["b0", "a0", "a1"]).await;
     let at = within("the shelf", shelf(&data, ANN)).await;
-    assert_eq!(at, [kept(Some(THERE), &["a1"])]);
+    assert_eq!(at, [kept(Some(THERE), &["a0", "a1"])]);
 }
 
 /// Review focus: the bot is kicked while a play in that server resolves. The
@@ -906,7 +923,7 @@ async fn a_kick_while_a_song_resolves_leaves_nothing_behind() {
     played(&data, ANN, THERE, "x").await;
     assert_eq!(
         shelf(&data, ANN).await,
-        [kept(Some(THERE), &[]), kept(None, &["slow"])]
+        [kept(Some(THERE), &["x"]), kept(None, &["slow"])]
     );
     assert_eq!(titles(&data, THERE), ["x"]);
 }
@@ -973,7 +990,14 @@ async fn a_store_that_hangs_delays_no_play_stop_or_emptied_room() {
             began.elapsed()
         );
         let began = tokio::time::Instant::now();
-        empty(&data, HERE, how, actor()).await;
+        empty(
+            &data,
+            HERE,
+            how,
+            crate::music::policy::Playing::Saved,
+            actor(),
+        )
+        .await;
         assert_eq!(began.elapsed(), Duration::ZERO, "{how:?} waited");
 
         store.hang_saves(false);
@@ -1029,12 +1053,12 @@ async fn a_queue_that_is_used_up_is_nothing_to_bring() {
     assert!(shelf(&data, ANN).await.is_empty(), "retired");
 }
 
-/// Only the song that is playing is left there: a move would bring none.
+/// The song that is playing goes along, so there is something to bring.
 #[tokio::test]
-async fn a_queue_with_only_the_playing_song_is_nothing_to_bring() {
+async fn a_queue_with_only_the_playing_song_has_something_to_bring() {
     let (data, _) = world();
     played(&data, ANN, THERE, "a0").await;
     let nothing = nothing_to_bring(&data, ANN, HERE).await.unwrap();
-    assert_eq!(nothing, Some(Brought::Nothing));
+    assert_eq!(nothing, None);
     assert_eq!(titles(&data, THERE), ["a0"]);
 }

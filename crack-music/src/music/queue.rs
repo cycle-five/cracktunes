@@ -10,6 +10,7 @@ use crate::music::{
     ops::add_at,
     player::PlaySource,
     playing::PlayingTrack,
+    policy::Playing,
     turn::Turn,
     view::{QueueEntry, QueueView, Requester, SeekOutcome, TrackGone},
     QueueGuard,
@@ -257,7 +258,8 @@ pub struct SavedRun {
     /// adjacent or not; `None` is a block of its own.
     pub saved_block: Option<uuid::Uuid>,
     pub label: String,
-    pub tracks: Vec<(ResolvedTrack<'static>, Turn)>,
+    /// Each with the place in the song it is still to start at.
+    pub tracks: Vec<(ResolvedTrack<'static>, Turn, Option<Duration>)>,
 }
 
 /// Queue `runs` at the back in the order given, each in its block: the first
@@ -278,10 +280,12 @@ pub async fn enqueue_saved_runs(
     for run in runs {
         let mut built = Vec::with_capacity(run.tracks.len());
         let mut first = None;
-        for (resolved, turn) in &run.tracks {
+        for (resolved, turn, start_at) in &run.tracks {
             match build_track(resolved, &http_client) {
                 Ok(track) => {
                     let mut new = track.0;
+                    let length = new.entry.duration();
+                    new.entry.start_at = start_at.filter(|at| length.is_none_or(|l| *at < l));
                     turn.stamp(&mut new.entry);
                     first.get_or_insert(turn);
                     built.push(new);
@@ -467,8 +471,8 @@ async fn record_clear(guard: &QueueGuard, removed: usize) {
     }
 }
 
-/// Take `owner`'s own waiting songs out of the queue, in play order. The one
-/// that is playing stays.
+/// Take `owner`'s own songs out of the queue, in play order, the playing one
+/// as `playing` says.
 ///
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild.
@@ -476,15 +480,20 @@ async fn record_clear(guard: &QueueGuard, removed: usize) {
     not(test),
     expect(dead_code, reason = "a move uses the `_in` form, its room asked first")
 )]
-pub(crate) async fn lift(guard: &QueueGuard, owner: UserId) -> Lifted {
+pub(crate) async fn lift(guard: &QueueGuard, owner: UserId, playing: Playing) -> Lifted {
     let room = guard.room().await;
-    lift_in(guard, room, owner)
+    lift_in(guard, room, owner, playing)
 }
 
 /// [`lift`] with the [`QueueGuard::room`] already asked: it waits for nothing,
 /// so what leaves the list reaches the caller. So too the other `_in` forms.
-pub(crate) fn lift_in(guard: &QueueGuard, room: Option<ChannelId>, owner: UserId) -> Lifted {
-    let (lifted, gone) = guard.queue().lift(owner);
+pub(crate) fn lift_in(
+    guard: &QueueGuard,
+    room: Option<ChannelId>,
+    owner: UserId,
+    playing: Playing,
+) -> Lifted {
+    let (lifted, gone) = guard.queue().lift(owner, playing);
     if !gone.is_empty() {
         guard.record_in(
             room,
@@ -507,9 +516,14 @@ pub(crate) fn lift_in(guard: &QueueGuard, room: Option<ChannelId>, owner: UserId
     not(test),
     expect(dead_code, reason = "a move uses the `_in` form, its room asked first")
 )]
-pub(crate) async fn copy(guard: &QueueGuard, owner: UserId, locked: bool) -> Lifted {
+pub(crate) async fn copy(
+    guard: &QueueGuard,
+    owner: UserId,
+    locked: bool,
+    playing: Playing,
+) -> Lifted {
     let room = guard.room().await;
-    copy_in(guard, room, owner, locked)
+    copy_in(guard, room, owner, locked, playing)
 }
 
 pub(crate) fn copy_in(
@@ -517,8 +531,9 @@ pub(crate) fn copy_in(
     room: Option<ChannelId>,
     owner: UserId,
     locked: bool,
+    playing: Playing,
 ) -> Lifted {
-    let (copied, marked) = guard.queue().copy(owner, locked);
+    let (copied, marked) = guard.queue().copy(owner, locked, playing);
     if !marked.is_empty() {
         guard.record_in(
             room,
@@ -530,6 +545,56 @@ pub(crate) fn copy_in(
         );
     }
     copied
+}
+
+/// Fetch the song playing as entry `id`, which `owner`'s queue is finishing:
+/// see [`GuildQueue::fetch_playing`].
+pub(crate) fn fetch_in(
+    guard: &QueueGuard,
+    room: Option<ChannelId>,
+    owner: UserId,
+    id: uuid::Uuid,
+) -> Option<SavedSong> {
+    let (song, gone) = guard.queue().fetch_playing(owner, id)?;
+    if let Some(entry) = gone {
+        guard.record_in(
+            room,
+            Action::Lift {
+                owner,
+                tracks: vec![track_ref_of(&entry)],
+            },
+        );
+    }
+    Some(song)
+}
+
+/// Make what is playing `owner`'s own again: the entry `finishing`, or an
+/// image of `next`, the first song about to be put down. `true`: it is that
+/// song, which is then not to be put down.
+pub(crate) fn reclaim_playing_in(
+    guard: &QueueGuard,
+    room: Option<ChannelId>,
+    owner: UserId,
+    finishing: Option<uuid::Uuid>,
+    next: Option<&SavedSong>,
+) -> bool {
+    let reclaimed = match finishing {
+        Some(id) => guard.queue().reclaim_entry(owner, id),
+        None => next.and_then(|song| guard.queue().reclaim_image(owner, song)),
+    };
+    let Some((entry, image)) = reclaimed else {
+        return false;
+    };
+    if image {
+        guard.record_in(
+            room,
+            Action::PutDown {
+                owner,
+                tracks: vec![track_ref_of(&entry)],
+            },
+        );
+    }
+    true
 }
 
 /// Remove the waiting songs of `owner`'s image; returns how many.
@@ -1824,7 +1889,7 @@ mod test {
                     let run = SavedRun {
                         saved_block: None,
                         label: "l".to_owned(),
-                        tracks: vec![(resolved("a"), turn)],
+                        tracks: vec![(resolved("a"), turn, None)],
                     };
                     enqueue_saved_runs(&g, vec![run], &mut Default::default(), http.clone()).await;
                 },

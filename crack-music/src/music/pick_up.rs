@@ -5,7 +5,7 @@ use std::time::Duration;
 /// Less than this in, and it starts again from the top.
 const BARELY: Duration = Duration::from_secs(5);
 /// How far before where it was it picks up, so that nothing is missed.
-const REWIND: Duration = Duration::from_secs(3);
+pub const REWIND: Duration = Duration::from_secs(3);
 /// With less than this left, there is nothing to pick up.
 const NEARLY_DONE: Duration = Duration::from_secs(10);
 

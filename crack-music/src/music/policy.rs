@@ -89,6 +89,19 @@ pub enum Fate {
     Destroy,
 }
 
+/// What becomes of the song of its owner's that is playing, when their queue
+/// leaves a server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Playing {
+    /// The queue is being taken: the song comes along, and the room goes on to
+    /// its next one.
+    Comes,
+    /// The room is ending: it is saved with the rest.
+    Saved,
+    /// It plays to its end where it is. The queue can still fetch it.
+    Finishes,
+}
+
 /// The values the rules go by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rules {

@@ -196,8 +196,6 @@ async fn three_owners_come_back_once_in_order_and_in_their_queues() {
         active(&old, CAT).await,
     ];
     let snapshot = shut_down(&old, HERE).await;
-    let playing: Vec<bool> = snapshot.tracks.iter().map(|t| t.playing).collect();
-    assert_eq!(playing, [true, false, false, false, false, false]);
     assert!(snapshot.tracks.iter().all(|t| t.queue.is_some()));
     let new = process(&store);
     resume(&new, HERE, &snapshot).await;
@@ -218,7 +216,7 @@ async fn a_room_not_resumed_leaves_everyone_parked() {
     shut_down(&old, HERE).await;
     let new = process(&store);
     assert_eq!(parked(&new, ANN).await, ["a0", "a1"]);
-    assert_eq!(parked(&new, BOB).await, ["b1", "b2"]);
+    assert_eq!(parked(&new, BOB).await, ["b0", "b1", "b2"]);
     assert_eq!(parked(&new, CAT).await, ["c0"]);
 }
 
@@ -243,32 +241,32 @@ async fn bring(data: &Data, guild: GuildId) {
 #[tokio::test]
 async fn a_queue_loaded_elsewhere_is_not_brought_back() {
     let new = bob_first(async |new| bring(new, THERE).await).await;
-    // The song that was playing goes back, whoever's it is.
-    assert_eq!(titles(&new, HERE), ["b0", "a0", "a1", "c0"]);
-    assert_eq!(titles(&new, THERE), ["b1", "b2"]);
+    // The song that was playing went with its owner's queue.
+    assert_eq!(titles(&new, HERE), ["a0", "a1", "c0"]);
+    assert_eq!(titles(&new, THERE), ["b0", "b1", "b2"]);
     once(&new, &ALL).await;
 }
 
 #[tokio::test]
 async fn a_new_queue_elsewhere_leaves_the_old_one_parked() {
     let new = bob_first(async |new| play(new, BOB, THERE, &["x"]).await).await;
-    assert_eq!(titles(&new, HERE), ["b0", "a0", "a1", "c0"]);
-    assert_eq!(parked(&new, BOB).await, ["b1", "b2"]);
+    assert_eq!(titles(&new, HERE), ["a0", "a1", "c0"]);
+    assert_eq!(parked(&new, BOB).await, ["b0", "b1", "b2"]);
     once(&new, &["b0", "b1", "a0", "a1", "c0", "b2", "x"]).await;
 }
 
 #[tokio::test]
 async fn a_new_queue_here_leaves_the_old_one_parked() {
     let new = bob_first(async |new| play(new, BOB, HERE, &["x"]).await).await;
-    assert_eq!(titles(&new, HERE), ["x", "b0", "a0", "a1", "c0"]);
-    assert_eq!(parked(&new, BOB).await, ["b1", "b2"]);
+    assert_eq!(titles(&new, HERE), ["x", "a0", "a1", "c0"]);
+    assert_eq!(parked(&new, BOB).await, ["b0", "b1", "b2"]);
     once(&new, &["b0", "b1", "a0", "a1", "c0", "b2", "x"]).await;
 }
 
 #[tokio::test]
 async fn a_queue_loaded_here_already_is_not_doubled() {
     let new = bob_first(async |new| bring(new, HERE).await).await;
-    assert_eq!(titles(&new, HERE), ["b1", "b2", "b0", "a0", "a1", "c0"]);
+    assert_eq!(titles(&new, HERE), ["b0", "b1", "b2", "a0", "a1", "c0"]);
     assert!(active(&new, BOB).await.is_some());
     once(&new, &ALL).await;
 }
@@ -358,7 +356,10 @@ async fn a_shelf_that_cannot_be_read_keeps_its_queue_out_of_the_room() {
     let new = process(&store);
     store.unreadable.store(true, Ordering::SeqCst);
     resume(&new, HERE, &snapshot).await;
-    assert_eq!(titles(&new, HERE), ["b0"], "the song that was playing");
+    assert!(
+        titles(&new, HERE).is_empty(),
+        "the one playing is the shelf's too"
+    );
     store.unreadable.store(false, Ordering::SeqCst);
     // A read that failed is not tried again at once.
     tokio::time::sleep(Duration::from_secs(30)).await;
@@ -396,15 +397,11 @@ async fn an_unknown_row_is_left_to_the_shelf_and_one_beside_is_an_image() {
     let new = process(&store);
     let mut snapshot = old_snapshot();
     snapshot.tracks[0].note = QueueNote::Unknown;
-    snapshot.tracks[0].playing = true;
     snapshot.tracks[1].note = QueueNote::Unknown;
     snapshot.tracks[2].note = QueueNote::Beside;
     resume(&new, HERE, &snapshot).await;
-    assert_eq!(titles(&new, HERE), ["b0", "a0"]);
-    assert_eq!(
-        standings(&new, HERE),
-        [Standing::Own, Standing::Image { locked: false }]
-    );
+    assert_eq!(titles(&new, HERE), ["a0"]);
+    assert_eq!(standings(&new, HERE), [Standing::Image { locked: false }]);
     assert_eq!(active(&new, ANN).await, None);
     assert_eq!(active(&new, BOB).await, None);
 }
@@ -413,10 +410,10 @@ async fn an_unknown_row_is_left_to_the_shelf_and_one_beside_is_an_image() {
 async fn a_crash_leaves_everyone_parked_with_the_songs_last_written() {
     let store = Arc::new(Store::default());
     let old = three_playing(&store).await;
-    // What the keeper had written, not the song playing.
+    // What the keeper had written, the song playing too.
     shelf_shutdown(&old, Duration::from_secs(1)).await;
     let new = process(&store);
-    once(&new, &["b1", "a0", "a1", "c0", "b2"]).await;
+    once(&new, &ALL).await;
 }
 
 /// Without a database a restart is as it was.
@@ -446,7 +443,7 @@ async fn a_bot_that_left_during_the_resume_saves_what_was_put_back() {
     .unwrap();
     settle_tasks().await;
     assert_eq!(parked(&new, ANN).await, ["a0", "a1"]);
-    assert_eq!(parked(&new, BOB).await, ["b1", "b2"]);
+    assert_eq!(parked(&new, BOB).await, ["b0", "b1", "b2"]);
     assert_eq!(parked(&new, CAT).await, ["c0"]);
 }
 
@@ -509,8 +506,8 @@ async fn bought_and_image_rows_go_back_when_their_requester_has_left() {
     bring(&new, THERE).await;
     settle_tasks().await;
     resume(&new, HERE, &snapshot).await;
-    assert_eq!(titles(&new, HERE), ["b0", "a0", "a1", "c0", "paid", "copy"]);
-    assert_eq!(standings(&new, HERE)[4..], [Standing::Bought, image()]);
+    assert_eq!(titles(&new, HERE), ["a0", "a1", "c0", "paid", "copy"]);
+    assert_eq!(standings(&new, HERE)[3..], [Standing::Bought, image()]);
 }
 
 fn image() -> Standing {
@@ -553,7 +550,7 @@ async fn shutting_down_notes_a_song_taken_out_past_the_door() {
     assert!(queue::remove_by_id(&guard, a1).await);
     drop(guard);
     shelf_shutdown(&data, Duration::from_secs(1)).await;
-    assert_eq!(parked(&process(&store), ANN).await, ["a2"]);
+    assert_eq!(parked(&process(&store), ANN).await, ["a0", "a2"]);
 }
 
 /// Shutdown writes again what the store would not take.
@@ -564,9 +561,13 @@ async fn shutting_down_writes_a_shelf_whose_save_failed() {
     play(&data, ANN, HERE, &["a0", "a1"]).await;
     store.inner.fail_next_save();
     play(&data, ANN, HERE, &["a2"]).await;
-    assert_eq!(parked(&process(&store), ANN).await, ["a1"], "not stored");
+    assert_eq!(
+        parked(&process(&store), ANN).await,
+        ["a0", "a1"],
+        "not stored"
+    );
     shelf_shutdown(&data, Duration::from_secs(1)).await;
-    assert_eq!(parked(&process(&store), ANN).await, ["a1", "a2"]);
+    assert_eq!(parked(&process(&store), ANN).await, ["a0", "a1", "a2"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -711,7 +712,7 @@ async fn a_resume_that_puts_nothing_back_says_nothing() {
     let mut snapshot = shut_down(&old, HERE).await;
     // There is somewhere to say it.
     snapshot.text_channel_id = Some(20);
-    snapshot.tracks.retain(|row| !row.playing);
+    snapshot.tracks.remove(0);
     for row in &mut snapshot.tracks {
         row.queue = None;
         row.note = QueueNote::Unknown;
@@ -725,4 +726,110 @@ async fn a_resume_that_puts_nothing_back_says_nothing() {
     let anchor = announce_resumed(&new, &transport, HERE, &snapshot, put_back).await;
     assert_eq!(anchor, None);
     assert!(transport.ops().is_empty());
+}
+
+// ---- the song that is playing ----
+
+/// Seek and repeat are the first row's: with that one gone to its owner's
+/// queue elsewhere, the next starts from the top.
+#[tokio::test]
+async fn a_first_row_left_out_lends_its_place_to_nobody() {
+    let store = Arc::new(Store::default());
+    let old = three_playing(&store).await;
+    let mut snapshot = shut_down(&old, HERE).await;
+    snapshot.position_ms = 61_000;
+    snapshot.looping = true;
+    let new = process(&store);
+    bring(&new, THERE).await;
+    settle_tasks().await;
+    let asked = AtomicBool::new(false);
+    restore(&new, HERE, &snapshot, |_, _| {
+        asked.store(true, Ordering::SeqCst);
+        async { SeekOutcome::Done }
+    })
+    .await
+    .expect("restored");
+    assert_eq!(titles(&new, HERE), ["a0", "a1", "c0"]);
+    assert!(!asked.load(Ordering::SeqCst));
+    assert!(!new.queue(HERE).looping());
+}
+
+#[tokio::test]
+async fn a_waiting_song_keeps_where_it_is_to_start() {
+    let store = Arc::new(Store::default());
+    let old = three_playing(&store).await;
+    let mut snapshot = shut_down(&old, HERE).await;
+    assert!(snapshot.tracks.iter().all(|t| t.start_at_ms.is_none()));
+    snapshot.tracks[1].start_at_ms = Some(70_000);
+    snapshot.tracks[2].start_at_ms = Some(500_000);
+    let new = process(&store);
+    resume(&new, HERE, &snapshot).await;
+    let places: Vec<_> = new
+        .queue(HERE)
+        .entries()
+        .iter()
+        .map(|e| e.start_at)
+        .collect();
+    let secs = Some(Duration::from_secs(70));
+    // Past the song's end, a place is no place.
+    assert_eq!(places, [None, secs, None, None, None, None]);
+    let again = shut_down(&new, HERE).await;
+    assert_eq!(again.tracks[1].start_at_ms, Some(70_000));
+}
+
+/// Put a clock position on the song playing in [`HERE`].
+async fn seek(data: &Data, secs: u64) {
+    let queue = data.queue(HERE);
+    let id = queue.current().expect("plays").id;
+    queue::seek_current(&queue, id, Duration::from_secs(secs)).await;
+}
+
+/// The shelf keeps the playing song with its place; in its last seconds it is
+/// the rows alone that have it, and it comes back once.
+#[tokio::test]
+async fn the_song_playing_is_noted_with_its_place() {
+    for (into, kept) in [(61, true), (195, false)] {
+        let store = Arc::new(Store::default());
+        let old = process(&store);
+        play(&old, ANN, HERE, &["a0", "a1"]).await;
+        seek(&old, into).await;
+        let snapshot = shut_down(&old, HERE).await;
+        let crashed = process(&store);
+        let songs: &[&str] = if kept { &["a0", "a1"] } else { &["a1"] };
+        assert_eq!(parked(&crashed, ANN).await, songs);
+        let new = process(&store);
+        resume(&new, HERE, &snapshot).await;
+        assert_eq!(titles(&new, HERE), ["a0", "a1"]);
+        once(&new, &["a0", "a1"]).await;
+    }
+}
+
+/// A song that was finishing in the room goes back into it, and is not of the
+/// queue it was left out of.
+#[tokio::test(start_paused = true)]
+async fn a_finishing_song_goes_back_into_its_room_and_is_not_fetched() {
+    for names in [&["a0"][..], &["a0", "a1"]] {
+        let store = Arc::new(Store::default());
+        let old = process(&store);
+        play(&old, ANN, HERE, names).await;
+        let room = Arc::new(Room::default());
+        let mut keeper = Keeper::new(old.music_data(), room.clone());
+        keeper.tick(tokio::time::Instant::now()).await;
+        room.left.store(true, Ordering::SeqCst);
+        keeper.tick(tokio::time::Instant::now()).await;
+        tokio::time::advance(Duration::from_secs(120)).await;
+        keeper.tick(tokio::time::Instant::now()).await;
+        settle_tasks().await;
+        assert_eq!(active(&old, ANN).await, None);
+        let snapshot = shut_down(&old, HERE).await;
+        let new = process(&store);
+        assert_eq!(parked(&new, ANN).await, names[1..]);
+        assert_eq!(shelf(&new, ANN).await.queues().count(), names.len() - 1);
+        resume(&new, HERE, &snapshot).await;
+        // The room's copy of the queue, the finishing song one of it.
+        assert_eq!(titles(&new, HERE), names);
+        assert_eq!(standings(&new, HERE), vec![image(); names.len()]);
+        assert_eq!(shelf(&new, ANN).await.finishing(), None);
+        assert_eq!(parked(&new, ANN).await, names[1..]);
+    }
 }

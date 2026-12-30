@@ -4,7 +4,8 @@
 
 use crate::music::{
     audit::{Actor, BotReason},
-    door, moves, policy,
+    door, moves,
+    policy::{self, Playing},
     shelf::{Shelf, Whereabouts},
     MusicData, PlaybackOwner,
 };
@@ -159,7 +160,30 @@ impl Keeper {
                 tracing::warn!(%user, %guild, %error, "a queue was not saved");
             }
         }
+        self.see_to_finishing();
         self.retry_writes(now).await;
+    }
+
+    /// Retire the queues whose finishing song has ended, and save those whose
+    /// room has gone.
+    fn see_to_finishing(&self) {
+        for (user, guild) in self.data.slots.finishing() {
+            if self.data.slots.clock_stopped() {
+                break;
+            }
+            // A game has the list: nothing in it says anything about the queue.
+            if self.data.playback_owner(guild) != PlaybackOwner::Free {
+                continue;
+            }
+            let Some(mut slot) = self.data.slots.try_open(user) else {
+                continue;
+            };
+            if door::settle(&self.data, &mut slot) {
+                slot.keep();
+                drop(slot);
+                self.data.slots.write_later(user);
+            }
+        }
     }
 
     /// [`Self::tick`] every [`EVERY`], for ever.
@@ -225,7 +249,8 @@ impl Keeper {
             if policy::has_left(&self.data.rules, presence.away_for(now)) {
                 let actor = Actor::bot(BotReason::Left);
                 let image = policy::image(&self.data.rules);
-                let park = moves::park_from_server(&self.data, &mut slot, actor, image);
+                let playing = Playing::Finishes;
+                let park = moves::park_from_server(&self.data, &mut slot, actor, image, playing);
                 // Dropped at either of its waits, it has changed nothing.
                 let Ok(parked) = tokio::time::timeout(PARK_LIMIT, park).await else {
                     tracing::warn!(%user, %guild, "a server is stuck; a queue there is not saved");

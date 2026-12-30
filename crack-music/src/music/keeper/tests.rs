@@ -364,12 +364,15 @@ async fn the_songs_last_known_are_written_at_most_every_thirty_seconds() {
     };
     add(&world, "a2").await;
     world.tick().await;
-    assert_eq!(world.stored(ANN), [kept(Some(HERE), &["a1", "a2"])]);
+    assert_eq!(world.stored(ANN), [kept(Some(HERE), &["a0", "a1", "a2"])]);
     add(&world, "a3").await;
     world.after(29).await;
-    assert_eq!(world.stored(ANN), [kept(Some(HERE), &["a1", "a2"])]);
+    assert_eq!(world.stored(ANN), [kept(Some(HERE), &["a0", "a1", "a2"])]);
     world.after(1).await;
-    assert_eq!(world.stored(ANN), [kept(Some(HERE), &["a1", "a2", "a3"])]);
+    assert_eq!(
+        world.stored(ANN),
+        [kept(Some(HERE), &["a0", "a1", "a2", "a3"])]
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -648,4 +651,312 @@ async fn a_tick_under_way_saves_nobody_more_once_the_clock_stops() {
     // Whoever was being looked at when it stopped, and no other.
     let saved = people.iter().filter(|p| world.active_in(p.0).is_none());
     assert_eq!(saved.count(), 1);
+}
+
+// ---- the song that is playing, after the two minutes ----
+
+mod finishing {
+    use super::*;
+    use crate::music::{
+        audit::BotReason,
+        disconnect::disconnect,
+        door::Brought,
+        mine,
+        ops::{self, OpCx},
+        view::Requester,
+    };
+    use songbird::input::AuxMetadata;
+
+    const fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    /// A song of 200 s.
+    async fn song(world: &World, who: UserId, guild: GuildId, name: &str) {
+        let meta = AuxMetadata {
+            duration: Some(secs(200)),
+            ..titled(name)
+        };
+        let url = format!("https://example.invalid/{name}");
+        let track = new_track(PlaySource::url(url), Some(meta), Some(who));
+        door::adding(&world.data, who, guild, actor(), async |guard, turn| {
+            queue::enqueue_track_back(guard, turn, track).await;
+            Ok(())
+        })
+        .await
+        .expect("added");
+        settle_tasks().await;
+    }
+
+    async fn seek(world: &World, guild: GuildId, to: u64) {
+        let queue = world.data.queues.get(guild);
+        let id = queue.current().expect("something plays").id;
+        queue.seek(id, secs(to), None).await;
+    }
+
+    fn playing(world: &World, guild: GuildId) -> Option<(String, u64)> {
+        let queue = world.data.queues.existing(guild)?;
+        let (id, at) = queue.position()?;
+        let entry = queue.entries().into_iter().find(|e| e.id == id)?;
+        Some((entry.title()?.to_owned(), at.as_secs()))
+    }
+
+    fn at(name: &str, secs: u64) -> Option<(String, u64)> {
+        Some((name.to_owned(), secs))
+    }
+
+    /// Ann's `names`, the first 60 s in, then Bob's `b0`; she has been gone
+    /// for two minutes.
+    async fn left(sticky: Sticky, names: &[&str]) -> World {
+        let mut world = world_with(sticky);
+        for name in names {
+            song(&world, ANN, HERE, name).await;
+        }
+        song(&world, BOB, HERE, "b0").await;
+        seek(&world, HERE, 60).await;
+        world.room.holds(HERE, &[ANN, BOB]);
+        world.tick().await;
+        world.room.holds(HERE, &[BOB]);
+        world.after(10).await;
+        world.after(120).await;
+        assert_eq!(world.active_in(ANN), None);
+        assert_eq!(playing(&world, HERE), at(names[0], 60), "it plays on");
+        world
+    }
+
+    async fn end_current(world: &World, guild: GuildId) {
+        let queue = world.data.queues.get(guild);
+        let id = queue.position().expect("plays").0;
+        world.data.queues.fake_player(guild).finish(id, secs(200));
+        queue.settled().await;
+    }
+
+    async fn bring(world: &World, guild: GuildId) -> Brought {
+        let brought = door::bring(&world.data, ANN, guild, actor()).await;
+        settle_tasks().await;
+        brought.expect("brought")
+    }
+
+    async fn queues(world: &World) -> usize {
+        let slot = world.data.slots.open(ANN).await.expect("opens");
+        slot.queues().count()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn taken_before_it_ends_it_comes_from_where_it_is_then() {
+        for sticky in [Sticky::Off, Sticky::Always] {
+            let world = left(sticky, &["a0", "a1"]).await;
+            seek(&world, HERE, 100).await;
+            let brought = bring(&world, THERE).await;
+            assert_eq!(
+                brought,
+                Brought::Songs {
+                    count: 2,
+                    stayed: 0
+                }
+            );
+            assert_eq!(world.titles(THERE), ["a0", "a1"]);
+            assert_eq!(playing(&world, THERE), at("a0", 97), "{sticky:?}");
+            match sticky {
+                Sticky::Off => assert_eq!(playing(&world, HERE), at("b0", 0)),
+                Sticky::Always => assert_eq!(playing(&world, HERE), at("a0", 100)),
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn taken_after_it_ended_only_the_rest_comes() {
+        for sticky in [Sticky::Off, Sticky::Always] {
+            let mut world = left(sticky, &["a0", "a1"]).await;
+            end_current(&world, HERE).await;
+            world.after(10).await;
+            bring(&world, THERE).await;
+            assert_eq!(world.titles(THERE), ["a1"], "{sticky:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queue_with_nothing_else_is_kept_while_its_song_plays() {
+        let mut world = left(Sticky::Off, &["a0"]).await;
+        world.after(600).await;
+        assert_eq!(queues(&world).await, 1);
+        end_current(&world, HERE).await;
+        world.after(10).await;
+        assert_eq!(queues(&world).await, 0);
+        assert!(world.stored(ANN).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queue_with_nothing_else_can_still_be_taken() {
+        let world = left(Sticky::Off, &["a0"]).await;
+        assert_eq!(
+            door::nothing_to_bring(&world.data, ANN, THERE)
+                .await
+                .unwrap(),
+            None
+        );
+        bring(&world, THERE).await;
+        assert_eq!(playing(&world, THERE), at("a0", 57));
+        assert_eq!(playing(&world, HERE), at("b0", 0));
+    }
+
+    /// Back in the same room, nothing is cut and nothing is heard twice.
+    #[tokio::test(start_paused = true)]
+    async fn taken_back_to_the_room_it_plays_in_it_stays_the_current_song() {
+        for sticky in [Sticky::Off, Sticky::Always] {
+            for names in [&["a0"][..], &["a0", "a1"]] {
+                let world = left(sticky, names).await;
+                let current = world.entries(HERE)[0].id;
+                seek(&world, HERE, 100).await;
+                let brought = bring(&world, HERE).await;
+                assert_eq!(
+                    brought,
+                    Brought::Songs {
+                        count: names.len(),
+                        stayed: 0
+                    }
+                );
+                assert_eq!(playing(&world, HERE), at("a0", 100), "{sticky:?}");
+                let now = world.entries(HERE);
+                assert_eq!(now[0].id, current);
+                assert_eq!(now[0].standing, Standing::Own);
+                assert_eq!(now[0].requester, Some(Requester::User(ANN)));
+                let mut want = vec!["a0", "b0"];
+                want.extend(&names[1..]);
+                assert_eq!(world.titles(HERE), want);
+                assert_eq!(world.active_in(ANN), Some(HERE));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn taken_back_after_it_ended_the_rest_is_put_down() {
+        let world = left(Sticky::Off, &["a0", "a1"]).await;
+        end_current(&world, HERE).await;
+        bring(&world, HERE).await;
+        assert_eq!(world.titles(HERE), ["b0", "a1"]);
+    }
+
+    /// The room ends while the song is finishing: it is saved first, from
+    /// where it was, unless its owner ended the room.
+    #[tokio::test(start_paused = true)]
+    async fn a_room_that_ends_meanwhile_saves_it_into_the_queue() {
+        for sticky in [Sticky::Off, Sticky::Always] {
+            for how in ["stop", "leave", "kick", "own stop"] {
+                let world = left(sticky, &["a0", "a1"]).await;
+                seek(&world, HERE, 90).await;
+                let member = if how == "own stop" { ANN } else { BOB };
+                let cx = OpCx {
+                    data: world.data.clone(),
+                    guild_id: HERE,
+                    actor: Actor::web(member, "test"),
+                    ..cx_offline()
+                };
+                match how {
+                    "stop" | "own stop" => drop(ops::stop(&cx).await.expect("stopped")),
+                    "leave" => drop(ops::leave(&cx).await.expect("left")),
+                    _ => {
+                        let by = Actor::bot(BotReason::Kicked);
+                        disconnect(&world.data, HERE, by).await.expect("left");
+                    },
+                }
+                settle_tasks().await;
+                let songs: &[&str] = if how == "own stop" {
+                    &["a1"]
+                } else {
+                    &["a0", "a1"]
+                };
+                assert_eq!(world.stored(ANN), [kept(None, songs)], "{how} {sticky:?}");
+                let slot = world.data.slots.open(ANN).await.unwrap();
+                let place = match slot.slot().map(|q| &q.at) {
+                    Some(Whereabouts::Parked { songs, .. }) => songs[0].at.map(|at| at.as_secs()),
+                    _ => panic!("not parked"),
+                };
+                drop(slot);
+                assert_eq!(place, (how != "own stop").then_some(87), "{how}");
+            }
+        }
+    }
+
+    /// A new queue started elsewhere leaves the song to play out.
+    #[tokio::test(start_paused = true)]
+    async fn a_new_queue_forgets_the_finishing_song() {
+        for names in [&["a0"][..], &["a0", "a1"]] {
+            let world = left(Sticky::Off, names).await;
+            song(&world, ANN, THERE, "x").await;
+            assert_eq!(playing(&world, HERE), at("a0", 60));
+            assert_eq!(world.titles(THERE), ["x"]);
+            assert_eq!(queues(&world).await, names.len());
+        }
+    }
+
+    /// And one started in the room where it plays takes it in.
+    #[tokio::test(start_paused = true)]
+    async fn a_new_queue_in_the_same_room_has_the_song_playing() {
+        let world = left(Sticky::Off, &["a0", "a1"]).await;
+        song(&world, ANN, HERE, "x").await;
+        let shown = mine::show(&world.data, ANN).await.unwrap();
+        assert_eq!(shown.queues().count(), 2);
+        bring(&world, THERE).await;
+        assert_eq!(world.titles(THERE), ["a0", "x"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn switching_away_forgets_it_and_drops_the_empty_queue() {
+        let mut world = world();
+        song(&world, ANN, THERE, "old").await;
+        mine::save(&world.data, ANN, actor()).await.unwrap();
+        mine::create(&world.data, ANN, None).await.unwrap();
+        song(&world, ANN, HERE, "a0").await;
+        world.room.holds(HERE, &[ANN]);
+        world.tick().await;
+        world.room.holds(HERE, &[]);
+        world.after(10).await;
+        world.after(120).await;
+        assert_eq!(queues(&world).await, 2);
+        let behind = {
+            let slot = world.data.slots.open(ANN).await.unwrap();
+            let id = slot.queues().nth(1).unwrap().id;
+            id
+        };
+        mine::switch(&world.data, ANN, actor(), &behind.to_string())
+            .await
+            .unwrap();
+        assert_eq!(queues(&world).await, 1);
+    }
+
+    /// The position of the songs last known changes all the time; the writes
+    /// don't.
+    #[tokio::test(start_paused = true)]
+    async fn the_place_of_the_playing_song_is_written_every_thirty_seconds_at_most() {
+        let mut world = world();
+        song(&world, ANN, HERE, "a0").await;
+        let id = world.entries(HERE)[0].id;
+        world.data.queues.fake_player(HERE).playable(id);
+        settle_tasks().await;
+        let saves = || world.store.saves.load(Ordering::SeqCst);
+        let before = saves();
+        for _ in 0..6 {
+            advance(secs(10)).await;
+            world.keeper.tick(Instant::now()).await;
+            settle_tasks().await;
+        }
+        let after = world.store.saves.load(Ordering::SeqCst);
+        assert!((1..=2).contains(&(after - before)), "{}", after - before);
+        // Nor do the owner's commands write a place that has moved a little.
+        for _ in 0..5 {
+            advance(secs(2)).await;
+            mine::show(&world.data, ANN).await.unwrap();
+            settle_tasks().await;
+        }
+        let shown = world.store.saves.load(Ordering::SeqCst);
+        assert!(shown - after <= 1, "{}", shown - after);
+        world.data.queues.get(HERE).set_paused(true);
+        world.after(60).await;
+        let paused = world.store.saves.load(Ordering::SeqCst);
+        for _ in 0..12 {
+            world.after(10).await;
+        }
+        assert_eq!(world.store.saves.load(Ordering::SeqCst), paused);
+    }
 }

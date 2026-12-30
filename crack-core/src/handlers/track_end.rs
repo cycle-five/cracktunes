@@ -192,7 +192,8 @@ impl TrackEndHandler {
     async fn settle_ended(&self, tracks: &[TrackEnded]) {
         // A walk-on theme is played beside the queue and never reaches this
         // listener: only the queue's own tracks end here.
-        for track in tracks {
+        // One that left with its owner's queue was neither skipped nor over.
+        for track in tracks.iter().filter(|track| !track.moved) {
             crack_metrics::track_ended(end_outcome(&track.ending.kind));
             if let Some((how, fate)) = track.match_fate() {
                 crack_metrics::matched_song_ended(how.via, how.grade, fate);
@@ -696,6 +697,7 @@ mod tests {
             },
             left: Left::Nothing,
             skipped_by,
+            moved: false,
         };
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -714,6 +716,11 @@ mod tests {
                         ended(pick, Some(asker)),
                         ended(pick, None),
                         ended(None, Some(asker)),
+                        // Taken with its owner's queue: counted nowhere.
+                        TrackEnded {
+                            moved: true,
+                            ..ended(pick, None)
+                        },
                     ])
                     .await;
             });
@@ -726,6 +733,10 @@ mod tests {
         };
         assert_eq!(count("quick_skip"), Some(1));
         assert_eq!(count("kept"), Some(1));
+        assert_eq!(
+            c.counter(names::TRACKS_ENDED, &[("outcome", "skipped")]),
+            Some(3)
+        );
     }
 
     /// `/stop` while the pick was still being chosen: there was no lookup to end.

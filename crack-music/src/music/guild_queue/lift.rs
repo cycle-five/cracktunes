@@ -6,7 +6,9 @@ use crate::{
     music::{
         audit::Actor,
         held::held_of,
+        pick_up::{resume_point, PickUp},
         player::{PlayLink, PlaySource},
+        policy::Playing,
         queue::new_track,
         turn::Turn,
         view::{QueueEntry, Requester, Standing},
@@ -15,7 +17,7 @@ use crate::{
 };
 use crack_types::QueryType;
 use serenity::all::{ChannelId, UserId};
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 use uuid::Uuid;
 
 /// The songs of one person taken or copied from a queue.
@@ -26,6 +28,8 @@ pub struct Lifted {
     /// How many could not be brought back elsewhere, having no lasting link or
     /// nothing to look up; they stayed as they were.
     pub stayed: usize,
+    /// The owner's playing entry, left to finish: see [`Playing::Finishes`].
+    pub finishing: Option<Uuid>,
 }
 
 /// What putting songs into a queue made.
@@ -35,6 +39,8 @@ pub struct PutDown {
     pub ready: usize,
     /// The places held for the others, each with what to look up for it.
     pub loading: Vec<(Reservation, QueryType)>,
+    /// How many were playing there already, and are the owner's again.
+    pub kept: usize,
 }
 
 impl Item {
@@ -84,6 +90,33 @@ impl State {
             .collect()
     }
 
+    /// The entry the player has, when `owner` asked for it.
+    fn playing_of(&self, owner: UserId) -> Option<&Item> {
+        let front = self.entries.front()?;
+        let theirs = front.entry.requester == Some(Requester::User(owner));
+        (theirs && self.playing == Some(front.entry.id)).then_some(front)
+    }
+
+    /// The playing `item` as a song to take elsewhere, from where it is to
+    /// pick up. `None`: it has no lasting link, or only seconds are left.
+    fn picked_up(&self, item: &Item) -> Option<SavedSong> {
+        let song = item.song()?;
+        let clock = self.clock.as_ref().filter(|c| c.id == item.entry.id);
+        let position = clock.map_or(Duration::ZERO, |c| c.position(self.looping));
+        let at = match resume_point(position, item.entry.duration()) {
+            PickUp::Over => return None,
+            PickUp::FromTheTop => None,
+            PickUp::At(at) => Some(at),
+        };
+        Some(SavedSong { at, ..song })
+    }
+
+    /// The playing song of `owner`'s own, as [`Self::picked_up`] has it.
+    fn own_picked_up(&self, owner: UserId) -> Option<SavedSong> {
+        let item = self.playing_of(owner).filter(|item| is_own(item, owner))?;
+        self.picked_up(item)
+    }
+
     /// Where `owner`'s waiting entries are stored, in play order: all they
     /// asked for but the one that is playing.
     fn waiting_of(&self, owner: UserId) -> Vec<usize> {
@@ -115,11 +148,27 @@ fn owners_in(st: &State) -> Vec<UserId> {
 }
 
 impl GuildQueue {
-    /// Take `owner`'s own waiting songs out; also the entries that left.
-    pub(crate) fn lift(&self, owner: UserId) -> (Lifted, Vec<QueueEntry>) {
+    /// Take `owner`'s own songs out, the playing one first as `playing` says;
+    /// also the entries that left.
+    pub(crate) fn lift(&self, owner: UserId, playing: Playing) -> (Lifted, Vec<QueueEntry>) {
         let mut st = self.st();
         let mut lifted = Lifted::default();
         let mut gone = Vec::new();
+        if let Some(item) = st.playing_of(owner).filter(|i| is_own(i, owner)) {
+            match (playing, item.song()) {
+                (Playing::Finishes, Some(_)) => lifted.finishing = Some(item.entry.id),
+                (Playing::Finishes, None) => {},
+                (Playing::Comes | Playing::Saved, None) => lifted.stayed += 1,
+                (Playing::Comes | Playing::Saved, Some(_)) => {
+                    if let Some(song) = st.picked_up(item) {
+                        lifted.songs.push(song);
+                        gone.push(item.entry.clone());
+                    }
+                },
+            }
+        }
+        let taken_playing = gone.first().map(|entry| entry.id);
+        st.moved_away.extend(taken_playing);
         for at in st.waiting_of(owner) {
             let item = &st.entries[at];
             if item.entry.standing != Standing::Own {
@@ -134,8 +183,99 @@ impl GuildQueue {
             }
         }
         st.mark_moved(&gone);
-        self.take_waiting(&mut st, &gone);
+        self.take_listed(&mut st, &gone);
         (lifted, gone)
+    }
+
+    /// Whether the player has the entry `id`.
+    pub(crate) fn is_playing(&self, id: Uuid) -> bool {
+        self.st().playing == Some(id)
+    }
+
+    /// Who asked for what is playing, whatever its standing.
+    pub(crate) fn playing_requester(&self) -> Option<UserId> {
+        let st = self.st();
+        let front = st
+            .entries
+            .front()
+            .filter(|i| st.playing == Some(i.entry.id))?;
+        match front.entry.requester {
+            Some(Requester::User(user)) => Some(user),
+            _ => None,
+        }
+    }
+
+    /// The song of `owner`'s that is playing and would go with their queue:
+    /// the entry `finishing` if given, whatever its standing, else one of
+    /// their own.
+    pub(crate) fn playing_song(&self, owner: UserId, finishing: Option<Uuid>) -> Option<SavedSong> {
+        let st = self.st();
+        match finishing {
+            None => st.own_picked_up(owner),
+            Some(id) => {
+                let item = st.playing_of(owner).filter(|i| i.entry.id == id)?;
+                st.picked_up(item)
+            },
+        }
+    }
+
+    /// Fetch the playing entry `id` of `owner`'s: their own is taken out, and
+    /// also returned; an image of it plays on. `None`: it is not playing, or
+    /// only seconds are left of it.
+    pub(crate) fn fetch_playing(
+        &self,
+        owner: UserId,
+        id: Uuid,
+    ) -> Option<(SavedSong, Option<QueueEntry>)> {
+        let mut st = self.st();
+        let item = st.playing_of(owner).filter(|i| i.entry.id == id)?;
+        let song = st.picked_up(item)?;
+        let gone = is_own(item, owner).then(|| item.entry.clone());
+        if let Some(entry) = &gone {
+            st.moved_away.insert(entry.id);
+            self.take_listed(&mut st, std::slice::from_ref(entry));
+        }
+        Some((song, gone))
+    }
+
+    /// Make what is playing `owner`'s own again, if it is theirs and `is`
+    /// says so of its entry. Returns it, and whether it was an image.
+    fn reclaim_if(&self, owner: UserId, is: impl Fn(&Item) -> bool) -> Option<(QueueEntry, bool)> {
+        let mut st = self.st();
+        let id = st.playing_of(owner).filter(|item| is(item))?.entry.id;
+        let front = st.entries.front_mut().filter(|i| i.entry.id == id)?;
+        let image = matches!(front.entry.standing, Standing::Image { .. });
+        front.entry.standing = Standing::Own;
+        Some((front.entry.clone(), image))
+    }
+
+    /// [`Self::reclaim_if`] for the entry `id`.
+    pub(crate) fn reclaim_entry(&self, owner: UserId, id: Uuid) -> Option<(QueueEntry, bool)> {
+        self.reclaim_if(owner, |item| item.entry.id == id)
+    }
+
+    /// [`Self::reclaim_if`] for an image of `song`.
+    pub(crate) fn reclaim_image(
+        &self,
+        owner: UserId,
+        song: &SavedSong,
+    ) -> Option<(QueueEntry, bool)> {
+        self.reclaim_if(owner, |item| {
+            matches!(item.entry.standing, Standing::Image { .. })
+                && song.link.is_some()
+                && item.song().is_some_and(|it| it.link == song.link)
+        })
+    }
+
+    /// What the waiting songs of `owner`'s loose image are.
+    pub(crate) fn loose_image_songs(&self, owner: UserId) -> Vec<SavedSong> {
+        let st = self.st();
+        st.waiting_of(owner)
+            .into_iter()
+            .map(|at| &st.entries[at])
+            .filter(|item| item.entry.standing == (Standing::Image { locked: false }))
+            .filter_map(Item::kept)
+            .collect()
     }
 
     /// Whoever has songs of their own here.
@@ -157,7 +297,18 @@ impl GuildQueue {
             room,
             saved: HashSet::new(),
         });
-        owners_in(&st)
+        let mut owners = owners_in(&st);
+        // Their shelf may be remembering it, though it is an image here.
+        let front = st
+            .entries
+            .front()
+            .filter(|i| st.playing == Some(i.entry.id));
+        if let Some(Requester::User(user)) = front.and_then(|i| i.entry.requester) {
+            if !owners.contains(&user) {
+                owners.push(user);
+            }
+        }
+        owners
     }
 
     /// How this list was dropped; `None` while it is its server's.
@@ -197,6 +348,14 @@ impl GuildQueue {
         }
         let mut lifted = Lifted::default();
         let mut gone = Vec::new();
+        if let Some(item) = st.playing_of(owner).filter(|i| is_own(i, owner)) {
+            if let Some(song) = st.picked_up(item) {
+                lifted.songs.push(song);
+                gone.push(item.entry.clone());
+            } else if item.song().is_none() {
+                lifted.stayed += 1;
+            }
+        }
         for at in st.waiting_of(owner) {
             let item = &st.entries[at];
             if item.entry.standing != Standing::Own {
@@ -218,7 +377,8 @@ impl GuildQueue {
     }
 
     /// `owner`'s own songs here. `None`: none of them waits, loads or plays.
-    /// Else those waiting that could be taken elsewhere, in play order.
+    /// Else those that could be taken elsewhere, the playing one first, then
+    /// those waiting in play order.
     pub(crate) fn own_songs(&self, owner: UserId) -> Option<Vec<SavedSong>> {
         let st = self.st();
         let own = |item: &Item| is_own(item, owner);
@@ -226,17 +386,19 @@ impl GuildQueue {
             return None;
         }
         let waiting = st.waiting_of(owner).into_iter().map(|at| &st.entries[at]);
-        Some(
-            waiting
-                .filter(|item| own(item))
-                .filter_map(Item::song)
-                .collect(),
-        )
+        let waiting = waiting.filter(|item| own(item)).filter_map(Item::song);
+        Some(st.own_picked_up(owner).into_iter().chain(waiting).collect())
     }
 
-    /// Mark what [`Self::lift`] would take as an image, and give every entry
-    /// of `owner`'s image the newer lock; also the entries that changed.
-    pub(crate) fn copy(&self, owner: UserId, locked: bool) -> (Lifted, Vec<QueueEntry>) {
+    /// Mark what [`Self::lift`] would take as an image, the one playing on
+    /// included, and give every entry of `owner`'s image the newer lock; also
+    /// the entries that changed.
+    pub(crate) fn copy(
+        &self,
+        owner: UserId,
+        locked: bool,
+        playing: Playing,
+    ) -> (Lifted, Vec<QueueEntry>) {
         let mut st = self.st();
         let image = Standing::Image { locked };
         let mut copied = Lifted::default();
@@ -246,6 +408,29 @@ impl GuildQueue {
             if theirs && item.entry.standing == (Standing::Image { locked: !locked }) {
                 item.entry.standing = image;
                 marked.push(item.entry.clone());
+            }
+        }
+        if let Some(item) = st.playing_of(owner).filter(|i| is_own(i, owner)) {
+            let mark = match (playing, item.song()) {
+                (Playing::Finishes, Some(_)) => {
+                    copied.finishing = Some(item.entry.id);
+                    true
+                },
+                (Playing::Finishes, None) => false,
+                (Playing::Comes | Playing::Saved, None) => {
+                    copied.stayed += 1;
+                    false
+                },
+                (Playing::Comes | Playing::Saved, Some(_)) => {
+                    let song = st.picked_up(item);
+                    let came = song.is_some();
+                    copied.songs.extend(song);
+                    came
+                },
+            };
+            if let Some(front) = st.entries.front_mut().filter(|_| mark) {
+                front.entry.standing = image;
+                marked.push(front.entry.clone());
             }
         }
         for at in st.waiting_of(owner) {
@@ -294,7 +479,7 @@ impl GuildQueue {
         if moved {
             st.mark_moved(&gone);
         }
-        self.take_waiting(&mut st, &gone);
+        self.take_listed(&mut st, &gone);
         gone
     }
 
@@ -303,7 +488,7 @@ impl GuildQueue {
     pub(crate) fn end_loose_image(&self, owner: UserId) -> Vec<QueueEntry> {
         let mut st = self.st();
         let gone = st.image_of(owner, |locked| !locked);
-        self.take_waiting(&mut st, &gone);
+        self.take_listed(&mut st, &gone);
         gone
     }
 
@@ -312,10 +497,11 @@ impl GuildQueue {
         !self.st().image_of(owner, |locked| !locked).is_empty()
     }
 
-    /// Remove `gone`, none of them playing, given in play order.
-    fn take_waiting(&self, st: &mut State, gone: &[QueueEntry]) {
-        // Latest first: a loading front goes last, and what follows it is
-        // chosen from what stays.
+    /// Remove `gone`, given in play order.
+    fn take_listed(&self, st: &mut State, gone: &[QueueEntry]) {
+        let mut stop = None;
+        // Latest first: the front goes last, and what follows it is chosen
+        // from what stays.
         for entry in gone.iter().rev() {
             let Some(at) = st.entries.iter().position(|i| i.entry.id == entry.id) else {
                 continue;
@@ -323,10 +509,12 @@ impl GuildQueue {
             if at == 0 {
                 st.sync_turns();
             }
-            self.take_out_with(st, at, false, false);
+            if let Some((_, stopped)) = self.take_out_with(st, at, false, false) {
+                stop = stop.or(stopped);
+            }
         }
         st.sync_turns();
-        self.reconcile(st, None);
+        self.reconcile(st, stop);
     }
 
     /// Queue `songs` on `turn`, in one block at the back that plays in
@@ -417,6 +605,7 @@ mod tests {
             ops::{self, test_support::*, Filled, OpRefused, Target},
             play_order::PlayMode,
             player::{FakeCall, PlayLink, PlaySource},
+            policy::Playing,
             queue::{self, new_track, QueuedTrack},
             view::{QueueEntry, Requester, Standing},
             MusicData, QueueGuard,
@@ -533,23 +722,23 @@ mod tests {
         let turn = turn(Requester::User(ANN));
         let place = ops::reserve(&g, &turn, held_of(&bare), Place::Back).await;
 
-        let copied = queue::copy(&g, ANN, true).await;
+        let copied = queue::copy(&g, ANN, true, Playing::Comes).await;
         assert_eq!((copied.songs.len(), copied.stayed), (0, 1));
-        let lifted = queue::lift(&g, ANN).await;
+        let lifted = queue::lift(&g, ANN, Playing::Comes).await;
         assert_eq!((lifted.songs.len(), lifted.stayed), (0, 1));
         assert!(data.queues.get(GUILD).is_pending(place.id()));
         assert_eq!(entries(&data)[1].standing, Standing::Own);
     }
 
     #[tokio::test]
-    async fn lift_takes_the_owners_own_waiting_songs_and_the_current_one_plays_on() {
+    async fn lift_takes_the_owners_own_songs_and_leaves_one_that_is_to_finish() {
         for mode in MODES {
             let (data, mut rx, ids) = mixed(mode).await;
             let g = guard(&data).await;
-            let lifted = queue::lift(&g, ANN).await;
+            let lifted = queue::lift(&g, ANN, Playing::Finishes).await;
             assert_eq!(song_titles(&lifted.songs), ["a1"], "{mode}");
             assert_eq!(lifted.songs[0].metadata().source_url, Some(link("a1")));
-            assert_eq!(lifted.stayed, 0);
+            assert_eq!((lifted.stayed, lifted.finishing), (0, Some(ids[0])));
             assert_eq!(titles(&data), ["a0", "b0", "a2", "b1"], "{mode}");
             assert_eq!(played(&data).await, [ids[0]], "{mode}");
             assert!(!stopped(&data).await);
@@ -559,8 +748,16 @@ mod tests {
             };
             assert_eq!((*owner, tracks.len()), (ANN, 1));
             // Nothing left to take, so nothing is said.
-            assert!(queue::lift(&g, ANN).await.songs.is_empty());
+            assert!(queue::lift(&g, ANN, Playing::Finishes)
+                .await
+                .songs
+                .is_empty());
             assert!(recorded(&mut rx).is_empty());
+            // The playing one, when it comes: the room goes on.
+            let lifted = queue::lift(&g, ANN, Playing::Comes).await;
+            assert_eq!(song_titles(&lifted.songs), ["a0"], "{mode}");
+            assert_eq!(titles(&data), ["b0", "a2", "b1"], "{mode}");
+            assert!(stopped(&data).await);
         }
     }
 
@@ -577,7 +774,7 @@ mod tests {
         // and played after it.
         queue::move_track(&g, 2, 3).await;
         assert_eq!(titles(&data), ["c0", "b1", "y", "x", "b2"]);
-        let lifted = queue::lift(&g, ANN).await;
+        let lifted = queue::lift(&g, ANN, Playing::Comes).await;
         assert_eq!(song_titles(&lifted.songs), ["y", "x"]);
         assert_eq!(titles(&data), ["c0", "b1", "b2"]);
     }
@@ -594,9 +791,14 @@ mod tests {
             queue::move_track(&g, 2, 1).await;
             let q = data.queues.get(GUILD);
             assert_eq!(q.block_of(a), q.block_of(entries(&data)[2].id), "{mode}");
-            assert_eq!(song_titles(&queue::lift(&g, ANN).await.songs), ["a1"]);
+            assert_eq!(
+                song_titles(&queue::lift(&g, ANN, Playing::Comes).await.songs),
+                ["a1"]
+            );
             assert_eq!(titles(&data), ["b0", "b1"]);
-            assert!(queue::lift(&g, BOB).await.songs.len() == 1, "{mode}");
+            // His playing song and the one waiting.
+            let bobs = queue::lift(&g, BOB, Playing::Comes).await;
+            assert_eq!(song_titles(&bobs.songs), ["b0", "b1"], "{mode}");
         }
     }
 
@@ -607,7 +809,7 @@ mod tests {
             let g = guard(&data).await;
             add(&g, BOB, "b0").await;
             let place = hold(&g, ANN, "creep").await;
-            let lifted = queue::lift(&g, ANN).await;
+            let lifted = queue::lift(&g, ANN, Playing::Comes).await;
             drop(g);
             assert!(matches!(
                 lifted.songs[0].query(),
@@ -627,7 +829,11 @@ mod tests {
             let ann = hold(&g, ANN, "first").await;
             let bob = hold(&g, BOB, "second").await;
             assert_eq!(played(&data).await, Vec::<Uuid>::new());
-            assert_eq!(queue::lift(&g, ANN).await.songs.len(), 1, "{mode}");
+            assert_eq!(
+                queue::lift(&g, ANN, Playing::Comes).await.songs.len(),
+                1,
+                "{mode}"
+            );
             assert_eq!(entries(&data).len(), 1);
             drop(g);
             let id = bob.id();
@@ -659,7 +865,7 @@ mod tests {
             let b = add(&g, BOB, "b0").await;
             // A ready song takes the front from a loading one of another block.
             assert_eq!(played(&data).await, [b], "{mode}");
-            assert_eq!(queue::lift(&g, ANN).await.songs.len(), 1);
+            assert_eq!(queue::lift(&g, ANN, Playing::Comes).await.songs.len(), 1);
             assert_eq!(titles(&data), ["b0"]);
         }
     }
@@ -689,7 +895,7 @@ mod tests {
         .await;
         // Nothing is known of what was asked for.
         let _place = ops::reserve(&g, &turn(Requester::User(ANN)), "?".into(), Place::Back).await;
-        let lifted = queue::lift(&g, ANN).await;
+        let lifted = queue::lift(&g, ANN, Playing::Comes).await;
         assert_eq!(lifted.stayed, 2);
         assert_eq!(song_titles(&lifted.songs), ["gated"]);
         assert_eq!(lifted.songs[0].metadata().source_url, Some(link("gated")));
@@ -708,7 +914,7 @@ mod tests {
             add(&g, BOB, title).await;
         }
         add(&g, cat, "c0").await;
-        let _ = queue::lift(&g, BOB).await;
+        let _ = queue::lift(&g, BOB, Playing::Comes).await;
         assert_eq!(titles(&data), ["a0", "c0", "a1"]);
         let blocks = data.queues.get(GUILD).blocks();
         assert!(blocks.iter().all(|b| b.owner != Requester::User(BOB)));
@@ -725,8 +931,8 @@ mod tests {
             let g = guard(&data).await;
             let place = hold(&g, ANN, "later").await;
             recorded(&mut rx);
-            let copied = queue::copy(&g, ANN, false).await;
-            assert_eq!(song_titles(&copied.songs), ["a1", "later"], "{mode}");
+            let copied = queue::copy(&g, ANN, false, Playing::Comes).await;
+            assert_eq!(song_titles(&copied.songs), ["a0", "a1", "later"], "{mode}");
             assert_eq!(titles(&data)[..5], before[..], "{mode}");
             let image = Standing::Image { locked: false };
             let standing = |data: &MusicData, id| {
@@ -735,27 +941,27 @@ mod tests {
                     .find(|e| e.id == id)
                     .map(|e| (e.standing, e.pending))
             };
-            assert_eq!(standing(&data, ids[0]), Some((Standing::Own, false)));
+            assert_eq!(standing(&data, ids[0]), Some((image, false)));
             assert_eq!(standing(&data, ids[2]), Some((image, false)));
             assert_eq!(standing(&data, ids[3]), Some((Standing::Bought, false)));
             assert_eq!(standing(&data, ids[1]), Some((Standing::Own, false)));
             assert_eq!(standing(&data, place.id()), Some((image, true)));
             assert!(matches!(
                 recorded(&mut rx).as_slice(),
-                [Action::Image { locked: false, tracks, .. }] if tracks.len() == 2
+                [Action::Image { locked: false, tracks, .. }] if tracks.len() == 3
             ));
             assert_eq!(played(&data).await, [ids[0]]);
             assert!(!stopped(&data).await);
 
             // More songs, and the newer lock holds for all of the image.
             let more = add(&g, ANN, "a3").await;
-            let copied = queue::copy(&g, ANN, true).await;
+            let copied = queue::copy(&g, ANN, true, Playing::Comes).await;
             assert_eq!(song_titles(&copied.songs), ["a3"], "{mode}");
             let locked = Standing::Image { locked: true };
             for id in [ids[2], place.id(), more] {
                 assert_eq!(standing(&data, id).map(|s| s.0), Some(locked), "{mode}");
             }
-            assert!(queue::lift(&g, ANN).await.songs.is_empty());
+            assert!(queue::lift(&g, ANN, Playing::Comes).await.songs.is_empty());
 
             // A loading copy resolves where it is, and is still the image's.
             drop(g);
@@ -772,8 +978,8 @@ mod tests {
             let (data, mut rx, ids) = mixed(mode).await;
             let g = guard(&data).await;
             let place = hold(&g, ANN, "later").await;
-            let _ = queue::copy(&g, ANN, true).await;
-            let _ = queue::copy(&g, BOB, true).await;
+            let _ = queue::copy(&g, ANN, true, Playing::Comes).await;
+            let _ = queue::copy(&g, BOB, true, Playing::Comes).await;
             // The playing song is part of it too, and plays on.
             data.queues
                 .get(GUILD)
@@ -804,14 +1010,14 @@ mod tests {
             add(&g, ANN, "a1").await;
             let b = add(&g, BOB, "b1").await;
             if end {
-                let _ = queue::copy(&g, ANN, false).await;
+                let _ = queue::copy(&g, ANN, false, Playing::Comes).await;
             }
             data.queues.get(GUILD).settled().await;
             fake_player(&data).clear_calls();
             if end {
                 assert_eq!(queue::end_image(&g, ANN).await, 1);
             } else {
-                assert_eq!(queue::lift(&g, ANN).await.songs.len(), 1);
+                assert_eq!(queue::lift(&g, ANN, Playing::Comes).await.songs.len(), 1);
             }
             data.queues.get(GUILD).settled().await;
             assert_eq!(
@@ -835,7 +1041,7 @@ mod tests {
                 &linked(&["a1", "a2", "a3"]),
             )
             .await;
-            let _ = queue::copy(&g, ANN, false).await;
+            let _ = queue::copy(&g, ANN, false, Playing::Comes).await;
             let ids: Vec<Uuid> = entries(&data).iter().map(|e| e.id).collect();
             let mut orders = std::collections::HashSet::new();
             for _ in 0..200 {
@@ -864,7 +1070,7 @@ mod tests {
         )
         .await;
         add(&g, ANN, "a1").await;
-        let copied = queue::copy(&g, ANN, true).await;
+        let copied = queue::copy(&g, ANN, true, Playing::Comes).await;
         assert_eq!(
             (song_titles(&copied.songs), copied.stayed),
             (vec!["a1".to_owned()], 1)
@@ -883,7 +1089,10 @@ mod tests {
             .get(GUILD)
             .set_standing(a, Standing::Image { locked: false });
         recorded(&mut rx);
-        assert!(queue::copy(&g, ANN, true).await.songs.is_empty());
+        assert!(queue::copy(&g, ANN, true, Playing::Comes)
+            .await
+            .songs
+            .is_empty());
         assert_eq!(entries(&data)[0].standing, Standing::Image { locked: true });
         assert!(matches!(
             recorded(&mut rx).as_slice(),
@@ -984,7 +1193,7 @@ mod tests {
             ));
             assert_eq!(played(&data).await, [b]);
             // Lifting it again takes what was put down, loading or not.
-            assert_eq!(queue::lift(&g, ANN).await.songs.len(), 4);
+            assert_eq!(queue::lift(&g, ANN, Playing::Comes).await.songs.len(), 4);
         }
     }
 
@@ -1031,7 +1240,7 @@ mod tests {
         ] {
             ids.push(add(&g, who, title).await);
         }
-        let _ = queue::copy(&g, ANN, true).await;
+        let _ = queue::copy(&g, ANN, true, Playing::Comes).await;
         (data, ids)
     }
 
@@ -1128,7 +1337,7 @@ mod tests {
         assert_eq!((put.ready, put.loading.len()), (1, 1));
         let places: Vec<_> = entries(&data).iter().map(|e| e.start_at).collect();
         assert_eq!(places, [None, at, at]);
-        let lifted = queue::lift(&g, ANN).await;
+        let lifted = queue::lift(&g, ANN, Playing::Comes).await;
         let places: Vec<_> = lifted.songs.iter().map(|s| s.at).collect();
         assert_eq!(places, [at, at]);
     }

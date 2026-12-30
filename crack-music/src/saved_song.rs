@@ -90,6 +90,12 @@ impl SavedSong {
         })
     }
 
+    /// Whether this and `other` are one song, wherever each would start.
+    #[must_use]
+    pub(crate) fn same_song(&self, other: &Self) -> bool {
+        (&self.link, &self.title) == (&other.link, &other.title)
+    }
+
     /// A link with a title is queued as it is, with nothing to look up. A
     /// title alone is words someone typed, searched for as typed.
     /// `None`: the row holds neither a link nor a title.

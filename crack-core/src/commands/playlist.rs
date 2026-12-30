@@ -676,6 +676,11 @@ fn song_lines(songs: &[SavedSong]) -> String {
 }
 
 pub(crate) fn song_line(n: usize, song: &SavedSong) -> String {
+    format!("`{n}.` {}", song_text(song))
+}
+
+/// A song's title, linked where it can be, and its length.
+pub(crate) fn song_text(song: &SavedSong) -> String {
     let label = TrackLabel::from_metadata(&song.metadata());
     let title = label.title_text(INLINE_TITLE_MAX);
     let title = match http_url(label.url.as_deref()) {
@@ -685,7 +690,7 @@ pub(crate) fn song_line(n: usize, song: &SavedSong) -> String {
     let length = duration_text(label.duration)
         .map(|length| format!(" `{length}`"))
         .unwrap_or_default();
-    format!("`{n}.` {title}{length}")
+    format!("{title}{length}")
 }
 
 /// The songs of a query that needs no lookup. `typed` is what was asked for.

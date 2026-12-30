@@ -28,7 +28,7 @@ use crate::music::queue::{self, enqueue_saved_runs, SavedRun};
 use crate::music::PlaybackOwner;
 use crate::Data;
 use crack_music::music::homecoming::{self, Goes, Was};
-use crack_music::music::pick_up::{resume_point, PickUp};
+use crack_music::music::pick_up::{resume_point, PickUp, REWIND};
 use crack_music::music::shelf::{InSlot, Slots};
 use crack_music::music::turn::Turn;
 use crack_music::music::view::{BlockView, Playback, QueueEntry, Requester, SeekOutcome, Standing};
@@ -75,6 +75,7 @@ pub(crate) fn keep(entry: QueueEntry) -> Option<SnapshotTrack> {
     }
     let requester = entry.requester_id().map(|u| u.get() as i64);
     let standing = entry.standing;
+    let start_at_ms = entry.start_at.map(|at| at.as_millis() as i64);
     let meta = entry.meta?;
     let url = meta.source_url.filter(|u| !u.is_empty())?;
     Some(SnapshotTrack {
@@ -90,7 +91,7 @@ pub(crate) fn keep(entry: QueueEntry) -> Option<SnapshotTrack> {
         standing,
         queue: None,
         note: QueueNote::Unsaid,
-        playing: false,
+        start_at_ms,
     })
 }
 
@@ -177,11 +178,9 @@ pub(crate) async fn snapshot_call(
     let per_entry: Vec<_> = view
         .entries
         .into_iter()
-        .enumerate()
-        .map(|(at, e)| {
+        .map(|e| {
             let block = block_of(e.id);
             let mut row = keep(e)?;
-            row.playing = at == 0;
             note_queue(&data.slots, guild, lease.is_some(), &mut row);
             Some(match block {
                 Some(block) => in_block(row, block),
@@ -323,8 +322,16 @@ fn run_of(t: &SnapshotTrack) -> SavedRun {
     SavedRun {
         saved_block: t.block,
         label,
-        tracks: vec![(resolved(t), turn_of(t))],
+        tracks: vec![track_of(t)],
     }
+}
+
+/// `t` as a run holds it.
+fn track_of(t: &SnapshotTrack) -> (ResolvedTrack<'static>, Turn, Option<Duration>) {
+    let start_at = t
+        .start_at_ms
+        .map(|ms| Duration::from_millis(ms.max(0) as u64));
+    (resolved(t), turn_of(t), start_at)
 }
 
 /// The turn `t` goes back on: its block's owner, else its requester.
@@ -343,7 +350,7 @@ fn runs_of(tracks: &[SnapshotTrack]) -> Vec<SavedRun> {
     for t in tracks {
         match runs.last_mut() {
             Some(last) if t.block.is_some() && last.saved_block == t.block => {
-                last.tracks.push((resolved(t), turn_of(t)));
+                last.tracks.push(track_of(t));
             },
             _ => runs.push(run_of(t)),
         }
@@ -351,39 +358,36 @@ fn runs_of(tracks: &[SnapshotTrack]) -> Vec<SavedRun> {
     runs
 }
 
-/// What `rows` say of each requester's waiting songs, or of the playing one
-/// when that is all they have.
+/// What `rows` say of each requester's songs.
 fn claims(rows: &[SnapshotTrack]) -> Vec<(UserId, Was)> {
-    let mut claims: HashMap<UserId, (bool, Was)> = HashMap::new();
+    let mut claims: HashMap<UserId, Was> = HashMap::new();
     for row in rows {
         let Some(owner) = own_of(row) else {
             continue;
         };
-        let was = match (row.queue, row.note) {
+        claims.entry(owner).or_insert(match (row.queue, row.note) {
             (Some(id), _) => Was::Queue(id),
             (None, QueueNote::Unsaid) => Was::Unsaid,
             (None, QueueNote::Unknown) => Was::Unknown,
             (None, QueueNote::Beside) => Was::Beside,
-        };
-        let claim = claims.entry(owner).or_insert((row.playing, was));
-        if claim.0 && !row.playing {
-            *claim = (false, was);
-        }
+        });
     }
-    claims
-        .into_iter()
-        .map(|(owner, (_, was))| (owner, was))
-        .collect()
+    claims.into_iter().collect()
 }
 
-/// The rows that go back into the list, each as it goes: the playing song
-/// always, and another of someone's own as `goes` says.
+/// What `goes` says of the one whose own song `row` is.
+fn goes_of(row: &SnapshotTrack, goes: &HashMap<UserId, Goes>) -> Option<Goes> {
+    own_of(row).and_then(|owner| goes.get(&owner).copied())
+}
+
+/// The rows that go back into the list, each as it goes: someone's own as
+/// `goes` says, the playing one like the others.
 fn returning(rows: &[SnapshotTrack], goes: &HashMap<UserId, Goes>) -> Vec<SnapshotTrack> {
     rows.iter()
         .filter_map(|row| {
             let mut row = row.clone();
-            match own_of(&row).and_then(|owner| goes.get(&owner)) {
-                Some(Goes::Not) if !row.playing => return None,
+            match goes_of(&row, goes) {
+                Some(Goes::Not) => return None,
                 Some(Goes::Image) => row.standing = Standing::Image { locked: false },
                 _ => {},
             }
@@ -430,6 +434,9 @@ where
         .map(|&(owner, was)| (owner, homecoming.goes(&guard, owner, was)))
         .collect();
     let tracks = returning(&snapshot.tracks, &goes);
+    // The place and the repeat are the first row's: not the next one's.
+    let first = snapshot.tracks.first();
+    let first_back = first.is_some_and(|row| goes_of(row, &goes) != Some(Goes::Not));
     let http = data.http_client.clone();
     // Saved block id -> the block made here for it.
     let mut live = HashMap::new();
@@ -437,9 +444,15 @@ where
         let current =
             enqueue_saved_runs(&guard, vec![run_of(first)], &mut live, http.clone()).await;
         let position = Duration::from_millis(snapshot.position_ms.max(0) as u64);
-        if let Some(entry) = current.entries.first() {
+        if let Some(entry) = current.entries.first().filter(|_| first_back) {
             let id = entry.id;
-            if let PickUp::At(to) = resume_point(position, entry.duration()) {
+            let to = match resume_point(position, entry.duration()) {
+                PickUp::At(to) => Some(to),
+                // Nearly done is not played again from the top.
+                PickUp::Over => Some(position.saturating_sub(REWIND)),
+                PickUp::FromTheTop => None,
+            };
+            if let Some(to) = to {
                 if seek(id, to).await == SeekOutcome::Failed {
                     tracing::warn!("queue: resuming at {to:?} failed; playing from the top");
                     // songbird may not have removed it yet; either way, it goes.
@@ -454,7 +467,7 @@ where
         enqueue_saved_runs(&guard, runs_of(rest), &mut live, http).await;
     }
     homecoming.done(&guard);
-    if snapshot.looping && !tracks.is_empty() {
+    if snapshot.looping && first_back && !tracks.is_empty() {
         if let Err(e) = repeat_on(&guard, Some(true)).await {
             tracing::warn!("queue: restoring repeat in {guild} failed: {e:?}");
         }
@@ -761,7 +774,7 @@ mod tests {
                         standing: Standing::Own,
                         queue: None,
                         note: QueueNote::Unsaid,
-                        playing: true,
+                        start_at_ms: None,
                     },
                     SnapshotTrack {
                         url: "https://www.youtube.com/watch?v=b".into(),
@@ -777,7 +790,7 @@ mod tests {
                         standing: Standing::House,
                         queue: None,
                         note: QueueNote::Unsaid,
-                        playing: false,
+                        start_at_ms: None,
                     },
                 ]
             );
@@ -932,7 +945,7 @@ mod tests {
             standing: Standing::Own,
             queue: None,
             note: QueueNote::Unsaid,
-            playing: false,
+            start_at_ms: None,
         }
     }
 
@@ -974,7 +987,7 @@ mod tests {
                 standing: Standing::Own,
                 queue: None,
                 note: QueueNote::Unsaid,
-                playing: false,
+                start_at_ms: None,
             })
         );
     }
@@ -1066,7 +1079,7 @@ mod tests {
             standing: Standing::Own,
             queue: None,
             note: QueueNote::Unsaid,
-            playing: false,
+            start_at_ms: None,
         }
     }
 
@@ -1172,21 +1185,27 @@ mod tests {
         assert_eq!(*asked.lock().unwrap(), Some(Duration::from_millis(2_000)));
     }
 
-    /// A live stream has no length, and a song with seconds left no place.
+    /// A live stream has no length. A song with seconds left is picked up
+    /// where it was, not played whole again.
     #[tokio::test]
-    async fn no_seek_without_a_length_or_with_seconds_left() {
-        for (length, position_ms) in [(None, 61_000), (Some(200), 195_000)] {
+    async fn a_stream_is_not_sought_and_a_song_nearly_done_is_picked_up() {
+        for (length, position_ms, sought) in [
+            (None, 61_000, None),
+            (Some(200), 195_000, Some(192_000)),
+            (Some(200), 4_000, None),
+        ] {
             let (data, _rx) = data_with_audit();
             let mut snapshot = snap(position_ms, false, false, false);
             snapshot.tracks[0].duration_secs = length;
-            let asked = std::sync::Mutex::new(false);
-            restore(&data, GUILD, &snapshot, |_, _| {
-                *asked.lock().unwrap() = true;
+            let asked = std::sync::Mutex::new(None);
+            restore(&data, GUILD, &snapshot, |_, to| {
+                *asked.lock().unwrap() = Some(to);
                 async { SeekOutcome::Done }
             })
             .await
             .unwrap();
-            assert!(!*asked.lock().unwrap(), "{length:?}");
+            let want = sought.map(Duration::from_millis);
+            assert_eq!(*asked.lock().unwrap(), want, "{length:?} {position_ms}");
             assert_eq!(now_queued(&data).await.len(), 3);
         }
     }

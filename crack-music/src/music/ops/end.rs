@@ -3,6 +3,7 @@ use super::{begin, Done, OpCx, OpRefused, QueueGuard, Settle};
 use crate::music::{
     disconnect::disconnect,
     door::{self, Saved},
+    policy::Playing,
     queue::stop_queue_saved,
     MusicData,
 };
@@ -46,7 +47,8 @@ pub async fn stop(cx: &OpCx) -> Result<Done<Stopped>, OpRefused> {
         // A shelf is held before a lease: let go while they are saved.
         drop(g);
         let how = door::emptied_by(&cx.actor);
-        saved = door::empty(&cx.data, cx.guild_id, how, cx.actor.clone()).await;
+        let actor = cx.actor.clone();
+        saved = door::empty(&cx.data, cx.guild_id, how, Playing::Saved, actor).await;
         g = begin(cx).await?;
     }
     stop_on(&g, &cx.data, &saved).await
@@ -238,7 +240,14 @@ mod test {
         let member = serenity::all::UserId::new(9);
         queue_on(&data, 2).await;
         let how = Emptied::ByMember(member);
-        let saved = door::empty(&data, GUILD, how, Actor::web(member, "test")).await;
+        let saved = door::empty(
+            &data,
+            GUILD,
+            how,
+            crate::music::policy::Playing::Saved,
+            Actor::web(member, "test"),
+        )
+        .await;
         let g = guard(&data).await;
         let late = turn(Requester::User(serenity::all::UserId::new(8)));
         let place = crate::music::ops::reserve(&g, &late, "q".into(), Place::Back).await;

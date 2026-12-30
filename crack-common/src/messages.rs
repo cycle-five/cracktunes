@@ -382,6 +382,8 @@ pub const QUEUE_PLAYING_HERE: &str = "Your queue is already playing here.";
 pub const PLAY_NOTHING_SAVED: &str = "There's nothing to play. Try `/play` with a song.";
 
 /// A queue's name in a reply, or what one with no name is called.
+/// Marks the song of a queue that is playing, in `/myqueue show`.
+pub const MYQUEUE_PLAYING_MARK: &str = "▶";
 pub const MYQUEUE_UNNAMED: &str = "Your queue";
 pub const MYQUEUE_HERE: &str = "playing in this server";
 pub const MYQUEUE_ELSEWHERE: &str = "playing in another server";

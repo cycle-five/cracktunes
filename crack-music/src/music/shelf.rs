@@ -61,6 +61,24 @@ const LOAD_AGAIN_AFTER: Duration = Duration::from_secs(30);
 /// How many shelves [`Slots::flush`] writes at once.
 const FLUSH_AT_ONCE: usize = 8;
 
+/// How far the place in a playing song moves before the songs last known are
+/// replaced for that alone: it changes all the time.
+const PLACE_NOTED_EVERY: Duration = Duration::from_secs(30);
+
+/// Whether `now` says something that `before` does not, apart from a place in
+/// a song having moved a little.
+fn news(before: &[SavedSong], now: &[SavedSong]) -> bool {
+    let at = |song: &SavedSong| song.at.unwrap_or_default();
+    let other = |(a, b): (&SavedSong, &SavedSong)| {
+        let placed_as_b = SavedSong {
+            at: b.at,
+            ..a.clone()
+        };
+        placed_as_b != *b || at(a).abs_diff(at(b)) >= PLACE_NOTED_EVERY
+    };
+    before.len() != now.len() || before.iter().zip(now).any(other)
+}
+
 /// Where a queue's songs are.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Whereabouts {
@@ -84,6 +102,11 @@ pub enum Whereabouts {
         /// queue clears it. Another queue going in front is not one, but
         /// [`Shelf::switch`] clears it on every queue.
         was_in: Option<GuildId>,
+        /// The server and entry of a song of the queue's that was left playing
+        /// there to finish, and can still be fetched ([`Shelf::fetched`]).
+        /// Never stored. Only the slot's queue has one; it may have no other
+        /// song.
+        finishing: Option<(GuildId, Uuid)>,
     },
 }
 
@@ -239,6 +262,7 @@ impl Shelf {
                 at: Whereabouts::Parked {
                     songs: q.songs,
                     was_in: q.guild_id,
+                    finishing: None,
                 },
             })
             .collect();
@@ -253,7 +277,15 @@ impl Shelf {
             .map(|q| {
                 let (songs, guild_id) = match &q.at {
                     Whereabouts::Active { guild, last } => (last.clone(), Some(*guild)),
-                    Whereabouts::Parked { songs, .. } => (songs.clone(), None),
+                    // With nothing but a song that is finishing, it is
+                    // stored as an active queue with nothing left is, which a
+                    // new process leaves out.
+                    Whereabouts::Parked {
+                        songs, finishing, ..
+                    } => {
+                        let server = finishing.filter(|_| songs.is_empty()).map(|f| f.0);
+                        (songs.clone(), server)
+                    },
                 };
                 StoredQueue {
                     id: q.id,
@@ -299,6 +331,7 @@ impl Shelf {
         if self.limit == 1 && self.slot_active() {
             return Err(NoRoom);
         }
+        self.forget_finishing();
         let id = Uuid::new_v4();
         let queue = PersonQueue {
             id,
@@ -306,6 +339,7 @@ impl Shelf {
             at: Whereabouts::Parked {
                 songs: Vec::new(),
                 was_in: None,
+                finishing: None,
             },
         };
         self.queues.insert(usize::from(self.slot_active()), queue);
@@ -345,6 +379,7 @@ impl Shelf {
                 Ok(front.id)
             },
             _ => {
+                self.forget_finishing();
                 let id = Uuid::new_v4();
                 self.queues.push_front(PersonQueue { id, name, at });
                 Ok(id)
@@ -408,6 +443,9 @@ impl Shelf {
             return Err(SwitchRefused::SlotBusy);
         }
         let queue = self.destroy(id).ok_or(SwitchRefused::Unknown)?;
+        if self.queues.front().is_some_and(|front| front.id != id) {
+            self.forget_finishing();
+        }
         self.queues.push_front(queue);
         self.queues
             .iter_mut()
@@ -449,25 +487,90 @@ impl Shelf {
     ///
     /// [`NothingActive`] when the slot is not active.
     pub fn park(&mut self, songs: Vec<SavedSong>) -> Result<(), NothingActive> {
+        self.park_as(songs, None)
+    }
+
+    /// [`Self::park`], one song of the queue's left playing to finish: the
+    /// entry `finishing.1` in the server `finishing.0`. The queue stays while
+    /// it does, whatever else it has.
+    ///
+    /// # Errors
+    ///
+    /// [`NothingActive`] when the slot is not active.
+    pub fn park_finishing(
+        &mut self,
+        songs: Vec<SavedSong>,
+        finishing: (GuildId, Uuid),
+    ) -> Result<(), NothingActive> {
+        self.park_as(songs, Some(finishing))
+    }
+
+    fn park_as(
+        &mut self,
+        songs: Vec<SavedSong>,
+        finishing: Option<(GuildId, Uuid)>,
+    ) -> Result<(), NothingActive> {
         let Some(slot) = self.queues.front_mut() else {
             return Err(NothingActive);
         };
         if !matches!(slot.at, Whereabouts::Active { .. }) {
             return Err(NothingActive);
         }
-        if songs.is_empty() {
+        if songs.is_empty() && finishing.is_none() {
             self.queues.pop_front();
         } else {
             slot.at = Whereabouts::Parked {
                 songs,
                 was_in: None,
+                finishing,
             };
         }
         self.came_back = None;
         Ok(())
     }
 
+    /// The server and entry of the song the queue in the slot is finishing.
+    #[must_use]
+    pub fn finishing(&self) -> Option<(GuildId, Uuid)> {
+        match self.slot()?.at {
+            Whereabouts::Parked { finishing, .. } => finishing,
+            Whereabouts::Active { .. } => None,
+        }
+    }
+
+    /// The song that was finishing is `song` of the queue, next to play; with
+    /// `None` it is no more the queue's. A queue left with nothing is used up.
+    pub fn fetched(&mut self, song: Option<SavedSong>) {
+        let Some(slot) = self.queues.front_mut() else {
+            return;
+        };
+        let Whereabouts::Parked {
+            songs,
+            was_in,
+            finishing,
+        } = &mut slot.at
+        else {
+            return;
+        };
+        if finishing.take().is_none() {
+            return;
+        }
+        if let Some(song) = song {
+            songs.insert(0, song);
+            *was_in = None;
+        }
+        if songs.is_empty() {
+            self.queues.pop_front();
+        }
+    }
+
+    /// The song finishing, if any, plays out and is not fetched.
+    pub fn forget_finishing(&mut self) {
+        self.fetched(None);
+    }
+
     /// Take the songs of the parked queue in the slot; it is active in `guild`.
+    /// A queue finishing a song there may have no other.
     ///
     /// # Errors
     ///
@@ -475,7 +578,11 @@ impl Shelf {
     pub fn take(&mut self, guild: GuildId) -> Result<Vec<SavedSong>, NothingParked> {
         let slot = self.queues.front_mut().ok_or(NothingParked)?;
         let songs = match &mut slot.at {
-            Whereabouts::Parked { songs, .. } if !songs.is_empty() => std::mem::take(songs),
+            Whereabouts::Parked {
+                songs, finishing, ..
+            } if !songs.is_empty() || finishing.is_some_and(|(there, _)| there == guild) => {
+                std::mem::take(songs)
+            },
             _ => return Err(NothingParked),
         };
         slot.at = Whereabouts::Active {
@@ -486,13 +593,14 @@ impl Shelf {
     }
 
     /// Replace the songs last known of the active queue with `songs`. `true`:
-    /// they changed. `false` too when no queue is active.
+    /// they changed, a place by [`PLACE_NOTED_EVERY`] or more. `false` too when
+    /// no queue is active.
     pub fn seen(&mut self, songs: Vec<SavedSong>) -> bool {
         match self.queues.front_mut() {
             Some(PersonQueue {
                 at: Whereabouts::Active { last, .. },
                 ..
-            }) if *last != songs => {
+            }) if news(last, &songs) => {
                 *last = songs;
                 true
             },
@@ -546,7 +654,7 @@ impl Shelf {
     ) -> Result<(&mut Vec<SavedSong>, &mut Option<GuildId>), NotParked> {
         match self.queues.iter_mut().find(|q| q.id == id) {
             Some(PersonQueue {
-                at: Whereabouts::Parked { songs, was_in },
+                at: Whereabouts::Parked { songs, was_in, .. },
                 ..
             }) => Ok((songs, was_in)),
             _ => Err(NotParked),
@@ -775,6 +883,26 @@ impl Slots {
                     Whereabouts::Active { guild, .. } => Some((user, guild, slot.id)),
                     Whereabouts::Parked { .. } => None,
                 }
+            })
+            .collect()
+    }
+
+    /// Whose queues are finishing a song, and where. Those whose shelf is held
+    /// are left out.
+    #[must_use]
+    pub fn finishing(&self) -> Vec<(UserId, GuildId)> {
+        // 🪤 Collected first, as in `active`.
+        let people: Vec<(UserId, Arc<Person>)> = self
+            .people
+            .iter()
+            .map(|p| (*p.key(), p.value().clone()))
+            .collect();
+        people
+            .into_iter()
+            .filter_map(|(user, person)| {
+                let kept = person.shelf.try_lock().ok()?;
+                let (guild, _) = kept.as_ref()?.finishing()?;
+                Some((user, guild))
             })
             .collect()
     }
@@ -1239,7 +1367,8 @@ mod tests {
             shelf.slot().unwrap().at,
             Whereabouts::Parked {
                 songs: vec![],
-                was_in: None
+                was_in: None,
+                finishing: None
             }
         );
     }

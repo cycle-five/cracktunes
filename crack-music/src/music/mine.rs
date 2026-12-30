@@ -7,7 +7,9 @@
 
 use crate::music::{
     audit::Actor,
-    door, moves, policy, queue,
+    door, moves,
+    policy::{self, Playing},
+    queue,
     shelf::{PersonQueue, Shelf, SlotGuard, Whereabouts},
     MusicData, PlaybackOwner,
 };
@@ -102,6 +104,21 @@ fn active_in(shelf: &Shelf) -> Option<GuildId> {
     }
 }
 
+/// The song of the slot's queue that is playing: in the server the queue is
+/// active in, where it is the first of its songs, or finishing where the queue
+/// left it.
+#[must_use]
+pub fn playing(data: &MusicData, shelf: &Shelf) -> Option<SavedSong> {
+    let (guild, finishing) = match active_in(shelf) {
+        Some(guild) => (guild, None),
+        None => shelf
+            .finishing()
+            .map(|(guild, entry)| (guild, Some(entry)))?,
+    };
+    let list = data.queues.existing(guild)?;
+    list.playing_song(shelf.owner(), finishing)
+}
+
 /// The queues as they are now, the slot first.
 ///
 /// # Errors
@@ -126,6 +143,8 @@ pub async fn create(
     if active_in(&slot).is_some() {
         return Ok(Created::Playing);
     }
+    // A new queue is in front: what the old one was finishing plays out.
+    slot.forget_finishing();
     let empty = slot.slot().filter(|queue| queue.len() == 0).map(|q| q.id);
     let dropped = match empty {
         Some(id) => {
@@ -152,7 +171,7 @@ pub async fn save(data: &MusicData, user: UserId, actor: Actor) -> Result<Saved,
         });
     };
     let image = policy::image(&data.rules);
-    let moved = moves::park_from_server(data, &mut slot, actor, image).await?;
+    let moved = moves::park_from_server(data, &mut slot, actor, image, Playing::Comes).await?;
     done(data, slot);
     Ok(Saved::Now { moved, from })
 }
@@ -211,8 +230,8 @@ pub async fn switch(
     let saved = match active_in(&slot) {
         Some(from) => {
             let image = policy::image(&data.rules);
-            let moved = moves::park_from_server(data, &mut slot, actor, image).await?;
-            Some((moved, from))
+            let park = moves::park_from_server(data, &mut slot, actor, image, Playing::Comes);
+            Some((park.await?, from))
         },
         None => None,
     };
@@ -254,6 +273,10 @@ pub async fn remove(
         return Ok(Removed::NoSuch);
     };
     let asked = slot.slot().map(|queue| queue.id);
+    // The playing song has no number. Should the bot leave before the lease is
+    // had, it is saved first, and the numbers are one further on.
+    let unnumbered = usize::from(playing(data, &slot).is_some() && active_in(&slot).is_some());
+    let mut skip = 0;
     if let Some(guild) = active_in(&slot) {
         let guard = data.lock_queue(guild, PlaybackOwner::Free, actor).await?;
         // The bot may have left while the lease was waited for: the songs are
@@ -275,6 +298,7 @@ pub async fn remove(
                 from: Some(guild),
             });
         }
+        skip = unnumbered;
     }
     let Some(front) = slot.slot() else {
         return Ok(Removed::NoQueue);
@@ -286,6 +310,7 @@ pub async fn remove(
     let Whereabouts::Parked { songs, .. } = &front.at else {
         return Ok(Removed::NoSuch);
     };
+    let at = at + skip;
     let (id, Some(song)) = (front.id, songs.get(at).cloned()) else {
         return Ok(Removed::NoSuch);
     };
@@ -314,7 +339,15 @@ pub async fn clear(
         .is_some_and(|queue| queue.has_loose_image(user));
     let front = slot.slot().map(|queue| (queue.id, queue.len()));
     let from = active_in(&slot);
+    // The playing song is not among those that go.
+    let playing = from.and_then(|_| playing(data, &slot));
     let mut songs = front.map_or(0, |(_, songs)| songs);
+    // What the queue had, to tell its copy by.
+    let mut had = match slot.slot().map(|queue| &queue.at) {
+        Some(Whereabouts::Parked { songs, .. }) => songs.clone(),
+        Some(Whereabouts::Active { last, .. }) => last.clone(),
+        None => Vec::new(),
+    };
     if let Some((id, _)) = front {
         if let Some(guild) = from {
             let guard = data
@@ -325,7 +358,10 @@ pub async fn clear(
             if let Some(parked) = door::take_left(data, &mut slot) {
                 songs = parked;
             } else {
-                songs = queue::lift_in(&guard, room, user).songs.len();
+                let lifted = queue::lift_in(&guard, room, user, Playing::Finishes);
+                songs = lifted.songs.len();
+                had.extend(lifted.songs);
+                had.extend(playing);
                 // Uploads cannot be lifted out, and go all the same.
                 for (entry, _) in guard.queue().own_waiting(user) {
                     songs += usize::from(queue::remove_by_id(&guard, entry).await);
@@ -338,11 +374,18 @@ pub async fn clear(
         drop(slot);
     }
     let mut copied = 0;
+    let mut beside = 0;
     if copy_here {
         match data.lock_queue(here, PlaybackOwner::Free, actor).await {
             Ok(guard) => {
                 let room = guard.room().await;
+                let copy = guard.queue().loose_image_songs(user);
                 copied = queue::end_loose_image_in(&guard, room, user);
+                let of_the_queue = copy
+                    .iter()
+                    .filter(|song| had.iter().any(|it| it.same_song(song)))
+                    .count();
+                beside = copied.saturating_sub(of_the_queue);
             },
             // The queue is gone by now, and that is what is told.
             Err(error) if front.is_some() => {
@@ -355,7 +398,7 @@ pub async fn clear(
         return Ok(Cleared::NoQueue);
     }
     Ok(Cleared::Gone {
-        songs: songs + copied,
+        songs: songs + beside,
         from,
         copy: copied > 0,
     })

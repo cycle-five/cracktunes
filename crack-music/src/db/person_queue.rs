@@ -255,6 +255,7 @@ mod tests {
                 ..SavedSong::default()
             }],
             was_in: Some(HERE),
+            finishing: None,
         };
         assert_eq!(guard.slot().expect("loaded").at, at);
     }

@@ -54,14 +54,18 @@ and `loadspotify` take at most 300 songs from a link, and `play` queues at most
 ### Your queue follows you
 
 The songs you ask for are your queue. Join a voice channel in another server and
-run `/play` with nothing after it, and your waiting songs come along; `/play`
-with a song brings them too, and adds it at the end. When you have been out of
-the bot's voice channel for two minutes, your queue is saved to your account.
+run `/play` with nothing after it, and your songs come along; `/play` with a
+song brings them too, and adds it at the end. The song that's playing comes
+with them when it is yours, and picks up where it was, a few seconds early.
+When you have been out of the bot's voice channel for two minutes, your queue is
+saved to your account; a song of yours that's playing finishes, and still comes
+along if you take your queue somewhere before it ends.
 `/clear`, `/stop` and `/leave` delete the queue of whoever runs them and save
-everyone else's. You have two queues: the current one, and one waiting behind
-it. When your queue leaves a server, a copy of your waiting songs stays there so
-the room doesn't go quiet, unless the bot's owner sets `queue_sticky`
-(`QUEUE_STICKY`) to `off`. Uploaded files and paid plays never move.
+everyone else's (`/clear` lets the current song finish). You have two queues:
+the current one, and one waiting behind it. When your queue leaves a server, a
+copy of your songs stays there so the room doesn't go quiet, unless the bot's
+owner sets `queue_sticky` (`QUEUE_STICKY`) to `off`. Uploaded files and paid
+plays never move.
 
 | command | does |
 | --- | --- |

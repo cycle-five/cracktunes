@@ -238,6 +238,9 @@ pub struct TrackEnded {
     pub left: Left,
     /// Who skipped it, when a person did.
     pub skipped_by: Option<UserId>,
+    /// It was taken from the room while playing, with its owner's queue: it
+    /// was not skipped.
+    pub moved: bool,
 }
 
 /// How soon after a song starts a skip by the person who asked for it says
@@ -365,6 +368,7 @@ mod match_fate_tests {
             },
             left: Left::Nothing,
             skipped_by: Some(ASKER),
+            moved: false,
         }
     }
 

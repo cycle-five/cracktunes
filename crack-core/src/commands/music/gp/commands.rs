@@ -31,7 +31,7 @@ use crack_music::{
     music::{
         audit::Actor,
         door::{self, Saved},
-        policy::Emptied,
+        policy::{Emptied, Playing},
         view::{QueueEntry, Standing},
         MusicData,
     },
@@ -687,7 +687,8 @@ pub(super) async fn stop_for_game(
     actor: Actor,
 ) -> Result<bool, CrackedError> {
     let had = data.queues.len_of(guild) > 0;
-    let saved = door::empty(data, guild, Emptied::ByItself, actor.clone()).await;
+    let playing = Playing::Saved;
+    let saved = door::empty(data, guild, Emptied::ByItself, playing, actor.clone()).await;
     stop_saved(data, guild, as_, actor.clone(), &saved).await?;
     // A song that arrived while the others were saved stayed. None may play on
     // under a game, so once more.
@@ -696,7 +697,7 @@ pub(super) async fn stop_for_game(
         queue.entries().iter().any(own)
     });
     if left {
-        let saved = door::empty(data, guild, Emptied::ByItself, actor.clone()).await;
+        let saved = door::empty(data, guild, Emptied::ByItself, playing, actor.clone()).await;
         stop_saved(data, guild, as_, actor, &saved).await?;
     }
     Ok(had)
@@ -1540,8 +1541,8 @@ mod tests {
         let had = stop_for_game(&data, GUILD, PlaybackOwner::Game, by.clone()).await;
         assert!(had.unwrap());
         assert_eq!(data.queues.len_of(GUILD), 0);
-        // The first one's only song was playing: there is nothing of it left.
-        for (who, songs) in [(people[0], None), (people[1], Some(2))] {
+        // The first one's only song was playing, and is saved with the rest.
+        for (who, songs) in [(people[0], Some(1)), (people[1], Some(2))] {
             let slot = data.slots.open(who).await.unwrap();
             let parked = slot.slot().map(|queue| match &queue.at {
                 Whereabouts::Parked { songs, .. } => songs.iter().map(SavedSong::metadata).count(),

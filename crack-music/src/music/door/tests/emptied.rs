@@ -152,7 +152,7 @@ async fn a_bot_that_is_kicked_or_idles_out_saves_everyones_queue() {
         three(&data).await;
         disconnect(&data, HERE, bot(why)).await.unwrap();
         assert!(titles(&data, HERE).is_empty());
-        assert_eq!(shelf(&data, ANN).await, [kept(None, &["a1"])]);
+        assert_eq!(shelf(&data, ANN).await, [kept(None, &["a0", "a1"])]);
         others_are_parked(&data, &store).await;
     }
 }
@@ -169,7 +169,7 @@ async fn a_kick_while_the_lease_is_held_still_saves_everyone() {
     within("the kick", disconnect(&data, HERE, bot(BotReason::Kicked)))
         .await
         .unwrap();
-    assert_eq!(shelf(&data, ANN).await, [kept(None, &["a1"])]);
+    assert_eq!(shelf(&data, ANN).await, [kept(None, &["a0", "a1"])]);
     others_are_parked(&data, &store).await;
     drop(held);
 }
@@ -249,7 +249,7 @@ async fn a_kick_while_a_play_resolves_parks_the_song_as_it_was_asked_for() {
     let filled = ops::fill(&data, actor(), place, track).await.unwrap();
     assert!(matches!(filled, Filled::Moved), "{filled:?}");
     let slot = data.slots.open(ANN).await.unwrap();
-    assert_eq!(slot.queues().map(|q| q.len()).collect::<Vec<_>>(), [1]);
+    assert_eq!(slot.queues().map(|q| q.len()).collect::<Vec<_>>(), [2]);
     assert!(entries(&data, HERE).is_empty());
 }
 
@@ -295,7 +295,7 @@ async fn a_song_added_to_a_list_already_dropped_is_saved() {
         until("the shelf", || data.slots.active().is_empty()).await;
         let slot = data.slots.open(ANN).await.unwrap();
         let songs: usize = slot.queues().map(|q| q.len()).sum();
-        assert_eq!(songs, if first { 1 } else { 2 }, "first: {first}");
+        assert_eq!(songs, if first { 1 } else { 3 }, "first: {first}");
     }
 }
 
@@ -335,6 +335,7 @@ async fn a_song_added_right_after_a_clear_stays() {
         &data,
         HERE,
         crate::music::policy::Emptied::ByMember(ANN),
+        crate::music::policy::Playing::Finishes,
         actor(),
     )
     .await;
@@ -360,12 +361,13 @@ async fn a_game_that_starts_saves_everyones_queue() {
         &data,
         HERE,
         crate::music::policy::Emptied::ByItself,
+        crate::music::policy::Playing::Saved,
         actor(),
     )
     .await;
     assert_eq!(saved.people, 3);
-    assert_eq!(titles(&data, HERE), ["a0"]);
-    assert_eq!(shelf(&data, ANN).await, [kept(None, &["a1"])]);
+    assert!(titles(&data, HERE).is_empty());
+    assert_eq!(shelf(&data, ANN).await, [kept(None, &["a0", "a1"])]);
     others_are_parked(&data, &store).await;
 }
 
@@ -389,7 +391,7 @@ async fn a_clear_with_nothing_to_clear_saves_and_destroys_nothing() {
         ops::clear(&cx(&data, ANN)).await,
         Err(OpRefused::QueueEmpty)
     ));
-    assert_eq!(shelf(&data, ANN).await, [kept(Some(HERE), &[])]);
+    assert_eq!(shelf(&data, ANN).await, [kept(Some(HERE), &["a0"])]);
 }
 
 /// Nothing playing, the clearer's song still loading at the front.

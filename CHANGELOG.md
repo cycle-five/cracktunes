@@ -16,11 +16,13 @@ checks both.
 
 - **Your queue follows you.** The songs you ask for are your queue. `/play` with
   no song brings it to the server you're in, and `/play` with a song brings it
-  too and adds the song at the end. By default the server you left keeps playing
-  a copy of those songs; `queue_sticky = "off"` (`QUEUE_STICKY`) takes them with
-  you instead. Uploaded files and paid plays stay where they are. `/play` on
-  its own also gets a paused room playing, and with nothing to bring it says so
-  without joining. Needs a database.
+  too and adds the song at the end. The song that's playing comes along, when it
+  is yours, and picks up where it was, a few seconds early; the server you left
+  goes on to its next one. By default that server keeps playing a copy of your
+  songs, the one playing included; `queue_sticky = "off"` (`QUEUE_STICKY`) takes
+  them with you instead. Uploaded files and paid plays stay where they are.
+  `/play` on its own also gets a paused room playing, and with nothing to bring
+  it says so without joining. Needs a database.
 - **`/myqueue`**: `show`, `new`, `save`, `here`, `switch`, `rename`, `remove` and
   `clear`. You have two queues, and only you see the replies. `save` and `switch`
   say when a copy keeps playing, and `clear` also removes your copy from the
@@ -35,8 +37,10 @@ checks both.
   are now saved for them; only the queue of whoever ran it is deleted. The reply
   says how many were saved.
 - When you've been out of the bot's voice channel for two minutes, your queue is
-  saved. It's also saved when the bot is disconnected, leaves by itself or a game
-  starts.
+  saved. A song of yours that's playing finishes; take your queue somewhere
+  before it ends and it still comes along. `/clear` does the same. The queue is
+  also saved, the song playing included, when the bot is disconnected, leaves by
+  itself or a game starts.
 - `/play`'s song is now optional.
 
 ### Fixed

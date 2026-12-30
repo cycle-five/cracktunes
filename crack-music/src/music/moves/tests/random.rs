@@ -1,6 +1,7 @@
 //! Long random runs of every operation by several people in several servers,
-//! with a model beside them that knows only song names and what each step
-//! means. After every step the lists and shelves must be what the model says.
+//! with a model beside them that knows only song names, how far into each song
+//! it is, and what each step means. After every step the lists and shelves must
+//! be what the model says.
 //!
 //! In half the runs people's songs go in through the door only, and then each
 //! one that waits is in the server where its owner's slot is active.
@@ -17,11 +18,11 @@ use crate::{
         guild_queue::{Place, Reservation},
         held::held_of,
         lookup::{Backend, Found, Lookup, LookupError, Via},
-        moves::{load, move_to, reclaim, save, Moved},
+        moves::{load, move_to, park_from_server_as, reclaim, save, Moved},
         ops::{self, test_support::*, Filled, OpRefused, Target},
         play_order::PlayMode,
         player::PlaySource,
-        policy::{self, Rules, Sticky},
+        policy::{self, Playing, Rules, Sticky},
         queue::{self, new_track, PutDown},
         resolver::Resolver,
         shelf::{NotParked, SlotGuard, Slots, SwitchRefused, Whereabouts},
@@ -147,7 +148,43 @@ const EXERCISED: &[&str] = &[
     "kick",
     "kick: saved",
     "kick: during a game",
+    "seek",
+    "two minutes",
+    "two minutes: finishing",
+    "finishing: ended",
+    "finishing: fetched",
+    "finishing: back here",
+    "finishing: saved by an emptied room",
+    "moved the playing song",
+    "image: reclaimed",
 ];
+
+/// How long every song is, in seconds.
+const LENGTH: u64 = 200;
+
+/// Where a song `at` seconds in picks up elsewhere; `None`: it is as good as
+/// over. So no move takes it back more than 3 s, or than the 5 s within which
+/// it starts again.
+fn resume(at: u64) -> Option<u64> {
+    if at < 5 {
+        Some(0)
+    } else if LENGTH - at < 10 {
+        None
+    } else {
+        Some(at - 3)
+    }
+}
+
+fn song_meta(name: &str) -> songbird::input::AuxMetadata {
+    songbird::input::AuxMetadata {
+        duration: Some(Duration::from_secs(LENGTH)),
+        ..titled(name)
+    }
+}
+
+fn secs_of(at: Option<Duration>) -> u64 {
+    at.unwrap_or_default().as_secs()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
@@ -179,6 +216,8 @@ struct Song {
     place: Option<Uuid>,
     /// Whether it has a link that lasts. A loading one will not be an upload.
     lasting: bool,
+    /// How far into it it is, when playing; else where it is to start.
+    at: u64,
 }
 
 #[derive(Debug, Default)]
@@ -209,6 +248,7 @@ impl Server {
 struct Kept {
     name: String,
     linked: bool,
+    at: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -219,6 +259,33 @@ struct Queue {
     active: Option<usize>,
     /// While active: the songs it took to get there.
     last: Vec<Kept>,
+    /// The server and name of the song it left playing to finish.
+    finishing: Option<(usize, String)>,
+}
+
+/// What a load put into a server.
+#[derive(Default)]
+struct Loaded {
+    /// How many songs are the owner's there for it.
+    count: usize,
+    /// How many of those were playing there already.
+    kept: usize,
+    places: Vec<(Kept, Option<Uuid>)>,
+}
+
+/// One person with an active queue in an emptied server: what a save takes, and
+/// what it leaves playing.
+type Leaving = (usize, Vec<Kept>, Option<String>);
+
+/// The song the queue in front was finishing is no longer its: with nothing
+/// else in it, it is used up.
+fn forget_finishing(queues: &mut Vec<Queue>) {
+    let Some(front) = queues.first_mut() else {
+        return;
+    };
+    if front.finishing.take().is_some() && front.songs.is_empty() {
+        queues.remove(0);
+    }
 }
 
 /// The songs that are never found when the door looks them up.
@@ -240,7 +307,7 @@ impl Backend for Gated {
         }
         Ok(Found {
             source: PlaySource::url(link(&name)),
-            metadata: Some(titled(&name)),
+            metadata: Some(song_meta(&name)),
             via: Via::Link,
         })
     }
@@ -298,7 +365,7 @@ fn user(p: usize) -> UserId {
 
 /// A track of autoplay's.
 fn ready(name: &str, url: String) -> queue::QueuedTrack {
-    new_track(PlaySource::url(url), Some(titled(name)), None)
+    new_track(PlaySource::url(url), Some(song_meta(name)), None)
 }
 
 fn words(query: &QueryType) -> String {
@@ -477,6 +544,7 @@ impl World {
                 kind: Kind::Autoplay,
                 place: None,
                 lasting: true,
+                at: 0,
             });
             self.count("play: autoplay");
             return;
@@ -523,7 +591,7 @@ impl World {
             } else {
                 lasting = form < 85;
                 let url = if lasting { link(&name) } else { upload(&name) };
-                let track = new_track(PlaySource::url(url), Some(titled(&name)), Some(user(p)));
+                let track = new_track(PlaySource::url(url), Some(song_meta(&name)), Some(user(p)));
                 self.count(if lasting {
                     "play: ready"
                 } else {
@@ -548,6 +616,7 @@ impl World {
                 kind,
                 place,
                 lasting,
+                at: 0,
             });
         }
     }
@@ -570,7 +639,7 @@ impl World {
     /// The songs last known of `p`'s active queue are those a move would take.
     fn refresh_last(&mut self, p: usize, g: usize) {
         self.check_servers();
-        self.shelves[p][0].last = self.to_take(p, g).0;
+        self.shelves[p][0].last = self.to_take(p, g, true).0;
     }
 
     /// Whether a song of `p`'s own is ready or playing in `g`.
@@ -672,7 +741,7 @@ impl World {
         ));
         let (active, used_up) = self.settled_slot(p);
         let from = active.filter(|&from| from != g);
-        let to_take = from.map(|from| (from, self.to_take(p, from)));
+        let to_take = from.map(|from| (from, self.to_take(p, from, true)));
         let before = self.stored();
         let url = if lasting { link(&name) } else { upload(&name) };
         let asked = name.clone();
@@ -694,7 +763,7 @@ impl World {
                 } else {
                     // The track says somebody else asked.
                     let track =
-                        new_track(PlaySource::url(url), Some(titled(&asked)), Some(user(9)));
+                        new_track(PlaySource::url(url), Some(song_meta(&asked)), Some(user(9)));
                     let entry = queue::enqueue_track_back(guard, turn, track).await;
                     Ok((entry.id, None))
                 }
@@ -713,14 +782,13 @@ impl World {
             self.gone.insert(name);
             self.count("door: add failed");
             // The move stands, and nothing else does.
-            if let Some((from, (taken, _))) = to_take {
+            if let Some((from, (taken, _, _))) = to_take {
                 let brought = !taken.is_empty();
                 let image = policy::image(&self.data.rules);
-                self.saved(p, from, taken, image);
+                self.saved(p, from, taken, None, image);
                 if brought {
-                    let places = self.arrived(p, g, &before, None);
+                    let places = self.load_into(p, g, &before, None).places;
                     self.looked_up(g, &places);
-                    self.put_in(p, g, places);
                 }
                 self.count("door: add failed after a move");
             }
@@ -737,17 +805,18 @@ impl World {
             self.count("door: used up");
         }
         let (mut brought, mut stayed) = (0, 0);
-        if let Some((from, (taken, left))) = to_take {
-            (brought, stayed) = (taken.len(), left);
+        if let Some((from, (taken, left, _))) = to_take {
+            stayed = left;
+            let any = !taken.is_empty();
             if taken.iter().any(|song| !song.linked) {
                 self.count("door: moved a loading song");
             }
             let image = policy::image(&self.data.rules);
-            self.saved(p, from, taken, image);
-            if brought > 0 {
-                let places = self.arrived(p, g, &before, Some(id));
-                self.looked_up(g, &places);
-                self.put_in(p, g, places);
+            self.saved(p, from, taken, None, image);
+            if any {
+                let loaded = self.load_into(p, g, &before, Some(id));
+                brought = loaded.count;
+                self.looked_up(g, &loaded.places);
                 self.count("door: moved");
             }
         }
@@ -764,6 +833,7 @@ impl World {
             kind: Kind::Own,
             place: place.as_ref().map(Reservation::id),
             lasting,
+            at: 0,
         });
         if let Some(place) = place {
             self.lookups.push((place, name, p, g));
@@ -782,7 +852,7 @@ impl World {
         let (p, g) = (self.pick(PEOPLE), self.pick(GUILDS));
         let (active, used_up) = self.settled_slot(p);
         let from = active.filter(|&from| from != g);
-        let to_take = from.map(|from| (from, self.to_take(p, from)));
+        let to_take = from.map(|from| (from, self.to_take(p, from, true)));
         let before = self.stored();
         self.break_store(0);
         let brought = door::bring(&self.data, user(p), guild(g), actor()).await;
@@ -791,6 +861,12 @@ impl World {
         self.note(format!("{p} brings their queue to {g}"));
         if self.game[g] || from.is_some_and(|from| self.game[from]) {
             assert!(is_game(&brought.expect_err("a game")));
+            self.count("bring: game");
+            return;
+        }
+        let finishing_in_game = self.finishing_in_game(p, g);
+        if finishing_in_game {
+            assert!(is_game(&brought.expect_err("a game where it finishes")));
             self.count("bring: game");
             return;
         }
@@ -806,27 +882,36 @@ impl World {
         }
         let mut stayed = 0;
         let mut used = false;
-        if let Some((from, (taken, left))) = to_take {
+        // An empty queue was put in front of one with songs.
+        let behind = self.shelves[p].iter().skip(1).any(|q| !q.songs.is_empty());
+        let empty_in_front = to_take.is_none() && behind && !self.has_parked_songs(p);
+        if let Some((from, (taken, left, _))) = to_take {
             stayed = left;
             used = taken.is_empty();
             let image = policy::image(&self.data.rules);
-            self.saved(p, from, taken, image);
+            self.saved(p, from, taken, None, image);
         }
-        // What the slot holds now is loaded, unless the move brought it here.
-        let count = if !self.has_parked_songs(p) {
-            0
-        } else {
-            let count = self.shelves[p][0].songs.len();
-            let places = self.arrived(p, g, &before, None);
-            self.looked_up(g, &places);
-            self.put_in(p, g, places);
+        // What the slot holds now is loaded; and when that was only a song
+        // that has ended, the queue behind it.
+        let mut count = 0;
+        for _ in 0..2 {
+            if count > 0 || !self.has_parked_songs(p) {
+                break;
+            }
+            let loaded = self.load_into(p, g, &before, None);
+            self.looked_up(g, &loaded.places);
+            count = loaded.count;
             if used {
                 self.count("bring: next queue");
             }
-            count
-        };
+            used = true;
+        }
         if count == 0 && stayed == 0 {
-            assert_eq!(brought, Brought::Nothing);
+            if empty_in_front {
+                assert_eq!(brought, Brought::EmptyInFront);
+            } else {
+                assert_eq!(brought, Brought::Nothing);
+            }
             self.count("bring: nothing");
             return;
         }
@@ -844,11 +929,18 @@ impl World {
     /// `p` starts the queue `made` in `g`: an empty one in the slot, or a new
     /// one in front.
     fn started(&mut self, p: usize, g: usize, made: Uuid) {
+        let empty = self.shelves[p]
+            .first()
+            .is_some_and(|front| front.active.is_none() && front.songs.is_empty());
+        if !empty {
+            forget_finishing(&mut self.shelves[p]);
+        }
         match self.shelves[p].first_mut() {
-            Some(front) if front.active.is_none() && front.songs.is_empty() => {
+            Some(front) if empty => {
                 assert_eq!(front.id, made, "an empty queue was not the one started");
                 front.active = Some(g);
                 front.last.clear();
+                front.finishing = None;
                 self.count("start: the empty queue");
             },
             _ => self.shelves[p].insert(
@@ -859,6 +951,7 @@ impl World {
                     songs: Vec::new(),
                     active: Some(g),
                     last: Vec::new(),
+                    finishing: None,
                 },
             ),
         }
@@ -928,7 +1021,7 @@ impl World {
         self.note(format!("the lookup of {name} in {g} answers"));
         let track = new_track(
             PlaySource::url(link(&name)),
-            Some(titled(&name)),
+            Some(song_meta(&name)),
             Some(user(p)),
         );
         let filled = ops::fill(&self.data, actor(), reservation, track)
@@ -1107,11 +1200,26 @@ impl World {
         }
     }
 
-    /// The names a save of `p` from `g` takes, in play order, and how many of
-    /// theirs it leaves for want of a link.
-    fn to_take(&self, p: usize, g: usize) -> (Vec<Kept>, usize) {
+    /// The names a save of `p` from `g` takes, in play order, how many of
+    /// theirs it leaves for want of a link, and the one it leaves playing to
+    /// finish. `comes`: the playing song is taken.
+    fn to_take(&self, p: usize, g: usize, comes: bool) -> (Vec<Kept>, usize, Option<String>) {
         let mut taken = Vec::new();
         let mut stayed = 0;
+        let mut finishing = None;
+        let playing = self.servers[g].playing.as_ref();
+        if let Some(song) = playing.filter(|s| s.owner == Some(p) && s.kind == Kind::Own) {
+            match (comes, song.lasting) {
+                (true, true) => taken.extend(resume(song.at).map(|at| Kept {
+                    name: song.name.clone(),
+                    linked: true,
+                    at,
+                })),
+                (true, false) => stayed += 1,
+                (false, true) => finishing = Some(song.name.clone()),
+                (false, false) => {},
+            }
+        }
         for name in self.waiting_order(g) {
             let found = self.servers[g].waiting.iter().find(|s| s.name == name);
             let Some(song) = found else { continue };
@@ -1121,45 +1229,149 @@ impl World {
             if song.lasting {
                 taken.push(Kept {
                     linked: song.place.is_none(),
+                    at: song.at,
                     name,
                 });
             } else {
                 stayed += 1;
             }
         }
-        (taken, stayed)
+        (taken, stayed, finishing)
     }
 
     /// What a save does when its commit goes through.
-    fn saved(&mut self, p: usize, g: usize, taken: Vec<Kept>, image: Option<bool>) {
+    fn saved(
+        &mut self,
+        p: usize,
+        g: usize,
+        taken: Vec<Kept>,
+        finishing: Option<String>,
+        image: Option<bool>,
+    ) {
+        // Theirs, it is the first taken. An image playing may share its name
+        // with a song of the queue's that waits behind it.
+        let playing = self.servers[g].playing.as_ref();
+        let playing = playing.filter(|s| s.owner == Some(p) && s.kind == Kind::Own);
+        let playing = playing.map(|s| s.name.clone());
+        let took_playing = taken
+            .first()
+            .is_some_and(|k| Some(&k.name) == playing.as_ref());
+        if took_playing {
+            self.count("moved the playing song");
+        }
         match image {
             None => {
-                for song in &taken {
+                for (at, song) in taken.iter().enumerate() {
+                    if took_playing && at == 0 {
+                        self.servers[g].playing = None;
+                        continue;
+                    }
                     let gone = self.servers[g].take_waiting(&song.name);
                     self.lifted.extend(gone.place);
                 }
             },
             Some(locked) => {
                 let image = Kind::Image { locked };
-                let server = &mut self.servers[g];
-                for song in &mut server.waiting {
-                    let newly = taken.iter().any(|k| k.name == song.name);
-                    if song.owner == Some(p) && newly {
-                        song.kind = image;
-                    }
-                }
-                for song in server.songs_mut() {
-                    if song.owner == Some(p) && matches!(song.kind, Kind::Image { .. }) {
+                for song in self.servers[g].songs_mut() {
+                    let newly = taken.iter().any(|k| k.name == song.name)
+                        || finishing.as_ref() == Some(&song.name);
+                    let theirs = song.owner == Some(p);
+                    if theirs && (newly || matches!(song.kind, Kind::Image { .. })) {
                         song.kind = image;
                     }
                 }
             },
         }
-        if taken.is_empty() {
+        if taken.is_empty() && finishing.is_none() {
             self.shelves[p].remove(0);
         } else {
             self.shelves[p][0].songs = taken;
             self.shelves[p][0].active = None;
+            self.shelves[p][0].finishing = finishing.map(|name| (g, name));
+        }
+    }
+
+    /// Whether `p`'s queue would fetch a song from a server with a game to go
+    /// to `g`.
+    fn finishing_in_game(&self, p: usize, g: usize) -> bool {
+        let finishing = self.shelves[p].first().and_then(|q| q.finishing.as_ref());
+        finishing.is_some_and(|(from, _)| *from != g && self.game[*from])
+    }
+
+    /// The song `p`'s queue is finishing comes to the front of it, if it can
+    /// still be had. A queue left with nothing is used up.
+    fn fetch(&mut self, p: usize) -> bool {
+        let Some((from, name)) = self.shelves[p][0].finishing.take() else {
+            return false;
+        };
+        let playing = self.servers[from].playing.clone();
+        let playing = playing.filter(|s| s.name == name);
+        let came = playing.and_then(|song| Some((resume(song.at)?, song.kind)));
+        if let Some((at, kind)) = came {
+            let linked = true;
+            self.shelves[p][0]
+                .songs
+                .insert(0, Kept { name, linked, at });
+            if kind == Kind::Own {
+                self.servers[from].playing = None;
+            }
+            self.count("finishing: fetched");
+        }
+        if self.shelves[p][0].songs.is_empty() {
+            self.shelves[p].remove(0);
+        }
+        came.is_some()
+    }
+
+    /// The parked queue in `p`'s slot goes into `g`.
+    fn load_into(
+        &mut self,
+        p: usize,
+        g: usize,
+        before: &[Vec<QueueEntry>],
+        then: Option<Uuid>,
+    ) -> Loaded {
+        let id = self.shelves[p][0].id;
+        let elsewhere = self.shelves[p][0].finishing.as_ref();
+        if elsewhere.is_some_and(|(from, _)| *from != g) {
+            self.fetch(p);
+            if self.shelves[p].first().is_none_or(|q| q.id != id) {
+                return Loaded::default();
+            }
+        }
+        let mut kept = 0;
+        if self.shelves[p][0].finishing.take().is_some() {
+            let song = self.servers[g].playing.as_mut().expect("it finishes here");
+            song.kind = Kind::Own;
+            kept = 1;
+            self.count("finishing: back here");
+        } else {
+            let first = self.shelves[p][0].songs.first().filter(|s| s.linked);
+            let first = first.map(|s| s.name.clone());
+            let playing = self.servers[g].playing.as_mut();
+            let image = playing.filter(|s| {
+                s.owner == Some(p)
+                    && matches!(s.kind, Kind::Image { .. })
+                    && Some(&s.name) == first.as_ref()
+            });
+            if let Some(song) = image {
+                song.kind = Kind::Own;
+                self.shelves[p][0].songs.remove(0);
+                kept = 1;
+                self.count("image: reclaimed");
+            }
+        }
+        let places = self.arrived(p, g, before, then);
+        let count = places.len() + kept;
+        self.put_in(p, g, places.clone());
+        // With a song playing there already, the queue is told of at once.
+        if kept > 0 {
+            self.shelves[p][0].last = self.to_take(p, g, true).0;
+        }
+        Loaded {
+            count,
+            kept,
+            places,
         }
     }
 
@@ -1176,7 +1388,7 @@ impl World {
         let image = self.image();
         let mut slot = self.open(p).await;
         // Read before the save changes the list.
-        let to_take = self.active(p).map(|g| self.to_take(p, g));
+        let to_take = self.active(p).map(|g| self.to_take(p, g, true));
         self.break_store(0);
         let before = self.stored();
         let saved = save(&self.data, &mut slot, actor(), image).await;
@@ -1200,7 +1412,7 @@ impl World {
             self.count("save: game");
             return;
         }
-        let (taken, stayed) = to_take.expect("active");
+        let (taken, stayed, _) = to_take.expect("active");
         let songs = taken.len();
         let copied = image.is_some() && songs > 0;
         let moved = Moved {
@@ -1220,7 +1432,7 @@ impl World {
         if stayed > 0 {
             self.count("save: something stayed");
         }
-        self.saved(p, g, taken, image);
+        self.saved(p, g, taken, None, image);
     }
 
     /// The slot of `p` arrives in `g`, given the lists as they were and the
@@ -1268,6 +1480,7 @@ impl World {
             .map(|(song, entry)| {
                 self.names.insert(entry.id, song.name.clone());
                 assert_eq!(entry.pending, !song.linked, "{}", song.name);
+                assert_eq!(secs_of(entry.start_at), song.at, "{}", song.name);
                 (song, entry.pending.then_some(entry.id))
             })
             .collect()
@@ -1281,6 +1494,7 @@ impl World {
                 kind: Kind::Own,
                 place,
                 lasting: true,
+                at: song.at,
                 name: song.name,
             });
         }
@@ -1288,11 +1502,12 @@ impl World {
 
     /// What a load does, given the lists as they were.
     fn loaded(&mut self, p: usize, g: usize, put: PutDown, before: &[Vec<QueueEntry>]) {
-        let songs = self.arrived(p, g, before, None);
+        let loaded = self.load_into(p, g, before, None);
+        let songs = loaded.places;
         let loading = songs.iter().filter(|(_, place)| place.is_some()).count();
         assert_eq!(
-            (put.ready, put.loading.len()),
-            (songs.len() - loading, loading)
+            (put.ready, put.loading.len(), put.kept),
+            (songs.len() - loading, loading, loaded.kept)
         );
         for (reservation, query) in put.loading {
             let name = words(&query);
@@ -1300,11 +1515,11 @@ impl World {
             assert_eq!(held.expect("kept").1, Some(reservation.id()));
             self.lookups.push((reservation, name, p, g));
         }
-        self.put_in(p, g, songs);
     }
 
     fn has_parked_songs(&self, p: usize) -> bool {
-        self.shelves[p].first().is_some_and(|q| !q.songs.is_empty())
+        let front = self.shelves[p].first();
+        front.is_some_and(|q| !q.songs.is_empty() || q.finishing.is_some())
     }
 
     async fn load_step(&mut self) {
@@ -1323,6 +1538,9 @@ impl World {
         } else if self.game[g] {
             assert!(is_game(&loaded.expect_err("a game")));
             self.count("load: game");
+        } else if self.finishing_in_game(p, g) {
+            assert!(is_game(&loaded.expect_err("a game where it finishes")));
+            self.count("load: game");
         } else if !self.has_parked_songs(p) {
             let error = loaded.expect_err("nothing parked");
             assert_eq!(error.to_string(), SHELF_NOTHING_PARKED);
@@ -1338,7 +1556,7 @@ impl World {
         let image = self.image();
         let mut slot = self.open(p).await;
         // Read before the move changes the list.
-        let to_take = self.active(p).map(|from| self.to_take(p, from));
+        let to_take = self.active(p).map(|from| self.to_take(p, from, true));
         // Either write of the move.
         let through = self.pick(2);
         self.break_store(through);
@@ -1371,10 +1589,10 @@ impl World {
                 return;
             },
             Some(from) => {
-                let (taken, stayed) = to_take.expect("active");
+                let (taken, stayed, _) = to_take.expect("active");
                 left = stayed;
                 let used_up = taken.is_empty();
-                self.saved(p, from, taken, image);
+                self.saved(p, from, taken, None, image);
                 if used_up {
                     let moved = moved.expect("used up");
                     assert_eq!((moved.put.ready, moved.stayed), (0, left));
@@ -1384,7 +1602,10 @@ impl World {
             },
             None => self.count("move_to: from parked"),
         }
-        if !self.has_parked_songs(p) {
+        if self.finishing_in_game(p, g) {
+            assert!(is_game(&moved.expect_err("a game where it finishes")));
+            self.count("move_to: game");
+        } else if !self.has_parked_songs(p) {
             let error = moved.expect_err("nothing parked");
             assert_eq!(error.to_string(), SHELF_NOTHING_PARKED);
         } else {
@@ -1460,6 +1681,7 @@ impl World {
             0 => {
                 let made = slot.create(Some("new".into())).unwrap();
                 let place = usize::from(self.active(p).is_some());
+                forget_finishing(&mut next);
                 next.insert(
                     place,
                     Queue {
@@ -1468,6 +1690,7 @@ impl World {
                         songs: Vec::new(),
                         active: None,
                         last: Vec::new(),
+                        finishing: None,
                     },
                 );
                 "create"
@@ -1503,6 +1726,9 @@ impl World {
                 };
                 assert_eq!(switched, Ok(()));
                 let queue = next.remove(at);
+                if at != 0 {
+                    forget_finishing(&mut next);
+                }
                 next.insert(0, queue);
                 "switch"
             },
@@ -1512,6 +1738,8 @@ impl World {
                 let song = SavedSong {
                     link: linked.then(|| link(&name)),
                     title: Some(name.clone()),
+                    // Words alone have no length.
+                    duration: linked.then(|| Duration::from_secs(LENGTH)),
                     ..SavedSong::default()
                 };
                 let added = slot.add(id, vec![song]);
@@ -1522,7 +1750,11 @@ impl World {
                     return;
                 };
                 assert_eq!(added, Ok(()));
-                next[at].songs.push(Kept { name, linked });
+                next[at].songs.push(Kept {
+                    name,
+                    linked,
+                    at: 0,
+                });
                 "add"
             },
             5 => {
@@ -1587,35 +1819,53 @@ impl World {
     }
 
     /// Whose queue an emptied `g` saves or destroys: those active there with
-    /// a song in it, each with what a save takes. Read before the list goes.
-    fn leaving(&self, g: usize) -> Vec<(usize, Vec<Kept>)> {
+    /// a song in it, each with what a save takes. `comes`: the playing song is
+    /// taken. Read before the list goes.
+    fn leaving(&self, g: usize, comes: bool) -> Vec<Leaving> {
         (0..PEOPLE)
             .filter(|&p| self.active(p) == Some(g) && self.has_own(p, g))
-            .map(|p| (p, self.to_take(p, g).0))
+            .map(|p| {
+                let (taken, _, finishing) = self.to_take(p, g, comes);
+                (p, taken, finishing)
+            })
             .collect()
     }
 
     /// What an emptied room, emptied by `member`, does to them: their own is
-    /// destroyed, the others' parked with no image. How many others' songs
-    /// were saved.
+    /// destroyed, the others' parked with no image. With `ends`, a song a saved
+    /// queue was finishing there goes the same way. How many others' songs were
+    /// saved.
     fn emptied(
         &mut self,
         g: usize,
         member: Option<usize>,
-        leaving: Vec<(usize, Vec<Kept>)>,
+        leaving: Vec<Leaving>,
+        ends: bool,
     ) -> usize {
+        let finishing: Vec<usize> = (0..PEOPLE)
+            .filter(|&p| {
+                let front = self.shelves[p].first().and_then(|q| q.finishing.as_ref());
+                ends && front.is_some_and(|(there, _)| *there == g)
+            })
+            .collect();
         let mut saved = 0;
-        for (p, taken) in leaving {
+        for (p, taken, left) in leaving {
             if member == Some(p) {
-                let queue = self.shelves[p].remove(0);
-                // What it took to get there is still in the list, or was
-                // played: the songs go with the list.
-                drop(queue);
+                // The songs go with the list.
+                self.shelves[p].remove(0);
                 self.count("leave: destroyed");
                 continue;
             }
             saved += usize::from(!taken.is_empty());
-            self.saved(p, g, taken, None);
+            self.saved(p, g, taken, left, None);
+        }
+        for p in finishing {
+            if member == Some(p) {
+                forget_finishing(&mut self.shelves[p]);
+            } else if self.fetch(p) {
+                saved += 1;
+                self.count("finishing: saved by an emptied room");
+            }
         }
         saved
     }
@@ -1638,8 +1888,10 @@ impl World {
             ..cx_offline()
         };
         let songs = self.entries(g).len();
-        // The names must be known before the list goes.
-        let leaving = self.leaving(g);
+        // The names must be known before the list goes. `/clear` lets the
+        // playing song finish.
+        let ends = how != 0;
+        let leaving = self.leaving(g, ends);
         match how {
             0 => {
                 self.note(format!("{p} clears {g}"));
@@ -1651,7 +1903,7 @@ impl World {
                     assert!(matches!(cleared, Err(OpRefused::QueueEmpty)));
                     self.count("clear: nothing to clear");
                 } else {
-                    let saved = self.emptied(g, Some(p), leaving);
+                    let saved = self.emptied(g, Some(p), leaving, ends);
                     let done = cleared.expect("cleared");
                     assert_eq!(done.outcome().saved, saved, "saved");
                     // Only what plays stays; with nothing playing, a front
@@ -1682,7 +1934,7 @@ impl World {
                     assert!(matches!(stopped, Err(OpRefused::NothingPlaying)));
                     self.count("stop: nothing playing");
                 } else {
-                    let saved = self.emptied(g, Some(p), leaving);
+                    let saved = self.emptied(g, Some(p), leaving, ends);
                     assert_eq!(stopped.expect("stopped").outcome().saved, saved);
                     assert!(self.entries(g).is_empty());
                     self.swept(g);
@@ -1703,7 +1955,7 @@ impl World {
                     let by = Actor::bot(BotReason::Kicked);
                     disconnect(&self.data, guild(g), by).await.expect("left")
                 };
-                assert_eq!(saved, self.emptied(g, member, leaving));
+                assert_eq!(saved, self.emptied(g, member, leaving, ends));
                 self.swept(g);
                 assert!(self.data.queues.leaving(guild(g)).is_empty());
                 // The bot comes back, to a list made anew. The offline voice
@@ -1730,8 +1982,94 @@ impl World {
         }
     }
 
+    /// The playing song of a server is somewhere else in itself.
+    async fn seek(&mut self) {
+        let g = self.pick(GUILDS);
+        if self.servers[g].playing.is_none() {
+            return;
+        }
+        // Often near an end, which a pick at random seldom finds.
+        let to = match self.pick(10) {
+            0 => self.pick(5) as u64,
+            1 => LENGTH - 1 - self.pick(12) as u64,
+            _ => self.pick(LENGTH as usize) as u64,
+        };
+        let queue = self.data.queues.get(guild(g));
+        let id = self.entries(g)[0].id;
+        queue.seek(id, Duration::from_secs(to), None).await;
+        let song = self.servers[g].playing.as_mut().expect("plays");
+        song.at = to;
+        let name = song.name.clone();
+        self.note(format!("{name} in {g} is {to} s in"));
+        self.count("seek");
+    }
+
+    /// Someone has been out of the voice channel for two minutes.
+    async fn two_minutes(&mut self) {
+        let p = self.pick(PEOPLE);
+        let Some(g) = self.active(p).filter(|&g| !self.game[g]) else {
+            return;
+        };
+        let (_, used_up) = self.settled_slot(p);
+        let image = self.image();
+        let (taken, stayed, finishing) = self.to_take(p, g, false);
+        let mut slot = self.open(p).await;
+        let before = self.stored();
+        if door::settle(&self.data, &mut slot) {
+            slot.keep();
+        }
+        self.note(format!("{p} has left {g} (image {image:?})"));
+        if used_up {
+            self.shelves[p].remove(0);
+        } else {
+            let (songs, actor) = (taken.len(), Actor::bot(BotReason::Left));
+            let as_ = PlaybackOwner::Free;
+            let parked =
+                park_from_server_as(&self.data, &mut slot, actor, image, Playing::Finishes, as_)
+                    .await;
+            let moved = Moved {
+                songs,
+                stayed,
+                copied: image.is_some() && songs > 0,
+            };
+            assert_eq!(parked.expect("parked"), moved);
+            if finishing.is_some() {
+                self.count("two minutes: finishing");
+            }
+            self.saved(p, g, taken, finishing, image);
+            self.count("two minutes");
+        }
+        self.commit(&mut slot).await;
+        drop(slot);
+        for g in 0..GUILDS {
+            self.data.queues.get(guild(g)).settled().await;
+        }
+        self.check_places(&before);
+    }
+
+    /// As the keeper does: a queue whose finishing song is over is seen to.
+    async fn retire(&mut self) {
+        for (user, _) in self.data.slots.finishing() {
+            let mut slot = self.data.slots.open(user).await.unwrap();
+            if door::settle(&self.data, &mut slot) {
+                self.commit(&mut slot).await;
+            }
+        }
+        for p in 0..PEOPLE {
+            let finishing = self.shelves[p].first().and_then(|q| q.finishing.clone());
+            let Some((g, name)) = finishing else { continue };
+            let playing = self.servers[g].playing.as_ref();
+            if playing.is_none_or(|song| song.name != name) {
+                forget_finishing(&mut self.shelves[p]);
+                self.count("finishing: ended");
+            }
+        }
+    }
+
     async fn step(&mut self) {
-        match self.pick(100) {
+        match self.pick(120) {
+            100..112 => self.seek().await,
+            112.. => self.two_minutes().await,
             0..24 => self.play().await,
             24..32 => self.look_up().await,
             32..40 => self.finish().await,
@@ -1809,12 +2147,18 @@ impl World {
                     assert!(!ready || loading, "{g} is silent with a song ready");
                 },
             }
+            if let Some(song) = &self.servers[g].playing {
+                let position = self.data.queues.get(guild(g)).position();
+                let at = position.expect("it plays").1.as_secs();
+                assert_eq!(at, song.at, "how far into {} is, in {g}", song.name);
+            }
             let mut real: Vec<_> = entries
                 .iter()
                 .skip(usize::from(playing.is_some()))
                 .map(|e| {
                     let standing = format!("{:?}", e.standing);
-                    (self.name_of(e), e.requester_id(), standing, e.pending)
+                    let at = secs_of(e.start_at);
+                    (self.name_of(e), e.requester_id(), standing, e.pending, at)
                 })
                 .collect();
             real.sort();
@@ -1823,7 +2167,8 @@ impl World {
             let shown = |s: &Song| {
                 let owner = s.owner.map_or(UserId::new(1), user);
                 let standing = format!("{:?}", s.kind.standing());
-                (s.name.clone(), Some(owner), standing, s.place.is_some())
+                let loading = s.place.is_some();
+                (s.name.clone(), Some(owner), standing, loading, s.at)
             };
             let mut model: Vec<_> = self.servers[g].waiting.iter().map(shown).collect();
             model.sort();
@@ -1838,41 +2183,50 @@ impl World {
     async fn check_shelves(&self) {
         for p in 0..PEOPLE {
             let slot = self.open(p).await;
-            let kept = |songs: &[SavedSong]| -> Vec<Kept> {
+            let kept = |songs: &[SavedSong], exact: bool| -> Vec<Kept> {
                 songs
                     .iter()
                     .map(|s| Kept {
                         name: s.metadata().title.expect("titled"),
                         linked: s.metadata().source_url.is_some(),
+                        at: secs_of(s.at.filter(|_| exact)),
                     })
                     .collect()
             };
             let real: Vec<_> = slot
                 .queues()
                 .map(|q| {
-                    let (songs, active) = match &q.at {
+                    let (songs, active, finishing) = match &q.at {
+                        // As last known: where it was in a song may be old.
                         Whereabouts::Active { guild, last } => {
-                            (kept(last), Some(guild.get() as usize - 1))
+                            let active = Some(guild.get() as usize - 1);
+                            (kept(last, false), active, None)
                         },
-                        Whereabouts::Parked { songs, .. } => (kept(songs), None),
+                        Whereabouts::Parked {
+                            songs, finishing, ..
+                        } => {
+                            let there = finishing.map(|(g, _)| g.get() as usize - 1);
+                            (kept(songs, true), None, there)
+                        },
                     };
-                    (q.id, q.name.clone(), songs, active)
+                    (q.id, q.name.clone(), songs, active, finishing)
                 })
                 .collect();
             let model: Vec<_> = self.shelves[p]
                 .iter()
                 .map(|q| {
                     let songs = if q.active.is_some() {
-                        &q.last
+                        q.last.iter().map(|k| Kept { at: 0, ..k.clone() }).collect()
                     } else {
-                        &q.songs
+                        q.songs.clone()
                     };
-                    (q.id, q.name.clone(), songs.clone(), q.active)
+                    let there = q.finishing.as_ref().map(|f| f.0);
+                    (q.id, q.name.clone(), songs, q.active, there)
                 })
                 .collect();
             assert_eq!(real, model, "the shelf of {p}");
             // Only the slot is active, so in one server only.
-            assert!(real.iter().skip(1).all(|q| q.3.is_none()));
+            assert!(real.iter().skip(1).all(|q| q.3.is_none() && q.4.is_none()));
         }
     }
 
@@ -1896,6 +2250,14 @@ impl World {
         let mut somewhere = BTreeSet::new();
         for server in &self.servers {
             somewhere.extend(server.songs().map(|s| s.name.as_str()));
+            let playing = server.playing.iter();
+            for song in playing.filter(|s| !matches!(s.kind, Kind::Image { .. })) {
+                assert!(
+                    originals.insert(song.name.as_str()),
+                    "{} is twice",
+                    song.name
+                );
+            }
             for song in &server.waiting {
                 if !matches!(song.kind, Kind::Image { .. }) {
                     assert!(
@@ -1943,6 +2305,7 @@ impl World {
             for g in 0..GUILDS {
                 self.data.queues.get(guild(g)).settled().await;
             }
+            self.retire().await;
             self.check_servers();
             self.check_shelves().await;
             self.check_songs();

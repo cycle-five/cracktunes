@@ -41,9 +41,10 @@ pub struct SnapshotTrack {
     /// Why an own song may have no `queue`.
     #[serde(default)]
     pub note: QueueNote,
-    /// It was the one playing, which no queue on a shelf holds.
-    #[serde(default)]
-    pub playing: bool,
+    /// Where in the song it is still to start: one waiting that was part-way
+    /// through before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_at_ms: Option<i64>,
 }
 
 /// What a row says of an own song apart from [`SnapshotTrack::queue`].
@@ -175,7 +176,7 @@ mod tests {
             standing: Standing::Own,
             queue: None,
             note: QueueNote::Unsaid,
-            playing: false,
+            start_at_ms: None,
         }
     }
 
@@ -288,7 +289,7 @@ mod tests {
         let mut t = track(3, Some(7));
         t.queue = Some(Uuid::from_u128(9));
         t.note = QueueNote::Beside;
-        t.playing = true;
+        t.start_at_ms = Some(70_000);
         let written = serde_json::to_string(&t).unwrap();
         let back: Before = serde_json::from_str(&written).unwrap();
         assert_eq!((back.url, back.requester), (t.url.clone(), t.requester));
@@ -296,8 +297,8 @@ mod tests {
         let old = r#"{"url":"u","title":null,"artist":null,"duration_secs":null,"requester":7}"#;
         let row: SnapshotTrack = serde_json::from_str(old).unwrap();
         assert_eq!(
-            (row.queue, row.note, row.playing),
-            (None, QueueNote::Unsaid, false)
+            (row.queue, row.note, row.start_at_ms),
+            (None, QueueNote::Unsaid, None)
         );
     }
 

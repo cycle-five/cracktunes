@@ -336,6 +336,8 @@ struct State {
     /// The departing entries that were skipped, which are kept as played
     /// when their `Ended` comes. 🪤 Their block must outlive the removal.
     skipped: HashMap<Uuid, Skipped>,
+    /// The departing entries that left with their owner's queue.
+    moved_away: HashSet<Uuid>,
     /// The ids of all played tracks, oldest first; bounded by [`PLAYED_CAP`].
     history: VecDeque<Uuid>,
     watchers: HashMap<Uuid, Vec<Watcher>>,
@@ -1853,6 +1855,7 @@ impl GuildQueue {
                     st.cold_start = None;
                 }
                 let mut skipped_by = None;
+                let moved = st.moved_away.remove(&id);
                 let entry = if st.entries.front().is_some_and(|i| i.entry.id == id) {
                     let Some(item) = st.advance() else {
                         return;
@@ -1890,6 +1893,7 @@ impl GuildQueue {
                     ending,
                     left,
                     skipped_by,
+                    moved,
                 })));
             },
             PlayerEvent::Playable(id) => {

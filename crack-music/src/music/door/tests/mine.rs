@@ -43,7 +43,10 @@ async fn a_new_queue_is_refused_while_one_plays() {
     playing(&data).await;
     let made = mine::create(&data, ANN, None).await.unwrap();
     assert_eq!(made, Created::Playing);
-    assert_eq!(shelf(&data, ANN).await, [kept(Some(HERE), &["a1", "a2"])]);
+    assert_eq!(
+        shelf(&data, ANN).await,
+        [kept(Some(HERE), &["a0", "a1", "a2"])]
+    );
 }
 
 /// A shelf over its limit loses one queue to a new one, not all over it.
@@ -86,21 +89,22 @@ async fn saving_takes_the_songs_out_and_leaves_what_the_rules_say() {
         upload(&data).await;
         let saved = mine::save(&data, ANN, actor()).await.unwrap();
         let moved = moves::Moved {
-            songs: 2,
+            songs: 3,
             stayed: 1,
             copied: sticky == Sticky::Always,
         };
         assert_eq!(saved, Saved::Now { moved, from: HERE }, "{sticky:?}");
-        assert_eq!(shelf(&data, ANN).await, [kept(None, &["a1", "a2"])]);
+        assert_eq!(shelf(&data, ANN).await, [kept(None, &["a0", "a1", "a2"])]);
         assert_eq!(
             stored(&store, ANN).await,
-            [(None, vec!["a1".to_owned(), "a2".to_owned()])]
+            [(None, ["a0", "a1", "a2"].map(str::to_owned).to_vec())]
         );
         let images = entries(&data, HERE)
             .iter()
             .filter(|e| e.standing == Standing::Image { locked: false })
             .count();
-        assert_eq!(images, if sticky == Sticky::Off { 0 } else { 2 });
+        // The one playing is a copy too.
+        assert_eq!(images, if sticky == Sticky::Off { 0 } else { 3 });
         let again = mine::save(&data, ANN, actor()).await.unwrap();
         assert_eq!(again, Saved::Already);
     }
@@ -171,7 +175,8 @@ async fn one_song_is_removed_by_its_number_from_the_server_or_the_shelf() {
     assert_eq!(song.metadata().title.as_deref(), Some("a2"));
     assert_eq!(from, Some(HERE));
     assert_eq!(titles(&data, HERE), ["a0", "a1"]);
-    assert_eq!(shelf(&data, ANN).await, [kept(Some(HERE), &["a1"])]);
+    // The playing song is one of the queue's, without a number.
+    assert_eq!(shelf(&data, ANN).await, [kept(Some(HERE), &["a0", "a1"])]);
 
     parked(&data, ANN).await;
     let removed = mine::remove(&data, ANN, actor(), 1).await.unwrap();
@@ -179,7 +184,7 @@ async fn one_song_is_removed_by_its_number_from_the_server_or_the_shelf() {
         matches!(removed, Removed::Song { from: None, .. }),
         "{removed:?}"
     );
-    assert_eq!(shelf(&data, ANN).await, [kept(None, &[])]);
+    assert_eq!(shelf(&data, ANN).await, [kept(None, &["a1"])]);
     let none = mine::remove(&data, BOB, actor(), 1).await.unwrap();
     assert_eq!(none, Removed::NoQueue);
 }
@@ -215,7 +220,7 @@ async fn clearing_a_saved_queue_says_how_many_went() {
     assert_eq!(
         cleared,
         Cleared::Gone {
-            songs: 2,
+            songs: 3,
             from: None,
             copy: false
         }
@@ -269,8 +274,9 @@ async fn clearing_ends_the_callers_loose_copy_where_it_is_run() {
     played(&data, BOB, HERE, "b1").await;
     mine::save(&data, BOB, actor()).await.unwrap();
     let cleared = mine::clear(&data, ANN, actor(), HERE).await.unwrap();
+    // The copy is of the queue's songs: they are said once.
     let gone = Cleared::Gone {
-        songs: 4,
+        songs: 3,
         from: None,
         copy: true,
     };
@@ -306,7 +312,7 @@ async fn clearing_leaves_a_locked_copy() {
     drop(slot);
     let cleared = mine::clear(&data, ANN, actor(), HERE).await.unwrap();
     let gone = Cleared::Gone {
-        songs: 2,
+        songs: 3,
         from: None,
         copy: false,
     };

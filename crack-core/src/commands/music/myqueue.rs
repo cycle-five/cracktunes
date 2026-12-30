@@ -2,7 +2,7 @@
 //! does with them. Every reply of `/myqueue` is the caller's alone, so the
 //! commands are slash-only: a text command cannot be answered privately.
 
-use crate::commands::playlist::{song_line, title_of};
+use crate::commands::playlist::{song_line, song_text, title_of};
 use crate::commands::{cmd_check_music, resume_internal, voice_or_join_author};
 use crate::errors::CrackedError;
 use crate::guild::operations::GuildSettingsOperations;
@@ -13,9 +13,9 @@ use crate::messaging::messages::{
     myqueue_other_saved, myqueue_removed, myqueue_renamed, myqueue_saved_songs, myqueue_switched,
     queue_made_room, uploads_stayed, MYQUEUE_ALREADY_CURRENT, MYQUEUE_ALREADY_SAVED,
     MYQUEUE_BAD_NAME, MYQUEUE_COPY_PLAYS, MYQUEUE_ELSEWHERE, MYQUEUE_HERE, MYQUEUE_MADE,
-    MYQUEUE_NONE, MYQUEUE_NOTHING_TO_SAVE, MYQUEUE_NO_SUCH_SONG, MYQUEUE_SAVED, MYQUEUE_SAVE_FIRST,
-    MYQUEUE_TITLE, NOTHING_BROUGHT, PLAY_NOTHING_SAVED, PLAY_QUEUE_EMPTY, QUEUE_PLAYING_HERE,
-    SHELF_NO_SUCH_QUEUE,
+    MYQUEUE_NONE, MYQUEUE_NOTHING_TO_SAVE, MYQUEUE_NO_SUCH_SONG, MYQUEUE_PLAYING_MARK,
+    MYQUEUE_SAVED, MYQUEUE_SAVE_FIRST, MYQUEUE_TITLE, NOTHING_BROUGHT, PLAY_NOTHING_SAVED,
+    PLAY_QUEUE_EMPTY, QUEUE_PLAYING_HERE, SHELF_NO_SUCH_QUEUE,
 };
 use crate::messaging::render::RenderCx;
 use crate::music::from_ctx::{ActorFromCtx, OpCxFromCtx};
@@ -32,6 +32,7 @@ use crack_music::music::mine::{self, Cleared, Created, Removed, Saved, Switched}
 use crack_music::music::play_order::PlayMode;
 use crack_music::music::shelf::{Shelf, Whereabouts};
 use crack_music::music::{MusicData, PlaybackOwner};
+use crack_music::saved_song::SavedSong;
 use poise::serenity_prelude::{AutocompleteChoice, CreateAutocompleteResponse, GuildId, UserId};
 
 /// How many of a queue's songs `show` lists.
@@ -57,7 +58,8 @@ pub async fn myqueue(_ctx: Context<'_>) -> Result<(), Error> {
 async fn show(ctx: Context<'_>) -> Result<(), Error> {
     let data = open(ctx).await?;
     let shelf = mine::show(&data, ctx.author().id).await?;
-    let Some(lines) = show_lines(&shelf, guild_of(ctx)?) else {
+    let playing = mine::playing(&data, &shelf);
+    let Some(lines) = show_lines(&shelf, guild_of(ctx)?, playing.as_ref()) else {
         return say(ctx, MYQUEUE_NONE.to_owned()).await;
     };
     let style = PagedStyle {
@@ -190,8 +192,8 @@ pub(crate) enum Asked {
 /// `/play` with nothing asked for, and `/myqueue here`: join the caller, bring
 /// their queue, and say what came. With nothing to bring to a room that is not
 /// paused, it says so without joining. A paused room resumes when songs are
-/// brought to it, when the caller's queue is there, and when `/play` finds
-/// nothing to bring.
+/// brought to it, when the caller's queue is there, and when `/play` brings
+/// nothing to it, whether there was nothing or it all stayed behind.
 pub(crate) async fn bring_here(ctx: Context<'_>, asked: Asked) -> Result<(), Error> {
     let guild = guild_of(ctx)?;
     let private = asked == Asked::MyQueue
@@ -336,7 +338,10 @@ fn bring_say(brought: Brought, paused: bool, asked: Asked) -> BringSay {
             (stayed > 0).then(|| uploads_stayed(stayed)),
         ),
     };
-    let came = matches!(brought, Brought::Songs { count, .. } if count > 0);
+    let came = match brought {
+        Brought::Songs { count, .. } => count > 0 || asked == Asked::Play,
+        _ => false,
+    };
     BringSay::Say {
         text,
         note,
@@ -344,17 +349,26 @@ fn bring_say(brought: Brought, paused: bool, asked: Asked) -> BringSay {
     }
 }
 
-/// The queues of `shelf` as seen from `here`; `None`: there is none.
-fn show_lines(shelf: &Shelf, here: GuildId) -> Option<String> {
+/// The queues of `shelf` as seen from `here`; `None`: there is none. `playing`
+/// is the song of the first one that is playing: it has no number.
+fn show_lines(shelf: &Shelf, here: GuildId, playing: Option<&SavedSong>) -> Option<String> {
     let queues: Vec<String> = shelf
         .queues()
-        .map(|queue| {
+        .enumerate()
+        .map(|(at, queue)| {
+            let playing = playing.filter(|_| at == 0);
             let (place, songs) = match &queue.at {
                 Whereabouts::Active { guild, last } if *guild == here => (MYQUEUE_HERE, last),
                 Whereabouts::Active { last, .. } => (MYQUEUE_ELSEWHERE, last),
                 Whereabouts::Parked { songs, .. } => (MYQUEUE_SAVED, songs),
             };
-            let mut lines = vec![myqueue_header(queue.name.as_deref(), place, songs.len())];
+            // Where the queue is active, the playing song is the first of
+            // its songs; finishing elsewhere, it is beside them.
+            let among = matches!(queue.at, Whereabouts::Active { .. }) && playing.is_some();
+            let songs = songs.get(usize::from(among)..).unwrap_or_default();
+            let count = songs.len() + usize::from(playing.is_some());
+            let mut lines = vec![myqueue_header(queue.name.as_deref(), place, count)];
+            lines.extend(playing.map(|s| format!("{MYQUEUE_PLAYING_MARK} {}", song_text(s))));
             lines.extend((1..=SHOWN).zip(songs).map(|(n, song)| song_line(n, song)));
             if songs.len() > SHOWN {
                 lines.push(myqueue_more(songs.len() - SHOWN));

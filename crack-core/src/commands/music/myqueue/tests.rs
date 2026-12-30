@@ -45,6 +45,7 @@ fn parked(n: usize) -> Whereabouts {
     Whereabouts::Parked {
         songs: songs(n),
         was_in: None,
+        finishing: None,
     }
 }
 
@@ -183,6 +184,13 @@ fn an_empty_play_says_what_came() {
         };
         assert!(resume, "{asked:?}");
     }
+    // `/play` gets a paused room playing also when every song stayed behind.
+    for (asked, resumes) in [(Asked::Play, true), (Asked::MyQueue, false)] {
+        let BringSay::Say { resume, .. } = bring_say(songs(0, 2), true, asked) else {
+            panic!("told of");
+        };
+        assert_eq!(resume, resumes, "{asked:?}");
+    }
     // `/myqueue here` is about the caller's queue: with none to bring, the
     // room's music is left alone.
     assert_eq!(
@@ -198,7 +206,7 @@ fn an_empty_play_says_what_came() {
 #[test]
 fn show_says_where_each_queue_is_and_lists_ten_songs() {
     let mine = shelf(HERE, 12, &[(Some("road_trip"), 1)]);
-    let lines = show_lines(&mine, HERE).unwrap();
+    let lines = show_lines(&mine, HERE, None).unwrap();
     let (front, behind) = lines.split_once("\n\n").unwrap();
     let front: Vec<&str> = front.lines().collect();
     assert_eq!(
@@ -214,12 +222,12 @@ fn show_says_where_each_queue_is_and_lists_ten_songs() {
         "{behind}"
     );
 
-    let lines = show_lines(&mine, THERE).unwrap();
+    let lines = show_lines(&mine, THERE, None).unwrap();
     assert!(
         lines.starts_with("**Your queue** · playing in another server · 12 songs"),
         "{lines}"
     );
-    assert_eq!(show_lines(&Shelf::new(ME, 2), HERE), None);
+    assert_eq!(show_lines(&Shelf::new(ME, 2), HERE, None), None);
 }
 
 #[test]
@@ -398,4 +406,18 @@ async fn an_empty_play_sets_the_servers_play_mode() {
         data.queues.existing(HERE).unwrap().mode(),
         PlayMode::RoundRobin
     );
+}
+
+#[test]
+fn show_puts_the_playing_song_first_without_a_number() {
+    let mine = shelf(HERE, 3, &[]);
+    let lines = show_lines(&mine, HERE, Some(&song(1))).unwrap();
+    let lines: Vec<&str> = lines.lines().collect();
+    assert_eq!(
+        lines[0],
+        "**Your queue** · playing in this server · 3 songs"
+    );
+    assert!(lines[1].starts_with("▶ [song 1]"), "{}", lines[1]);
+    assert!(lines[2].starts_with("`1.` [song 2]"), "{}", lines[2]);
+    assert_eq!(lines.len(), 4);
 }
