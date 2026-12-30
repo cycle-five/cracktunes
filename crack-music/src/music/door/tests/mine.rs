@@ -355,3 +355,44 @@ fn song(title: &str) -> SavedSong {
         ..SavedSong::default()
     }
 }
+
+/// Ann's `a0` playing `into` seconds of 200, and nothing else of anyone's.
+async fn only_song_at(data: &crate::music::MusicData, into: u64) {
+    super::playing::song_at_url(data, ANN, HERE, "a0", super::link("a0")).await;
+    let queue = data.queues.get(HERE);
+    let id = queue.current().expect("a0").id;
+    queue
+        .seek(id, std::time::Duration::from_secs(into), None)
+        .await;
+}
+
+/// The queue's song is listed though no move would take it: in its last
+/// seconds, or an upload.
+#[tokio::test]
+async fn the_playing_song_is_shown_whatever_its_place() {
+    for kind in ["nearly done", "upload"] {
+        let (data, _) = world();
+        match kind {
+            "upload" => upload(&data).await,
+            _ => only_song_at(&data, 195).await,
+        }
+        let mine = mine::show(&data, ANN).await.unwrap();
+        let now = mine::now_playing(&data, &mine);
+        assert!(now.is_some_and(|now| !now.listed), "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn saving_a_queue_with_only_a_finishing_song_says_so() {
+    let (data, _) = world();
+    only_song_at(&data, 60).await;
+    {
+        let mut slot = data.slots.open(ANN).await.unwrap();
+        let finishes = crate::music::policy::Playing::Finishes;
+        moves::park_from_server(&data, &mut slot, actor(), None, finishes)
+            .await
+            .unwrap();
+    }
+    let saved = mine::save(&data, ANN, actor()).await.unwrap();
+    assert_eq!(saved, Saved::Finishing { there: HERE });
+}

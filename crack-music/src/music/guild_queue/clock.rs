@@ -15,6 +15,9 @@ pub(super) struct Clock {
     /// Running since; `None` while it stands still.
     since: Option<Instant>,
     length: Option<Duration>,
+    /// The place the player was told to start at, until it has been seen there:
+    /// before that, what it says of the position is not to be believed.
+    pub(super) place: Option<Duration>,
     /// The player has said the track is ready.
     pub(super) playable: bool,
     /// The player was told to start at a place: a failure to get there is
@@ -30,6 +33,7 @@ impl Clock {
             at: entry.start_at.unwrap_or_default(),
             since: None,
             length: entry.duration().filter(|d| !d.is_zero()),
+            place: entry.start_at,
             playable: false,
             starting: entry.start_at.is_some(),
         }

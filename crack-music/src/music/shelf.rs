@@ -608,6 +608,20 @@ impl Shelf {
         }
     }
 
+    /// [`Self::seen`], a place having moved at all counting.
+    pub(crate) fn seen_exactly(&mut self, songs: Vec<SavedSong>) -> bool {
+        match self.queues.front_mut() {
+            Some(PersonQueue {
+                at: Whereabouts::Active { last, .. },
+                ..
+            }) if *last != songs => {
+                *last = songs;
+                true
+            },
+            _ => false,
+        }
+    }
+
     /// Bring the queue `id` to the slot, active in `guild` again, if it was
     /// there when the last process ended and nothing has changed it since.
     /// `false`: nothing changed, for that reason or because a queue is active.

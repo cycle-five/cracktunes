@@ -40,7 +40,7 @@
 
 use crate::music::{
     audit::{self, track_ref_of, Action, Actor, AuditEvent, BotReason},
-    guild_queue::{GuildQueue, Reservation},
+    guild_queue::{GuildQueue, Halt, Reservation},
     lookup::{source_of, Lookup},
     moves,
     ops::{self, Filled},
@@ -236,15 +236,17 @@ fn settle_finishing(data: &MusicData, slot: &mut SlotGuard) -> bool {
     let Some((guild, id)) = slot.finishing() else {
         return false;
     };
+    // The live list is read first: one dropped after that is found among the
+    // left ones.
+    let playing = data
+        .queues
+        .existing(guild)
+        .is_some_and(|queue| queue.is_playing(id));
     let mut left = data.queues.leaving(guild).into_iter();
     if let Some(list) = left.find(|list| list.is_playing(id)) {
         take_finishing(data, slot, &list, id);
         return true;
     }
-    let playing = data
-        .queues
-        .existing(guild)
-        .is_some_and(|queue| queue.is_playing(id));
     if !playing {
         slot.forget_finishing();
     }
@@ -261,19 +263,35 @@ pub(crate) fn settle(data: &MusicData, slot: &mut SlotGuard) -> bool {
     let Some((guild, _)) = active(slot) else {
         return settle_finishing(data, slot);
     };
-    if take_left(data, slot).is_some() {
-        return true;
-    }
     let owner = slot.owner();
+    // The live list is read first: one dropped after that is found among the
+    // left ones.
     let songs = data
         .queues
         .existing(guild)
         .and_then(|queue| queue.own_songs(owner));
+    if take_left(data, slot).is_some() {
+        return true;
+    }
     match songs {
         Some(songs) => slot.seen(songs),
         // The slot is active, so there is one to retire.
         None => slot.used_up().is_ok(),
     }
+}
+
+/// Note on the slot's active queue exactly where its songs are now, however
+/// little the playing one has moved since last noted. `true`: the shelf
+/// changed.
+pub(crate) fn note_places(data: &MusicData, slot: &mut SlotGuard) -> bool {
+    let Some((guild, _)) = active(slot) else {
+        return false;
+    };
+    let songs = data
+        .queues
+        .existing(guild)
+        .and_then(|queue| queue.own_songs(slot.owner()));
+    songs.is_some_and(|songs| slot.seen_exactly(songs))
 }
 
 /// Refuse what can take no songs, before anything is changed.
@@ -443,6 +461,9 @@ pub struct Saved {
     /// What the list held when it began. `None`: nothing is saved without a
     /// database, and everything goes as it did.
     there: Option<HashSet<Uuid>>,
+    /// Keeps the list from starting another song, until this is dropped: after
+    /// what removes the rest, or without it.
+    halt: Option<Halt>,
 }
 
 impl Saved {
@@ -468,6 +489,12 @@ impl Saved {
 /// whoever emptied it. No image is left. The songs stay in the list only for whoever
 /// emptied it, whose queue is gone: removing them is the caller's.
 ///
+/// 🔑 Unless `playing` is left to finish, nothing starts in the list from here
+/// until [`Saved`] is dropped: taking the playing song would else start what is
+/// behind it. So the caller keeps it over its own stop. The song is taken
+/// with the rest, not left for that stop, so that it is never both on a shelf
+/// and in the list, whatever comes in between.
+///
 /// The lease is taken as whoever owns playback: a game that is starting stops
 /// what was there.
 pub async fn empty(
@@ -484,6 +511,9 @@ pub async fn empty(
     let queue = data.queues.existing(guild);
     let entries = queue.as_ref().map(|q| q.entries()).unwrap_or_default();
     saved.there = Some(entries.iter().map(|e| e.id).collect());
+    if playing != Playing::Finishes {
+        saved.halt = queue.as_ref().map(GuildQueue::halt);
+    }
     let mut owners = queue.as_ref().map(|q| q.own_owners()).unwrap_or_default();
     // Whoever's song plays comes last, so that taking it starts nothing of
     // another's that is about to be saved.

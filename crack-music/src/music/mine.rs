@@ -37,6 +37,10 @@ pub enum Saved {
     },
     /// It was not in a server.
     Already,
+    /// All it has is a song finishing in `there`.
+    Finishing {
+        there: GuildId,
+    },
     NoQueue,
 }
 
@@ -104,19 +108,41 @@ fn active_in(shelf: &Shelf) -> Option<GuildId> {
     }
 }
 
-/// The song of the slot's queue that is playing: in the server the queue is
-/// active in, where it is the first of its songs, or finishing where the queue
-/// left it.
+/// Where the slot's queue may have a song playing: the server it is active in,
+/// or where it is finishing one, with that entry.
+fn playing_in(shelf: &Shelf) -> Option<(GuildId, Option<Uuid>)> {
+    match active_in(shelf) {
+        Some(guild) => Some((guild, None)),
+        None => shelf.finishing().map(|(guild, entry)| (guild, Some(entry))),
+    }
+}
+
+/// The song of the slot's queue that is playing and could be taken elsewhere:
+/// in the server the queue is active in, where it is the first of its songs, or
+/// finishing where the queue left it.
 #[must_use]
 pub fn playing(data: &MusicData, shelf: &Shelf) -> Option<SavedSong> {
-    let (guild, finishing) = match active_in(shelf) {
-        Some(guild) => (guild, None),
-        None => shelf
-            .finishing()
-            .map(|(guild, entry)| (guild, Some(entry)))?,
-    };
+    let (guild, finishing) = playing_in(shelf)?;
     let list = data.queues.existing(guild)?;
     list.playing_song(shelf.owner(), finishing)
+}
+
+/// The song of the slot's queue that is playing, as it is shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NowPlaying {
+    pub song: SavedSong,
+    /// Whether it is also the first of the songs the shelf lists for the queue.
+    pub listed: bool,
+}
+
+/// What `/myqueue show` puts first: [`playing`], whatever the song's place, and
+/// an upload too.
+#[must_use]
+pub fn now_playing(data: &MusicData, shelf: &Shelf) -> Option<NowPlaying> {
+    let (guild, finishing) = playing_in(shelf)?;
+    let list = data.queues.existing(guild)?;
+    let (song, listed) = list.shown_playing(shelf.owner(), finishing)?;
+    Some(NowPlaying { song, listed })
 }
 
 /// The queues as they are now, the slot first.
@@ -165,6 +191,10 @@ pub async fn create(
 pub async fn save(data: &MusicData, user: UserId, actor: Actor) -> Result<Saved, CrackedError> {
     let mut slot = open(data, user).await?;
     let Some(from) = active_in(&slot) else {
+        let waiting = slot.slot().map(PersonQueue::len);
+        if let (Some((there, _)), Some(0)) = (slot.finishing(), waiting) {
+            return Ok(Saved::Finishing { there });
+        }
         return Ok(match slot.slot() {
             Some(_) => Saved::Already,
             None => Saved::NoQueue,

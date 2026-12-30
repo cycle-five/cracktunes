@@ -12,10 +12,10 @@ use crate::messaging::messages::{
     brought_here, myqueue_cleared, myqueue_header, myqueue_made_named, myqueue_more,
     myqueue_other_saved, myqueue_removed, myqueue_renamed, myqueue_saved_songs, myqueue_switched,
     queue_made_room, uploads_stayed, MYQUEUE_ALREADY_CURRENT, MYQUEUE_ALREADY_SAVED,
-    MYQUEUE_BAD_NAME, MYQUEUE_COPY_PLAYS, MYQUEUE_ELSEWHERE, MYQUEUE_HERE, MYQUEUE_MADE,
-    MYQUEUE_NONE, MYQUEUE_NOTHING_TO_SAVE, MYQUEUE_NO_SUCH_SONG, MYQUEUE_PLAYING_MARK,
-    MYQUEUE_SAVED, MYQUEUE_SAVE_FIRST, MYQUEUE_TITLE, NOTHING_BROUGHT, PLAY_NOTHING_SAVED,
-    PLAY_QUEUE_EMPTY, QUEUE_PLAYING_HERE, SHELF_NO_SUCH_QUEUE,
+    MYQUEUE_BAD_NAME, MYQUEUE_COPY_PLAYS, MYQUEUE_ELSEWHERE, MYQUEUE_FINISHING_ELSEWHERE,
+    MYQUEUE_FINISHING_HERE, MYQUEUE_HERE, MYQUEUE_MADE, MYQUEUE_NONE, MYQUEUE_NOTHING_TO_SAVE,
+    MYQUEUE_NO_SUCH_SONG, MYQUEUE_PLAYING_MARK, MYQUEUE_SAVED, MYQUEUE_SAVE_FIRST, MYQUEUE_TITLE,
+    NOTHING_BROUGHT, PLAY_NOTHING_SAVED, PLAY_QUEUE_EMPTY, QUEUE_PLAYING_HERE, SHELF_NO_SUCH_QUEUE,
 };
 use crate::messaging::render::RenderCx;
 use crate::music::from_ctx::{ActorFromCtx, OpCxFromCtx};
@@ -28,11 +28,10 @@ use crate::{Context, Data, Error};
 use crack_music::db::playlist::ListName;
 use crack_music::music::audit::Actor;
 use crack_music::music::door::{self, Brought};
-use crack_music::music::mine::{self, Cleared, Created, Removed, Saved, Switched};
+use crack_music::music::mine::{self, Cleared, Created, NowPlaying, Removed, Saved, Switched};
 use crack_music::music::play_order::PlayMode;
 use crack_music::music::shelf::{Shelf, Whereabouts};
 use crack_music::music::{MusicData, PlaybackOwner};
-use crack_music::saved_song::SavedSong;
 use poise::serenity_prelude::{AutocompleteChoice, CreateAutocompleteResponse, GuildId, UserId};
 
 /// How many of a queue's songs `show` lists.
@@ -58,7 +57,7 @@ pub async fn myqueue(_ctx: Context<'_>) -> Result<(), Error> {
 async fn show(ctx: Context<'_>) -> Result<(), Error> {
     let data = open(ctx).await?;
     let shelf = mine::show(&data, ctx.author().id).await?;
-    let playing = mine::playing(&data, &shelf);
+    let playing = mine::now_playing(&data, &shelf);
     let Some(lines) = show_lines(&shelf, guild_of(ctx)?, playing.as_ref()) else {
         return say(ctx, MYQUEUE_NONE.to_owned()).await;
     };
@@ -100,7 +99,7 @@ async fn new(
 async fn save(ctx: Context<'_>) -> Result<(), Error> {
     let data = open(ctx).await?;
     let saved = mine::save(&data, ctx.author().id, Actor::from_ctx(&ctx)).await?;
-    say(ctx, saved_reply(saved)).await?;
+    say(ctx, saved_reply(saved, guild_of(ctx)?)).await?;
     if let Saved::Now { from, .. } = saved {
         redraw_queue(ctx, from).await;
     }
@@ -351,7 +350,7 @@ fn bring_say(brought: Brought, paused: bool, asked: Asked) -> BringSay {
 
 /// The queues of `shelf` as seen from `here`; `None`: there is none. `playing`
 /// is the song of the first one that is playing: it has no number.
-fn show_lines(shelf: &Shelf, here: GuildId, playing: Option<&SavedSong>) -> Option<String> {
+fn show_lines(shelf: &Shelf, here: GuildId, playing: Option<&NowPlaying>) -> Option<String> {
     let queues: Vec<String> = shelf
         .queues()
         .enumerate()
@@ -363,12 +362,17 @@ fn show_lines(shelf: &Shelf, here: GuildId, playing: Option<&SavedSong>) -> Opti
                 Whereabouts::Parked { songs, .. } => (MYQUEUE_SAVED, songs),
             };
             // Where the queue is active, the playing song is the first of
-            // its songs; finishing elsewhere, it is beside them.
-            let among = matches!(queue.at, Whereabouts::Active { .. }) && playing.is_some();
+            // its songs, if a move would take it; else it is beside them.
+            let among = matches!(queue.at, Whereabouts::Active { .. })
+                && playing.is_some_and(|now| {
+                    now.listed && songs.first().is_some_and(|s| s.same_song(&now.song))
+                });
             let songs = songs.get(usize::from(among)..).unwrap_or_default();
             let count = songs.len() + usize::from(playing.is_some());
             let mut lines = vec![myqueue_header(queue.name.as_deref(), place, count)];
-            lines.extend(playing.map(|s| format!("{MYQUEUE_PLAYING_MARK} {}", song_text(s))));
+            lines.extend(
+                playing.map(|now| format!("{MYQUEUE_PLAYING_MARK} {}", song_text(&now.song))),
+            );
             lines.extend((1..=SHOWN).zip(songs).map(|(n, song)| song_line(n, song)));
             if songs.len() > SHOWN {
                 lines.push(myqueue_more(songs.len() - SHOWN));
@@ -407,8 +411,10 @@ fn with_stayed(reply: String, stayed: usize) -> String {
     }
 }
 
-fn saved_reply(saved: Saved) -> String {
+fn saved_reply(saved: Saved, here: GuildId) -> String {
     match saved {
+        Saved::Finishing { there } if there == here => MYQUEUE_FINISHING_HERE.to_owned(),
+        Saved::Finishing { .. } => MYQUEUE_FINISHING_ELSEWHERE.to_owned(),
         Saved::Now { moved, .. } if moved.songs == 0 => {
             with_stayed(MYQUEUE_NOTHING_TO_SAVE.to_owned(), moved.stayed)
         },

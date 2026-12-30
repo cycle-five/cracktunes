@@ -156,6 +156,13 @@ const EXERCISED: &[&str] = &[
     "finishing: back here",
     "finishing: saved by an emptied room",
     "moved the playing song",
+    "moved a paused song",
+    "moved a repeating song near its end",
+    "a paused room started the next",
+    "pause",
+    "pause: nothing playing",
+    "resume",
+    "repeat",
     "image: reclaimed",
 ];
 
@@ -163,13 +170,13 @@ const EXERCISED: &[&str] = &[
 const LENGTH: u64 = 200;
 
 /// Where a song `at` seconds in picks up elsewhere; `None`: it is as good as
-/// over. So no move takes it back more than 3 s, or than the 5 s within which
-/// it starts again.
-fn resume(at: u64) -> Option<u64> {
+/// over, which a song on repeat never is. So no move takes it back more than
+/// 3 s, or than the 5 s within which it starts again.
+fn resume(at: u64, repeating: bool) -> Option<u64> {
     if at < 5 {
         Some(0)
     } else if LENGTH - at < 10 {
-        None
+        repeating.then_some(0)
     } else {
         Some(at - 3)
     }
@@ -224,9 +231,20 @@ struct Song {
 struct Server {
     playing: Option<Song>,
     waiting: Vec<Song>,
+    /// What plays is paused, and is on repeat.
+    paused: bool,
+    repeating: bool,
+    /// The next song to start starts paused.
+    armed: bool,
 }
 
 impl Server {
+    /// The playing song is taken away: a paused room stays paused.
+    fn take_playing(&mut self) {
+        self.armed |= self.paused;
+        self.playing = None;
+    }
+
     fn songs(&self) -> impl Iterator<Item = &Song> {
         self.playing.iter().chain(&self.waiting)
     }
@@ -1200,6 +1218,22 @@ impl World {
         }
     }
 
+    /// What kind of playing song of `g` is about to be taken away.
+    fn count_taken(&mut self, g: usize) {
+        let server = &self.servers[g];
+        let near = server
+            .playing
+            .as_ref()
+            .is_some_and(|song| LENGTH - song.at < 10);
+        let (paused, repeating) = (server.paused, server.repeating);
+        if paused {
+            self.count("moved a paused song");
+        }
+        if repeating && near {
+            self.count("moved a repeating song near its end");
+        }
+    }
+
     /// The names a save of `p` from `g` takes, in play order, how many of
     /// theirs it leaves for want of a link, and the one it leaves playing to
     /// finish. `comes`: the playing song is taken.
@@ -1210,11 +1244,13 @@ impl World {
         let playing = self.servers[g].playing.as_ref();
         if let Some(song) = playing.filter(|s| s.owner == Some(p) && s.kind == Kind::Own) {
             match (comes, song.lasting) {
-                (true, true) => taken.extend(resume(song.at).map(|at| Kept {
-                    name: song.name.clone(),
-                    linked: true,
-                    at,
-                })),
+                (true, true) => {
+                    taken.extend(resume(song.at, self.servers[g].repeating).map(|at| Kept {
+                        name: song.name.clone(),
+                        linked: true,
+                        at,
+                    }))
+                },
                 (true, false) => stayed += 1,
                 (false, true) => finishing = Some(song.name.clone()),
                 (false, false) => {},
@@ -1258,12 +1294,13 @@ impl World {
             .is_some_and(|k| Some(&k.name) == playing.as_ref());
         if took_playing {
             self.count("moved the playing song");
+            self.count_taken(g);
         }
         match image {
             None => {
                 for (at, song) in taken.iter().enumerate() {
                     if took_playing && at == 0 {
-                        self.servers[g].playing = None;
+                        self.servers[g].take_playing();
                         continue;
                     }
                     let gone = self.servers[g].take_waiting(&song.name);
@@ -1306,14 +1343,16 @@ impl World {
         };
         let playing = self.servers[from].playing.clone();
         let playing = playing.filter(|s| s.name == name);
-        let came = playing.and_then(|song| Some((resume(song.at)?, song.kind)));
+        let repeating = self.servers[from].repeating;
+        let came = playing.and_then(|song| Some((resume(song.at, repeating)?, song.kind)));
         if let Some((at, kind)) = came {
             let linked = true;
             self.shelves[p][0]
                 .songs
                 .insert(0, Kept { name, linked, at });
             if kind == Kind::Own {
-                self.servers[from].playing = None;
+                self.count_taken(from);
+                self.servers[from].take_playing();
             }
             self.count("finishing: fetched");
         }
@@ -1849,6 +1888,12 @@ impl World {
             })
             .collect();
         let mut saved = 0;
+        // Whoever's bought song or copy plays is looked at too, which retires
+        // a queue with nothing of theirs left here.
+        let playing = self.servers[g].playing.as_ref().and_then(|s| s.owner);
+        if let Some(p) = playing.filter(|&p| self.active(p) == Some(g) && !self.has_own(p, g)) {
+            self.shelves[p].remove(0);
+        }
         for (p, taken, left) in leaving {
             if member == Some(p) {
                 // The songs go with the list.
@@ -1994,6 +2039,10 @@ impl World {
             1 => LENGTH - 1 - self.pick(12) as u64,
             _ => self.pick(LENGTH as usize) as u64,
         };
+        self.seek_to(g, to).await;
+    }
+
+    async fn seek_to(&mut self, g: usize, to: u64) {
         let queue = self.data.queues.get(guild(g));
         let id = self.entries(g)[0].id;
         queue.seek(id, Duration::from_secs(to), None).await;
@@ -2066,10 +2115,54 @@ impl World {
         }
     }
 
+    /// `/pause` or `/resume`.
+    async fn pause(&mut self) {
+        let g = self.pick(GUILDS);
+        if self.game[g] {
+            return;
+        }
+        let paused = self.chance(65);
+        let any = !self.entries(g).is_empty();
+        let queue = self.data.queues.get(guild(g));
+        assert_eq!(queue.set_paused(paused), any);
+        if !any {
+            return;
+        }
+        self.note(format!("paused in {g}: {paused}"));
+        let server = &mut self.servers[g];
+        if server.playing.is_some() {
+            server.paused = paused;
+            self.count(if paused { "pause" } else { "resume" });
+        } else {
+            server.armed = paused;
+            self.count("pause: nothing playing");
+        }
+    }
+
+    /// `/repeat`.
+    async fn repeat(&mut self) {
+        let g = self.pick(GUILDS);
+        if self.game[g] || self.servers[g].playing.is_none() {
+            return;
+        }
+        let on = self.chance(75);
+        assert!(self.data.queues.get(guild(g)).set_looping(on));
+        self.servers[g].repeating = on;
+        self.note(format!("repeat in {g}: {on}"));
+        self.count("repeat");
+        // Often in its last seconds, where only repeat keeps it.
+        if on && self.chance(60) {
+            let to = LENGTH - 1 - self.pick(9) as u64;
+            self.seek_to(g, to).await;
+        }
+    }
+
     async fn step(&mut self) {
-        match self.pick(120) {
+        match self.pick(126) {
+            120..124 => self.pause().await,
+            124.. => self.repeat().await,
             100..112 => self.seek().await,
-            112.. => self.two_minutes().await,
+            112..120 => self.two_minutes().await,
             0..24 => self.play().await,
             24..32 => self.look_up().await,
             32..40 => self.finish().await,
@@ -2139,7 +2232,13 @@ impl World {
                 (None, Some(name)) => {
                     let song = self.servers[g].take_waiting(name);
                     assert_eq!(song.place, None, "{name} plays while loading");
-                    self.servers[g].playing = Some(song);
+                    let server = &mut self.servers[g];
+                    server.playing = Some(song);
+                    server.paused = std::mem::take(&mut server.armed);
+                    server.repeating = false;
+                    if server.paused {
+                        self.count("a paused room started the next");
+                    }
                 },
                 (None, None) => {
                     let ready = self.servers[g].waiting.iter().any(|s| s.place.is_none());
@@ -2147,6 +2246,11 @@ impl World {
                     assert!(!ready || loading, "{g} is silent with a song ready");
                 },
             }
+            // A list with nothing in it forgets the pause it was to start with.
+            self.servers[g].armed &= !entries.is_empty();
+            let paused = self.servers[g].playing.is_some() && self.servers[g].paused;
+            let queue = self.data.queues.get(guild(g));
+            assert_eq!(queue.paused(), paused, "paused, in {g}");
             if let Some(song) = &self.servers[g].playing {
                 let position = self.data.queues.get(guild(g)).position();
                 let at = position.expect("it plays").1.as_secs();

@@ -446,7 +446,10 @@ where
         let position = Duration::from_millis(snapshot.position_ms.max(0) as u64);
         if let Some(entry) = current.entries.first().filter(|_| first_back) {
             let id = entry.id;
-            let to = match resume_point(position, entry.duration()) {
+            // With no known length there is no end to count back from, and the
+            // seek is tried all the same: it falls back to the top if it fails.
+            let length = entry.duration().filter(|d| !d.is_zero());
+            let to = match resume_point(position, length.or(Some(Duration::MAX))) {
                 PickUp::At(to) => Some(to),
                 // Nearly done is not played again from the top.
                 PickUp::Over => Some(position.saturating_sub(REWIND)),
@@ -1185,12 +1188,14 @@ mod tests {
         assert_eq!(*asked.lock().unwrap(), Some(Duration::from_millis(2_000)));
     }
 
-    /// A live stream has no length. A song with seconds left is picked up
-    /// where it was, not played whole again.
+    /// A song with no known length is sought all the same. One with seconds
+    /// left is picked up where it was, not played whole again.
     #[tokio::test]
-    async fn a_stream_is_not_sought_and_a_song_nearly_done_is_picked_up() {
+    async fn an_unknown_length_and_a_song_nearly_done_are_picked_up() {
         for (length, position_ms, sought) in [
-            (None, 61_000, None),
+            (None, 61_000, Some(58_000)),
+            (Some(0), 61_000, Some(58_000)),
+            (None, 4_000, None),
             (Some(200), 195_000, Some(192_000)),
             (Some(200), 4_000, None),
         ] {

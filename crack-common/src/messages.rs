@@ -381,9 +381,9 @@ pub const PLAY_QUEUE_EMPTY: &str =
 pub const QUEUE_PLAYING_HERE: &str = "Your queue is already playing here.";
 pub const PLAY_NOTHING_SAVED: &str = "There's nothing to play. Try `/play` with a song.";
 
-/// A queue's name in a reply, or what one with no name is called.
 /// Marks the song of a queue that is playing, in `/myqueue show`.
 pub const MYQUEUE_PLAYING_MARK: &str = "▶";
+/// A queue's name in a reply, or what one with no name is called.
 pub const MYQUEUE_UNNAMED: &str = "Your queue";
 pub const MYQUEUE_HERE: &str = "playing in this server";
 pub const MYQUEUE_ELSEWHERE: &str = "playing in another server";
@@ -396,6 +396,12 @@ pub const MYQUEUE_ALREADY_SAVED: &str = "Your queue is already saved.";
 /// Said when a save left the songs playing as a copy.
 pub const MYQUEUE_COPY_PLAYS: &str = "A copy keeps playing there.";
 pub const MYQUEUE_NOTHING_TO_SAVE: &str = "There was nothing left to save.";
+/// `/myqueue save` of a queue whose only song is finishing where it was asked.
+pub const MYQUEUE_FINISHING_HERE: &str =
+    "Your song is finishing in this room. `/play` brings it here before it ends.";
+/// As [`MYQUEUE_FINISHING_HERE`], for a song finishing in another server.
+pub const MYQUEUE_FINISHING_ELSEWHERE: &str =
+    "Your song is finishing in the other room. `/play` brings it here before it ends.";
 pub const MYQUEUE_ALREADY_CURRENT: &str = "That's already your current queue.";
 pub const MYQUEUE_BAD_NAME: &str = "A queue's name has 1 to 100 characters.";
 pub const MYQUEUE_NO_SUCH_SONG: &str =

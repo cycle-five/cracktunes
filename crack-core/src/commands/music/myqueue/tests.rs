@@ -6,7 +6,7 @@ use crate::commands::commands_to_register;
 use crate::messaging::test_support::{FakeReplies, ReplyOp};
 use crack_music::music::audit::Actor;
 use crack_music::music::door::Brought;
-use crack_music::music::mine::{Cleared, Created, Removed, Saved, Switched};
+use crack_music::music::mine::{Cleared, Created, NowPlaying, Removed, Saved, Switched};
 use crack_music::music::moves::Moved;
 use crack_music::music::ops::test_support::test_music_data_in;
 use crack_music::music::play_order::PlayMode;
@@ -270,7 +270,7 @@ fn saving_says_how_many_songs_and_uploads() {
         from: HERE,
     };
     assert_eq!(
-        saved_reply(copied),
+        saved_reply(copied, HERE),
         "Saved your queue (2 songs).\nA copy keeps playing there.\n\
          1 uploaded file stayed behind."
     );
@@ -286,11 +286,19 @@ fn saving_says_how_many_songs_and_uploads() {
         ),
         (Saved::Already, "Your queue is already saved."),
         (
+            Saved::Finishing { there: HERE },
+            "Your song is finishing in this room. `/play` brings it here before it ends.",
+        ),
+        (
+            Saved::Finishing { there: THERE },
+            "Your song is finishing in the other room. `/play` brings it here before it ends.",
+        ),
+        (
             Saved::NoQueue,
             "You have no queue yet. `/play` with a song starts one.",
         ),
     ] {
-        assert_eq!(saved_reply(saved), reply, "{saved:?}");
+        assert_eq!(saved_reply(saved, HERE), reply, "{saved:?}");
     }
 }
 
@@ -411,7 +419,11 @@ async fn an_empty_play_sets_the_servers_play_mode() {
 #[test]
 fn show_puts_the_playing_song_first_without_a_number() {
     let mine = shelf(HERE, 3, &[]);
-    let lines = show_lines(&mine, HERE, Some(&song(1))).unwrap();
+    let now = |n, listed| NowPlaying {
+        song: song(n),
+        listed,
+    };
+    let lines = show_lines(&mine, HERE, Some(&now(1, true))).unwrap();
     let lines: Vec<&str> = lines.lines().collect();
     assert_eq!(
         lines[0],
@@ -420,4 +432,18 @@ fn show_puts_the_playing_song_first_without_a_number() {
     assert!(lines[1].starts_with("▶ [song 1]"), "{}", lines[1]);
     assert!(lines[2].starts_with("`1.` [song 2]"), "{}", lines[2]);
     assert_eq!(lines.len(), 4);
+}
+
+/// A song no move would take is beside the listed ones, not one of them.
+#[test]
+fn show_never_says_no_songs_while_one_plays() {
+    let mine = shelf(HERE, 0, &[]);
+    let now = NowPlaying {
+        song: song(9),
+        listed: false,
+    };
+    let lines = show_lines(&mine, HERE, Some(&now)).unwrap();
+    let (header, rest) = lines.split_once('\n').unwrap();
+    assert_eq!(header, "**Your queue** · playing in this server · 1 song");
+    assert!(rest.starts_with("▶ [song 9]"), "{rest}");
 }

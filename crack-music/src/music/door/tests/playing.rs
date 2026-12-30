@@ -503,3 +503,228 @@ async fn a_room_that_ends_starts_nothing_on_the_way() {
     assert!(!started, "{:?}", player.calls());
     assert_eq!(places(&data, BOB).await, places_of(&[("b0", 0)]));
 }
+
+/// Another's `/clear`: what plays in `HERE` is left to finish.
+async fn cleared_by_bob(data: &MusicData) {
+    let cx = by(data, BOB);
+    drop(ops::clear(&cx).await.expect("cleared"));
+}
+
+fn by(data: &MusicData, who: UserId) -> ops::OpCx {
+    ops::OpCx {
+        data: data.clone(),
+        guild_id: HERE,
+        actor: Actor::web(who, "test"),
+        ..cx_offline()
+    }
+}
+
+/// A song on repeat has no end, however near it looks.
+#[tokio::test]
+async fn a_song_on_repeat_goes_along_in_its_last_seconds_from_the_top() {
+    for how in ["pull", "kick", "fetch", "only"] {
+        let (data, _) = world();
+        match how {
+            "only" => song(&data, ANN, HERE, "a0").await,
+            _ => ann_playing(&data).await,
+        }
+        if how == "fetch" {
+            cleared_by_bob(&data).await;
+        }
+        assert!(data.queues.get(HERE).set_looping(true));
+        seek(&data, HERE, 195).await;
+        if how == "kick" {
+            let by = Actor::bot(BotReason::Kicked);
+            disconnect(&data, HERE, by).await.expect("left");
+            let kept = places_of(&[("a0", 0), ("a1", 0)]);
+            assert_eq!(places(&data, ANN).await, kept);
+            continue;
+        }
+        door::bring(&data, ANN, THERE, actor()).await.unwrap();
+        assert_eq!(playing(&data, THERE), at("a0", 0), "{how}");
+        assert_eq!(shelf(&data, ANN).await.len(), 1, "{how}");
+    }
+}
+
+/// Ann's `a0` finishing in a room paused over Bob's `b0`.
+async fn finishing_in_the_room(data: &MusicData) {
+    ann_playing(data).await;
+    let mut slot = data.slots.open(ANN).await.unwrap();
+    let finishes = crate::music::policy::Playing::Finishes;
+    moves::park_from_server(data, &mut slot, actor(), None, finishes)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_paused_room_stays_paused_when_its_song_is_taken_away() {
+    for how in ["pull", "save", "fetch"] {
+        let (data, _) = world();
+        match how {
+            "fetch" => finishing_in_the_room(&data).await,
+            _ => ann_playing(&data).await,
+        }
+        let queue = data.queues.get(HERE);
+        assert!(queue.set_paused(true));
+        let player = data.queues.fake_player(HERE);
+        queue.settled().await;
+        player.clear_calls();
+        match how {
+            "save" => drop(mine::save(&data, ANN, actor()).await.unwrap()),
+            _ => drop(door::bring(&data, ANN, THERE, actor()).await.unwrap()),
+        }
+        queue.settled().await;
+        assert_eq!(
+            queue.current().and_then(|e| e.title().map(str::to_owned)),
+            Some("b0".into())
+        );
+        assert!(queue.paused(), "{how}");
+        let calls = player.calls();
+        let pause = crate::music::player::FakeCall::Pause;
+        assert!(calls.contains(&pause), "{how}: {calls:?}");
+        assert!(queue.set_paused(false));
+        queue.settled().await;
+        assert!(!queue.paused());
+        assert!(player
+            .calls()
+            .contains(&crate::music::player::FakeCall::Resume));
+    }
+}
+
+/// A skip is not a taking away, and a room left with nothing forgets its pause.
+#[tokio::test]
+async fn a_skip_and_an_emptied_room_leave_no_pause_behind() {
+    let (data, _) = world();
+    ann_playing(&data).await;
+    let queue = data.queues.get(HERE);
+    queue.set_paused(true);
+    queue.skip_current(Some(BOB));
+    assert!(!queue.paused(), "a skip starts the next one playing");
+
+    let (data, _) = world();
+    song(&data, ANN, HERE, "a0").await;
+    data.queues.get(HERE).set_paused(true);
+    door::bring(&data, ANN, THERE, actor()).await.unwrap();
+    song(&data, BOB, HERE, "b0").await;
+    assert!(!data.queues.get(HERE).paused(), "it starts playing");
+}
+
+/// Behind `a0`, `b0` and `a1`: what nobody saves, and would start if let.
+async fn autoplays_pick(data: &MusicData) {
+    let guard = data
+        .lock_queue(HERE, crate::music::PlaybackOwner::Free, actor())
+        .await
+        .unwrap();
+    let track = new_track(PlaySource::url(link("x")), Some(titled("x")), None);
+    let turn = crate::music::ops::test_support::turn(Requester::Auto);
+    queue::enqueue_track_back(&guard, &turn, track).await;
+}
+
+fn plays_and_stops(calls: &[crate::music::player::FakeCall]) -> (usize, usize) {
+    use crate::music::player::FakeCall;
+    let count = |f: fn(&FakeCall) -> bool| calls.iter().filter(|c| f(c)).count();
+    (
+        count(|c| matches!(c, FakeCall::Play { .. })),
+        count(|c| matches!(c, FakeCall::Stop(_))),
+    )
+}
+
+/// `/stop` over a song that is being saved, or finishing for a queue that was:
+/// the players hear one stop and no play.
+#[tokio::test]
+async fn a_stop_starts_no_other_song_on_the_way() {
+    for finishing in [false, true] {
+        let (data, _) = world();
+        match finishing {
+            true => finishing_in_the_room(&data).await,
+            false => ann_playing(&data).await,
+        }
+        autoplays_pick(&data).await;
+        let queue = data.queues.get(HERE);
+        queue.settled().await;
+        let player = data.queues.fake_player(HERE);
+        player.clear_calls();
+        let cx = by(&data, UserId::new(300));
+        drop(ops::stop(&cx).await.expect("stopped"));
+        queue.settled().await;
+        assert_eq!(plays_and_stops(&player.calls()), (0, 1), "{finishing}");
+        assert!(entries(&data, HERE).is_empty());
+        let kept = places(&data, ANN).await;
+        assert_eq!(kept, places_of(&[("a0", 57), ("a1", 0)]), "{finishing}");
+    }
+}
+
+/// The stop that was to follow is refused: the songs are saved, and the room
+/// goes on once it is known.
+#[tokio::test]
+async fn a_room_saved_but_not_stopped_goes_on() {
+    let (data, _) = world();
+    ann_playing(&data).await;
+    autoplays_pick(&data).await;
+    let queue = data.queues.get(HERE);
+    queue.settled().await;
+    let player = data.queues.fake_player(HERE);
+    player.clear_calls();
+    let how = crate::music::policy::Emptied::ByItself;
+    let saves = crate::music::policy::Playing::Saved;
+    let saved = door::empty(&data, HERE, how, saves, actor()).await;
+    queue.settled().await;
+    assert_eq!(plays_and_stops(&player.calls()), (0, 1), "nothing yet");
+    drop(saved);
+    queue.settled().await;
+    assert_eq!(titles(&data, HERE), ["x"]);
+    assert_eq!(plays_and_stops(&player.calls()), (1, 1));
+    let kept = places(&data, ANN).await;
+    assert_eq!(kept, places_of(&[("a0", 57), ("a1", 0)]));
+}
+
+/// The bot is kicked between the two looks `settle` takes, whichever comes
+/// first.
+#[tokio::test]
+async fn a_kick_between_two_looks_loses_nothing() {
+    for finishing in [false, true] {
+        for looks in 1..=2 {
+            let (data, _) = world();
+            match finishing {
+                true => finishing_in_the_room(&data).await,
+                false => ann_playing(&data).await,
+            }
+            {
+                let mut slot = data.slots.open(ANN).await.unwrap();
+                let kicked = data.clone();
+                data.queues.after_looks(looks, move || {
+                    let by = Actor::bot(BotReason::Kicked);
+                    let _ = door::leave(&kicked, HERE, &by, None);
+                });
+                if door::settle(&data, &mut slot) {
+                    slot.keep();
+                }
+            }
+            data.queues.after_looks(0, || {});
+            // The kick's own task sees to what was held.
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            let kept = places(&data, ANN).await;
+            let want = places_of(&[("a0", 57), ("a1", 0)]);
+            assert_eq!(kept, want, "{finishing}, after look {looks}");
+        }
+    }
+}
+
+/// A planned restart writes where the song is, not where it was last noted.
+#[tokio::test]
+async fn standing_down_stores_the_exact_place() {
+    let (data, store) = world();
+    ann_playing(&data).await;
+    {
+        let mut slot = data.slots.open(ANN).await.unwrap();
+        door::settle(&data, &mut slot);
+        slot.keep();
+    }
+    seek(&data, HERE, 70).await;
+    crate::music::homecoming::stand_down(&data).await;
+    let rows = store.stored(ANN);
+    let first = rows[0].songs.first().expect("songs");
+    assert_eq!(first.at, Some(secs(67)));
+}

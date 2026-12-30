@@ -369,6 +369,9 @@ struct State {
     /// A pause was asked for while nothing was current but entries were
     /// loading: the next entry to start is paused as it starts.
     hold: bool,
+    /// How many [`Halt`]s are held. While any is, no entry starts that was not
+    /// playing already.
+    halted: usize,
     /// Set once the bot has left and the list is kept only so that its songs
     /// can be saved. It is then frozen: the player is told nothing and heard
     /// no more, and a place is not given up.
@@ -557,6 +560,23 @@ pub enum Owed {
     Empty,
 }
 
+/// Nothing starts in a list while this is held: see [`GuildQueue::halt`].
+#[derive(Debug)]
+pub(crate) struct Halt(Arc<GuildQueue>);
+
+impl Drop for Halt {
+    fn drop(&mut self) {
+        // A poisoned lock must not turn a drop into a second panic.
+        let mut st = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.halted = st.halted.saturating_sub(1);
+        self.0.reconcile(&mut st, None);
+    }
+}
+
 pub struct GuildQueue {
     guild: GuildId,
     state: Mutex<State>,
@@ -606,6 +626,14 @@ impl GuildQueue {
 
     fn st(&self) -> MutexGuard<'_, State> {
         self.state.lock().expect("queue state poisoned")
+    }
+
+    /// Let what plays play on, and start nothing after it until what is
+    /// returned is dropped: for a room whose songs are being saved before it is
+    /// emptied.
+    pub(crate) fn halt(self: &Arc<Self>) -> Halt {
+        self.st().halted += 1;
+        Halt(self.clone())
     }
 
     // ---- reads ----
@@ -776,12 +804,27 @@ impl GuildQueue {
     async fn playback_of_flags(&self, id: Uuid, paused: bool, looping: bool) -> Option<Playback> {
         let progress = self.progress_of(id).await?;
         Some(Playback {
-            position: progress.position,
+            position: self.believed(id, progress.position),
             play_time: progress.play_time,
             playing: !paused,
             paused,
             looping,
         })
+    }
+
+    /// Where the current entry `id` is, the player saying `said`: the clock's
+    /// place until the player has got to where the song was to start.
+    fn believed(&self, id: Uuid, said: Duration) -> Duration {
+        let mut st = self.st();
+        let looping = st.looping;
+        let Some(clock) = st.clock.as_mut().filter(|c| c.id == id) else {
+            return said;
+        };
+        if clock.place.is_some_and(|place| said < place) {
+            return clock.position(looping);
+        }
+        clock.place = None;
+        said
     }
 
     /// The current entry and how far into its song it is, by the queue's own
@@ -1212,6 +1255,10 @@ impl GuildQueue {
             }
         } else if st.playing.is_some() {
             Left::Ready
+        } else if st.halted > 0 {
+            // The room is being emptied: what is left is neither announced as
+            // next nor as the end.
+            Left::Departing
         } else {
             Left::Loading
         }
@@ -1326,9 +1373,10 @@ impl GuildQueue {
             item
         };
         let entry = item.entry.clone();
-        // 🪤 A pending entry never played: nothing to stop, nothing to wait
-        // for, nothing to record or announce, even as the front.
-        let playing = index == 0 && item.ready();
+        // 🪤 A pending entry never played, nor did a front held back by a
+        // `Halt`: nothing to stop, nothing to wait for, nothing to record or
+        // announce.
+        let playing = index == 0 && st.playing == Some(entry.id);
         if let (true, true, Some(link)) = (playing, skipped, item.link) {
             st.skipped.insert(
                 entry.id,
@@ -1674,6 +1722,7 @@ impl GuildQueue {
         }
         if let Some(clock) = st.clock.as_mut().filter(|c| c.id == id) {
             clock.set(to);
+            clock.place = None;
         }
     }
 
@@ -1743,7 +1792,11 @@ impl GuildQueue {
         let volume = st.volume;
         // 🔑 A pending front is not playing: nothing is current until a
         // ready entry is.
-        let current = st.entries.front().filter(|i| i.ready()).map(|i| i.entry.id);
+        let mut current = st.entries.front().filter(|i| i.ready()).map(|i| i.entry.id);
+        // 🔑 Halted, a ready front that was not playing stays unstarted.
+        if st.halted > 0 && current != st.playing {
+            current = None;
+        }
         if current != st.playing {
             let stopped = st.playing.is_some() && current.is_none();
             let was_idle = st.playing.is_none();
@@ -1810,7 +1863,7 @@ impl GuildQueue {
             st.prepared = None;
             self.send(Cmd::ForgetPrepared);
         }
-        if let (Some(id), None) = (next, st.prepared) {
+        if let (Some(id), None, 0) = (next, st.prepared, st.halted) {
             if let Some(request) = next_at
                 .and_then(|at| st.entries.get_mut(at))
                 .and_then(|item| Self::request(id, item, volume))
@@ -2113,6 +2166,10 @@ pub(crate) fn panic_message(panic: &(dyn Any + Send)) -> &str {
     }
 }
 
+/// What [`Queues::after_looks`] has waiting: the looks left, and what to run.
+#[cfg(test)]
+type AfterLooks = (usize, Box<dyn FnOnce() + Send>);
+
 /// Every guild's queue. Cheap to clone; clones share the map.
 #[derive(Clone)]
 pub struct Queues {
@@ -2121,6 +2178,8 @@ pub struct Queues {
     /// The dropped lists whose songs are not all saved yet.
     leaving: Arc<DashMap<GuildId, Vec<Arc<GuildQueue>>>>,
     factory: PlayerFactory,
+    #[cfg(test)]
+    after_looks: Arc<Mutex<Option<AfterLooks>>>,
     #[cfg(any(test, feature = "test-support"))]
     fakes: Option<crate::music::player::FakePlayers>,
 }
@@ -2133,6 +2192,8 @@ impl Queues {
             map: Arc::default(),
             leaving: Arc::default(),
             factory,
+            #[cfg(test)]
+            after_looks: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             fakes: None,
         }
@@ -2189,7 +2250,35 @@ impl Queues {
 
     /// The guild's queue if one exists, without making one.
     pub fn existing(&self, guild: GuildId) -> Option<Arc<GuildQueue>> {
-        self.map.get(&guild).map(|q| q.clone())
+        let found = self.map.get(&guild).map(|q| q.clone());
+        #[cfg(test)]
+        self.looked();
+        found
+    }
+
+    /// Run `then` after the `looks`th look at a list from now, live or left:
+    /// what another thread could do in between. 0: nothing.
+    #[cfg(test)]
+    pub(crate) fn after_looks(&self, looks: usize, then: impl FnOnce() + Send + 'static) {
+        let then: Box<dyn FnOnce() + Send> = Box::new(then);
+        *self.after_looks.lock().unwrap() = (looks > 0).then_some((looks, then));
+    }
+
+    #[cfg(test)]
+    fn looked(&self) {
+        let due = {
+            let mut waiting = self.after_looks.lock().unwrap();
+            match waiting.as_mut() {
+                Some((looks, _)) if *looks > 1 => {
+                    *looks -= 1;
+                    None
+                },
+                _ => waiting.take(),
+            }
+        };
+        if let Some((_, then)) = due {
+            then();
+        }
     }
 
     /// Drop the guild's queue, keeping nothing: for where no shelf can be.
@@ -2218,9 +2307,13 @@ impl Queues {
     /// The guild's dropped lists that are still kept.
     #[must_use]
     pub fn leaving(&self, guild: GuildId) -> Vec<Arc<GuildQueue>> {
-        self.leaving
+        let found = self
+            .leaving
             .get(&guild)
-            .map_or_else(Vec::new, |q| q.clone())
+            .map_or_else(Vec::new, |q| q.clone());
+        #[cfg(test)]
+        self.looked();
+        found
     }
 
     /// Let go of a dropped list.
@@ -5195,5 +5288,34 @@ mod tests {
         tokio::time::sleep(SECS(15)).await;
         // It confirmed at 20 s, five seconds ago.
         assert_eq!(at(&q), 95);
+    }
+
+    /// A song picked up part-way is shown there while the player still says it
+    /// is at the start; once it has got there, the player is believed again.
+    #[tokio::test(start_paused = true)]
+    async fn the_position_is_the_clocks_until_the_player_is_at_the_songs_place() {
+        let (q, fake) = queue();
+        let mut new = entry("a");
+        new.entry.start_at = Some(SECS(117));
+        let id = new.entry.id;
+        q.push_back(NewBlock::of(std::slice::from_ref(&new)), vec![new]);
+        let says = |secs: u64| {
+            fake.set_progress(Some(Progress {
+                position: SECS(secs),
+                play_time: Duration::ZERO,
+                volume: 1.0,
+            }));
+        };
+        let shown = async || q.playback().await.map(|p| p.position);
+        says(0);
+        assert_eq!(shown().await, Some(SECS(117)), "not ready yet");
+        fake.playable(id);
+        q.settled().await;
+        tokio::time::advance(SECS(2)).await;
+        assert_eq!(shown().await, Some(SECS(119)));
+        says(120);
+        assert_eq!(shown().await, Some(SECS(120)), "it got there");
+        says(1);
+        assert_eq!(shown().await, Some(SECS(1)), "and is believed after");
     }
 }

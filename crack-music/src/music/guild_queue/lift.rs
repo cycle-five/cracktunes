@@ -90,6 +90,12 @@ impl State {
             .collect()
     }
 
+    /// The playing entry is about to be taken away: a paused room stays paused,
+    /// so what is next starts so.
+    fn keep_paused(&mut self) {
+        self.hold |= self.paused;
+    }
+
     /// The entry the player has, when `owner` asked for it.
     fn playing_of(&self, owner: UserId) -> Option<&Item> {
         let front = self.entries.front()?;
@@ -98,14 +104,16 @@ impl State {
     }
 
     /// The playing `item` as a song to take elsewhere, from where it is to
-    /// pick up. `None`: it has no lasting link, or only seconds are left.
+    /// pick up. `None`: it has no lasting link, or only seconds are left and it
+    /// is not on repeat.
     fn picked_up(&self, item: &Item) -> Option<SavedSong> {
         let song = item.song()?;
         let clock = self.clock.as_ref().filter(|c| c.id == item.entry.id);
         let position = clock.map_or(Duration::ZERO, |c| c.position(self.looping));
         let at = match resume_point(position, item.entry.duration()) {
-            PickUp::Over => return None,
-            PickUp::FromTheTop => None,
+            // On repeat there is no end to be near.
+            PickUp::Over if !self.looping => return None,
+            PickUp::Over | PickUp::FromTheTop => None,
             PickUp::At(at) => Some(at),
         };
         Some(SavedSong { at, ..song })
@@ -167,8 +175,10 @@ impl GuildQueue {
                 },
             }
         }
-        let taken_playing = gone.first().map(|entry| entry.id);
-        st.moved_away.extend(taken_playing);
+        if let Some(id) = gone.first().map(|entry| entry.id) {
+            st.moved_away.insert(id);
+            st.keep_paused();
+        }
         for at in st.waiting_of(owner) {
             let item = &st.entries[at];
             if item.entry.standing != Standing::Own {
@@ -219,6 +229,22 @@ impl GuildQueue {
         }
     }
 
+    /// [`Self::playing_song`] as it is shown: whatever its place, and an upload
+    /// too. Also whether [`Self::own_songs`] lists it, first.
+    pub(crate) fn shown_playing(
+        &self,
+        owner: UserId,
+        finishing: Option<Uuid>,
+    ) -> Option<(SavedSong, bool)> {
+        let st = self.st();
+        let item = st.playing_of(owner).filter(|item| match finishing {
+            None => is_own(item, owner),
+            Some(id) => item.entry.id == id,
+        })?;
+        let listed = finishing.is_none() && st.own_picked_up(owner).is_some();
+        Some((item.kept().unwrap_or_default(), listed))
+    }
+
     /// Fetch the playing entry `id` of `owner`'s: their own is taken out, and
     /// also returned; an image of it plays on. `None`: it is not playing, or
     /// only seconds are left of it.
@@ -233,6 +259,7 @@ impl GuildQueue {
         let gone = is_own(item, owner).then(|| item.entry.clone());
         if let Some(entry) = &gone {
             st.moved_away.insert(entry.id);
+            st.keep_paused();
             self.take_listed(&mut st, std::slice::from_ref(entry));
         }
         Some((song, gone))

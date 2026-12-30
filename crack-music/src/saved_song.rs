@@ -92,7 +92,7 @@ impl SavedSong {
 
     /// Whether this and `other` are one song, wherever each would start.
     #[must_use]
-    pub(crate) fn same_song(&self, other: &Self) -> bool {
+    pub fn same_song(&self, other: &Self) -> bool {
         (&self.link, &self.title) == (&other.link, &other.title)
     }
 

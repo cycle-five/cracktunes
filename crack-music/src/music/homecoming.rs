@@ -188,7 +188,8 @@ pub async fn stand_down(data: &MusicData) {
         let Some(mut slot) = data.slots.try_open(user) else {
             continue;
         };
-        if door::settle(data, &mut slot) {
+        let settled = door::settle(data, &mut slot);
+        if door::note_places(data, &mut slot) || settled {
             slot.keep();
         }
     }
