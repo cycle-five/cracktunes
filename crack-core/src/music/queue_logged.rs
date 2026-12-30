@@ -20,7 +20,7 @@ use crack_common::messages::{
     brought_along, queue_made_room, uploads_stayed, PLAY_MOVED_WHILE_LOADING,
 };
 use crack_metrics::Source;
-use crack_music::music::door::{self, Entered};
+use crack_music::music::door::{self, Entered, SOON};
 use crack_music::music::guild_queue::{MovedMark, Place, Reservation};
 use crack_music::music::lookup::{source_of, Lookup, Via};
 use crack_music::music::ops::{self, Filled};
@@ -551,10 +551,6 @@ const REDRAW_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
 /// How often a load checks that it still has places to fill while it waits
 /// for the next result.
 const LIST_TICK: std::time::Duration = std::time::Duration::from_secs(1);
-
-/// How many places behind the front of the queue a song counts as playing soon:
-/// it is looked up ahead of everything that plays later.
-const SOON: usize = 3;
 
 /// What one list load works on: the queries and whose places they fill.
 struct ListJob<'a> {
