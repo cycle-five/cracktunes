@@ -5,16 +5,21 @@
 //!
 //! Memory is the truth: a shelf is loaded from the store once in a process and
 //! the store gets copies from then on. A change is made to a copy
-//! ([`SlotGuard`]); [`SlotGuard::commit`] keeps it in memory and writes it. A
-//! write that fails, or takes longer than [`STORE_LIMIT`], undoes nothing: the
-//! shelf stays unsaved until the next commit or [`Slots::flush`] writes it, and
-//! is lost if the process ends first.
+//! ([`SlotGuard`]) and kept in memory, numbered; the write that follows holds
+//! no shelf. A write that fails, or takes longer than [`STORE_LIMIT`], undoes
+//! nothing: the shelf stays unsaved until a later write or [`Slots::flush`]
+//! takes it, and is lost if the process ends first. A first read that failed is
+//! not waited for again for [`LOAD_AGAIN_AFTER`].
 //!
 //! # Lock order
 //!
 //! A person's shelf, then one guild's queue ([`crate::music::MusicData::lock_queue`]).
 //! Never two guilds' at once. Neither is held across a lookup. Only a restart
 //! holds several shelves at once ([`crate::music::homecoming`]).
+//!
+//! A person's write lock keeps their writes one at a time and comes last: who
+//! holds it waits for the store and for nothing else, never a shelf or a lease.
+//! So a shelf's holder may wait for it ([`SlotGuard::commit`]).
 
 use crate::saved_song::SavedSong;
 use async_trait::async_trait;
@@ -37,15 +42,21 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::{
+    sync::{Mutex, OwnedMutexGuard},
+    time::Instant,
+};
 use uuid::Uuid;
 
 /// How many queues a person has.
 pub const QUEUE_LIMIT: usize = 2;
 
-/// How long a write, or the first read, may take before it counts as failed. A
-/// person's shelf is held meanwhile.
+/// How long a write, or the first read, may take before it counts as failed.
+/// The first read holds the person's shelf; a write holds their write lock.
 const STORE_LIMIT: Duration = Duration::from_secs(5);
+
+/// How long after a first read failed that person's shelf is not read again.
+const LOAD_AGAIN_AFTER: Duration = Duration::from_secs(30);
 
 /// How many shelves [`Slots::flush`] writes at once.
 const FLUSH_AT_ONCE: usize = 8;
@@ -560,10 +571,30 @@ pub trait ShelfStore: Send + Sync {
 struct Person {
     /// The shelf as last kept; `None` until it is first loaded.
     shelf: Arc<Mutex<Option<Shelf>>>,
-    /// Kept since the store last took it. Changed only by who holds `shelf`.
-    unsaved: AtomicBool,
+    /// What is to be stored. Never held across a wait.
+    latest: std::sync::Mutex<Latest>,
+    /// Held by the one who is writing.
+    writing: Mutex<()>,
+    /// Whether a write is already waiting its turn.
+    queued: AtomicBool,
+    /// When the first read last failed.
+    failed: std::sync::Mutex<Option<Instant>>,
     /// Where the kept shelf is active, readable while `shelf` is held.
     at: std::sync::Mutex<InSlot>,
+}
+
+/// The shelf as last kept, for a writer to take without holding it.
+#[derive(Default)]
+struct Latest {
+    shelf: Option<Shelf>,
+    /// How many times one was kept.
+    revision: u64,
+    /// The revision the store has.
+    stored: u64,
+}
+
+fn locked<T>(lock: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Person {
@@ -573,7 +604,24 @@ impl Person {
             Whereabouts::Active { guild, .. } => Some((guild, queue.id)),
             Whereabouts::Parked { .. } => None,
         });
-        *self.at.lock().unwrap_or_else(PoisonError::into_inner) = InSlot::Read(active);
+        *locked(&self.at) = InSlot::Read(active);
+    }
+
+    /// Whether a shelf was kept that the store does not have.
+    fn unsaved(&self) -> bool {
+        let latest = locked(&self.latest);
+        latest.revision != latest.stored
+    }
+
+    /// The newest kept shelf and its revision, if the store does not have it.
+    fn unstored(&self) -> Option<(Shelf, u64)> {
+        let latest = locked(&self.latest);
+        let shelf = latest.shelf.as_ref()?;
+        (latest.revision != latest.stored).then(|| (shelf.clone(), latest.revision))
+    }
+
+    fn failed_lately(&self) -> bool {
+        locked(&self.failed).is_some_and(|at| at.elapsed() < LOAD_AGAIN_AFTER)
     }
 }
 
@@ -587,11 +635,23 @@ pub enum InSlot {
     Read(Option<(GuildId, Uuid)>),
 }
 
-/// Write `shelf`, the one `person` keeps. `false`: the store would not.
-async fn write(store: &dyn ShelfStore, person: &Person, shelf: &Shelf) -> bool {
-    let error = match tokio::time::timeout(STORE_LIMIT, store.save(shelf)).await {
+/// Write what `person` keeps, if the store does not have it. One at a time, and
+/// each takes what is newest once it is its turn, so that an older shelf never
+/// lands on a newer one. `false`: the store would not.
+async fn write(store: &dyn ShelfStore, person: &Person) -> bool {
+    let _turn = person.writing.lock().await;
+    write_newest(store, person).await
+}
+
+/// [`write`] for who holds the person's write lock.
+async fn write_newest(store: &dyn ShelfStore, person: &Person) -> bool {
+    let Some((shelf, revision)) = person.unstored() else {
+        return true;
+    };
+    let error = match tokio::time::timeout(STORE_LIMIT, store.save(&shelf)).await {
         Ok(Ok(())) => {
-            person.unsaved.store(false, Ordering::SeqCst);
+            // A newer revision stays unsaved.
+            locked(&person.latest).stored = revision;
             return true;
         },
         Ok(Err(error)) => error.to_string(),
@@ -656,7 +716,8 @@ impl Slots {
     /// # Errors
     ///
     /// [`CrackedError::NoDatabasePool`] without a store, the store's error, or
-    /// a first read that took longer than a write may.
+    /// a first read that took longer than a write may. After either, the same
+    /// person is refused at once for [`LOAD_AGAIN_AFTER`].
     pub async fn open(&self, user: UserId) -> Result<SlotGuard, CrackedError> {
         let store = self.store.clone().ok_or(CrackedError::NoDatabasePool)?;
         // 🪤 Clone the lock out: a dashmap reference held across an await
@@ -666,9 +727,14 @@ impl Slots {
         let shelf = match &*kept {
             Some(shelf) => shelf.clone(),
             None => {
-                let stored = tokio::time::timeout(STORE_LIMIT, store.load(user))
+                if person.failed_lately() {
+                    return Err(CrackedError::Other(SHELF_READ_SLOW));
+                }
+                let read = tokio::time::timeout(STORE_LIMIT, store.load(user))
                     .await
-                    .map_err(|_| CrackedError::Other(SHELF_READ_SLOW))??;
+                    .unwrap_or(Err(CrackedError::Other(SHELF_READ_SLOW)));
+                let stored =
+                    read.inspect_err(|_| *locked(&person.failed) = Some(Instant::now()))?;
                 let shelf = Shelf::from_stored(user, self.limit, stored);
                 person.note(&shelf);
                 kept.insert(shelf).clone()
@@ -680,6 +746,13 @@ impl Slots {
             person,
             kept,
         })
+    }
+
+    /// Let the next [`Self::open`] of `user` read, whatever failed lately.
+    pub(crate) fn forget_failed_read(&self, user: UserId) {
+        if let Some(person) = self.people.get(&user) {
+            *locked(&person.failed) = None;
+        }
     }
 
     /// Everybody whose shelf in memory has an active queue: who, where and
@@ -759,13 +832,13 @@ impl Slots {
     }
 
     /// Where `user`'s shelf in memory is active, as last kept. It waits for
-    /// nobody and answers while the shelf is held, for a write or a move.
+    /// nobody and answers while the shelf is held, for a move or an add.
     #[must_use]
     pub fn in_slot(&self, user: UserId) -> InSlot {
         let Some(person) = self.people.get(&user).map(|p| p.clone()) else {
             return InSlot::Unread;
         };
-        let at = person.at.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = locked(&person.at);
         *at
     }
 
@@ -781,8 +854,9 @@ impl Slots {
         self.stopping.load(Ordering::SeqCst)
     }
 
-    /// Write `user`'s shelf, once nobody holds it, if it is unsaved; nobody
-    /// waits for the write.
+    /// Write `user`'s shelf as last kept, if it is unsaved, in a task of its
+    /// own. It waits for no holder. One that already waits its turn will take
+    /// this too, so writes do not pile up behind a store that is slow.
     pub(crate) fn write_later(&self, user: UserId) {
         let Some(store) = self.store.clone() else {
             return;
@@ -790,40 +864,35 @@ impl Slots {
         let Some(person) = self.people.get(&user).map(|p| p.clone()) else {
             return;
         };
+        if person.queued.swap(true, Ordering::SeqCst) {
+            return;
+        }
         tokio::spawn(async move {
-            let kept = person.shelf.clone().lock_owned().await;
-            if let Some(shelf) = kept.as_ref() {
-                if person.unsaved.load(Ordering::SeqCst) {
-                    write(store.as_ref(), &person, shelf).await;
-                }
-            }
+            let _turn = person.writing.lock().await;
+            // What is kept from here on needs a writer of its own.
+            person.queued.store(false, Ordering::SeqCst);
+            write_newest(store.as_ref(), &person).await;
         });
     }
 
-    /// Write every unsaved shelf that nobody holds, [`FLUSH_AT_ONCE`] at a
-    /// time; a holder's own commit writes theirs. Returns how many are still
-    /// unsaved.
+    /// Write every unsaved shelf as last kept, held or not, [`FLUSH_AT_ONCE`]
+    /// at a time, each after the write of it that is under way. Returns how
+    /// many are still unsaved.
     pub async fn flush(&self) -> usize {
         let Some(store) = &self.store else { return 0 };
-        let unsaved = |person: &Person| person.unsaved.load(Ordering::SeqCst);
         // 🪤 Collected first: no dashmap reference is held across an await.
         let people: Vec<Arc<Person>> = self
             .people
             .iter()
-            .filter(|p| unsaved(p))
+            .filter(|p| p.unsaved())
             .map(|p| p.clone())
             .collect();
         futures::stream::iter(people)
             .for_each_concurrent(FLUSH_AT_ONCE, |person| async move {
-                let Ok(kept) = person.shelf.clone().try_lock_owned() else {
-                    return;
-                };
-                if let Some(shelf) = kept.as_ref().filter(|_| unsaved(&person)) {
-                    write(store.as_ref(), &person, shelf).await;
-                }
+                write(store.as_ref(), &person).await;
             })
             .await;
-        self.people.iter().filter(|p| unsaved(p)).count()
+        self.people.iter().filter(|p| p.unsaved()).count()
     }
 }
 
@@ -842,14 +911,18 @@ impl SlotGuard {
     pub(crate) fn keep(&mut self) {
         *self.kept = Some(self.shelf.clone());
         self.person.note(&self.shelf);
-        self.person.unsaved.store(true, Ordering::SeqCst);
+        let mut latest = locked(&self.person.latest);
+        latest.shelf = Some(self.shelf.clone());
+        latest.revision += 1;
     }
 
     /// Keep the shelf as it is now, then write it. It is kept before the first
-    /// wait, whatever becomes of the write. `false`: it is not stored yet.
+    /// wait, whatever becomes of the write. `false`: it is not stored yet. The
+    /// shelf stays held until the answer: who must not make others wait for the
+    /// database lets it go and has it written later.
     pub async fn commit(&mut self) -> bool {
         self.keep();
-        write(self.store.as_ref(), &self.person, &self.shelf).await
+        write(self.store.as_ref(), &self.person).await
     }
 }
 
@@ -887,6 +960,8 @@ mod memory {
         rows: Mutex<HashMap<UserId, Vec<StoredQueue>>>,
         fail_load: AtomicBool,
         fail_save: AtomicBool,
+        hang_load: AtomicBool,
+        hang_save: AtomicBool,
     }
 
     impl MemoryShelfStore {
@@ -898,6 +973,17 @@ mod memory {
         /// The next save fails and keeps nothing.
         pub fn fail_next_save(&self) {
             self.fail_save.store(true, Ordering::SeqCst);
+        }
+
+        /// While `hang`, loads do not come back.
+        pub fn hang_loads(&self, hang: bool) {
+            self.hang_load.store(hang, Ordering::SeqCst);
+        }
+
+        /// While `hang`, saves do not come back, as with a database that is
+        /// down. One still waiting when it ends goes through.
+        pub fn hang_saves(&self, hang: bool) {
+            self.hang_save.store(hang, Ordering::SeqCst);
         }
 
         /// What is stored for `owner`.
@@ -918,15 +1004,23 @@ mod memory {
         Ok(())
     }
 
+    async fn hang_while(flag: &AtomicBool) {
+        while flag.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
     #[async_trait]
     impl ShelfStore for MemoryShelfStore {
         async fn load(&self, owner: UserId) -> Result<Vec<StoredQueue>, CrackedError> {
             told_to_fail(&self.fail_load)?;
+            hang_while(&self.hang_load).await;
             Ok(self.stored(owner))
         }
 
         async fn save(&self, shelf: &Shelf) -> Result<(), CrackedError> {
             told_to_fail(&self.fail_save)?;
+            hang_while(&self.hang_save).await;
             self.rows().insert(shelf.owner(), shelf.stored());
             Ok(())
         }
@@ -1497,13 +1591,11 @@ mod tests {
 
         let guard = slots.open(ME).await.unwrap();
         assert_eq!(ids(&guard), [first]);
-        // Held: its holder's commit writes it, not a flush.
+        // Held or not, a flush writes what was kept.
+        store.fail_next_save();
         assert_eq!(slots.flush().await, 1);
         assert_eq!(store.stored(ME), vec![]);
         drop(guard);
-
-        store.fail_next_save();
-        assert_eq!(slots.flush().await, 1);
         assert_eq!(slots.flush().await, 0);
         assert_eq!(store.stored(ME)[0].id, first);
         // Nothing left to write.
@@ -1522,11 +1614,9 @@ mod tests {
         }
         let held = slots.open(ME).await.unwrap();
         let flushed = tokio::time::timeout(SOON, slots.flush()).await;
-        assert_eq!(flushed.expect("waited for a held shelf"), 1);
-        assert_eq!((store.stored(ME).len(), store.stored(OTHER).len()), (0, 1));
+        assert_eq!(flushed.expect("waited for a held shelf"), 0);
+        assert_eq!((store.stored(ME).len(), store.stored(OTHER).len()), (1, 1));
         drop(held);
-        assert_eq!(slots.flush().await, 0);
-        assert_eq!(store.stored(ME).len(), 1);
         assert_eq!(Slots::default().flush().await, 0);
     }
 
@@ -1602,6 +1692,120 @@ mod tests {
         assert_eq!(ids(&slots.open(ME).await.unwrap()), [id]);
     }
 
+    /// `ME`'s shelf in memory, with one queue kept and its write under way.
+    async fn kept_while_the_store_hangs() -> (Arc<MemoryShelfStore>, Slots, Uuid) {
+        let (store, slots) = slots();
+        let mut guard = slots.open(ME).await.unwrap();
+        store.hang_saves(true);
+        let id = guard.create(None).unwrap().id;
+        guard.keep();
+        slots.write_later(ME);
+        drop(guard);
+        tokio::time::sleep(SOON).await;
+        (store, slots, id)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_holds_neither_the_shelf_nor_a_later_change() {
+        let (store, slots, first) = kept_while_the_store_hangs().await;
+        let began = tokio::time::Instant::now();
+        let mut guard = slots.open(ME).await.unwrap();
+        let second = guard.create(None).unwrap().id;
+        guard.keep();
+        slots.write_later(ME);
+        drop(guard);
+        assert_eq!(ids(&slots.open(ME).await.unwrap()), [second, first]);
+        assert_eq!(began.elapsed(), Duration::ZERO, "waited for the store");
+
+        store.hang_saves(false);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let stored: Vec<Uuid> = store.stored(ME).iter().map(|q| q.id).collect();
+        assert_eq!(stored, [second, first]);
+        assert_eq!(slots.flush().await, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flush_writes_the_newest_of_a_shelf_that_is_held() {
+        let (store, slots, first) = kept_while_the_store_hangs().await;
+        let mut guard = slots.open(ME).await.unwrap();
+        let second = guard.create(None).unwrap().id;
+        guard.keep();
+        store.hang_saves(false);
+        assert_eq!(slots.flush().await, 0);
+        let stored: Vec<Uuid> = store.stored(ME).iter().map(|q| q.id).collect();
+        assert_eq!(stored, [second, first]);
+        drop(guard);
+    }
+
+    /// Writes take a second each; notes how many of one owner ran at once.
+    #[derive(Default)]
+    struct Ordered {
+        writing: std::sync::atomic::AtomicUsize,
+        most: std::sync::atomic::AtomicUsize,
+        saved: std::sync::Mutex<Vec<usize>>,
+    }
+
+    #[async_trait::async_trait]
+    impl super::ShelfStore for Ordered {
+        async fn load(&self, _owner: UserId) -> Result<Vec<StoredQueue>, CrackedError> {
+            Ok(Vec::new())
+        }
+
+        async fn save(&self, shelf: &Shelf) -> Result<(), CrackedError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let now = self.writing.fetch_add(1, SeqCst) + 1;
+            self.most.fetch_max(now, SeqCst);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            self.writing.fetch_sub(1, SeqCst);
+            self.saved.lock().unwrap().push(shelf.queues().count());
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_persons_writes_never_overlap_and_the_newest_lands_last() {
+        let store = Arc::new(Ordered::default());
+        let slots = Slots::new(store.clone(), 100);
+        let keep = async || {
+            let mut guard = slots.open(ME).await.unwrap();
+            guard.create(None).unwrap();
+            guard.keep();
+            slots.write_later(ME);
+        };
+        keep().await;
+        tokio::time::sleep(SOON).await;
+        let began = tokio::time::Instant::now();
+        for _ in 0..5 {
+            keep().await;
+        }
+        assert_eq!(began.elapsed(), Duration::ZERO);
+        assert_eq!(slots.flush().await, 0);
+        assert_eq!(store.most.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // One under way, then one with the newest: none piled up.
+        assert_eq!(*store.saved.lock().unwrap(), [1, 6]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_read_that_failed_is_not_waited_for_again_for_a_while() {
+        const AGAIN: Duration = Duration::from_secs(30);
+        let (store, slots) = slots();
+        store.hang_loads(true);
+        let began = tokio::time::Instant::now();
+        assert!(slots.open(ME).await.is_err());
+        assert_eq!(began.elapsed(), Duration::from_secs(5));
+        let began = tokio::time::Instant::now();
+        assert!(slots.open(ME).await.is_err());
+        assert_eq!(began.elapsed(), Duration::ZERO);
+        // Another person's is read.
+        assert!(slots.open(OTHER).await.is_err());
+        assert_eq!(began.elapsed(), Duration::from_secs(5));
+        store.hang_loads(false);
+        tokio::time::sleep(AGAIN - Duration::from_secs(6)).await;
+        assert!(slots.open(ME).await.is_err(), "not yet");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(slots.open(ME).await.is_ok());
+    }
+
     #[test]
     fn a_refusal_reaches_the_person_in_words() {
         for (refused, words) in [
@@ -1618,11 +1822,12 @@ mod tests {
         assert_eq!(NoRoom.to_string(), SHELF_NO_ROOM);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_failed_load_lets_the_next_one_in() {
         let (store, slots) = slots();
         store.fail_next_load();
         assert!(slots.open(ME).await.is_err());
+        tokio::time::sleep(Duration::from_secs(30)).await;
         let opened = tokio::time::timeout(SOON, slots.open(ME)).await;
         assert!(opened.expect("still locked").is_ok());
     }

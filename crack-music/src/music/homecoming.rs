@@ -61,6 +61,7 @@ pub struct Homecoming {
 async fn read(data: &MusicData, user: UserId) {
     // Twice: many servers resume at once, and the store may be busy.
     for attempt in 1..=2 {
+        data.slots.forget_failed_read(user);
         match tokio::time::timeout(HOLD_LIMIT, data.slots.open(user)).await {
             Ok(Ok(_)) => return,
             Ok(Err(error)) => tracing::warn!(%user, attempt, %error, "a shelf cannot be read"),
@@ -173,7 +174,8 @@ impl Homecoming {
 }
 
 /// Before the process ends: stop the clock, note what every active queue has
-/// left, and write the shelves. A shelf that is held is left to its holder.
+/// left, and write the shelves. A shelf that is held is not noted; what was
+/// last kept of it is written.
 ///
 /// The noting is done before the first wait, so a caller may bound the whole.
 pub async fn stand_down(data: &MusicData) {

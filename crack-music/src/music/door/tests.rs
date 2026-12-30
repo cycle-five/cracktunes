@@ -1,7 +1,7 @@
 mod emptied;
 mod mine;
 
-use super::{adding, bring, look_up, make_room, settle, Brought, Entered};
+use super::{adding, bring, empty, look_up, make_room, settle, Brought, Entered};
 use crate::{
     music::{
         audit::Actor,
@@ -10,7 +10,7 @@ use crate::{
         lookup::{Lookup, ScriptedBackend},
         ops::{self, test_support::*, Filled},
         player::PlaySource,
-        policy::{Rules, Sticky},
+        policy::{Emptied, Rules, Sticky},
         queue::{self, new_track},
         resolver::{Job, Kind, Resolver},
         shelf::{
@@ -947,4 +947,42 @@ async fn a_shelf_that_is_not_in_memory_is_not_read_to_make_room() {
     assert!(data.slots.peek(ANN).is_none());
     assert!(make_room(&data, ANN).await.is_empty());
     assert!(data.slots.peek(ANN).is_none(), "the shelf was read");
+}
+
+/// Nobody waits for a database that is down, and what was changed meanwhile is
+/// stored once it is back.
+#[tokio::test(start_paused = true)]
+async fn a_store_that_hangs_delays_no_play_stop_or_emptied_room() {
+    let five: Vec<UserId> = (1..=5).map(|n| UserId::new(100 * n)).collect();
+    for how in [Emptied::ByMember(ANN), Emptied::ByItself] {
+        let (data, store) = world();
+        for &who in &five {
+            played(&data, who, HERE, "first").await;
+        }
+        store.hang_saves(true);
+        let began = tokio::time::Instant::now();
+        for &who in &five {
+            played(&data, who, HERE, "a").await;
+            // Its write is under way.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            played(&data, who, HERE, "b").await;
+        }
+        assert!(
+            began.elapsed() < SOON,
+            "a play waited: {:?}",
+            began.elapsed()
+        );
+        let began = tokio::time::Instant::now();
+        empty(&data, HERE, how, actor()).await;
+        assert_eq!(began.elapsed(), Duration::ZERO, "{how:?} waited");
+
+        store.hang_saves(false);
+        assert_eq!(data.slots.flush().await, 0);
+        for &who in &five[1..] {
+            let rows = stored(&store, who).await;
+            assert_eq!(rows.len(), 1, "{who}");
+            assert_eq!(rows[0].0, None, "{who} is stored as saved");
+            assert!(rows[0].1.ends_with(&["b".to_owned()]), "{who}: {rows:?}");
+        }
+    }
 }

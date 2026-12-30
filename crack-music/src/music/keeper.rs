@@ -28,6 +28,10 @@ const WRITE_EVERY: Duration = Duration::from_secs(30);
 /// one after another.
 const PARK_LIMIT: Duration = Duration::from_secs(5);
 
+/// The longest the shelves the store would not take are left before another
+/// try.
+const RETRY_AT_MOST: Duration = Duration::from_secs(120);
+
 /// Who is there to hear the bot.
 pub trait Listeners: Send + Sync {
     /// Who is in the bot's channel; `None`: the bot is in none, or unknown.
@@ -112,8 +116,12 @@ pub struct Keeper {
     away: HashMap<(UserId, GuildId, Uuid), Presence>,
     /// Whose songs were written less than [`WRITE_EVERY`] ago, and when.
     written: HashMap<UserId, Instant>,
-    /// The last retry of the shelves whose write failed.
-    flushing: Option<JoinHandle<()>>,
+    /// The last retry of the shelves whose write failed; how many stayed so.
+    flushing: Option<JoinHandle<usize>>,
+    /// When it began.
+    flushed_at: Option<Instant>,
+    /// How many retries in a row left some unsaved.
+    failed: u32,
 }
 
 impl Keeper {
@@ -125,6 +133,8 @@ impl Keeper {
             away: HashMap::new(),
             written: HashMap::new(),
             flushing: None,
+            flushed_at: None,
+            failed: 0,
         }
     }
 
@@ -149,7 +159,7 @@ impl Keeper {
                 tracing::warn!(%user, %guild, %error, "a queue was not saved");
             }
         }
-        self.retry_writes();
+        self.retry_writes(now).await;
     }
 
     /// [`Self::tick`] every [`EVERY`], for ever.
@@ -239,15 +249,27 @@ impl Keeper {
     }
 
     /// Write again what the store would not take, without waiting for it, and
-    /// never two at once.
-    fn retry_writes(&mut self) {
-        if self.flushing.as_ref().is_some_and(|f| !f.is_finished()) {
+    /// never two at once. While it keeps failing, twice as long is left before
+    /// each next try.
+    async fn retry_writes(&mut self, now: Instant) {
+        if let Some(last) = self.flushing.take() {
+            if !last.is_finished() {
+                self.flushing = Some(last);
+                return;
+            }
+            // Finished, so this does not wait.
+            let left = last.await.unwrap_or_default();
+            self.failed = if left == 0 { 0 } else { self.failed + 1 };
+        }
+        let doublings = self.failed.saturating_sub(1).min(8);
+        let pause = (EVERY * 2_u32.pow(doublings)).min(RETRY_AT_MOST);
+        let too_soon = |at| self.failed > 0 && now.duration_since(at) < pause;
+        if self.flushed_at.is_some_and(too_soon) {
             return;
         }
+        self.flushed_at = Some(now);
         let slots = self.data.slots.clone();
-        self.flushing = Some(tokio::spawn(async move {
-            slots.flush().await;
-        }));
+        self.flushing = Some(tokio::spawn(async move { slots.flush().await }));
     }
 }
 

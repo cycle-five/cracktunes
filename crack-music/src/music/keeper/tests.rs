@@ -64,6 +64,7 @@ impl Listeners for Room {
 struct Store {
     inner: MemoryShelfStore,
     down: AtomicBool,
+    saves: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait]
@@ -73,6 +74,7 @@ impl ShelfStore for Store {
     }
 
     async fn save(&self, shelf: &Shelf) -> Result<(), CrackedError> {
+        self.saves.fetch_add(1, Ordering::SeqCst);
         if self.down.load(Ordering::SeqCst) {
             self.inner.fail_next_save();
         }
@@ -368,6 +370,25 @@ async fn the_songs_last_known_are_written_at_most_every_thirty_seconds() {
     assert_eq!(world.stored(ANN), [kept(Some(HERE), &["a1", "a2"])]);
     world.after(1).await;
     assert_eq!(world.stored(ANN), [kept(Some(HERE), &["a1", "a2", "a3"])]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_store_that_keeps_failing_is_tried_less_and_less_often() {
+    let mut world = world();
+    world.store.down.store(true, Ordering::SeqCst);
+    world.play(ANN, HERE, "a0").await;
+    let before = world.store.saves.load(Ordering::SeqCst);
+    // Ten minutes of looks.
+    for _ in 0..60 {
+        world.after(10).await;
+    }
+    let tries = world.store.saves.load(Ordering::SeqCst) - before;
+    assert!((5..=10).contains(&tries), "{tries} tries");
+    world.store.down.store(false, Ordering::SeqCst);
+    for _ in 0..12 {
+        world.after(10).await;
+    }
+    assert_eq!(world.stored(ANN).len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
