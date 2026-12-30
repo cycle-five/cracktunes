@@ -56,6 +56,7 @@ Decisions:
 - A load into a room where the owner's image is playing the song the queue starts with (same link): that entry becomes `Own` again and plays on, and the song isn't put down. A waiting image ends as before.
 - A queue is used up when nothing of it waits, loads or plays, as now. A queue whose only song is playing now moves with one song.
 - Restart: a playing row of someone's own follows their queue like their other rows; the special case that always put it back goes, with the row's `playing` note if nothing else needs it. A waiting song's `start_at` is kept in its row.
+- A restart with seconds left of a song (`Over`) picks it up where it was, as before, and doesn't play it whole again.
 - `/myqueue show`: the playing song first, as "▶ title", without a number; the numbers count the waiting ones, as `remove` does. `clear` lets it play on, as now.
 - Two leftovers: `/myqueue clear` doesn't count a copy's songs on top of the queue they copy; an empty `/play` resumes a paused room also when every song stayed behind.
 - CHANGELOG: the 0.66.0 entry says the song that's playing comes along and picks up where it was. README likewise.
