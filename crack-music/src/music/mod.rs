@@ -8,6 +8,7 @@ pub mod disconnect;
 pub mod door;
 pub mod guild_queue;
 pub mod held;
+pub mod homecoming;
 pub mod keeper;
 pub mod lavalink;
 pub mod lease;

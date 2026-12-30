@@ -13,7 +13,8 @@
 //! # Lock order
 //!
 //! A person's shelf, then one guild's queue ([`crate::music::MusicData::lock_queue`]).
-//! Never two guilds' at once. Neither is held across a lookup.
+//! Never two guilds' at once. Neither is held across a lookup. Only a restart
+//! holds several shelves at once ([`crate::music::homecoming`]).
 
 use crate::saved_song::SavedSong;
 use async_trait::async_trait;
@@ -25,13 +26,14 @@ use crack_common::{
     },
 };
 use dashmap::DashMap;
+use futures::StreamExt;
 use serenity::all::{GuildId, UserId};
 use std::{
     collections::VecDeque,
     ops::{Deref, DerefMut},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, PoisonError,
     },
     time::Duration,
 };
@@ -44,6 +46,9 @@ pub const QUEUE_LIMIT: usize = 2;
 /// How long a write, or the first read, may take before it counts as failed. A
 /// person's shelf is held meanwhile.
 const STORE_LIMIT: Duration = Duration::from_secs(5);
+
+/// How many shelves [`Slots::flush`] writes at once.
+const FLUSH_AT_ONCE: usize = 8;
 
 /// Where a queue's songs are.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -259,8 +264,9 @@ impl Shelf {
         self.queues.front()
     }
 
-    /// The queue [`Self::reactivate`] put back where it was, until it is next
-    /// parked: its owner counts as having been there. Not stored.
+    /// The queue [`Self::reactivate`] put back where it was, or
+    /// [`Self::restart`] started, until it is next parked: its owner counts as
+    /// having been there. Not stored.
     #[must_use]
     pub fn came_back(&self) -> Option<Uuid> {
         self.came_back
@@ -330,6 +336,18 @@ impl Shelf {
                 Ok(id)
             },
         }
+    }
+
+    /// [`Self::start`] for songs a restart puts back that are no queue's on
+    /// this shelf. It counts as [`Self::came_back`].
+    ///
+    /// # Errors
+    ///
+    /// [`SlotBusy`] when the slot is active.
+    pub fn restart(&mut self, guild: GuildId) -> Result<Uuid, SlotBusy> {
+        let id = self.start(None, guild)?;
+        self.came_back = Some(id);
+        Ok(id)
     }
 
     /// Cut the shelf to its limit; returns the queues that fell off the end.
@@ -541,6 +559,29 @@ struct Person {
     shelf: Arc<Mutex<Option<Shelf>>>,
     /// Kept since the store last took it. Changed only by who holds `shelf`.
     unsaved: AtomicBool,
+    /// Where the kept shelf is active, readable while `shelf` is held.
+    at: std::sync::Mutex<InSlot>,
+}
+
+impl Person {
+    /// Note where `shelf`, which is being kept, is active.
+    fn note(&self, shelf: &Shelf) {
+        let active = shelf.slot().and_then(|queue| match queue.at {
+            Whereabouts::Active { guild, .. } => Some((guild, queue.id)),
+            Whereabouts::Parked { .. } => None,
+        });
+        *self.at.lock().unwrap_or_else(PoisonError::into_inner) = InSlot::Read(active);
+    }
+}
+
+/// What the shelf in memory holds in its slot.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum InSlot {
+    /// The shelf is not in memory: never read, or its first read is under way.
+    #[default]
+    Unread,
+    /// The server and id of the active queue, if there is one.
+    Read(Option<(GuildId, Uuid)>),
 }
 
 /// Write `shelf`, the one `person` keeps. `false`: the store would not.
@@ -570,6 +611,8 @@ pub struct Slots {
     store: Option<Arc<dyn ShelfStore>>,
     limit: usize,
     people: Arc<DashMap<UserId, Arc<Person>>>,
+    /// See [`Slots::stop_the_clock`].
+    stopping: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for Slots {
@@ -589,6 +632,7 @@ impl Slots {
             store: Some(store),
             limit,
             people: Arc::default(),
+            stopping: Arc::default(),
         }
     }
 
@@ -623,6 +667,7 @@ impl Slots {
                     .await
                     .map_err(|_| CrackedError::Other(SHELF_READ_SLOW))??;
                 let shelf = Shelf::from_stored(user, self.limit, stored);
+                person.note(&shelf);
                 kept.insert(shelf).clone()
             },
         };
@@ -710,6 +755,29 @@ impl Slots {
         kept.clone()
     }
 
+    /// Where `user`'s shelf in memory is active, as last kept. It waits for
+    /// nobody and answers while the shelf is held, for a write or a move.
+    #[must_use]
+    pub fn in_slot(&self, user: UserId) -> InSlot {
+        let Some(person) = self.people.get(&user).map(|p| p.clone()) else {
+            return InSlot::Unread;
+        };
+        let at = person.at.lock().unwrap_or_else(PoisonError::into_inner);
+        *at
+    }
+
+    /// The process is about to end: no queue is saved for an absence from now
+    /// on, so that what is written down for the restart stays true.
+    pub fn stop_the_clock(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether [`Self::stop_the_clock`] was called.
+    #[must_use]
+    pub fn clock_stopped(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+
     /// Write `user`'s shelf, once nobody holds it, if it is unsaved; nobody
     /// waits for the write.
     pub(crate) fn write_later(&self, user: UserId) {
@@ -729,8 +797,9 @@ impl Slots {
         });
     }
 
-    /// Write every unsaved shelf that nobody holds; a holder's own commit
-    /// writes theirs. Returns how many are still unsaved.
+    /// Write every unsaved shelf that nobody holds, [`FLUSH_AT_ONCE`] at a
+    /// time; a holder's own commit writes theirs. Returns how many are still
+    /// unsaved.
     pub async fn flush(&self) -> usize {
         let Some(store) = &self.store else { return 0 };
         let unsaved = |person: &Person| person.unsaved.load(Ordering::SeqCst);
@@ -741,14 +810,16 @@ impl Slots {
             .filter(|p| unsaved(p))
             .map(|p| p.clone())
             .collect();
-        for person in people {
-            let Ok(kept) = person.shelf.clone().try_lock_owned() else {
-                continue;
-            };
-            if let Some(shelf) = kept.as_ref().filter(|_| unsaved(&person)) {
-                write(store.as_ref(), &person, shelf).await;
-            }
-        }
+        futures::stream::iter(people)
+            .for_each_concurrent(FLUSH_AT_ONCE, |person| async move {
+                let Ok(kept) = person.shelf.clone().try_lock_owned() else {
+                    return;
+                };
+                if let Some(shelf) = kept.as_ref().filter(|_| unsaved(&person)) {
+                    write(store.as_ref(), &person, shelf).await;
+                }
+            })
+            .await;
         self.people.iter().filter(|p| unsaved(p)).count()
     }
 }
@@ -767,6 +838,7 @@ impl SlotGuard {
     /// Make the shelf as it is now the one in memory, to be written.
     pub(crate) fn keep(&mut self) {
         *self.kept = Some(self.shelf.clone());
+        self.person.note(&self.shelf);
         self.person.unsaved.store(true, Ordering::SeqCst);
     }
 
@@ -864,7 +936,7 @@ pub use memory::MemoryShelfStore;
 mod tests {
     use super::{
         Created, MemoryShelfStore, NoRoom, NotParked, NothingActive, NothingParked, Shelf,
-        SlotBusy, Slots, StoredQueue, SwitchRefused, Whereabouts, QUEUE_LIMIT,
+        ShelfStore, SlotBusy, Slots, StoredQueue, SwitchRefused, Whereabouts, QUEUE_LIMIT,
     };
     use crate::saved_song::SavedSong;
     use crack_common::{
@@ -1571,5 +1643,64 @@ mod tests {
             .expect("never let in")
             .unwrap();
         assert_eq!(ids(&second), [id], "it reads after the first is done");
+    }
+
+    /// Counts the writes under way; one owner's never ends.
+    #[derive(Default)]
+    struct SlowStore {
+        now: std::sync::atomic::AtomicUsize,
+        most: std::sync::atomic::AtomicUsize,
+        saved: std::sync::atomic::AtomicUsize,
+        stuck: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl ShelfStore for SlowStore {
+        async fn load(&self, _: UserId) -> Result<Vec<StoredQueue>, CrackedError> {
+            Ok(Vec::new())
+        }
+
+        async fn save(&self, shelf: &Shelf) -> Result<(), CrackedError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let now = self.now.fetch_add(1, SeqCst) + 1;
+            self.most.fetch_max(now, SeqCst);
+            if shelf.owner() == ME && self.stuck.load(SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            self.now.fetch_sub(1, SeqCst);
+            self.saved.fetch_add(1, SeqCst);
+            Ok(())
+        }
+    }
+
+    /// Twenty unsaved shelves, the first of them `ME`'s.
+    async fn unsaved(store: &Arc<SlowStore>) -> Slots {
+        let slots = Slots::new(store.clone(), QUEUE_LIMIT);
+        let others = (1..20).map(|n| UserId::new(1000 + n));
+        for who in std::iter::once(ME).chain(others) {
+            let mut slot = slots.open(who).await.unwrap();
+            slot.create(None).unwrap();
+            slot.keep();
+        }
+        slots
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flush_writes_eight_shelves_at_once() {
+        let store = Arc::new(SlowStore::default());
+        let slots = unsaved(&store).await;
+        assert_eq!(slots.flush().await, 0);
+        assert_eq!(store.most.load(std::sync::atomic::Ordering::SeqCst), 8);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_stuck_write_holds_up_no_other() {
+        let store = Arc::new(SlowStore::default());
+        let slots = unsaved(&store).await;
+        store.stuck.store(true, std::sync::atomic::Ordering::SeqCst);
+        let cut = tokio::time::timeout(Duration::from_secs(1), slots.flush()).await;
+        assert!(cut.is_err(), "the stuck one is still being written");
+        assert_eq!(store.saved.load(std::sync::atomic::Ordering::SeqCst), 19);
     }
 }

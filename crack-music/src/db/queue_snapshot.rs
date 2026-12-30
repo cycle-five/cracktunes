@@ -34,6 +34,30 @@ pub struct SnapshotTrack {
     /// Rows without it read as `Own`; a restore makes autoplay's `House`.
     #[serde(default)]
     pub standing: Standing,
+    /// Of an own song: the queue it was part of, when it was one of the
+    /// requester's active queues here.
+    #[serde(default)]
+    pub queue: Option<Uuid>,
+    /// Why an own song may have no `queue`.
+    #[serde(default)]
+    pub note: QueueNote,
+    /// It was the one playing, which no queue on a shelf holds.
+    #[serde(default)]
+    pub playing: bool,
+}
+
+/// What a row says of an own song apart from [`SnapshotTrack::queue`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueNote {
+    /// Nothing: a row written before queues were people's, or by a requester
+    /// whose queues were never read.
+    #[default]
+    Unsaid,
+    /// Which queue it was in could not be told; the requester's shelf has it.
+    Unknown,
+    /// It was in none of the requester's active queues here.
+    Beside,
 }
 
 /// A guild's queue at shutdown.
@@ -149,6 +173,9 @@ mod tests {
             block_label: None,
             block_owner: None,
             standing: Standing::Own,
+            queue: None,
+            note: QueueNote::Unsaid,
+            playing: false,
         }
     }
 
@@ -247,6 +274,35 @@ mod tests {
         let back: SnapshotTrack =
             serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
         assert_eq!(back, t);
+    }
+
+    /// Rolling back: v0.65.0 reads the fields it knows and passes over the
+    /// rest, and a row without them reads as one that says nothing.
+    #[test]
+    fn a_row_reads_both_ways_across_a_rollback() {
+        #[derive(Deserialize)]
+        struct Before {
+            url: String,
+            requester: Option<i64>,
+            standing: Standing,
+        }
+        let mut t = track(3, Some(7));
+        t.queue = Some(Uuid::from_u128(9));
+        t.note = QueueNote::Beside;
+        t.playing = true;
+        let written = serde_json::to_string(&t).unwrap();
+        let back: Before = serde_json::from_str(&written).unwrap();
+        assert_eq!(
+            (back.url, back.requester, back.standing),
+            (t.url.clone(), t.requester, t.standing)
+        );
+        assert_eq!(serde_json::from_str::<SnapshotTrack>(&written).unwrap(), t);
+        let old = r#"{"url":"u","title":null,"artist":null,"duration_secs":null,"requester":7}"#;
+        let row: SnapshotTrack = serde_json::from_str(old).unwrap();
+        assert_eq!(
+            (row.queue, row.note, row.playing),
+            (None, QueueNote::Unsaid, false)
+        );
     }
 
     /// A row as written before blocks existed.

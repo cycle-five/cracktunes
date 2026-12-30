@@ -131,6 +131,9 @@ impl Keeper {
     /// Look at every active queue once, as things are at `now`. A shelf that is
     /// held is left for the next time.
     pub async fn tick(&mut self, now: Instant) {
+        if self.data.slots.clock_stopped() {
+            return;
+        }
         self.written
             .retain(|_, at| now.duration_since(*at) < WRITE_EVERY);
         let active = self.data.slots.active();
