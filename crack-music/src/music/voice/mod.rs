@@ -55,7 +55,7 @@ enum Backing {
     #[cfg(any(test, feature = "test-support"))]
     Offline {
         call: Arc<Mutex<Call>>,
-        channel: Option<ChannelId>,
+        channel: Arc<std::sync::Mutex<Option<ChannelId>>>,
     },
 }
 
@@ -155,12 +155,12 @@ impl Voices {
                 out
             },
             #[cfg(any(test, feature = "test-support"))]
-            Backing::Offline { channel, .. } => {
+            Backing::Offline { .. } => {
                 // The offline call answers for every guild, so there is no
                 // list of them: report the one guild the test fixtures use.
                 vec![(
                     crate::music::ops::test_support::GUILD,
-                    offline_state(*channel),
+                    self.offline_channel_state(),
                 )]
             },
         }
@@ -209,6 +209,27 @@ impl Voices {
         Self::offline_with(Some(channel))
     }
 
+    /// Tests: the offline connection is now in `channel`, or in none.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn move_offline(&self, channel: Option<ChannelId>) {
+        if let Backing::Offline { channel: now, .. } = &self.backing {
+            *now.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = channel;
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn offline_channel_state(&self) -> VoiceState {
+        match &self.backing {
+            Backing::Offline { channel, .. } => offline_state(
+                *channel
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            ),
+            Backing::Manager(_) => VoiceState::Absent,
+        }
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     fn offline_with(channel: Option<ChannelId>) -> Self {
         // 🪤 `standalone_call` creates songbird's scheduler on a runtime that
@@ -217,7 +238,7 @@ impl Voices {
         Self {
             backing: Backing::Offline {
                 call: Arc::new(Mutex::new(call)),
-                channel,
+                channel: Arc::new(std::sync::Mutex::new(channel)),
             },
             lent: Arc::default(),
         }
@@ -418,9 +439,9 @@ impl Voice {
 
     pub async fn state(&self) -> VoiceState {
         #[cfg(any(test, feature = "test-support"))]
-        if let Backing::Offline { channel, .. } = &self.voices.backing {
+        if let Backing::Offline { .. } = &self.voices.backing {
             return self
-                .with(|_| offline_state(*channel))
+                .with(|_| self.voices.offline_channel_state())
                 .await
                 .unwrap_or(VoiceState::Absent);
         }

@@ -347,6 +347,17 @@ pub fn queue_made_room(count: usize) -> String {
     )
 }
 
+/// Told to the person when their queue moved without some uploaded files.
+#[must_use]
+pub fn uploads_stayed(count: usize) -> String {
+    match count {
+        1 => "1 uploaded file stayed behind.".to_owned(),
+        _ => format!("{count} uploaded files stayed behind."),
+    }
+}
+
+pub const SHELF_READ_SLOW: &str = "Your queues took too long to load. Try again.";
+
 pub const MOVE_FAILED: &str = "Couldn't move your queue. Try again.";
 
 pub const PLAYLISTS: &str = "Playlists";

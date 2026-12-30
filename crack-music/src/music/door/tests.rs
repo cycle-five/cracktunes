@@ -1,21 +1,27 @@
-use super::{adding, bring, settle, Brought, Entered};
+use super::{adding, bring, look_up, make_room, settle, Brought, Entered};
 use crate::{
     music::{
         audit::Actor,
         guild_queue::{MovedMark, Place},
         held::held_of,
-        lookup::ScriptedBackend,
+        lookup::{Lookup, ScriptedBackend},
         ops::{self, test_support::*, Filled},
         player::PlaySource,
         policy::{Rules, Sticky},
         queue::{self, new_track},
-        resolver::Resolver,
-        shelf::{MemoryShelfStore, Slots, StoredQueue, Whereabouts, QUEUE_LIMIT},
+        resolver::{Job, Kind, Resolver},
+        shelf::{
+            MemoryShelfStore, PersonQueue, Shelf, ShelfStore, Slots, StoredQueue, Whereabouts,
+            QUEUE_LIMIT,
+        },
+        turn::Turn,
         view::{QueueEntry, Requester, Standing},
+        voice::Voices,
         MusicData, PlaybackOwner,
     },
     saved_song::SavedSong,
 };
+use async_trait::async_trait;
 use crack_common::errors::CrackedError;
 use crack_types::QueryType;
 use serenity::all::{ChannelId, GuildId, UserId};
@@ -134,7 +140,6 @@ async fn a_first_song_starts_a_queue_and_the_next_joins_it() {
     let (data, store) = world();
     let entered = played(&data, ANN, HERE, "a").await;
     assert_eq!((entered.brought, entered.stayed), (0, 0));
-    assert!(entered.fell_off.is_empty());
     played(&data, ANN, HERE, "b").await;
     assert_eq!(titles(&data, HERE), ["a", "b"]);
     // "a" is playing: `b` is what waits.
@@ -352,8 +357,7 @@ async fn the_last_song_still_playing_keeps_its_queue() {
     let (data, _) = world();
     played(&data, ANN, HERE, "a").await;
     let before = data.slots.open(ANN).await.unwrap().slot().unwrap().id;
-    let entered = played(&data, ANN, HERE, "b").await;
-    assert!(entered.fell_off.is_empty());
+    played(&data, ANN, HERE, "b").await;
     let after = data.slots.open(ANN).await.unwrap().slot().unwrap().id;
     assert_eq!(before, after);
 }
@@ -443,13 +447,353 @@ async fn full_shelf(data: &MusicData) {
     }
 }
 
+fn fallen(queues: Vec<PersonQueue>) -> Vec<Kept> {
+    queues.iter().map(|q| kept_of(&q.at)).collect()
+}
+
+/// A play starts its queue in front of the others and drops none: only a song
+/// that was found makes room.
 #[tokio::test]
-async fn a_queue_that_falls_off_is_reported() {
+async fn a_play_that_finds_nothing_costs_no_queue() {
     let (data, _) = world();
     full_shelf(&data).await;
-    let entered = played(&data, ANN, HERE, "x").await;
-    let fallen: Vec<_> = entered.fell_off.iter().map(|q| kept_of(&q.at)).collect();
-    assert_eq!(fallen, [kept(None, &["old"])]);
+    let before = shelf(&data, ANN).await;
+    let place = play_loading(&data, ANN, HERE, "nowhere").await;
+    assert_eq!(shelf(&data, ANN).await.len(), 3, "nothing is dropped yet");
+    // Still being looked up: no reason to drop anything.
+    assert!(make_room(&data, ANN).await.is_empty());
+    assert_eq!(shelf(&data, ANN).await.len(), 3);
+
+    ops::fail(place).await;
+    assert!(make_room(&data, ANN).await.is_empty());
+    assert_eq!(shelf(&data, ANN).await, before);
+}
+
+#[tokio::test]
+async fn a_song_that_is_queued_makes_room() {
+    let (data, store) = world();
+    full_shelf(&data).await;
+    played(&data, ANN, HERE, "x").await;
+    assert_eq!(fallen(make_room(&data, ANN).await), [kept(None, &["old"])]);
+    assert_eq!(shelf(&data, ANN).await.len(), 2);
+    assert_eq!(stored(&store, ANN).await.len(), 2);
+    assert!(make_room(&data, ANN).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_over_full_shelf_is_stored_and_read_back_whole() {
+    let (data, store) = world();
+    full_shelf(&data).await;
+    let _place = play_loading(&data, ANN, HERE, "slow").await;
+    assert_eq!(stored(&store, ANN).await.len(), 3);
+    let again = Slots::new(store.clone(), QUEUE_LIMIT);
+    let slot = again.open(ANN).await.unwrap();
+    assert_eq!(slot.queues().count(), 3);
+}
+
+#[tokio::test]
+async fn an_empty_queue_in_the_slot_is_the_one_that_starts() {
+    let (data, _) = world();
+    played(&data, BOB, HERE, "b0").await;
+    played(&data, ANN, HERE, "old").await;
+    parked(&data, ANN).await;
+    let id = {
+        let mut slot = data.slots.open(ANN).await.unwrap();
+        let id = slot.create(Some("new".into())).unwrap().id;
+        assert!(slot.commit().await);
+        id
+    };
+    played(&data, ANN, HERE, "x").await;
+    let slot = data.slots.open(ANN).await.unwrap();
+    let first = slot.slot().unwrap();
+    assert_eq!((first.id, first.name.as_deref()), (id, Some("new")));
+    assert_eq!(slot.queues().count(), 2);
+}
+
+/// Only the song playing is left elsewhere: that queue is used up, and the one
+/// behind it is what there is to bring.
+#[tokio::test]
+async fn a_queue_used_up_by_the_move_lets_the_next_one_be_brought() {
+    let (data, _) = world();
+    played(&data, BOB, HERE, "b0").await;
+    played(&data, ANN, HERE, "old").await;
+    parked(&data, ANN).await;
+    played(&data, ANN, THERE, "now").await;
+    let brought = bring(&data, ANN, HERE, actor()).await.unwrap();
+    assert_eq!(
+        brought,
+        Brought::Songs {
+            count: 1,
+            stayed: 0
+        }
+    );
+    assert_eq!(titles(&data, HERE), ["b0", "old"]);
+    assert_eq!(shelf(&data, ANN).await, [kept(Some(HERE), &["old"])]);
+}
+
+/// An upload has no lasting link: it stays, and the person is told.
+#[tokio::test]
+async fn what_stays_behind_is_counted_even_when_nothing_comes() {
+    let (data, _) = world();
+    played(&data, ANN, HERE, "a0").await;
+    let upload = "https://cdn.discordapp.com/attachments/1/2/u.mp3";
+    let track = new_track(PlaySource::url(upload.to_owned()), Some(titled("u")), None);
+    adding(&data, ANN, HERE, actor(), async |guard, turn| {
+        Ok(queue::enqueue_track_back(guard, turn, track).await.id)
+    })
+    .await
+    .unwrap();
+    let brought = bring(&data, ANN, THERE, actor()).await.unwrap();
+    assert_eq!(
+        brought,
+        Brought::Songs {
+            count: 0,
+            stayed: 1
+        }
+    );
+}
+
+/// The bot leaves the target while the play waits for its lease.
+#[tokio::test]
+async fn a_bot_gone_by_the_time_of_the_lease_takes_nothing() {
+    for moving in [true, false] {
+        let (data, _) = world();
+        played(&data, BOB, THERE, "b0").await;
+        if moving {
+            played(&data, ANN, HERE, "a0").await;
+            played(&data, ANN, HERE, "a1").await;
+        }
+        let there = data
+            .lock_queue(THERE, PlaybackOwner::Free, actor())
+            .await
+            .unwrap();
+        let release = async {
+            tokio::time::sleep(SOON).await;
+            data.voices.move_offline(None);
+            drop(there);
+        };
+        let (refused, ()) = within("the play", async {
+            tokio::join!(play(&data, ANN, THERE, "x"), release)
+        })
+        .await;
+        let refused = refused.unwrap_err();
+        assert!(matches!(refused, CrackedError::NotConnected), "{refused}");
+        assert_eq!(titles(&data, THERE), ["b0"], "moving: {moving}");
+        let left = if moving {
+            vec![kept(None, &["a1"])]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(shelf(&data, ANN).await, left, "moving: {moving}");
+    }
+}
+
+/// The kinds of the lookups under way, by label.
+fn kinds(data: &MusicData) -> Vec<(String, Kind)> {
+    let view = data.resolver.snapshot();
+    let jobs = view.running.iter().chain(&view.waiting);
+    let mut kinds: Vec<_> = jobs.map(|j| (j.job.label.clone(), j.job.kind)).collect();
+    kinds.sort_by(|a, b| a.0.cmp(&b.0));
+    kinds
+}
+
+fn hanging(n: usize) -> ScriptedBackend {
+    (0..n).fold(ScriptedBackend::new(), |script, i| {
+        script.hanging(&format!("q{i}"))
+    })
+}
+
+/// Places for `q0..qn` in `guild`, as a move puts them down, and their lookup.
+async fn put_and_look_up(data: &MusicData, guild: GuildId, n: usize) {
+    let songs: Vec<SavedSong> = (0..n)
+        .map(|i| SavedSong {
+            track: Some(format!("q{i}")),
+            ..SavedSong::default()
+        })
+        .collect();
+    let guard = data
+        .lock_queue(guild, PlaybackOwner::Free, actor())
+        .await
+        .unwrap();
+    let put = queue::put_down(&guard, &Turn::own(ANN), "l", &songs).await;
+    drop(guard);
+    assert_eq!(put.loading.len(), n);
+    look_up(data, put.loading);
+}
+
+async fn lookups(data: &MusicData, n: usize) {
+    until("the lookups", || kinds(data).len() == n).await;
+}
+
+/// What plays soon is not left to wait as the rest is.
+#[tokio::test]
+async fn a_moved_place_that_plays_soon_is_looked_up_ahead_of_the_rest() {
+    let (data, _) = world();
+    let data = MusicData {
+        resolver: Resolver::new(16, Arc::new(hanging(6))),
+        ..data
+    };
+    put_and_look_up(&data, HERE, 6).await;
+    lookups(&data, 6).await;
+    let soon: Vec<bool> = kinds(&data).iter().map(|(_, k)| *k == Kind::List).collect();
+    assert_eq!(soon, [true, true, true, true, false, false]);
+}
+
+/// A place that has come to the front while it waited as a fill is hurried.
+#[tokio::test]
+async fn a_moved_place_that_comes_to_play_is_hurried() {
+    let (data, _) = world();
+    let data = MusicData {
+        resolver: Resolver::new(8, Arc::new(hanging(8))),
+        ..data
+    };
+    // Other people's songs hold three of the eight slots.
+    for name in ["x0", "x1", "x2"] {
+        let resolver = data.resolver.clone();
+        let job = Job {
+            guild: THERE,
+            owner: Requester::User(BOB),
+            kind: Kind::Single,
+            block: None,
+            place: None,
+            label: name.to_owned(),
+        };
+        let lookup = Lookup {
+            query: QueryType::Keywords("q0".into()),
+            starts_now: false,
+        };
+        tokio::spawn(async move { resolver.run(job, lookup).await });
+    }
+    lookups(&data, 3).await;
+    put_and_look_up(&data, HERE, 8).await;
+    // q0..q3 and one fill run; the other fills wait.
+    lookups(&data, 11).await;
+    let waits = |data: &MusicData| {
+        let view = data.resolver.snapshot();
+        view.waiting.iter().any(|j| j.job.label == "q7")
+    };
+    assert!(waits(&data), "{:?}", kinds(&data));
+    let guard = data
+        .lock_queue(HERE, PlaybackOwner::Free, actor())
+        .await
+        .unwrap();
+    for _ in 0..4 {
+        let id = entries(&data, HERE)[0].id;
+        assert!(queue::remove_by_id(&guard, id).await);
+    }
+    drop(guard);
+    until("q7", || {
+        kinds(&data).contains(&("q7".to_owned(), Kind::List))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stop_ends_the_lookups_of_a_move() {
+    let (data, _) = world();
+    let data = MusicData {
+        resolver: Resolver::new(16, Arc::new(hanging(3))),
+        ..data
+    };
+    put_and_look_up(&data, HERE, 3).await;
+    lookups(&data, 3).await;
+    let cx = ops::OpCx {
+        data: data.clone(),
+        ..cx_offline()
+    };
+    assert!(ops::stop(&cx).await.is_ok());
+    tokio::time::sleep(SOON).await;
+    assert!(kinds(&data).is_empty(), "{:?}", kinds(&data));
+}
+
+#[tokio::test]
+async fn leave_ends_the_lookups_of_a_move() {
+    let voices = Voices::new(songbird::Config::default());
+    voices.register(HERE);
+    let data = MusicData {
+        resolver: Resolver::new(16, Arc::new(hanging(3))),
+        ..test_music_data_on(voices)
+    };
+    put_and_look_up(&data, HERE, 3).await;
+    lookups(&data, 3).await;
+    let cx = ops::OpCx {
+        data: data.clone(),
+        ..cx_offline()
+    };
+    assert!(ops::leave(&cx).await.is_ok());
+    tokio::time::sleep(SOON).await;
+    assert!(kinds(&data).is_empty(), "{:?}", kinds(&data));
+}
+
+#[tokio::test]
+async fn a_moved_place_removed_before_its_turn_is_never_looked_up() {
+    let (data, _) = world();
+    let script = Arc::new(
+        ScriptedBackend::new()
+            .delay("q0", SOON)
+            .delay("q1", SOON)
+            .delay("q2", SOON),
+    );
+    let data = MusicData {
+        resolver: Resolver::new(1, script.clone()),
+        ..data
+    };
+    put_and_look_up(&data, HERE, 3).await;
+    lookups(&data, 1).await;
+    let guard = data
+        .lock_queue(HERE, PlaybackOwner::Free, actor())
+        .await
+        .unwrap();
+    let second = entries(&data, HERE)[1].id;
+    assert!(queue::remove_by_id(&guard, second).await);
+    drop(guard);
+    until("the rest", || {
+        entries(&data, HERE).iter().all(|e| !e.pending)
+    })
+    .await;
+    assert_eq!(script.asked(), ["q0", "q2"]);
+}
+
+/// Loading the queue back ends its image: the places there went with the
+/// queue, they were not removed.
+#[tokio::test]
+async fn a_loading_image_ended_by_the_load_counts_as_moved() {
+    let (data, _) = world_with(QUEUE_LIMIT, Sticky::Always);
+    let data = scripted(data, ScriptedBackend::new().hanging("slow"));
+    played(&data, ANN, HERE, "a0").await;
+    let place = play_loading(&data, ANN, HERE, "slow").await;
+    let moved = place.moved();
+    bring(&data, ANN, THERE, actor()).await.unwrap();
+    assert!(!moved.is_set(), "a loose image keeps the place");
+    bring(&data, ANN, HERE, actor()).await.unwrap();
+    assert!(moved.is_set());
+}
+
+/// A store whose reads never come back.
+struct Stuck;
+
+#[async_trait]
+impl ShelfStore for Stuck {
+    async fn load(&self, _owner: UserId) -> Result<Vec<StoredQueue>, CrackedError> {
+        std::future::pending().await
+    }
+
+    async fn save(&self, _shelf: &Shelf) -> Result<(), CrackedError> {
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shelf_that_is_slow_to_read_does_not_stop_a_play() {
+    let data = MusicData {
+        slots: Slots::new(Arc::new(Stuck), QUEUE_LIMIT),
+        ..test_music_data_in(ROOM)
+    };
+    let began = tokio::time::Instant::now();
+    let played = tokio::time::timeout(Duration::from_secs(60), play(&data, ANN, HERE, "a")).await;
+    assert!(played.expect("still waiting for the shelf").is_ok());
+    assert_eq!(began.elapsed(), Duration::from_secs(5));
+    assert_eq!(titles(&data, HERE), ["a"]);
 }
 
 #[tokio::test]
@@ -467,10 +811,9 @@ async fn a_failed_add_leaves_the_shelf_as_it_was() {
     assert_eq!(stored(&store, ANN).await, rows);
 
     // An add that puts nothing in starts nothing either.
-    let entered = adding(&data, ANN, HERE, actor(), async |_, _| Ok(()))
+    adding(&data, ANN, HERE, actor(), async |_, _| Ok(()))
         .await
         .unwrap();
-    assert!(entered.fell_off.is_empty());
     assert_eq!(shelf(&data, ANN).await, before);
 }
 

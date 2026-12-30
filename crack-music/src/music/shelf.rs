@@ -6,7 +6,7 @@
 //! Memory is the truth: a shelf is loaded from the store once in a process and
 //! the store gets copies from then on. A change is made to a copy
 //! ([`SlotGuard`]); [`SlotGuard::commit`] keeps it in memory and writes it. A
-//! write that fails, or takes longer than [`WRITE_LIMIT`], undoes nothing: the
+//! write that fails, or takes longer than [`STORE_LIMIT`], undoes nothing: the
 //! shelf stays unsaved until the next commit or [`Slots::flush`] writes it, and
 //! is lost if the process ends first.
 //!
@@ -21,7 +21,7 @@ use crack_common::{
     errors::CrackedError,
     messages::{
         SHELF_NOTHING_ACTIVE, SHELF_NOTHING_PARKED, SHELF_NOT_PARKED, SHELF_NO_ROOM,
-        SHELF_NO_SUCH_QUEUE, SHELF_SLOT_BUSY,
+        SHELF_NO_SUCH_QUEUE, SHELF_READ_SLOW, SHELF_SLOT_BUSY,
     },
 };
 use dashmap::DashMap;
@@ -41,9 +41,9 @@ use uuid::Uuid;
 /// How many queues a person has.
 pub const QUEUE_LIMIT: usize = 2;
 
-/// How long a write may take before it counts as failed. A person's shelf is
-/// held while it is written.
-const WRITE_LIMIT: Duration = Duration::from_secs(5);
+/// How long a write, or the first read, may take before it counts as failed. A
+/// person's shelf is held meanwhile.
+const STORE_LIMIT: Duration = Duration::from_secs(5);
 
 /// Where a queue's songs are.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +78,19 @@ pub struct PersonQueue {
 }
 
 impl PersonQueue {
+    /// How many songs it has, as last known when it is active.
+    #[must_use]
+    #[expect(
+        clippy::len_without_is_empty,
+        reason = "a count to tell, not a container"
+    )]
+    pub fn len(&self) -> usize {
+        match &self.at {
+            Whereabouts::Active { last, .. } => last.len(),
+            Whereabouts::Parked { songs, .. } => songs.len(),
+        }
+    }
+
     fn forget_where_it_was(&mut self) {
         if let Whereabouts::Parked { was_in, .. } = &mut self.at {
             *was_in = None;
@@ -276,31 +289,43 @@ impl Shelf {
     }
 
     /// Start a queue in front that is active in `guild` at once, for songs
-    /// that go straight into the server's list. A parked queue in the slot
-    /// moves back.
+    /// that go straight into the server's list; returns its id. A parked queue
+    /// in the slot moves back, unless it has no songs: then it is the one that
+    /// starts, and `name` is not used.
+    ///
+    /// Nothing is dropped, so the shelf may be over its limit until
+    /// [`Self::trim`].
     ///
     /// # Errors
     ///
     /// [`SlotBusy`] when the slot is active.
-    pub fn start(&mut self, name: Option<String>, guild: GuildId) -> Result<Created, SlotBusy> {
+    pub fn start(&mut self, name: Option<String>, guild: GuildId) -> Result<Uuid, SlotBusy> {
         if self.slot_active() {
             return Err(SlotBusy);
         }
-        let id = Uuid::new_v4();
-        self.queues.push_front(PersonQueue {
-            id,
-            name,
-            at: Whereabouts::Active {
-                guild,
-                last: Vec::new(),
+        let at = Whereabouts::Active {
+            guild,
+            last: Vec::new(),
+        };
+        match self.queues.front_mut() {
+            Some(front) if matches!(&front.at, Whereabouts::Parked { songs, .. } if songs.is_empty()) =>
+            {
+                front.at = at;
+                Ok(front.id)
             },
-        });
-        // The limit is at least one, so the new queue stays.
+            _ => {
+                let id = Uuid::new_v4();
+                self.queues.push_front(PersonQueue { id, name, at });
+                Ok(id)
+            },
+        }
+    }
+
+    /// Cut the shelf to its limit; returns the queues that fell off the end.
+    /// The limit is at least one, so the slot stays.
+    pub(crate) fn trim(&mut self) -> Vec<PersonQueue> {
         let over = self.limit.min(self.queues.len());
-        Ok(Created {
-            id,
-            fell_off: self.queues.split_off(over).into(),
-        })
+        self.queues.split_off(over).into()
     }
 
     /// The active queue's last song has gone: the queue is gone, and the next
@@ -507,7 +532,7 @@ struct Person {
 
 /// Write `shelf`, the one `person` keeps. `false`: the store would not.
 async fn write(store: &dyn ShelfStore, person: &Person, shelf: &Shelf) -> bool {
-    let error = match tokio::time::timeout(WRITE_LIMIT, store.save(shelf)).await {
+    let error = match tokio::time::timeout(STORE_LIMIT, store.save(shelf)).await {
         Ok(Ok(())) => {
             person.unsaved.store(false, Ordering::SeqCst);
             return true;
@@ -566,7 +591,8 @@ impl Slots {
     ///
     /// # Errors
     ///
-    /// [`CrackedError::NoDatabasePool`] without a store, or the store's error.
+    /// [`CrackedError::NoDatabasePool`] without a store, the store's error, or
+    /// a first read that took longer than a write may.
     pub async fn open(&self, user: UserId) -> Result<SlotGuard, CrackedError> {
         let store = self.store.clone().ok_or(CrackedError::NoDatabasePool)?;
         // 🪤 Clone the lock out: a dashmap reference held across an await
@@ -576,7 +602,9 @@ impl Slots {
         let shelf = match &*kept {
             Some(shelf) => shelf.clone(),
             None => {
-                let stored = store.load(user).await?;
+                let stored = tokio::time::timeout(STORE_LIMIT, store.load(user))
+                    .await
+                    .map_err(|_| CrackedError::Other(SHELF_READ_SLOW))??;
                 let shelf = Shelf::from_stored(user, self.limit, stored);
                 kept.insert(shelf).clone()
             },
@@ -1127,7 +1155,7 @@ mod tests {
         let mut made = Vec::new();
         for (user, guild) in [(ME, HERE), (OTHER, THERE)] {
             let mut guard = slots.open(user).await.unwrap();
-            made.push((user, guild, guard.start(None, guild).unwrap().id));
+            made.push((user, guild, guard.start(None, guild).unwrap()));
             guard.commit().await;
         }
         // A parked queue is not listed.
@@ -1203,21 +1231,34 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_queue_in_the_slot_is_started_as_it_is() {
+        for limit in LIMITS {
+            let mut shelf = Shelf::new(ME, limit);
+            let id = shelf.create(Some("new".into())).unwrap().id;
+            assert_eq!(shelf.start(None, HERE), Ok(id));
+            assert_eq!(active_in(&shelf), Some(HERE));
+            assert_eq!(shelf.slot().unwrap().name.as_deref(), Some("new"));
+            assert_eq!(ids(&shelf), [id]);
+        }
+    }
+
+    #[test]
     fn a_started_queue_is_active_in_front_and_the_parked_one_moves_back() {
         for limit in LIMITS {
             let mut shelf = Shelf::new(ME, limit);
             let old = shelf.create(Some("old".into())).unwrap().id;
             shelf.add(old, songs(&["a"])).unwrap();
-            let Created { id, fell_off } = shelf.start(Some("new".into()), HERE).unwrap();
+            let id = shelf.start(Some("new".into()), HERE).unwrap();
             assert_eq!(shelf.slot().unwrap().id, id);
             assert_eq!(active_in(&shelf), Some(HERE));
-            let fallen: Vec<Uuid> = fell_off.iter().map(|q| q.id).collect();
+            // Nothing is dropped by starting, even over the limit.
+            assert_eq!(ids(&shelf), [id, old]);
+            let fallen: Vec<Uuid> = shelf.trim().iter().map(|q| q.id).collect();
             if limit == 1 {
                 assert_eq!(fallen, [old]);
                 assert_eq!(ids(&shelf), [id]);
             } else {
                 assert_eq!(fallen, Vec::<Uuid>::new());
-                assert_eq!(ids(&shelf), [id, old]);
                 assert_eq!(parked(&shelf, old), songs(&["a"]));
             }
             let before = shelf.clone();

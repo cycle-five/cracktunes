@@ -115,17 +115,19 @@ pub async fn load(
     actor: Actor,
     guild: GuildId,
 ) -> Result<PutDown, CrackedError> {
-    let put = put_in_server(data, slot, actor, guild).await?;
+    let put = put_in_server(data, slot, actor, guild, false).await?;
     slot.commit().await;
     Ok(put)
 }
 
-/// [`load`] up to the write: the shelf is kept and not yet stored.
+/// [`load`] up to the write: the shelf is kept and not yet stored. With
+/// `connected`, the bot must still be in voice there once the lease is held.
 async fn put_in_server(
     data: &MusicData,
     slot: &mut SlotGuard,
     actor: Actor,
     guild: GuildId,
+    connected: bool,
 ) -> Result<PutDown, CrackedError> {
     if active_in(slot).is_some() {
         return Err(SlotBusy.into());
@@ -135,10 +137,13 @@ async fn put_in_server(
     let guard = data.lock_queue(guild, PlaybackOwner::Free, actor).await?;
     // The last wait before the list changes; none until the shelf is kept.
     let room = guard.room().await;
+    if connected && room.is_none() {
+        return Err(CrackedError::NotConnected);
+    }
     let songs = slot.take(guild)?;
     let put = queue::put_down_in(&guard, room, &Turn::own(owner), &label, &songs);
     slot.keep();
-    queue::end_image_in(&guard, room, owner);
+    queue::end_image_in(&guard, room, owner, true);
     Ok(put)
 }
 
@@ -156,7 +161,7 @@ pub async fn move_to(
     guild: GuildId,
     image: Option<bool>,
 ) -> Result<MovedTo, CrackedError> {
-    let (moved, changed) = move_unwritten(data, slot, actor, guild, image).await?;
+    let (moved, changed) = move_unwritten(data, slot, actor, guild, image, false).await?;
     if changed {
         slot.commit().await;
     }
@@ -164,13 +169,15 @@ pub async fn move_to(
 }
 
 /// [`move_to`] up to the write: the shelf is kept and not yet stored. `true`:
-/// it changed.
+/// it changed. With `connected`, a bot that has left `guild` by the time its
+/// lease is held takes nothing there.
 pub(crate) async fn move_unwritten(
     data: &MusicData,
     slot: &mut SlotGuard,
     actor: Actor,
     guild: GuildId,
     image: Option<bool>,
+    connected: bool,
 ) -> Result<(MovedTo, bool), CrackedError> {
     // Asked first, so that a game there changes nothing anywhere.
     if data.playback_owner(guild) != PlaybackOwner::Free {
@@ -192,7 +199,7 @@ pub(crate) async fn move_unwritten(
         },
         None => false,
     };
-    match put_in_server(data, slot, actor, guild).await {
+    match put_in_server(data, slot, actor, guild, connected).await {
         Ok(put) => moved.put = put,
         Err(refused) if saved => moved.parked = Some(refused),
         Err(refused) => return Err(refused),

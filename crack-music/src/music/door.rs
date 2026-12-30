@@ -52,7 +52,14 @@ use crack_common::{errors::CrackedError, messages::MOVE_FAILED};
 use crack_types::QueryType;
 use futures::{stream::FuturesUnordered, StreamExt};
 use serenity::all::{GuildId, UserId};
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
+
+/// How many places behind the front of the queue a song counts as playing
+/// soon: it is looked up ahead of everything that plays later.
+pub const SOON: usize = 3;
 
 /// How often [`look_up`] checks that it still has places to fill while it
 /// waits for the next result.
@@ -67,15 +74,13 @@ pub struct Entered<T> {
     pub brought: usize,
     /// How many of the owner's own could not be brought and stayed there.
     pub stayed: usize,
-    /// The queues pushed off the end of the full shelf. Only their owner is
-    /// told of them.
-    pub fell_off: Vec<PersonQueue>,
 }
 
 /// What [`bring`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Brought {
-    /// The queue's songs are here now.
+    /// The queue's songs are here now, and `stayed` of them that could not be
+    /// brought are where they were. `count` is 0 when all of them stayed.
     Songs { count: usize, stayed: usize },
     /// The queue was active here before.
     AlreadyHere,
@@ -144,7 +149,7 @@ async fn travel(
     let data = data.clone();
     let task = tokio::spawn(async move {
         let image = policy::image(&data.rules);
-        let moved = moves::move_unwritten(&data, &mut slot, actor, guild, image).await;
+        let moved = moves::move_unwritten(&data, &mut slot, actor, guild, image, true).await;
         // Written once the shelf is let go, whoever is still waiting.
         data.slots.write_later(slot.owner());
         let (moved, _) = moved?;
@@ -181,7 +186,6 @@ async fn beside_the_slot<T>(
         value,
         brought: 0,
         stayed: 0,
-        fell_off: Vec::new(),
     })
 }
 
@@ -191,6 +195,9 @@ async fn beside_the_slot<T>(
 ///
 /// Without a database, or when the shelf cannot be read, `add` runs under the
 /// lease and there is no more to it.
+///
+/// A queue started here drops none from a full shelf: [`make_room`] does, once
+/// a song is really queued.
 ///
 /// # Errors
 ///
@@ -239,18 +246,18 @@ async fn through<T>(
         (slot, moved) = travel(data, slot, actor.clone(), guild).await?;
     }
     let guard = data.lock_queue(guild, PlaybackOwner::Free, actor).await?;
+    // The bot may have left while the lease was waited for.
+    if guard.voice().channel().await.is_none() {
+        return Err(CrackedError::NotConnected);
+    }
     // Not active here: there was no queue, or it was parked, or it was used up.
     let started = slot_at(&slot, guild) != SlotAt::Here;
-    let mut fell_off = if started {
-        slot.start(None, guild)?.fell_off
-    } else {
-        Vec::new()
-    };
+    if started {
+        slot.start(None, guild)?;
+    }
     let value = add(&guard, &Turn::own(user)).await?;
-    if started && guard.queue().own_songs(user).is_none() {
-        // Nothing went in, so no queue is started and none makes room.
-        fell_off.clear();
-    } else {
+    // Nothing in a queue just started: the shelf stays as it was.
+    if !started || guard.queue().own_songs(user).is_some() {
         settle(data, &mut slot);
         slot.keep();
     }
@@ -258,8 +265,39 @@ async fn through<T>(
         value,
         brought: moved.count,
         stayed: moved.stayed,
-        fell_off,
     })
+}
+
+/// Cut `user`'s shelf to its limit, once their active queue has a song that
+/// is ready or playing. Returns what fell off, for its owner to be told. Call
+/// it when something they asked for is really queued.
+pub async fn make_room(data: &MusicData, user: UserId) -> Vec<PersonQueue> {
+    if !data.slots.available() {
+        return Vec::new();
+    }
+    let mut slot = match data.slots.open(user).await {
+        Ok(slot) => slot,
+        Err(error) => {
+            tracing::warn!(%user, %error, "a shelf cannot be read; it is not cut");
+            return Vec::new();
+        },
+    };
+    let before = (*slot).clone();
+    settle(data, &mut slot);
+    let queued = match slot.slot().map(|queue| &queue.at) {
+        Some(Whereabouts::Active { guild, .. }) => data
+            .queues
+            .existing(*guild)
+            .is_some_and(|queue| queue.has_own_ready(user)),
+        _ => false,
+    };
+    let fell_off = if queued { slot.trim() } else { Vec::new() };
+    if *slot != before {
+        slot.keep();
+    }
+    drop(slot);
+    data.slots.write_later(user);
+    fell_off
 }
 
 /// An empty `/play`: bring `user`'s queue to `guild`.
@@ -304,14 +342,19 @@ async fn fetch(
         OnBring::Nothing => Brought::Nothing,
         OnBring::LoadHere if !has_songs(&slot) => Brought::Nothing,
         OnBring::LoadHere | OnBring::MoveHere => {
-            let (back, moved) = travel(data, slot, actor, guild).await?;
+            let (back, mut moved) = travel(data, slot, actor.clone(), guild).await?;
             slot = back;
-            match moved.count {
-                0 => Brought::Nothing,
-                count => Brought::Songs {
-                    count,
-                    stayed: moved.stayed,
-                },
+            // The move used the queue up: the one now in the slot is what
+            // there is to bring.
+            if moved.count == 0 && has_songs(&slot) {
+                let (back, next) = travel(data, slot, actor, guild).await?;
+                slot = back;
+                moved.count = next.count;
+                moved.stayed += next.stayed;
+            }
+            match (moved.count, moved.stayed) {
+                (0, 0) => Brought::Nothing,
+                (count, stayed) => Brought::Songs { count, stayed },
             }
         },
     };
@@ -353,12 +396,12 @@ async fn fill_places(data: MusicData, loading: Vec<(Reservation, QueryType)>) {
             && queue.is_pending(id)
     };
     let (resolver, owners) = (&data.resolver, &owners);
-    let start = |place: Reservation, query: QueryType| async move {
+    let start = |place: Reservation, query: QueryType, kind: Kind| async move {
         let owner = owners.get(&place.id()).copied();
         let job = Job {
             guild,
             owner: owner.map_or(Requester::Auto, Requester::User),
-            kind: Kind::Fill,
+            kind,
             block: Some(place.block()),
             place: Some(place.id()),
             label: crate::music::held::label_of(&query),
@@ -376,17 +419,31 @@ async fn fill_places(data: MusicData, loading: Vec<(Reservation, QueryType)>) {
         .into_iter()
         .map(|(place, query)| (place.id(), (place, query)))
         .collect();
+    // The places that play soon whose lookups are out.
+    let mut near = HashSet::new();
     let mut results = FuturesUnordered::new();
     loop {
-        for (_, id) in queue.pending() {
-            if results.len() >= window {
+        // What plays soon, then the rest, each up to the resolver's worth at
+        // a time, as a list is loaded.
+        for (at, id) in queue.pending() {
+            let soon = at <= SOON;
+            let out = if soon { near.len() } else { results.len() };
+            if out >= window {
                 break;
             }
             if !live(id) {
                 continue;
             }
-            if let Some((place, query)) = waiting.remove(&id) {
-                results.push(start(place, query));
+            let asked = if let Some((place, query)) = waiting.remove(&id) {
+                let kind = if soon { Kind::List } else { Kind::Fill };
+                results.push(start(place, query, kind));
+                true
+            } else {
+                // Asked for already, perhaps when it was further back.
+                soon && ids.contains(&id) && !near.contains(&id) && resolver.hurry(id)
+            };
+            if soon && asked {
+                near.insert(id);
             }
         }
         let next = match tokio::time::timeout(TICK, results.next()).await {
@@ -398,6 +455,7 @@ async fn fill_places(data: MusicData, loading: Vec<(Reservation, QueryType)>) {
         let Some((place, owner, source, found)) = next else {
             break;
         };
+        near.remove(&place.id());
         match found {
             // Stopped: give this place and every other up.
             Err(RunError::Cancelled) => break,

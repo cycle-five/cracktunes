@@ -523,11 +523,18 @@ pub(crate) fn copy_in(
 /// guild.
 pub(crate) async fn end_image(guard: &QueueGuard, owner: UserId) -> usize {
     let room = guard.room().await;
-    end_image_in(guard, room, owner)
+    end_image_in(guard, room, owner, false)
 }
 
-pub(crate) fn end_image_in(guard: &QueueGuard, room: Option<ChannelId>, owner: UserId) -> usize {
-    let gone = guard.queue().end_image(owner);
+/// [`end_image`], the room asked first. `moved`: the queue the image copies is
+/// being put down here.
+pub(crate) fn end_image_in(
+    guard: &QueueGuard,
+    room: Option<ChannelId>,
+    owner: UserId,
+    moved: bool,
+) -> usize {
+    let gone = guard.queue().end_image(owner, moved);
     if !gone.is_empty() {
         guard.record_in(
             room,
@@ -1811,15 +1818,17 @@ mod test {
                 Standing::Image { locked: true },
             ),
         ];
-        for (make, claims, owner, standing) in turns {
-            // The tracks say somebody else asked.
-            for (way, data, _places) in added_every_way(make, 8).await {
+        // The tracks say somebody else asked, or that autoplay picked them.
+        for ((make, claims, owner, standing), who) in
+            turns.into_iter().flat_map(|way| [(way, 8), (way, 1)])
+        {
+            for (way, data, _places) in added_every_way(make, who).await {
                 let (entries, blocks) = whose(&data);
                 let asked = match way {
                     // Nothing but the turn says whose these are.
                     "put down" | "reserve" | "reserve many" => owner,
                     _ if claims => owner,
-                    _ => Requester::User(UserId::new(8)),
+                    _ => Requester::from_stored(UserId::new(who)),
                 };
                 for entry in &entries {
                     assert_eq!(*entry, (Some(asked), standing), "{way}");

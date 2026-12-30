@@ -104,15 +104,17 @@ impl Turn {
         self.standing
     }
 
-    /// Make `entry` the turn's: its owner's on a person's turn, and of the
-    /// turn's standing. `Own` changes no standing: a new entry is already its
-    /// requester's, or the house's when it is autoplay's, and a stored row
-    /// with no standing reads as `Own`.
+    /// Make `entry` the turn's: on a person's turn its owner's, of the turn's
+    /// standing. On the others `Own` changes no standing: a new entry is
+    /// already its requester's, or the house's when it is autoplay's, and a
+    /// stored row with no standing reads as `Own`.
     pub(crate) fn stamp(&self, entry: &mut QueueEntry) {
         if self.claims {
             entry.requester = Some(self.owner);
         }
-        if self.standing != Standing::Own {
+        // A track that came as nobody's is the house's, which a person's turn
+        // undoes: its owner must be able to take it with them.
+        if self.claims || self.standing != Standing::Own {
             entry.standing = self.standing;
         }
     }

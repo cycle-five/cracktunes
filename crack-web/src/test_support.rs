@@ -93,6 +93,8 @@ pub struct FakeBackend {
     /// Every search the routes made: (guild, query text, sources, since).
     pub searches: Mutex<Vec<SearchCall>>,
     pub add_result: Mutex<Result<(), AddRefused>>,
+    /// What an add that succeeds says to the person.
+    pub add_notes: Mutex<Vec<String>>,
     /// Every add the routes asked for: (guild, user, name, track, at).
     pub adds: Mutex<Vec<AddCall>>,
     /// What `view` becomes once an add succeeds; `None` leaves it as it was.
@@ -138,6 +140,7 @@ impl FakeBackend {
             search_result: Mutex::new(Vec::new()),
             searches: Mutex::new(Vec::new()),
             add_result: Mutex::new(Ok(())),
+            add_notes: Mutex::default(),
             adds: Mutex::new(Vec::new()),
             view_after_add: Mutex::new(None),
             room_view: Mutex::new(RoomSettingsView {
@@ -306,7 +309,7 @@ impl Backend for FakeBackend {
         g: CommunityRef,
         track: SavedTrack,
         at: At,
-    ) -> Result<(), AddRefused> {
+    ) -> Result<Vec<String>, AddRefused> {
         self.adds
             .lock()
             .unwrap()
@@ -318,7 +321,7 @@ impl Backend for FakeBackend {
                 *self.view.lock().unwrap() = v;
             }
         }
-        result
+        result.map(|()| self.add_notes.lock().unwrap().clone())
     }
 
     async fn room_settings(&self, _g: CommunityRef) -> RoomSettingsView {

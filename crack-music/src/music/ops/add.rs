@@ -7,6 +7,7 @@ use crate::{
     music::{
         door,
         queue::{enqueue_resolved_track_next, enqueue_resolved_tracks_back},
+        shelf::PersonQueue,
         turn::Turn,
     },
 };
@@ -26,6 +27,10 @@ pub enum At {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Added {
     pub title: Option<String>,
+    /// The songs of each queue that made room for this one's.
+    pub dropped: Vec<usize>,
+    /// Uploaded files that stayed where the queue was.
+    pub stayed: usize,
 }
 
 /// Add `track` for the acting member. `member_name` is written to the play
@@ -69,11 +74,18 @@ pub async fn add(
     .await;
     match entered {
         Ok(entered) => {
-            // The dashboard has nowhere private to say it.
-            if !entered.fell_off.is_empty() {
-                tracing::info!(%user, "a dashboard add pushed a queue off the shelf");
-            }
-            Ok(entered.value)
+            let dropped: Vec<usize> = door::make_room(&cx.data, user)
+                .await
+                .iter()
+                .map(PersonQueue::len)
+                .filter(|&songs| songs > 0)
+                .collect();
+            let stayed = entered.stayed;
+            Ok(entered.value.map(|added| Added {
+                dropped,
+                stayed,
+                ..added
+            }))
         },
         Err(e) => Err(refused.unwrap_or_else(|| not_entered(e))),
     }
@@ -136,6 +148,8 @@ pub(crate) async fn add_on(
     }
     Ok(Added {
         title: track.title.clone(),
+        dropped: Vec::new(),
+        stayed: 0,
     })
 }
 
@@ -214,7 +228,9 @@ mod test {
         assert_eq!(
             added,
             Added {
-                title: Some("Song 7".into())
+                title: Some("Song 7".into()),
+                dropped: Vec::new(),
+                stayed: 0,
             }
         );
         let now = ids_of(&data).await;
@@ -411,6 +427,32 @@ mod test {
         assert_eq!(msg.username.as_deref(), Some("lothrop"));
         assert_eq!(msg.user_id, Some(UserId::new(42)));
         assert!(log.try_recv().is_err(), "exactly one write");
+    }
+
+    /// Two parked queues of the member's, then a dashboard add.
+    #[tokio::test]
+    async fn a_dashboard_add_says_what_made_room() {
+        let channel = serenity::all::ChannelId::new(5);
+        let cx = OpCx {
+            data: super::super::test_support::test_music_data_in(channel),
+            ..super::super::test_support::cx_offline()
+        };
+        let member = UserId::new(9);
+        {
+            let mut slot = cx.data.slots.open(member).await.unwrap();
+            for songs in [1, 2] {
+                let id = slot.create(None).unwrap().id;
+                let kept = vec![crate::saved_song::SavedSong::default(); songs];
+                slot.add(id, kept).unwrap();
+            }
+            assert!(slot.commit().await);
+        }
+        let track = SavedTrack {
+            url: "https://93.184.216.34/a.mp3".into(),
+            ..song(1)
+        };
+        let done = add(&cx, track, At::End, "m").await.unwrap();
+        assert_eq!(done.outcome().dropped, [1]);
     }
 
     #[tokio::test]

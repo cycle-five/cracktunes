@@ -59,6 +59,17 @@ impl Item {
 }
 
 impl State {
+    /// Mark those of `gone` still being looked up as having moved.
+    fn mark_moved(&self, gone: &[QueueEntry]) {
+        for item in &self.entries {
+            if gone.iter().any(|entry| entry.id == item.entry.id) {
+                if let Some(moved) = &item.moved {
+                    moved.set();
+                }
+            }
+        }
+    }
+
     /// Where `owner`'s waiting entries are stored, in play order: all they
     /// asked for but the one that is playing.
     fn waiting_of(&self, owner: UserId) -> Vec<usize> {
@@ -91,13 +102,7 @@ impl GuildQueue {
                 None => lifted.stayed += 1,
             }
         }
-        for item in &st.entries {
-            if gone.iter().any(|entry| entry.id == item.entry.id) {
-                if let Some(moved) = &item.moved {
-                    moved.set();
-                }
-            }
-        }
+        st.mark_moved(&gone);
         self.take_waiting(&mut st, &gone);
         (lifted, gone)
     }
@@ -153,8 +158,19 @@ impl GuildQueue {
         (copied, marked)
     }
 
-    /// Remove the waiting entries of `owner`'s image; returns them.
-    pub(crate) fn end_image(&self, owner: UserId) -> Vec<QueueEntry> {
+    /// Whether a song of `owner`'s own is ready to play here, or playing.
+    pub(crate) fn has_own_ready(&self, owner: UserId) -> bool {
+        self.st().entries.iter().any(|item| {
+            item.ready()
+                && item.entry.requester == Some(Requester::User(owner))
+                && item.entry.standing == Standing::Own
+        })
+    }
+
+    /// Remove the waiting entries of `owner`'s image; returns them. With
+    /// `moved`, the queue they copy is coming back, so the places still being
+    /// looked up are marked as moved and not removed.
+    pub(crate) fn end_image(&self, owner: UserId, moved: bool) -> Vec<QueueEntry> {
         let mut st = self.st();
         let gone: Vec<QueueEntry> = st
             .waiting_of(owner)
@@ -163,6 +179,9 @@ impl GuildQueue {
             .filter(|entry| matches!(entry.standing, Standing::Image { .. }))
             .cloned()
             .collect();
+        if moved {
+            st.mark_moved(&gone);
+        }
         self.take_waiting(&mut st, &gone);
         gone
     }

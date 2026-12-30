@@ -14,7 +14,7 @@ use crate::{
         door::{self, Brought},
         guild_queue::{Place, Reservation},
         held::held_of,
-        lookup::{Backend, Found, Lookup, LookupError},
+        lookup::{Backend, Found, Lookup, LookupError, Via},
         moves::{load, move_to, reclaim, save, Moved},
         ops::{self, test_support::*, Filled, OpRefused, Target},
         play_order::PlayMode,
@@ -41,6 +41,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use tokio::sync::watch;
 use uuid::Uuid;
 
 const RUNS: u64 = 300;
@@ -64,6 +65,14 @@ const EXERCISED: &[&str] = &[
     "door: moved",
     "door: moved a loading song",
     "door: used up",
+    "start: the empty queue",
+    "door: add failed",
+    "door: add failed after a move",
+    "background: filled",
+    "background: not found",
+    "make room: dropped",
+    "make room: nothing",
+    "bring: next queue",
     "door: game",
     "bring: songs",
     "bring: already here",
@@ -196,13 +205,28 @@ struct Queue {
     last: Vec<Kept>,
 }
 
-/// Never answers: what the door looks up stays loading.
-struct Never;
+/// The songs that are never found when the door looks them up.
+fn unfindable(name: &str) -> bool {
+    name[1..].parse::<usize>().is_ok_and(|n| n % 5 == 0)
+}
+
+/// Answers what the door looks up, once the run lets it: a step's own checks
+/// are made with those places still loading.
+struct Gated(watch::Receiver<bool>);
 
 #[serenity::async_trait]
-impl Backend for Never {
-    async fn resolve(&self, _lookup: Lookup) -> Result<Found, LookupError> {
-        std::future::pending().await
+impl Backend for Gated {
+    async fn resolve(&self, lookup: Lookup) -> Result<Found, LookupError> {
+        let _ = self.0.clone().wait_for(|open| *open).await;
+        let name = words(&lookup.query);
+        if unfindable(&name) {
+            return Err(LookupError::Failed(CrackedError::Other("not found")));
+        }
+        Ok(Found {
+            source: PlaySource::url(link(&name)),
+            metadata: Some(titled(&name)),
+            via: Via::Link,
+        })
     }
 }
 
@@ -229,6 +253,10 @@ struct World {
     door: bool,
     /// Places lifted out while they were being looked up.
     lifted: BTreeSet<Uuid>,
+    /// Lets the door's lookups be answered.
+    gate: watch::Sender<bool>,
+    /// Places the door is looking up: the entry, where and what.
+    background: Vec<(Uuid, usize, String)>,
     servers: [Server; GUILDS],
     shelves: [Vec<Queue>; PEOPLE],
     game: [bool; GUILDS],
@@ -277,6 +305,7 @@ impl World {
         } else {
             Sticky::Off
         };
+        let (gate, open) = watch::channel(false);
         let data = MusicData {
             slots: Slots::new(store.clone(), limit),
             rules: Rules {
@@ -284,7 +313,7 @@ impl World {
                 sticky,
                 ..Rules::default()
             },
-            resolver: Resolver::new(1000, Arc::new(Never)),
+            resolver: Resolver::new(1000, Arc::new(Gated(open))),
             ..test_music_data_in(ChannelId::new(5))
         };
         let mode = if seed & 1 == 0 {
@@ -304,6 +333,8 @@ impl World {
             limit,
             door: seed & 4 != 0,
             lifted: BTreeSet::new(),
+            gate,
+            background: Vec::new(),
             servers: Default::default(),
             shelves: Default::default(),
             game: [false; GUILDS],
@@ -524,6 +555,89 @@ impl World {
         self.shelves[p][0].last = self.to_take(p, g).0;
     }
 
+    /// Whether a song of `p`'s own is ready or playing in `g`.
+    fn has_ready(&self, p: usize, g: usize) -> bool {
+        self.servers[g]
+            .songs()
+            .any(|s| s.owner == Some(p) && s.kind == Kind::Own && s.place.is_none())
+    }
+
+    async fn make_room(&mut self, p: usize) {
+        let (active, used_up) = self.settled_slot(p);
+        self.break_store(0);
+        let fell = door::make_room(&self.data, user(p)).await;
+        self.written().await;
+        self.note(format!("room is made for {p}"));
+        if used_up {
+            self.shelves[p].remove(0);
+        }
+        let mut expected = Vec::new();
+        if let Some(g) = active {
+            self.refresh_last(p, g);
+            if self.has_ready(p, g) {
+                expected = self.shelves[p]
+                    .iter()
+                    .skip(self.limit)
+                    .map(|q| q.id)
+                    .collect();
+                self.trim(p);
+                assert!(self.shelves[p].len() <= self.limit);
+            }
+        }
+        let fell: Vec<Uuid> = fell.iter().map(|q| q.id).collect();
+        assert_eq!(fell, expected);
+        self.count(if fell.is_empty() {
+            "make room: nothing"
+        } else {
+            "make room: dropped"
+        });
+    }
+
+    /// Let the door's lookups answer, and do to the model what each does.
+    async fn answer_background(&mut self) {
+        if self.background.is_empty() {
+            return;
+        }
+        self.gate.send_replace(true);
+        let pending = |world: &Self| {
+            world
+                .background
+                .iter()
+                .any(|(id, g, _)| world.data.queues.get(guild(*g)).is_pending(*id))
+        };
+        for _ in 0..1000 {
+            if !pending(self) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(!pending(self), "a moved place is still loading");
+        self.gate.send_replace(false);
+        for (id, g, name) in std::mem::take(&mut self.background) {
+            let there = self.servers[g].songs().any(|s| s.place == Some(id));
+            if !there {
+                continue;
+            }
+            if unfindable(&name) {
+                self.servers[g].waiting.retain(|s| s.place != Some(id));
+                self.gone.insert(name);
+                self.count("background: not found");
+            } else {
+                let song = self.servers[g].songs_mut().find(|s| s.place == Some(id));
+                song.expect("checked").place = None;
+                self.count("background: filled");
+            }
+        }
+    }
+
+    /// The places that arrived in `g` are the door's to look up.
+    fn looked_up(&mut self, g: usize, songs: &[(Kept, Option<Uuid>)]) {
+        let places = songs
+            .iter()
+            .filter_map(|(song, place)| Some(((*place)?, g, song.name.clone())));
+        self.background.extend(places);
+    }
+
     /// Songs asked for, through the door.
     async fn door_play(&mut self, p: usize, g: usize) {
         let name = self.new_name();
@@ -544,6 +658,7 @@ impl World {
         let before = self.stored();
         let url = if lasting { link(&name) } else { upload(&name) };
         let asked = name.clone();
+        let broken = self.chance(8);
         self.break_store(0);
         let added = door::adding(
             &self.data,
@@ -551,6 +666,9 @@ impl World {
             guild(g),
             actor(),
             async move |guard, turn| {
+                if broken {
+                    return Err(CrackedError::Other("the add failed"));
+                }
                 if loading {
                     let held = held_of(&QueryType::Keywords(asked));
                     let place = ops::reserve(guard, turn, held, at).await;
@@ -572,6 +690,25 @@ impl World {
             self.count("door: game");
             return;
         }
+        if broken {
+            assert_eq!(added.expect_err("broken").to_string(), "the add failed");
+            self.gone.insert(name);
+            self.count("door: add failed");
+            // The move stands, and nothing else does.
+            if let Some((from, (taken, _))) = to_take {
+                let brought = !taken.is_empty();
+                let image = policy::image(&self.data.rules);
+                self.saved(p, from, taken, image);
+                if brought {
+                    let places = self.arrived(p, g, &before, None);
+                    self.looked_up(g, &places);
+                    self.put_in(p, g, places);
+                }
+                self.count("door: add failed after a move");
+            }
+            self.answer_background().await;
+            return;
+        }
         let entered = added.expect("added");
         let (id, place) = entered.value;
         if at == Place::Back {
@@ -591,34 +728,17 @@ impl World {
             self.saved(p, from, taken, image);
             if brought > 0 {
                 let places = self.arrived(p, g, &before, Some(id));
+                self.looked_up(g, &places);
                 self.put_in(p, g, places);
                 self.count("door: moved");
             }
         }
         assert_eq!((entered.brought, entered.stayed), (brought, stayed));
-        let mut fell = Vec::new();
         if self.active(p) != Some(g) {
             let made = self.open(p).await.slot().expect("started").id;
-            self.shelves[p].insert(
-                0,
-                Queue {
-                    id: made,
-                    name: None,
-                    songs: Vec::new(),
-                    active: Some(g),
-                    last: Vec::new(),
-                },
-            );
-            fell = self.shelves[p]
-                .iter()
-                .skip(self.limit)
-                .map(|q| q.id)
-                .collect();
-            self.trim(p);
+            self.started(p, g, made);
             self.count("door: started");
         }
-        let told: Vec<Uuid> = entered.fell_off.iter().map(|q| q.id).collect();
-        assert_eq!(told, fell);
         self.names.insert(id, name.clone());
         self.servers[g].waiting.push(Song {
             name: name.clone(),
@@ -633,6 +753,10 @@ impl World {
         }
         self.refresh_last(p, g);
         self.count("door: added");
+        self.answer_background().await;
+        if self.chance(80) {
+            self.make_room(p).await;
+        }
     }
 
     /// An empty `/play`.
@@ -663,26 +787,34 @@ impl World {
             return;
         }
         let mut stayed = 0;
+        let mut used = false;
         if let Some((from, (taken, left))) = to_take {
             stayed = left;
-            let nothing = taken.is_empty();
+            used = taken.is_empty();
             let image = policy::image(&self.data.rules);
             self.saved(p, from, taken, image);
-            if nothing {
-                assert_eq!(brought, Brought::Nothing);
-                self.count("bring: nothing");
-                return;
+        }
+        // What the slot holds now is loaded, unless the move brought it here.
+        let count = if !self.has_parked_songs(p) {
+            0
+        } else {
+            let count = self.shelves[p][0].songs.len();
+            let places = self.arrived(p, g, &before, None);
+            self.looked_up(g, &places);
+            self.put_in(p, g, places);
+            if used {
+                self.count("bring: next queue");
             }
-        } else if !self.has_parked_songs(p) {
+            count
+        };
+        if count == 0 && stayed == 0 {
             assert_eq!(brought, Brought::Nothing);
             self.count("bring: nothing");
             return;
         }
-        let count = self.shelves[p][0].songs.len();
-        let places = self.arrived(p, g, &before, None);
-        self.put_in(p, g, places);
         assert_eq!(brought, Brought::Songs { count, stayed });
         self.count("bring: songs");
+        self.answer_background().await;
     }
 
     /// Let the writes the door leaves behind happen.
@@ -691,21 +823,34 @@ impl World {
         self.store.disarm();
     }
 
+    /// `p` starts the queue `made` in `g`: an empty one in the slot, or a new
+    /// one in front.
+    fn started(&mut self, p: usize, g: usize, made: Uuid) {
+        match self.shelves[p].first_mut() {
+            Some(front) if front.active.is_none() && front.songs.is_empty() => {
+                assert_eq!(front.id, made, "an empty queue was not the one started");
+                front.active = Some(g);
+                front.last.clear();
+                self.count("start: the empty queue");
+            },
+            _ => self.shelves[p].insert(
+                0,
+                Queue {
+                    id: made,
+                    name: None,
+                    songs: Vec::new(),
+                    active: Some(g),
+                    last: Vec::new(),
+                },
+            ),
+        }
+    }
+
     async fn start(&mut self, p: usize, g: usize) {
         let mut slot = self.open(p).await;
         let made = slot.start(None, guild(g)).unwrap();
         self.commit(&mut slot).await;
-        self.shelves[p].insert(
-            0,
-            Queue {
-                id: made.id,
-                name: None,
-                songs: Vec::new(),
-                active: Some(g),
-                last: Vec::new(),
-            },
-        );
-        self.trim(p);
+        self.started(p, g, made);
         self.count("play: starts a queue");
         self.note(format!("{p} starts a queue in {g}"));
     }
@@ -1073,7 +1218,10 @@ impl World {
             self.count("load: ended an image");
         }
         for name in images {
-            self.servers[g].take_waiting(&name);
+            // Its queue is coming back: a place of it moved, and was not
+            // removed.
+            let image = self.servers[g].take_waiting(&name);
+            self.lifted.extend(image.place);
             self.gone.insert(name);
         }
 
@@ -1388,7 +1536,9 @@ impl World {
         self.commit(&mut slot).await;
         self.gone.extend(dropped.into_iter().map(|s| s.name));
         self.shelves[p] = next;
-        self.trim(p);
+        if what == "create" {
+            self.trim(p);
+        }
         self.count(what);
     }
 
@@ -1423,7 +1573,11 @@ impl World {
             74..82 if self.door && self.chance(50) => self.bring_step().await,
             74..82 => self.move_step().await,
             82..85 => self.reclaim_step().await,
-            85..97 => self.shelf_step().await,
+            85..88 => {
+                let p = self.pick(PEOPLE);
+                self.make_room(p).await;
+            },
+            88..97 => self.shelf_step().await,
             _ => self.game_step().await,
         }
     }
@@ -1545,7 +1699,6 @@ impl World {
                 })
                 .collect();
             assert_eq!(real, model, "the shelf of {p}");
-            assert!(real.len() <= self.limit);
             // Only the slot is active, so in one server only.
             assert!(real.iter().skip(1).all(|q| q.3.is_none()));
         }

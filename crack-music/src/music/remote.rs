@@ -14,6 +14,7 @@ use crate::music::{
 };
 use crack_common::cards::{EchoLine, Via};
 use crack_common::message::CrackedMessage;
+use crack_common::messages::{queue_made_room, uploads_stayed};
 use crack_common::render::RenderCx;
 use crack_common::transport::DiscordTransport;
 use serenity::all::{Cache, ChannelId, GuildId, Http, UserId};
@@ -390,8 +391,15 @@ pub(crate) fn add_echo(added: &ops::Added, at: At) -> Echo {
     }
 }
 
-/// Add `track` for `user`, from the dashboard. The echo is returned at once;
-/// posting it (if the guild's `control_echoes` is on) and settling run in the
+/// What an add did to the member's queues, in the words they are told it.
+fn told(added: &ops::Added) -> Vec<String> {
+    let stayed = (added.stayed > 0).then(|| uploads_stayed(added.stayed));
+    let dropped = added.dropped.iter().map(|&songs| queue_made_room(songs));
+    stayed.into_iter().chain(dropped).collect()
+}
+
+/// Add `track` for `user`, from the dashboard. Returns what only they are to
+/// be told of their queues, which the echo in the channel leaves out. Posting it (if the guild's `control_echoes` is on) and settling run in the
 /// background, the settle anchored after the echo, as `control` does.
 #[expect(
     clippy::too_many_arguments,
@@ -407,7 +415,7 @@ pub async fn add(
     via: Via,
     track: SavedTrack,
     at: At,
-) -> Result<Option<Echo>, AddRefused> {
+) -> Result<Vec<String>, AddRefused> {
     let cx = ops::OpCx {
         data,
         http,
@@ -419,8 +427,8 @@ pub async fn add(
         .await
         .map_err(|r| AddRefused::from(&r))?;
     let echo = add_echo(done.outcome(), at);
+    let told = told(done.outcome());
     let (_, settle, connected) = done.into_parts();
-    let posted = echo.clone();
     // The lease was released inside `ops::add`; announcing and settling run without it.
     tokio::spawn(async move {
         let transport = DiscordTransport {
@@ -428,7 +436,7 @@ pub async fn add(
             cache: cx.cache.clone(),
         };
         let line = EchoLine {
-            echo: posted,
+            echo,
             user: user.to_ref(),
             via,
         };
@@ -444,7 +452,7 @@ pub async fn add(
             .await;
         settle.after(&cx, connected, anchor).await;
     });
-    Ok(Some(echo))
+    Ok(told)
 }
 
 /// Run `c` under `guard`: the op, and what to echo (`None` when it
@@ -521,6 +529,8 @@ mod test {
     #[test]
     fn the_echo_follows_where_the_track_went() {
         let added = crate::music::ops::Added {
+            dropped: Vec::new(),
+            stayed: 0,
             title: Some("t".into()),
         };
         assert_eq!(
@@ -818,6 +828,22 @@ mod test {
     }
 
     /// 🔑 A title of any length still fits a Discord embed description.
+    #[test]
+    fn what_an_add_did_to_the_queues_is_told_in_words() {
+        let added = crate::music::ops::Added {
+            title: None,
+            dropped: vec![2],
+            stayed: 1,
+        };
+        assert_eq!(
+            super::told(&added),
+            [
+                "1 uploaded file stayed behind.",
+                "Your oldest saved queue (2 songs) was dropped to make room.",
+            ]
+        );
+    }
+
     #[test]
     fn a_long_title_is_cut_before_it_is_escaped() {
         let u = UserId::new(42);

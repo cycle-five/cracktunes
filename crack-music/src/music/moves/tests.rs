@@ -493,7 +493,7 @@ async fn an_ended_images_place_answered_while_a_load_writes_fills_nothing() {
         let place = hold_place(&data, HERE, "slow").await;
         save(&data, &mut slot, actor(), Some(true)).await.unwrap();
         let loading = load(&data, &mut slot, actor(), HERE);
-        let lookup = async { assert!(matches!(answer(&data, place).await, Filled::Gone)) };
+        let lookup = async { assert!(matches!(answer(&data, place).await, Filled::Moved)) };
         let put = held(&store, fail, loading, lookup).await.unwrap();
         assert_eq!(titles(&data, HERE), ["b0", "slow"]);
         assert!(data.queues.get(HERE).is_pending(put.loading[0].0.id()));
