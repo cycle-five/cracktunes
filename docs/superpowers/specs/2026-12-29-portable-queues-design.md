@@ -68,9 +68,16 @@ Everything else is composed:
 `move` always passes through the account, so it never holds two servers' queues
 at once. The bot's memory is the truth and changes in one step; the database gets
 a copy. When a write fails, the queues stay as they are in memory and are written
-again later, so no move is ever undone. The song that is
-playing is never lifted: it finishes where it is, and is not in the queue that
-goes.
+again later, so no move is ever undone.
+
+**The song that is playing** goes along when it is its owner's own, and picks up
+where it was (the owner, 2026-12-30: "we should default to bringing the current
+playing song if it's your song that's playing"). The room it leaves goes on to its
+next song. It starts again a few seconds early, so nothing is missed; one with
+only seconds left is finished, and stays. Where the room is already playing, it
+waits its turn and starts from its place then. Somebody else's song, an upload, a
+paid one and a game's stay. With a copy left behind, the room's copy plays on.
+`/clear` lets the current song finish, so that one stays too.
 
 **Rules stay out of the operations.** When something happens (a `/play`, someone
 leaving), one place, the policy, decides which operations to run, from settings
@@ -105,7 +112,8 @@ moved. A server's setting is one of:
 
 The owner can reclaim an image of either kind. Only its owner or a moderator can
 end a locked one. Loading a queue into a server that has its image ends the image. The queue is as its owner has it: songs the image has played meanwhile are
-still in it.
+still in it. When the image is playing the very song the queue starts with, that
+song plays on and is the owner's again, so the room doesn't hear it twice.
 
 **Clearing the room.** `/clear`, `/stop` and `/leave` empty the server's list, as
 today; `/clear` lets the current song finish. The queue of whoever ran them is
@@ -187,7 +195,7 @@ Each ships on its own, TuneTitan first.
   asked it to; a room going quiet because one person left, on a server that did
   not choose that.
 - **Not now**: sharing a queue, queues owned by several people, saving a queue as
-  a playlist (#205, easy afterwards), carrying the position inside a song.
+  a playlist (#205, easy afterwards).
 
 ## Left to the builder
 
