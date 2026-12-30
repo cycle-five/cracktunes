@@ -267,16 +267,12 @@ async fn through<T>(
 /// Cut `user`'s shelf to its limit, once their active queue has a song that
 /// is ready or playing. Returns what fell off, for its owner to be told. Call
 /// it when something they asked for is really queued.
+///
+/// A shelf that is not in memory is left alone: its read failed when the song
+/// was added, and is not waited for twice.
 pub async fn make_room(data: &MusicData, user: UserId) -> Vec<PersonQueue> {
-    if !data.slots.available() {
+    let Some(mut slot) = data.slots.open_loaded(user).await else {
         return Vec::new();
-    }
-    let mut slot = match data.slots.open(user).await {
-        Ok(slot) => slot,
-        Err(error) => {
-            tracing::warn!(%user, %error, "a shelf cannot be read; it is not cut");
-            return Vec::new();
-        },
     };
     let before = (*slot).clone();
     settle(data, &mut slot);

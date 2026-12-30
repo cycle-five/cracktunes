@@ -654,6 +654,22 @@ impl Slots {
             .collect()
     }
 
+    /// Hold `user`'s shelf once nobody else does, if it is in memory by then.
+    /// It loads nothing.
+    pub(crate) async fn open_loaded(&self, user: UserId) -> Option<SlotGuard> {
+        let store = self.store.clone()?;
+        // 🪤 As in `open`: no dashmap reference across the await.
+        let person = self.people.get(&user)?.clone();
+        let kept = person.shelf.clone().lock_owned().await;
+        let shelf = kept.as_ref()?.clone();
+        Some(SlotGuard {
+            shelf,
+            store,
+            person,
+            kept,
+        })
+    }
+
     /// Hold `user`'s shelf if it is in memory and nobody does. It loads
     /// nothing and waits for nobody.
     pub(crate) fn try_open(&self, user: UserId) -> Option<SlotGuard> {

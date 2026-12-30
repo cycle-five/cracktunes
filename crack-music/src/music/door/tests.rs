@@ -896,3 +896,15 @@ async fn a_shelf_that_cannot_be_read_does_not_stop_a_play() {
     store.fail_next_load();
     assert!(bring(&data, BOB, HERE, actor()).await.is_err());
 }
+
+/// The read failed when the song was added: making room does not wait for the
+/// database again.
+#[tokio::test]
+async fn a_shelf_that_is_not_in_memory_is_not_read_to_make_room() {
+    let (data, store) = world();
+    store.fail_next_load();
+    played(&data, ANN, HERE, "a").await;
+    assert!(data.slots.peek(ANN).is_none());
+    assert!(make_room(&data, ANN).await.is_empty());
+    assert!(data.slots.peek(ANN).is_none(), "the shelf was read");
+}
