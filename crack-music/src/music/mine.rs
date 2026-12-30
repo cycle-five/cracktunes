@@ -1,0 +1,302 @@
+//! What somebody does with their own queues besides playing them. Every one
+//! settles the shelf first, holds it for the change and no longer, and leaves
+//! the write to a task.
+//!
+//! What names a server answers with it, so that its queue message can be
+//! brought up to date.
+
+use crate::music::{
+    audit::Actor,
+    door, moves, policy, queue,
+    shelf::{PersonQueue, Shelf, SlotGuard, Whereabouts},
+    MusicData, PlaybackOwner,
+};
+use crate::saved_song::SavedSong;
+use crack_common::errors::CrackedError;
+use serenity::all::{GuildId, UserId};
+use uuid::Uuid;
+
+/// What [`create`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Created {
+    /// There is a new queue in front; `dropped` is what fell off the end.
+    Made { dropped: Option<PersonQueue> },
+    /// The queue in the slot is active, and nothing changed.
+    Playing,
+}
+
+/// What [`save`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Saved {
+    /// The queue left `from`.
+    Now {
+        moved: moves::Moved,
+        from: GuildId,
+    },
+    /// It was not in a server.
+    Already,
+    NoQueue,
+}
+
+/// What [`switch`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Switched {
+    /// `to` is in the slot now. `saved`: the queue that was in use, and the
+    /// server it left.
+    To {
+        to: PersonQueue,
+        saved: Option<(moves::Moved, GuildId)>,
+    },
+    /// That queue is in the slot already.
+    Current,
+    Unknown,
+}
+
+/// What [`remove`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Removed {
+    Song {
+        song: SavedSong,
+        from: Option<GuildId>,
+    },
+    /// The queue has no song with that number.
+    NoSuch,
+    NoQueue,
+}
+
+/// What [`clear`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cleared {
+    /// The queue is gone, and `songs` waiting songs with it.
+    Gone {
+        songs: usize,
+        from: Option<GuildId>,
+    },
+    NoQueue,
+}
+
+/// `user`'s shelf, held, saying what is true now.
+async fn open(data: &MusicData, user: UserId) -> Result<SlotGuard, CrackedError> {
+    let mut slot = data.slots.open(user).await?;
+    if door::settle(data, &mut slot) {
+        slot.keep();
+        data.slots.write_later(user);
+    }
+    Ok(slot)
+}
+
+/// Keep what was changed; it is written once the shelf is let go.
+fn done(data: &MusicData, mut slot: SlotGuard) {
+    slot.keep();
+    data.slots.write_later(slot.owner());
+}
+
+/// The server the slot's queue is active in.
+fn active_in(shelf: &Shelf) -> Option<GuildId> {
+    match shelf.slot()?.at {
+        Whereabouts::Active { guild, .. } => Some(guild),
+        Whereabouts::Parked { .. } => None,
+    }
+}
+
+/// The queues as they are now, the slot first.
+///
+/// # Errors
+///
+/// The shelf cannot be read, as for every function here.
+pub async fn show(data: &MusicData, user: UserId) -> Result<Shelf, CrackedError> {
+    Ok((*open(data, user).await?).clone())
+}
+
+/// Put a new queue in front. An empty one that is there already is taken for
+/// it.
+///
+/// # Errors
+///
+/// The shelf cannot be read.
+pub async fn create(
+    data: &MusicData,
+    user: UserId,
+    name: Option<String>,
+) -> Result<Created, CrackedError> {
+    let mut slot = open(data, user).await?;
+    if active_in(&slot).is_some() {
+        return Ok(Created::Playing);
+    }
+    let empty = slot.slot().filter(|queue| queue.len() == 0).map(|q| q.id);
+    let dropped = match empty {
+        Some(id) => {
+            slot.rename(id, name);
+            None
+        },
+        None => slot.create(name)?.fell_off.pop(),
+    };
+    done(data, slot);
+    Ok(Created::Made { dropped })
+}
+
+/// Take the queue out of the server it is in, leaving what the rules say.
+///
+/// # Errors
+///
+/// The shelf cannot be read, or there is a game in that server.
+pub async fn save(data: &MusicData, user: UserId, actor: Actor) -> Result<Saved, CrackedError> {
+    let mut slot = open(data, user).await?;
+    let Some(from) = active_in(&slot) else {
+        return Ok(match slot.slot() {
+            Some(_) => Saved::Already,
+            None => Saved::NoQueue,
+        });
+    };
+    let image = policy::image(&data.rules);
+    let moved = moves::park_from_server(data, &mut slot, actor, image).await?;
+    done(data, slot);
+    Ok(Saved::Now { moved, from })
+}
+
+/// The queue `which` names: its id, or its name whatever the case. One behind
+/// the slot is taken before the slot's.
+fn find(shelf: &Shelf, which: &str) -> Option<Uuid> {
+    let id = Uuid::parse_str(which.trim()).ok();
+    let name = which.trim().to_lowercase();
+    let named = |queue: &&PersonQueue| {
+        Some(queue.id) == id
+            || queue
+                .name
+                .as_ref()
+                .is_some_and(|n| n.to_lowercase() == name)
+    };
+    let behind = shelf.queues().skip(1).find(named);
+    behind.or_else(|| shelf.queues().find(named)).map(|q| q.id)
+}
+
+/// Bring a queue that waits behind to the slot, saving the one in use first.
+///
+/// # Errors
+///
+/// The shelf cannot be read, or the queue in use is in a server with a game.
+pub async fn switch(
+    data: &MusicData,
+    user: UserId,
+    actor: Actor,
+    which: &str,
+) -> Result<Switched, CrackedError> {
+    let mut slot = open(data, user).await?;
+    let Some(id) = find(&slot, which) else {
+        return Ok(Switched::Unknown);
+    };
+    if slot.slot().map(|queue| queue.id) == Some(id) {
+        return Ok(Switched::Current);
+    }
+    let saved = match active_in(&slot) {
+        Some(from) => {
+            let image = policy::image(&data.rules);
+            let moved = moves::park_from_server(data, &mut slot, actor, image).await?;
+            Some((moved, from))
+        },
+        None => None,
+    };
+    slot.switch(id)?;
+    let to = slot.slot().cloned();
+    done(data, slot);
+    Ok(to.map_or(Switched::Unknown, |to| Switched::To { to, saved }))
+}
+
+/// Name the slot's queue. `false`: there is none.
+///
+/// # Errors
+///
+/// The shelf cannot be read.
+pub async fn rename(data: &MusicData, user: UserId, name: String) -> Result<bool, CrackedError> {
+    let mut slot = open(data, user).await?;
+    let Some(id) = slot.slot().map(|queue| queue.id) else {
+        return Ok(false);
+    };
+    slot.rename(id, Some(name));
+    done(data, slot);
+    Ok(true)
+}
+
+/// Remove one waiting song of the slot's queue: `number` counts from 1 in the
+/// order [`show`] lists them.
+///
+/// # Errors
+///
+/// The shelf cannot be read, or the queue is in a server with a game.
+pub async fn remove(
+    data: &MusicData,
+    user: UserId,
+    actor: Actor,
+    number: usize,
+) -> Result<Removed, CrackedError> {
+    let mut slot = open(data, user).await?;
+    let Some(at) = number.checked_sub(1) else {
+        return Ok(Removed::NoSuch);
+    };
+    if let Some(guild) = active_in(&slot) {
+        let guard = data.lock_queue(guild, PlaybackOwner::Free, actor).await?;
+        // The bot may have left while the lease was waited for: the songs are
+        // on the shelf then, and are removed there.
+        if door::take_left(data, &mut slot).is_none() {
+            let waiting = guard.queue().own_waiting(user);
+            let listed = waiting
+                .into_iter()
+                .filter_map(|(entry, song)| Some((entry, song?)));
+            let Some((entry, song)) = listed.into_iter().nth(at) else {
+                return Ok(Removed::NoSuch);
+            };
+            queue::remove_by_id(&guard, entry).await;
+            drop(guard);
+            door::settle(data, &mut slot);
+            done(data, slot);
+            return Ok(Removed::Song {
+                song,
+                from: Some(guild),
+            });
+        }
+    }
+    let Some(front) = slot.slot() else {
+        return Ok(Removed::NoQueue);
+    };
+    let Whereabouts::Parked { songs, .. } = &front.at else {
+        return Ok(Removed::NoSuch);
+    };
+    let (id, Some(song)) = (front.id, songs.get(at).cloned()) else {
+        return Ok(Removed::NoSuch);
+    };
+    slot.remove(id, at, &song)?;
+    done(data, slot);
+    Ok(Removed::Song { song, from: None })
+}
+
+/// Destroy the slot's queue, its waiting songs in a server included, whatever
+/// the sticky setting. The song that is playing goes on.
+///
+/// # Errors
+///
+/// The shelf cannot be read, or the queue is in a server with a game.
+pub async fn clear(data: &MusicData, user: UserId, actor: Actor) -> Result<Cleared, CrackedError> {
+    let mut slot = open(data, user).await?;
+    let Some(front) = slot.slot() else {
+        return Ok(Cleared::NoQueue);
+    };
+    let (id, mut songs) = (front.id, front.len());
+    let from = active_in(&slot);
+    if let Some(guild) = from {
+        let guard = data.lock_queue(guild, PlaybackOwner::Free, actor).await?;
+        let room = guard.room().await;
+        // The bot may have left while the lease was waited for.
+        if let Some(parked) = door::take_left(data, &mut slot) {
+            songs = parked;
+        } else {
+            songs = queue::lift_in(&guard, room, user).songs.len();
+            // Uploads cannot be lifted out, and go all the same.
+            for (entry, _) in guard.queue().own_waiting(user) {
+                songs += usize::from(queue::remove_by_id(&guard, entry).await);
+            }
+        }
+    }
+    slot.destroy(id);
+    done(data, slot);
+    Ok(Cleared::Gone { songs, from })
+}

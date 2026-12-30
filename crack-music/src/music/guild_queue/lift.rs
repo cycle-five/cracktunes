@@ -234,6 +234,17 @@ impl GuildQueue {
         (copied, marked)
     }
 
+    /// The waiting entries of `owner`'s own, in play order, each with what
+    /// could be taken elsewhere, as [`Self::own_songs`] lists it.
+    pub(crate) fn own_waiting(&self, owner: UserId) -> Vec<(Uuid, Option<SavedSong>)> {
+        let st = self.st();
+        let waiting = st.waiting_of(owner).into_iter().map(|at| &st.entries[at]);
+        waiting
+            .filter(|item| is_own(item, owner))
+            .map(|item| (item.entry.id, item.song()))
+            .collect()
+    }
+
     /// Whether a song of `owner`'s own is ready to play here, or playing.
     pub(crate) fn has_own_ready(&self, owner: UserId) -> bool {
         self.st().entries.iter().any(|item| {

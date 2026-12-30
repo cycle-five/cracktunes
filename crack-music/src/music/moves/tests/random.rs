@@ -1554,8 +1554,11 @@ impl World {
         self.commit(&mut slot).await;
         self.gone.extend(dropped.into_iter().map(|s| s.name));
         self.shelves[p] = next;
-        if what == "create" {
-            self.trim(p);
+        // A new queue drops one from a full shelf, and no more.
+        if what == "create" && self.shelves[p].len() > self.limit {
+            let fallen = self.shelves[p].pop().expect("over the limit");
+            self.gone.extend(fallen.songs.into_iter().map(|s| s.name));
+            self.count("fell off");
         }
         self.count(what);
     }

@@ -1,4 +1,5 @@
 mod emptied;
+mod mine;
 
 use super::{adding, bring, look_up, make_room, settle, Brought, Entered};
 use crate::{

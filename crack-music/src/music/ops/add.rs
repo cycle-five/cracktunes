@@ -53,6 +53,7 @@ pub async fn add(
         return Err(OpRefused::Invalid(ADD_UNPLAYABLE));
     }
     let mut refused = None;
+    let from = door::active_elsewhere(&cx.data, user, cx.guild_id);
     let entered = door::adding(
         &cx.data,
         user,
@@ -81,6 +82,14 @@ pub async fn add(
                 .filter(|&songs| songs > 0)
                 .collect();
             let stayed = entered.stayed;
+            // The queue came from there, and its message still lists it.
+            if let Some(from) = from.filter(|_| entered.brought > 0 || stayed > 0) {
+                let there = OpCx {
+                    guild_id: from,
+                    ..cx.clone()
+                };
+                Settle::QueueMessages.now(&there, true).await;
+            }
             Ok(entered.value.map(|added| Added {
                 dropped,
                 stayed,

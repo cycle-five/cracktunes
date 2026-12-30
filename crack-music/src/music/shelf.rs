@@ -215,7 +215,7 @@ impl Shelf {
     /// The shelf as a new process finds it, every queue parked. A queue that
     /// was stored active is parked with the songs last known of it, and left
     /// out when there are none. One that stays remembers that server.
-    /// More queues than `limit` stay until the next [`Self::create`].
+    /// More queues than `limit` stay until the next [`Self::trim`].
     #[must_use]
     pub fn from_stored(owner: UserId, limit: usize, stored: Vec<StoredQueue>) -> Self {
         let mut shelf = Self::new(owner, limit);
@@ -277,7 +277,9 @@ impl Shelf {
         self.queues.iter()
     }
 
-    /// Start an empty queue in front, or second when the slot is active.
+    /// Start an empty queue in front, or second when the slot is active. Over
+    /// the limit, the queue at the end falls off: one, never more, so a shelf
+    /// that was over it stays so until [`Self::trim`].
     ///
     /// # Errors
     ///
@@ -298,10 +300,11 @@ impl Shelf {
         self.queues.insert(usize::from(self.slot_active()), queue);
         // Only the front can be active, and the limit is at least one, so
         // what falls off is parked.
-        let over = self.limit.min(self.queues.len());
+        let over = self.queues.len() > self.limit;
+        let last = if over { self.queues.pop_back() } else { None };
         Ok(Created {
             id,
-            fell_off: self.queues.split_off(over).into(),
+            fell_off: last.into_iter().collect(),
         })
     }
 
@@ -1367,16 +1370,17 @@ mod tests {
         );
     }
 
+    /// A new queue costs one, however far over its limit the shelf is.
     #[test]
-    fn queues_over_a_lowered_limit_fall_off_at_the_next_create() {
+    fn a_shelf_over_a_lowered_limit_loses_one_queue_to_the_next_create() {
         let mut wide = Shelf::new(ME, 5);
         let made: Vec<Uuid> = (0..4).map(|_| wide.create(None).unwrap().id).collect();
         let mut shelf = Shelf::from_stored(ME, 2, wide.stored());
         assert_eq!(ids(&shelf).len(), 4);
         let Created { id, fell_off } = shelf.create(None).unwrap();
-        assert_eq!(ids(&shelf), [id, made[3]]);
+        assert_eq!(ids(&shelf), [id, made[3], made[2], made[1]]);
         let fallen: Vec<Uuid> = fell_off.iter().map(|q| q.id).collect();
-        assert_eq!(fallen, [made[2], made[1], made[0]]);
+        assert_eq!(fallen, [made[0]]);
     }
 
     #[test]

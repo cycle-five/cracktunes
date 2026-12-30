@@ -46,7 +46,7 @@ use crate::music::{
     ops::{self, Filled},
     policy::{self, on_add, on_bring, Emptied, Fate, OnAdd, OnBring, SlotAt},
     resolver::{Job, Kind, RunError},
-    shelf::{PersonQueue, SlotGuard, Whereabouts},
+    shelf::{InSlot, PersonQueue, SlotGuard, Whereabouts},
     turn::Turn,
     view::{QueueEntry, Requester, Standing},
     MusicData, PlaybackOwner, QueueGuard,
@@ -109,6 +109,16 @@ fn active(slot: &SlotGuard) -> Option<(GuildId, Uuid)> {
     match queue.at {
         Whereabouts::Active { guild, .. } => Some((guild, queue.id)),
         Whereabouts::Parked { .. } => None,
+    }
+}
+
+/// The server `user`'s queue is active in, when it is not `here`. It loads
+/// nothing and waits for nobody.
+#[must_use]
+pub fn active_elsewhere(data: &MusicData, user: UserId, here: GuildId) -> Option<GuildId> {
+    match data.slots.in_slot(user) {
+        InSlot::Read(Some((guild, _))) if guild != here => Some(guild),
+        InSlot::Read(_) | InSlot::Unread => None,
     }
 }
 

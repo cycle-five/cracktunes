@@ -13,6 +13,7 @@ pub mod keeper;
 pub mod lavalink;
 pub mod lease;
 pub mod lookup;
+pub mod mine;
 pub mod moves;
 pub mod ops;
 pub mod pace;
