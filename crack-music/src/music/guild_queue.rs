@@ -2591,6 +2591,22 @@ mod tests {
         assert!(matches!(&ended[0].ending.kind, EndKind::Failed { error, .. } if error == "boom"));
     }
 
+    /// The list the bot left is kept as it was until its songs are saved.
+    #[tokio::test]
+    async fn a_player_event_that_reaches_a_dropped_list_changes_nothing() {
+        let (q, _fake) = queue();
+        let before = push(&q, &["a", "b"]);
+        q.freeze(&Actor::bot(crate::music::audit::BotReason::Kicked), None);
+        let ending = Ending {
+            play_time: SECS(1),
+            position: SECS(1),
+            kind: EndKind::Finished,
+        };
+        q.on_event(PlayerEvent::Ended(before[0], ending));
+        assert_eq!(ids(&q), before);
+        assert!(played_ids(&q).iter().all(Vec::is_empty));
+    }
+
     #[tokio::test]
     async fn a_stale_event_is_ignored() {
         let (q, fake) = queue();

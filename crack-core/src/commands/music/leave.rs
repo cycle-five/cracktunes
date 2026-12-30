@@ -1,6 +1,6 @@
 use crate::music::from_ctx::OpCxFromCtx;
 use crate::{
-    commands::{cmd_check_music, help},
+    commands::{cmd_check_music, help, music_utils::deferred_if_slow},
     errors::CrackedError,
     messaging::courier,
     messaging::message::CrackedMessage,
@@ -33,7 +33,7 @@ pub async fn leave(
 /// Leave a voice channel. Actually impl.
 pub async fn leave_internal(ctx: Context<'_>) -> Result<(), Error> {
     let cx = OpCx::from_ctx(&ctx)?;
-    match ops::leave(&cx).await {
+    match deferred_if_slow(ctx, ops::leave(&cx)).await {
         Ok(done) => {
             let _ = courier::reply(ctx, done.outcome().message()).await?;
             done.settle_now(&cx).await;

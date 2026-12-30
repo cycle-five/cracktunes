@@ -1,6 +1,6 @@
 use crate::music::from_ctx::OpCxFromCtx;
 use crate::{
-    commands::{cmd_check_music, help},
+    commands::{cmd_check_music, help, music_utils::deferred_if_slow},
     errors::CrackedError,
     messaging::courier,
     music::ops::{self, OpCx},
@@ -30,7 +30,9 @@ pub async fn clear(
 /// Clear the queue, internal.
 pub async fn clear_internal(ctx: Context<'_>) -> Result<(), Error> {
     let cx = OpCx::from_ctx(&ctx)?;
-    let done = ops::clear(&cx).await.map_err(CrackedError::from)?;
+    let done = deferred_if_slow(ctx, ops::clear(&cx))
+        .await
+        .map_err(CrackedError::from)?;
     courier::reply(ctx, done.outcome().message()).await?;
     done.settle_now(&cx).await;
     Ok(())

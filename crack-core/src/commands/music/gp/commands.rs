@@ -1,5 +1,6 @@
 use super::playback::{gp_after_close, gp_open_round, gp_voice_players, GpPlayback};
 use super::{lobby, statistic};
+pub(in crate::commands::music::gp) use crate::commands::music_utils::defer_if_slow;
 use crate::music::from_ctx::ActorFromCtx;
 use crate::{
     commands::cmd_check_music,
@@ -27,7 +28,13 @@ use crack_gp::gp::{
 };
 use crack_music::{
     intake::{classify, resolve_one},
-    music::{audit::Actor, door, policy::Emptied, MusicData},
+    music::{
+        audit::Actor,
+        door::{self, Saved},
+        policy::Emptied,
+        view::{QueueEntry, Standing},
+        MusicData,
+    },
 };
 use poise::ChoiceParameter;
 use std::{borrow::Cow, sync::Arc, time::Duration};
@@ -681,15 +688,37 @@ pub(super) async fn stop_for_game(
 ) -> Result<bool, CrackedError> {
     let had = data.queues.len_of(guild) > 0;
     let saved = door::empty(data, guild, Emptied::ByItself, actor.clone()).await;
+    stop_saved(data, guild, as_, actor.clone(), &saved).await?;
+    // A song that arrived while the others were saved stayed. None may play on
+    // under a game, so once more.
+    let left = data.queues.existing(guild).is_some_and(|queue| {
+        let own = |e: &QueueEntry| e.standing == Standing::Own && e.requester_id().is_some();
+        queue.entries().iter().any(own)
+    });
+    if left {
+        let saved = door::empty(data, guild, Emptied::ByItself, actor.clone()).await;
+        stop_saved(data, guild, as_, actor, &saved).await?;
+    }
+    Ok(had)
+}
+
+/// Stop what is in `guild`'s list, leaving what `saved` says stays.
+async fn stop_saved(
+    data: &MusicData,
+    guild: GuildId,
+    as_: PlaybackOwner,
+    actor: Actor,
+    saved: &Saved,
+) -> Result<(), CrackedError> {
     let guard = data.lock_queue(guild, as_, actor).await?;
     if !guard.queue().is_empty() {
         #[expect(
             clippy::disallowed_methods,
             reason = "a game stops any leftover queue as the owner of playback"
         )]
-        stop_queue_saved(&guard, &saved).await;
+        stop_queue_saved(&guard, saved).await;
     }
-    Ok(had)
+    Ok(())
 }
 
 /// Join the game being set up, or one that has started (from its next round).
@@ -789,31 +818,6 @@ pub(in crate::commands::music::gp) fn refuse_gp(
 /// generous.
 pub(in crate::commands::music::gp) const GP_SUBMIT_DEFER_AFTER: Duration =
     Duration::from_millis(1500);
-
-/// Run `work`, and call `defer` once if it is still going after `after`.
-///
-/// A fast answer is sent as it always was, with no "thinking" state in front
-/// of it. A slow one is deferred in time: without that the reply, right or
-/// wrong, arrives after Discord has given up and the player sees "The
-/// application did not respond".
-pub(in crate::commands::music::gp) async fn defer_if_slow<T, D, DFut>(
-    work: impl std::future::Future<Output = T>,
-    after: Duration,
-    defer: D,
-) -> T
-where
-    D: FnOnce() -> DFut,
-    DFut: std::future::Future<Output = ()>,
-{
-    tokio::pin!(work);
-    tokio::select! {
-        biased;
-        out = &mut work => return out,
-        () = tokio::time::sleep(after) => {},
-    }
-    defer().await;
-    work.await
-}
 
 pub async fn gp_submit_internal(ctx: Context<'_>, query: String) -> CrackedResult<CrackedMessage> {
     let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
@@ -1439,6 +1443,10 @@ mod tests {
     use super::stop_for_game;
     use crate::music::PlaybackOwner;
     use ::serenity::all::{ChannelId, GuildId, UserId};
+    use crack_music::music::{
+        turn::Turn,
+        view::{Requester, Standing},
+    };
     use crack_music::{
         music::{
             audit::{Actor, BotReason},
@@ -1450,6 +1458,54 @@ mod tests {
         },
         saved_song::SavedSong,
     };
+
+    /// A song that arrives while the others are being saved plays on under no
+    /// game.
+    #[tokio::test]
+    async fn a_song_that_arrives_while_a_game_starts_is_stopped_too() {
+        const GUILD: GuildId = GuildId::new(1);
+        let data = test_music_data_in(ChannelId::new(5));
+        let by = Actor::bot(BotReason::Game);
+        let track = |name: &str, who| {
+            let url = format!("https://example.invalid/{name}");
+            let meta = songbird::input::AuxMetadata {
+                title: Some(name.to_owned()),
+                source_url: Some(url.clone()),
+                ..Default::default()
+            };
+            queue::new_track(PlaySource::url(url), Some(meta), Some(who))
+        };
+        for (who, name) in [(UserId::new(1), "a0"), (UserId::new(1), "a1")] {
+            let new = track(name, who);
+            door::adding(&data, who, GUILD, by.clone(), async |guard, turn| {
+                queue::enqueue_track_back(guard, turn, new).await;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+        data.claim_playback(GUILD, PlaybackOwner::Game).unwrap();
+        // Holding the first one's shelf stops the saving half way.
+        let held = data.slots.open(UserId::new(1)).await.unwrap();
+        let late = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let guard = data
+                .lock_queue(GUILD, PlaybackOwner::Game, by.clone())
+                .await
+                .unwrap();
+            let owner = Requester::User(UserId::new(2));
+            let turn = Turn::resumed(owner, Standing::Own);
+            queue::enqueue_track_back(&guard, &turn, track("late", UserId::new(2))).await;
+            drop(guard);
+            drop(held);
+        };
+        let (had, ()) = tokio::join!(
+            stop_for_game(&data, GUILD, PlaybackOwner::Game, by.clone()),
+            late
+        );
+        assert!(had.unwrap());
+        assert_eq!(data.queues.len_of(GUILD), 0);
+    }
 
     /// A starting game, which owns playback already: everyone's songs go to
     /// their shelves, the host's too, and the list is empty.

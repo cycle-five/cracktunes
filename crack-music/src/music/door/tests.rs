@@ -590,6 +590,36 @@ async fn a_bot_gone_by_the_time_of_the_lease_takes_nothing() {
     }
 }
 
+/// The bot is kicked and comes back while the play waits for its lease: the
+/// old queue is saved from the list left behind, and the song starts a new one.
+#[tokio::test]
+async fn a_bot_that_left_and_came_back_while_the_lease_was_waited_for_loses_nothing() {
+    let (data, _) = world();
+    for name in ["a0", "a1"] {
+        played(&data, ANN, HERE, name).await;
+    }
+    let held = data
+        .lock_queue(HERE, PlaybackOwner::Free, actor())
+        .await
+        .unwrap();
+    let kick = async {
+        tokio::time::sleep(SOON).await;
+        let by = Actor::bot(crate::music::audit::BotReason::Kicked);
+        data.queues.discard(HERE, &by, None);
+        drop(held);
+    };
+    let (entered, ()) = within("the play", async {
+        tokio::join!(play(&data, ANN, HERE, "x"), kick)
+    })
+    .await;
+    entered.expect("added");
+    assert_eq!(titles(&data, HERE), ["x"]);
+    assert_eq!(
+        shelf(&data, ANN).await,
+        [kept(Some(HERE), &[]), kept(None, &["a1"])]
+    );
+}
+
 /// The kinds of the lookups under way, by label.
 fn kinds(data: &MusicData) -> Vec<(String, Kind)> {
     let view = data.resolver.snapshot();

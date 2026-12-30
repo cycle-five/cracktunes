@@ -478,11 +478,13 @@ pub async fn poise_framework(
         tracing::warn!("Received Ctrl-C, shutting down...");
         // Whatever a `/gp` game has queued for the database goes first: the pool
         // is closed below, and a game written down is one a redeploy does not
-        // end. Bounded, because Docker's stop grace is ten seconds in total.
-        data2.gp_shutdown(Duration::from_secs(5)).await;
-        // People's queues first, so that the shelves are written with what
-        // they have left before the rooms are written down.
-        crate::music::resume::shelf_shutdown(&data2, Duration::from_secs(1)).await;
+        // end. People's queues go beside it, so that the shelves are written
+        // with what they have left before the rooms are written down. Bounded,
+        // because Docker's stop grace is ten seconds in total.
+        tokio::join!(
+            data2.gp_shutdown(Duration::from_secs(5)),
+            crate::music::resume::shelf_shutdown(&data2, Duration::from_secs(1)),
+        );
         // Every guild playing right now writes its queue down, so the restart
         // picks it back up (#595). Before the pool closes, like /gp's.
         crate::music::resume::queue_shutdown(&data2, Duration::from_secs(3)).await;

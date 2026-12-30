@@ -341,6 +341,9 @@ async fn through<T>(
     if guard.voice().channel().await.is_none() {
         return Err(CrackedError::NotConnected);
     }
+    // It may also have left and come back: the queue then sits in the list
+    // left behind, and is saved from it before anything goes into the new one.
+    settle(data, &mut slot);
     // Not active here: there was no queue, or it was parked, or it was used up.
     let started = slot_at(&slot, guild) != SlotAt::Here;
     if started {

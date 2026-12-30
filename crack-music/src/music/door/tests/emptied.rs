@@ -124,6 +124,27 @@ async fn leave_saves_the_others_and_destroys_the_leavers_queue() {
     others_are_parked(&data, &store).await;
 }
 
+/// Somebody whose shelf is held when the bot is told to leave is counted with
+/// those already saved.
+#[tokio::test]
+async fn leave_counts_a_queue_whose_shelf_is_held() {
+    let (data, _) = world();
+    three(&data).await;
+    let held = data.slots.open(BOB).await.unwrap();
+    let done = within("leave", ops::leave(&cx(&data, ANN))).await.unwrap();
+    assert_eq!(
+        done.outcome().message().to_string(),
+        format!("{LEAVING} Saved 2 people's queues for later.")
+    );
+    drop(held);
+    within("bob is saved", async {
+        while shelf(&data, BOB).await != [kept(None, &["b1"])] {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_bot_that_is_kicked_or_idles_out_saves_everyones_queue() {
     for why in [BotReason::Kicked, BotReason::IdleTimeout] {
