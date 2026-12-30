@@ -151,6 +151,13 @@ fn playlist_limit_from_env_value(raw: Option<&str>) -> Result<Option<u64>, BadPl
 
 const QUEUE_STICKY_ENV: &str = "QUEUE_STICKY";
 
+/// A `QUEUE_STICKY` value. Unset or blank means "no override". An unknown one
+/// is kept: the bot warns about it and uses `always`.
+fn queue_sticky_from_env_value(raw: Option<&str>) -> Option<String> {
+    raw.filter(|value| !value.trim().is_empty())
+        .map(str::to_owned)
+}
+
 const RESOLVE_CONCURRENCY_ENV: &str = "RESOLVE_CONCURRENCY";
 
 const FINISH_LYRICS_PACKS_DIR_ENV: &str = "FINISH_LYRICS_PACKS_DIR";
@@ -230,11 +237,7 @@ fn load_bot_config() -> Result<BotConfig, Error> {
     {
         config.playlist_limit = Some(limit);
     }
-    // An unknown value is kept: the bot warns about it and uses `always`.
-    if let Some(sticky) = env::var(QUEUE_STICKY_ENV)
-        .ok()
-        .filter(|sticky| !sticky.trim().is_empty())
-    {
+    if let Some(sticky) = queue_sticky_from_env_value(env::var(QUEUE_STICKY_ENV).ok().as_deref()) {
         config.queue_sticky = Some(sticky);
     }
     if let Some(n) =
@@ -443,6 +446,16 @@ mod test {
         std::fs::remove_file(&path).unwrap();
         let config = loaded.expect("config should load");
         assert_eq!(config.queue_sticky.as_deref(), Some("off"));
+    }
+
+    #[test]
+    fn queue_sticky_env_value_is_taken_unless_blank() {
+        assert_eq!(queue_sticky_from_env_value(None), None);
+        assert_eq!(queue_sticky_from_env_value(Some("  ")), None);
+        assert_eq!(
+            queue_sticky_from_env_value(Some("off")).as_deref(),
+            Some("off")
+        );
     }
 
     #[test]

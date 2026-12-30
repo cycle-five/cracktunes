@@ -1045,7 +1045,15 @@ mod tests {
     /// A shelf as a new process finds it: a queue that was active in [`HERE`]
     /// in the slot, and a parked one behind. Their ids.
     fn found() -> (Shelf, Uuid, Uuid) {
-        let (mut before, first) = active(2);
+        found_holding(&["a"])
+    }
+
+    /// [`found`] with `titles` in the queue that was active.
+    fn found_holding(titles: &[&str]) -> (Shelf, Uuid, Uuid) {
+        let mut before = Shelf::new(ME, 2);
+        let first = before.create(Some("now".into())).unwrap().id;
+        before.add(first, songs(titles)).unwrap();
+        before.take(HERE).unwrap();
         let second = before.create(None).unwrap().id;
         before.add(second, songs(&["x"])).unwrap();
         (Shelf::from_stored(ME, 2, before.stored()), first, second)
@@ -1065,7 +1073,6 @@ mod tests {
         let changes: [(&str, Change); 5] = [
             ("add", |s, first, _| s.add(first, songs(&["b"])).unwrap()),
             ("remove", |s, first, _| {
-                s.add(first, songs(&["b"])).unwrap();
                 assert_eq!(s.remove(first, 1, &song("b")), Ok(true));
             }),
             ("rename", |s, first, _| assert!(s.rename(first, None))),
@@ -1080,7 +1087,7 @@ mod tests {
             }),
         ];
         for (name, change) in changes {
-            let (mut shelf, first, second) = found();
+            let (mut shelf, first, second) = found_holding(&["a", "b"]);
             change(&mut shelf, first, second);
             assert_eq!(was_in(&shelf, first), None, "{name}");
             assert!(!shelf.reactivate(first, HERE), "{name}");
