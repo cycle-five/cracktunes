@@ -88,7 +88,7 @@ async fn open(data: &MusicData, user: UserId) -> Result<SlotGuard, CrackedError>
     Ok(slot)
 }
 
-/// Keep what was changed; it is written once the shelf is let go.
+/// Keep what was changed, and have it written.
 fn done(data: &MusicData, mut slot: SlotGuard) {
     slot.keep();
     data.slots.write_later(slot.owner());
@@ -348,7 +348,7 @@ pub async fn clear(
             Err(error) if front.is_some() => {
                 tracing::warn!(%user, %here, %error, "a copy was not cleared");
             },
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(error),
         }
     }
     if front.is_none() && copied == 0 {

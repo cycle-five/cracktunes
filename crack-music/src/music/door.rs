@@ -249,7 +249,7 @@ async fn travel(
     let task = tokio::spawn(async move {
         let image = policy::image(&data.rules);
         let moved = moves::move_unwritten(&data, &mut slot, actor, guild, image, true).await;
-        // Written once the shelf is let go, whoever is still waiting.
+        // Written whoever is still waiting.
         data.slots.write_later(slot.owner());
         let (moved, _) = moved?;
         let count = moved.put.ready + moved.put.loading.len();
