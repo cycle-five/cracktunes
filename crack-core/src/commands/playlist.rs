@@ -599,7 +599,7 @@ fn list_line(list: &PlaylistSummary) -> String {
 }
 
 /// The title, else the track's name, else "(untitled)". Blank counts as none.
-fn title_of(meta: &AuxMetadata) -> &str {
+pub(crate) fn title_of(meta: &AuxMetadata) -> &str {
     [&meta.title, &meta.track]
         .into_iter()
         .filter_map(|text| text.as_deref())
@@ -675,7 +675,7 @@ fn song_lines(songs: &[SavedSong]) -> String {
     lines.join("\n")
 }
 
-fn song_line(n: usize, song: &SavedSong) -> String {
+pub(crate) fn song_line(n: usize, song: &SavedSong) -> String {
     let label = TrackLabel::from_metadata(&song.metadata());
     let title = label.title_text(INLINE_TITLE_MAX);
     let title = match http_url(label.url.as_deref()) {

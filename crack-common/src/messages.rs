@@ -365,6 +365,104 @@ pub fn uploads_stayed(count: usize) -> String {
     }
 }
 
+/// The reply to a `/play` with nothing asked for that brought a queue over.
+#[must_use]
+pub fn brought_here(count: usize) -> String {
+    format!("Brought your {} here.", songs_of(count))
+}
+
+/// The same when every song had to stay where it was.
+#[must_use]
+pub fn nothing_brought(stayed: usize) -> String {
+    format!("Nothing could be brought here: {}", uploads_stayed(stayed))
+}
+
+pub const QUEUE_PLAYING_HERE: &str = "Your queue is already playing here.";
+pub const PLAY_NOTHING_SAVED: &str = "There's nothing to play. Try `/play` with a song.";
+
+/// A queue's name in a reply, or what one with no name is called.
+pub const MYQUEUE_UNNAMED: &str = "Your queue";
+pub const MYQUEUE_HERE: &str = "playing in this server";
+pub const MYQUEUE_ELSEWHERE: &str = "playing in another server";
+pub const MYQUEUE_SAVED: &str = "saved";
+pub const MYQUEUE_TITLE: &str = "Your queues";
+pub const MYQUEUE_NONE: &str = "You have no queue yet. `/play` with a song starts one.";
+pub const MYQUEUE_MADE: &str = "Made a new queue. `/play` with a song adds to it.";
+pub const MYQUEUE_SAVE_FIRST: &str = "Your queue is playing. Use `/myqueue save` first.";
+pub const MYQUEUE_ALREADY_SAVED: &str = "Your queue is already saved.";
+pub const MYQUEUE_NOTHING_TO_SAVE: &str = "There was nothing left to save.";
+pub const MYQUEUE_ALREADY_CURRENT: &str = "That's already your current queue.";
+pub const MYQUEUE_BAD_NAME: &str = "A queue's name has 1 to 100 characters.";
+pub const MYQUEUE_NO_SUCH_SONG: &str =
+    "Your queue has no song with that number. `/myqueue show` numbers them.";
+
+/// The line for a queue in `/myqueue show`.
+#[must_use]
+pub fn myqueue_header(name: Option<&str>, place: &str, count: usize) -> String {
+    format!("**{}** · {place} · {}", queue_name(name), songs_of(count))
+}
+
+/// The songs `/myqueue show` did not list.
+#[must_use]
+pub fn myqueue_more(count: usize) -> String {
+    format!("…and {count} more")
+}
+
+/// A queue as `/myqueue switch` offers it. Not markdown, so not escaped.
+#[must_use]
+pub fn myqueue_choice(name: Option<&str>, count: usize) -> String {
+    format!("{} · {}", name.unwrap_or(MYQUEUE_UNNAMED), songs_of(count))
+}
+
+fn queue_name(name: Option<&str>) -> String {
+    name.map_or_else(|| MYQUEUE_UNNAMED.to_owned(), escape)
+}
+
+#[must_use]
+pub fn myqueue_made_named(name: &str) -> String {
+    format!(
+        "Made the queue **{}**. `/play` with a song adds to it.",
+        escape(name)
+    )
+}
+
+#[must_use]
+pub fn myqueue_saved_songs(count: usize) -> String {
+    format!("Saved your queue ({}).", songs_of(count))
+}
+
+#[must_use]
+pub fn myqueue_switched(name: Option<&str>, count: usize) -> String {
+    let name = queue_name(name);
+    let songs = songs_of(count);
+    format!("Switched to **{name}** ({songs}). `/play` on its own plays it.")
+}
+
+/// Said with [`myqueue_switched`] when the queue in use was saved first.
+#[must_use]
+pub fn myqueue_other_saved(count: usize) -> String {
+    format!("Saved your other queue ({}).", songs_of(count))
+}
+
+#[must_use]
+pub fn myqueue_renamed(name: &str) -> String {
+    format!("Renamed your queue to **{}**.", escape(name))
+}
+
+#[must_use]
+pub fn myqueue_removed(title: &str) -> String {
+    let title = escape(&cap(title, 100));
+    format!("Removed **{title}** from your queue.")
+}
+
+#[must_use]
+pub fn myqueue_cleared(count: usize) -> String {
+    match count {
+        0 => "Cleared your queue.".to_owned(),
+        _ => format!("Cleared your queue: {} gone.", songs_of(count)),
+    }
+}
+
 pub const SHELF_READ_SLOW: &str = "Your queues took too long to load. Try again.";
 
 pub const MOVE_FAILED: &str = "Couldn't move your queue. Try again.";

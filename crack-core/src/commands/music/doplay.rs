@@ -8,6 +8,7 @@
     reason = "poise::command generates an Err(Infallible) arm for a #[rest] String"
 )]
 
+use crate::commands::music::myqueue::{bring_here, Asked};
 use crate::commands::voice_or_join_author;
 use crate::commands::{cmd_check_music, help};
 use crate::music::query::{query_type_from_url, ResolvedQuery};
@@ -147,18 +148,24 @@ pub async fn autocomplete<'a>(
 pub async fn play(
     ctx: Context<'_>,
     #[rest]
-    #[description = "song link or search query."]
+    #[description = "Song link or search query. Leave it out to bring your queue here."]
     #[autocomplete = "autocomplete"]
-    query: String,
+    query: Option<String>,
 ) -> Result<(), Error> {
     // 🔑 Before anything else reads it: Discord can submit a suggestion's
     // label ("Title (02:53)") in place of the link behind it, and a search for
     // that label finds nothing. `query_from_label` gives back the link we
     // suggested it for, or failing that the label without its duration.
-    let query = query_from_label(&query);
-    // Split off the first part of the query for
-    let query = query.split("~").next().unwrap_or_default().to_string();
-    play_internal(ctx, Mode::End, None, Some(query)).await
+    let query = query.map(|typed| {
+        let query = query_from_label(&typed);
+        // Split off the first part of the query for
+        query.split("~").next().unwrap_or_default().to_string()
+    });
+    // Without a database nobody has a queue to bring.
+    match query_text(query) {
+        None if ctx.data().music_data().slots.available() => bring_here(ctx, Asked::Play).await,
+        query => play_internal(ctx, Mode::End, None, query).await,
+    }
 }
 
 /// Play a song with more options

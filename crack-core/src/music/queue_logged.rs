@@ -316,6 +316,7 @@ pub async fn reserve_track(
     // what played before -- no longer apply (Ruling 49).
     ctx.data().autoplay_buffer.clear(guild_id);
     let mode = crate::music::effective_play_mode(&ctx.data(), guild_id).await;
+    let from = door::active_elsewhere(&ctx.data().music_data(), ctx.author().id, guild_id);
     let entered = hold_as(
         &ctx.data().music_data(),
         ctx.author().id,
@@ -328,6 +329,7 @@ pub async fn reserve_track(
     )
     .await?;
     trace.notes = Notes::of(&entered);
+    redraw_moved(ctx, from, guild_id, &trace.notes).await;
     Ok(entered.value)
 }
 
@@ -866,8 +868,18 @@ fn end_list(
     result.map_err(Into::into)
 }
 
+/// When a play brought the queue from `from`, repaint the queue message there
+/// and here.
+async fn redraw_moved(ctx: CrackContext<'_>, from: Option<GuildId>, here: GuildId, notes: &Notes) {
+    let Some(from) = from.filter(|_| notes.brought > 0 || notes.stayed > 0) else {
+        return;
+    };
+    redraw_queue(ctx, from).await;
+    redraw_queue(ctx, here).await;
+}
+
 /// Repaint the queue message from the queue as it is now.
-async fn redraw_queue(ctx: CrackContext<'_>, guild_id: GuildId) {
+pub(crate) async fn redraw_queue(ctx: CrackContext<'_>, guild_id: GuildId) {
     crate::messaging::queue_panel::redraw(
         &ctx.data(),
         std::sync::Arc::new(crate::messaging::transport::DiscordTransport::of(
@@ -899,6 +911,10 @@ pub async fn queue_keyword_list(
     // Once per command, not per track.
     let username = ctx.author().name.to_string();
     let data = ctx.data().music_data();
+    // The queue message where the queue comes from is redrawn with the first
+    // one here, not when the last lookup ends.
+    let from = door::active_elsewhere(&data, user, guild_id).filter(|_| !trace.bought);
+    let from = std::sync::Mutex::new(from);
     let job = ListJob {
         data: &data,
         guild: guild_id,
@@ -915,7 +931,15 @@ pub async fn queue_keyword_list(
         reply,
         job,
         |metadata, user_id, username| ctx.queue_metadata_write(metadata, user_id, username),
-        || redraw_queue(ctx, guild_id),
+        || {
+            let from = from.lock().ok().and_then(|mut from| from.take());
+            async move {
+                redraw_queue(ctx, guild_id).await;
+                if let Some(from) = from {
+                    redraw_queue(ctx, from).await;
+                }
+            }
+        },
     )
     .await;
     end_list(trace, outcome, result)
@@ -987,6 +1011,7 @@ pub async fn queue_resolved_list(
     ctx.send_resolved_metadata_write_msgs(&tracks);
 
     let mode = crate::music::effective_play_mode(&ctx.data(), guild_id).await;
+    let from = door::active_elsewhere(&ctx.data().music_data(), user_id, guild_id);
     let (queued, notes) = add_resolved(
         &ctx.data().music_data(),
         user_id,
@@ -1001,14 +1026,11 @@ pub async fn queue_resolved_list(
     )
     .await?;
     note_started(std::iter::repeat_n(Source::Youtube, queued), guild_id);
-    crate::messaging::queue_panel::redraw(
-        &ctx.data(),
-        std::sync::Arc::new(crate::messaging::transport::DiscordTransport::of(
-            ctx.serenity_context(),
-        )),
-        guild_id,
-    )
-    .await;
+    redraw_queue(ctx, guild_id).await;
+    let from = from.filter(|_| notes.brought > 0 || notes.stayed > 0);
+    if let Some(from) = from {
+        redraw_queue(ctx, from).await;
+    }
 
     let outcome = ListOutcome {
         queued,
