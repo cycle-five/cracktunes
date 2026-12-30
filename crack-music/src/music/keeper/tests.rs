@@ -1,0 +1,458 @@
+use super::{listening, Keeper, Listeners};
+use crate::{
+    music::{
+        audit::Actor,
+        door, moves,
+        ops::test_support::*,
+        player::PlaySource,
+        policy::{Rules, Sticky},
+        queue::{self, new_track},
+        shelf::{
+            MemoryShelfStore, Shelf, ShelfStore, Slots, StoredQueue, Whereabouts, QUEUE_LIMIT,
+        },
+        view::{QueueEntry, Standing},
+        MusicData, PlaybackOwner,
+    },
+    saved_song::SavedSong,
+};
+use async_trait::async_trait;
+use crack_common::errors::CrackedError;
+use serenity::all::{ChannelId, Guild, GuildId, UserId, VoiceState};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+use tokio::time::{advance, Instant};
+
+const ANN: UserId = UserId::new(100);
+const BOB: UserId = UserId::new(200);
+const ME: UserId = UserId::new(2);
+const HERE: GuildId = GuildId::new(1);
+const THERE: GuildId = GuildId::new(2);
+const ROOM: ChannelId = ChannelId::new(5);
+
+/// Who is in the bot's channel, as a test says. A server it says nothing of has
+/// no answer.
+#[derive(Default)]
+struct Room(Mutex<HashMap<GuildId, HashSet<UserId>>>);
+
+impl Room {
+    fn holds(&self, guild: GuildId, who: &[UserId]) {
+        self.0
+            .lock()
+            .unwrap()
+            .insert(guild, who.iter().copied().collect());
+    }
+
+    fn unknown(&self, guild: GuildId) {
+        self.0.lock().unwrap().remove(&guild);
+    }
+}
+
+impl Listeners for Room {
+    fn of(&self, guild: GuildId) -> Option<HashSet<UserId>> {
+        self.0.lock().unwrap().get(&guild).cloned()
+    }
+}
+
+/// A memory store that can be down.
+#[derive(Default)]
+struct Store {
+    inner: MemoryShelfStore,
+    down: AtomicBool,
+}
+
+#[async_trait]
+impl ShelfStore for Store {
+    async fn load(&self, owner: UserId) -> Result<Vec<StoredQueue>, CrackedError> {
+        self.inner.load(owner).await
+    }
+
+    async fn save(&self, shelf: &Shelf) -> Result<(), CrackedError> {
+        if self.down.load(Ordering::SeqCst) {
+            self.inner.fail_next_save();
+        }
+        self.inner.save(shelf).await
+    }
+}
+
+struct World {
+    data: MusicData,
+    store: Arc<Store>,
+    room: Arc<Room>,
+    keeper: Keeper,
+}
+
+fn world_with(sticky: Sticky) -> World {
+    let store = Arc::new(Store::default());
+    let data = MusicData {
+        slots: Slots::new(store.clone(), QUEUE_LIMIT),
+        rules: Rules {
+            sticky,
+            ..Rules::default()
+        },
+        ..test_music_data_in(ROOM)
+    };
+    let room = Arc::new(Room::default());
+    let keeper = Keeper::new(data.clone(), room.clone());
+    World {
+        data,
+        store,
+        room,
+        keeper,
+    }
+}
+
+/// Songs go with their owner.
+fn world() -> World {
+    world_with(Sticky::Off)
+}
+
+fn actor() -> Actor {
+    Actor::web(ANN, "test")
+}
+
+impl World {
+    async fn play(&self, who: UserId, guild: GuildId, name: &str) {
+        let url = format!("https://example.invalid/{name}");
+        let track = new_track(PlaySource::url(url), Some(titled(name)), Some(who));
+        door::adding(&self.data, who, guild, actor(), async |guard, turn| {
+            queue::enqueue_track_back(guard, turn, track).await;
+            Ok(())
+        })
+        .await
+        .expect("added");
+        settle_tasks().await;
+    }
+
+    /// One look, and the writes it leaves behind.
+    async fn tick(&mut self) {
+        self.keeper.tick(Instant::now()).await;
+        settle_tasks().await;
+    }
+
+    /// `secs` later, one look.
+    async fn after(&mut self, secs: u64) {
+        advance(Duration::from_secs(secs)).await;
+        self.tick().await;
+    }
+
+    fn entries(&self, guild: GuildId) -> Vec<QueueEntry> {
+        self.data.queues.get(guild).entries()
+    }
+
+    fn titles(&self, guild: GuildId) -> Vec<String> {
+        let title = |e: &QueueEntry| e.title().unwrap_or("…").to_owned();
+        self.entries(guild).iter().map(title).collect()
+    }
+
+    /// The server `who`'s slot is active in.
+    fn active_in(&self, who: UserId) -> Option<GuildId> {
+        match self.data.slots.peek(who).expect("free").slot()?.at {
+            Whereabouts::Active { guild, .. } => Some(guild),
+            Whereabouts::Parked { .. } => None,
+        }
+    }
+
+    /// The store's rows for `who`: where each is active, and its songs.
+    fn stored(&self, who: UserId) -> Vec<(Option<GuildId>, Vec<String>)> {
+        let titles = |songs: &[SavedSong]| {
+            let title = |s: &SavedSong| s.metadata().title;
+            songs.iter().filter_map(title).collect()
+        };
+        let row = |q: &StoredQueue| (q.guild_id, titles(&q.songs));
+        self.store.inner.stored(who).iter().map(row).collect()
+    }
+}
+
+/// Let the tasks left behind run.
+async fn settle_tasks() {
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+}
+
+fn kept(guild: Option<GuildId>, songs: &[&str]) -> (Option<GuildId>, Vec<String>) {
+    (guild, songs.iter().map(|s| (*s).to_owned()).collect())
+}
+
+/// ANN's `a0` playing in [`HERE`], `a1` and `a2` waiting, and she is there.
+async fn ann_playing(sticky: Sticky) -> World {
+    let mut world = world_with(sticky);
+    for name in ["a0", "a1", "a2"] {
+        world.play(ANN, HERE, name).await;
+    }
+    world.room.holds(HERE, &[ANN]);
+    world.tick().await;
+    world
+}
+
+#[tokio::test(start_paused = true)]
+async fn someone_back_within_two_minutes_keeps_their_queue() {
+    let mut world = ann_playing(Sticky::Off).await;
+    world.room.holds(HERE, &[]);
+    world.after(10).await;
+    world.after(110).await;
+    world.room.holds(HERE, &[ANN]);
+    world.after(10).await;
+    world.after(600).await;
+    assert_eq!(world.active_in(ANN), Some(HERE));
+    // The time starts over.
+    world.room.holds(HERE, &[]);
+    world.after(10).await;
+    world.after(119).await;
+    assert_eq!(world.active_in(ANN), Some(HERE));
+    assert_eq!(world.titles(HERE), ["a0", "a1", "a2"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_minutes_away_saves_the_queue_and_the_song_playing_goes_on() {
+    let mut world = ann_playing(Sticky::Off).await;
+    world.room.holds(HERE, &[]);
+    world.after(10).await;
+    let playing = world.entries(HERE)[0].id;
+    world.after(120).await;
+    assert_eq!(world.active_in(ANN), None);
+    assert_eq!(world.titles(HERE), ["a0"]);
+    assert_eq!(world.entries(HERE)[0].id, playing);
+    assert_eq!(world.stored(ANN), [kept(None, &["a1", "a2"])]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sticky_queue_saved_leaves_a_loose_image_that_plays_on() {
+    let mut world = ann_playing(Sticky::Always).await;
+    world.room.holds(HERE, &[]);
+    world.after(10).await;
+    world.after(120).await;
+    assert_eq!(world.active_in(ANN), None);
+    assert_eq!(world.titles(HERE), ["a0", "a1", "a2"]);
+    let image = Standing::Image { locked: false };
+    let waiting = &world.entries(HERE)[1..];
+    assert!(waiting.iter().all(|e| e.standing == image));
+    assert_eq!(world.stored(ANN), [kept(None, &["a1", "a2"])]);
+}
+
+/// Someone who plays from outside voice is never timed.
+#[tokio::test(start_paused = true)]
+async fn someone_never_seen_is_never_timed() {
+    let mut world = world();
+    world.play(ANN, HERE, "a0").await;
+    world.play(ANN, HERE, "a1").await;
+    world.room.holds(HERE, &[BOB]);
+    world.tick().await;
+    world.after(3600).await;
+    assert_eq!(world.active_in(ANN), Some(HERE));
+}
+
+/// Seen in one server says nothing of the next.
+#[tokio::test(start_paused = true)]
+async fn a_queue_moved_from_outside_voice_is_not_timed() {
+    let mut world = ann_playing(Sticky::Off).await;
+    world.play(ANN, THERE, "x").await;
+    world.room.holds(THERE, &[BOB]);
+    world.after(10).await;
+    world.after(600).await;
+    assert_eq!(world.active_in(ANN), Some(THERE));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_bot_moving_times_those_left_behind() {
+    let mut world = ann_playing(Sticky::Off).await;
+    world.play(BOB, HERE, "b0").await;
+    world.play(BOB, HERE, "b1").await;
+    world.room.holds(HERE, &[ANN, BOB]);
+    world.tick().await;
+    // The bot is now where only BOB is.
+    world.room.holds(HERE, &[BOB]);
+    world.after(10).await;
+    world.after(120).await;
+    assert_eq!(world.active_in(ANN), None);
+    assert_eq!(world.active_in(BOB), Some(HERE));
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_answer_about_the_channel_changes_nothing_and_keeps_the_time() {
+    let mut world = ann_playing(Sticky::Off).await;
+    world.room.holds(HERE, &[]);
+    world.after(10).await;
+    world.room.unknown(HERE);
+    world.after(600).await;
+    assert_eq!(world.active_in(ANN), Some(HERE));
+    world.room.holds(HERE, &[]);
+    world.after(10).await;
+    assert_eq!(world.active_in(ANN), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_game_changes_nothing_and_keeps_the_time() {
+    let mut world = ann_playing(Sticky::Off).await;
+    world.room.holds(HERE, &[]);
+    world.after(10).await;
+    let _ = world.data.claim_playback(HERE, PlaybackOwner::Game);
+    world.after(600).await;
+    assert_eq!(world.active_in(ANN), Some(HERE));
+    assert_eq!(world.titles(HERE), ["a0", "a1", "a2"]);
+    world.data.release_playback(HERE);
+    world.after(10).await;
+    assert_eq!(world.active_in(ANN), None);
+}
+
+/// What a game does with the list is no sign that a queue is used up.
+#[tokio::test(start_paused = true)]
+async fn a_queue_is_not_retired_during_a_game() {
+    let mut world = ann_playing(Sticky::Off).await;
+    let _ = world.data.claim_playback(HERE, PlaybackOwner::Game);
+    world.data.queues.discard(HERE);
+    world.after(10).await;
+    assert_eq!(world.active_in(ANN), Some(HERE));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_shelf_is_skipped_and_done_the_next_time() {
+    let mut world = ann_playing(Sticky::Off).await;
+    world.room.holds(HERE, &[]);
+    world.after(10).await;
+    let held = world.data.slots.open(ANN).await.unwrap();
+    advance(Duration::from_secs(120)).await;
+    let tick = world.keeper.tick(Instant::now());
+    tokio::time::timeout(Duration::from_secs(1), tick)
+        .await
+        .expect("waits for nobody");
+    drop(held);
+    assert_eq!(world.titles(HERE), ["a0", "a1", "a2"]);
+    world.after(10).await;
+    assert_eq!(world.active_in(ANN), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_store_that_fails_is_written_later() {
+    let mut world = ann_playing(Sticky::Off).await;
+    let before = world.stored(ANN);
+    world.store.down.store(true, Ordering::SeqCst);
+    world.room.holds(HERE, &[]);
+    world.after(10).await;
+    world.after(120).await;
+    assert_eq!(world.active_in(ANN), None, "memory has it");
+    assert_eq!(world.stored(ANN), before);
+    world.store.down.store(false, Ordering::SeqCst);
+    world.after(10).await;
+    assert_eq!(world.stored(ANN), [kept(None, &["a1", "a2"])]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_songs_last_known_are_written_at_most_every_thirty_seconds() {
+    let mut world = world();
+    world.play(ANN, HERE, "a0").await;
+    world.play(ANN, HERE, "a1").await;
+    let add = async |world: &World, name: &str| {
+        let guard = world
+            .data
+            .lock_queue(HERE, PlaybackOwner::Free, actor())
+            .await
+            .unwrap();
+        let url = format!("https://example.invalid/{name}");
+        let track = new_track(PlaySource::url(url), Some(titled(name)), Some(ANN));
+        let turn = crate::music::turn::Turn::own(ANN);
+        queue::enqueue_track_back(&guard, &turn, track).await;
+    };
+    add(&world, "a2").await;
+    world.tick().await;
+    assert_eq!(world.stored(ANN), [kept(Some(HERE), &["a1", "a2"])]);
+    add(&world, "a3").await;
+    world.after(29).await;
+    assert_eq!(world.stored(ANN), [kept(Some(HERE), &["a1", "a2"])]);
+    world.after(1).await;
+    assert_eq!(world.stored(ANN), [kept(Some(HERE), &["a1", "a2", "a3"])]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queue_whose_last_song_ended_is_retired_and_the_next_takes_the_slot() {
+    let mut world = world();
+    world.play(BOB, HERE, "b0").await;
+    world.play(ANN, HERE, "old").await;
+    let mut slot = world.data.slots.open(ANN).await.unwrap();
+    moves::save(&world.data, &mut slot, actor(), None)
+        .await
+        .unwrap();
+    drop(slot);
+    world.play(ANN, THERE, "new").await;
+    let playing = world.entries(THERE)[0].id;
+    world
+        .data
+        .queues
+        .fake_player(THERE)
+        .finish(playing, Duration::from_secs(1));
+    world.data.queues.get(THERE).settled().await;
+    for _ in 0..100 {
+        if world.entries(THERE).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(world.entries(THERE).is_empty());
+    world.tick().await;
+    let shelf = world.data.slots.peek(ANN).unwrap();
+    assert_eq!(shelf.queues().count(), 1);
+    assert_eq!(world.stored(ANN), [kept(None, &["old"])]);
+    assert!(world.entries(THERE).is_empty(), "nothing starts");
+}
+
+/// A queue a restart put back: its owner was there, so their absence is timed.
+#[tokio::test(start_paused = true)]
+async fn an_owner_gone_after_a_restart_is_timed_from_the_first_look() {
+    let mut world = ann_playing(Sticky::Off).await;
+    // A new process: the rows, the list as it was, nothing seen yet.
+    world.data.slots = Slots::new(world.store.clone(), QUEUE_LIMIT);
+    world.keeper = Keeper::new(world.data.clone(), world.room.clone());
+    let mut slot = world.data.slots.open(ANN).await.unwrap();
+    let id = slot.slot().unwrap().id;
+    assert!(slot.reactivate(id, HERE));
+    slot.commit().await;
+    drop(slot);
+    world.room.holds(HERE, &[]);
+    world.tick().await;
+    world.after(119).await;
+    assert_eq!(world.active_in(ANN), Some(HERE));
+    world.after(1).await;
+    assert_eq!(world.active_in(ANN), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn running_it_looks_every_ten_seconds() {
+    let World {
+        data, room, keeper, ..
+    } = ann_playing(Sticky::Off).await;
+    let ran = tokio::spawn(keeper.run());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    room.holds(HERE, &[]);
+    // Seen gone at 10 s, so saved at 130 s.
+    tokio::time::sleep(Duration::from_secs(128)).await;
+    assert_eq!(data.queues.get(HERE).entries().len(), 3);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(data.queues.get(HERE).entries().len(), 1);
+    ran.abort();
+}
+
+fn voice(user: UserId, channel: ChannelId) -> VoiceState {
+    let json = format!(
+        r#"{{"user_id":"{user}","channel_id":"{channel}","session_id":"s","deaf":false,
+        "mute":false,"self_deaf":false,"self_mute":false,"self_video":false,
+        "suppress":false,"request_to_speak_timestamp":null}}"#
+    );
+    serde_json::from_str(&json).expect("a voice state")
+}
+
+#[test]
+fn the_listeners_are_those_in_the_bots_channel() {
+    let other = ChannelId::new(6);
+    let mut guild = Guild::default();
+    guild.voice_states.insert(voice(ANN, ROOM));
+    guild.voice_states.insert(voice(BOB, other));
+    assert_eq!(listening(&guild, ME), None, "the bot is in no channel");
+    guild.voice_states.insert(voice(ME, ROOM));
+    assert_eq!(listening(&guild, ME), Some(HashSet::from([ANN, ME])));
+}

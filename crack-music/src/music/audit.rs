@@ -48,6 +48,8 @@ pub enum BotReason {
     Resume,
     /// A song that went with its owner's queue, looked up again.
     Moved,
+    /// A queue saved because its owner left the voice channel.
+    Left,
     /// A walk-on theme: the bot joined to play one, and leaves after it.
     Theme,
 }
@@ -63,6 +65,7 @@ impl BotReason {
             BotReason::JoinCleanup => "join cleanup",
             BotReason::Resume => "resume",
             BotReason::Moved => "moved queue",
+            BotReason::Left => "left voice",
             BotReason::Theme => "theme",
         }
     }

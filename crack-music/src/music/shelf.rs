@@ -48,8 +48,9 @@ const STORE_LIMIT: Duration = Duration::from_secs(5);
 /// Where a queue's songs are.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Whereabouts {
-    /// In that server's list, which holds the songs. If the bot leaves, this
-    /// stays and the list is gone, until leaving parks queues.
+    /// In that server's list, which holds the songs. If the bot leaves, the
+    /// list goes and this is retired when next looked at, until an emptied
+    /// room parks queues.
     Active {
         guild: GuildId,
         /// The songs as last known on the shelf, stored so that a new process
@@ -190,6 +191,8 @@ pub struct Shelf {
     owner: UserId,
     queues: VecDeque<PersonQueue>,
     limit: usize,
+    /// See [`Shelf::came_back`].
+    came_back: Option<Uuid>,
 }
 
 impl Shelf {
@@ -200,6 +203,7 @@ impl Shelf {
             owner,
             queues: VecDeque::new(),
             limit: limit.max(1),
+            came_back: None,
         }
     }
 
@@ -253,6 +257,13 @@ impl Shelf {
     #[must_use]
     pub fn slot(&self) -> Option<&PersonQueue> {
         self.queues.front()
+    }
+
+    /// The queue [`Self::reactivate`] put back where it was, until it is next
+    /// parked: its owner counts as having been there. Not stored.
+    #[must_use]
+    pub fn came_back(&self) -> Option<Uuid> {
+        self.came_back
     }
 
     /// Every queue, the slot first.
@@ -420,6 +431,7 @@ impl Shelf {
                 was_in: None,
             };
         }
+        self.came_back = None;
         Ok(())
     }
 
@@ -477,6 +489,7 @@ impl Shelf {
             queue.at = Whereabouts::Active { guild, last };
         }
         self.queues.push_front(queue);
+        self.came_back = Some(id);
         true
     }
 
@@ -639,6 +652,21 @@ impl Slots {
                 }
             })
             .collect()
+    }
+
+    /// Hold `user`'s shelf if it is in memory and nobody does. It loads
+    /// nothing and waits for nobody.
+    pub(crate) fn try_open(&self, user: UserId) -> Option<SlotGuard> {
+        let store = self.store.clone()?;
+        let person = self.people.get(&user)?.clone();
+        let kept = person.shelf.clone().try_lock_owned().ok()?;
+        let shelf = kept.as_ref()?.clone();
+        Some(SlotGuard {
+            shelf,
+            store,
+            person,
+            kept,
+        })
     }
 
     /// A copy of `user`'s shelf in memory. It loads nothing and waits for
@@ -1138,6 +1166,16 @@ mod tests {
         let before = shelf.clone();
         assert!(!shelf.reactivate(first, HERE));
         assert_eq!(shelf, before);
+    }
+
+    #[test]
+    fn a_queue_that_went_back_says_so_until_it_is_parked() {
+        let (mut shelf, first, _) = found();
+        assert_eq!(shelf.came_back(), None);
+        assert!(shelf.reactivate(first, HERE));
+        assert_eq!(shelf.came_back(), Some(first));
+        shelf.park(songs(&["a"])).unwrap();
+        assert_eq!(shelf.came_back(), None);
     }
 
     #[test]

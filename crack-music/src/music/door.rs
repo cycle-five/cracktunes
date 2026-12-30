@@ -99,11 +99,11 @@ fn slot_at(slot: &SlotGuard, guild: GuildId) -> SlotAt {
 }
 
 /// Make the slot agree with the server's list: refresh the last known songs,
-/// or retire the queue when none of its songs waits or plays there. The change
-/// is the caller's to keep.
-pub(crate) fn settle(data: &MusicData, slot: &mut SlotGuard) {
+/// or retire the queue when none of its songs waits or plays there. `true`:
+/// the shelf changed. The change is the caller's to keep.
+pub(crate) fn settle(data: &MusicData, slot: &mut SlotGuard) -> bool {
     let Some(Whereabouts::Active { guild, .. }) = slot.slot().map(|queue| &queue.at) else {
-        return;
+        return false;
     };
     let owner = slot.owner();
     let songs = data
@@ -111,13 +111,9 @@ pub(crate) fn settle(data: &MusicData, slot: &mut SlotGuard) {
         .existing(*guild)
         .and_then(|queue| queue.own_songs(owner));
     match songs {
-        Some(songs) => {
-            slot.seen(songs);
-        },
+        Some(songs) => slot.seen(songs),
         // The slot is active, so there is one to retire.
-        None => {
-            let _ = slot.used_up();
-        },
+        None => slot.used_up().is_ok(),
     }
 }
 

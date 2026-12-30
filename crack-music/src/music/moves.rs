@@ -77,7 +77,7 @@ pub async fn save(
 }
 
 /// [`save`] up to the write: the shelf is kept and not yet stored.
-async fn park_from_server(
+pub(crate) async fn park_from_server(
     data: &MusicData,
     slot: &mut SlotGuard,
     actor: Actor,

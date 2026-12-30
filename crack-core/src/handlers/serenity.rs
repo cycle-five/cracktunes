@@ -19,6 +19,7 @@ use crate::{
 use ::serenity::{builder::CreateMessage, gateway::ActivityData};
 use colored::Colorize;
 use crack_model::{Card, Field};
+use crack_music::music::keeper::{self, CacheListeners, Keeper};
 use crack_types::discord::ToRef;
 // use dashmap;
 use poise::serenity_prelude::{self as serenity, Member, Mentionable};
@@ -30,7 +31,8 @@ use serenity::{
 };
 use std::sync::{atomic::Ordering, Arc};
 
-/// Set once the metrics sampler has been started in this process.
+/// Set once the metrics sampler and the queue keeper have been started in this
+/// process.
 static SAMPLER_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub struct SerenityHandler {
@@ -475,8 +477,9 @@ impl SerenityHandler {
         // `CacheReady` is not guaranteed to arrive at all -- see `on_guild_create`.
         // `Ready` re-fires on reconnect, so this keeps the existing `is_loop_running`
         // guard to stay once-per-process.
-        // The sampler has its own once-guard: compare_exchange is atomic, and the
-        // loop guard below is also set only after `cam_status_loop` returns.
+        // The sampler and the queue keeper have their own once-guard:
+        // compare_exchange is atomic, and the loop guard below is also set only
+        // after `cam_status_loop` returns.
         if SAMPLER_STARTED
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
@@ -486,6 +489,8 @@ impl SerenityHandler {
                 self.data.voices.clone(),
                 self.data.queues.clone(),
             );
+            let listeners = Arc::new(CacheListeners::new(ctx.cache.clone()));
+            keeper::spawn(Keeper::new(self.data.music_data(), listeners));
         }
         if !self.is_loop_running.load(Ordering::Relaxed) {
             let interval = self.data.bot_settings.get_video_status_poll_interval();
