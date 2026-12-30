@@ -821,7 +821,11 @@ pub async fn play_core(
     if played.is_ok() {
         notes.brought = 0;
     }
-    tell_privately(&courier::PoiseReplies(ctx), notes.lines()).await;
+    tell_privately(
+        &courier::PoiseReplies(ctx),
+        notes.lines(ctx.data().rules.limit),
+    )
+    .await;
     match played {
         Ok(outcome) => Ok(outcome),
         Err(err) => Err(PlayError {

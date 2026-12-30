@@ -12,7 +12,7 @@ use crate::music::{
     MusicData, PlaybackOwner,
 };
 use crate::saved_song::SavedSong;
-use crack_common::errors::CrackedError;
+use crack_common::{errors::CrackedError, messages::myqueue_choice};
 use serenity::all::{GuildId, UserId};
 use uuid::Uuid;
 
@@ -157,20 +157,37 @@ pub async fn save(data: &MusicData, user: UserId, actor: Actor) -> Result<Saved,
     Ok(Saved::Now { moved, from })
 }
 
-/// The queue `which` names: its id, or its name whatever the case. One behind
-/// the slot is taken before the slot's.
+/// The most characters Discord takes in a suggestion's label.
+const LABEL_CHARS_MAX: usize = 100;
+
+/// `queue` as it is suggested to its owner.
+#[must_use]
+pub fn choice_label(queue: &PersonQueue) -> String {
+    let label = myqueue_choice(queue.name.as_deref(), queue.len());
+    label.chars().take(LABEL_CHARS_MAX).collect()
+}
+
+/// The queue `which` names: its id, or its name whatever the case, or else the
+/// label it was suggested as, which Discord can submit in place of the id.
+/// Behind the slot before in it, and the nearer of two.
 fn find(shelf: &Shelf, which: &str) -> Option<Uuid> {
     let id = Uuid::parse_str(which.trim()).ok();
     let name = which.trim().to_lowercase();
-    let named = |queue: &&PersonQueue| {
+    let named = |queue: &PersonQueue| {
         Some(queue.id) == id
             || queue
                 .name
                 .as_ref()
                 .is_some_and(|n| n.to_lowercase() == name)
     };
-    let behind = shelf.queues().skip(1).find(named);
-    behind.or_else(|| shelf.queues().find(named)).map(|q| q.id)
+    let labelled = |queue: &PersonQueue| choice_label(queue).trim() == which.trim();
+    let first = |is: &dyn Fn(&PersonQueue) -> bool| {
+        let behind = shelf.queues().skip(1).find(|q| is(q));
+        behind
+            .or_else(|| shelf.queues().find(|q| is(q)))
+            .map(|q| q.id)
+    };
+    first(&named).or_else(|| first(&labelled))
 }
 
 /// Bring a queue that waits behind to the slot, saving the one in use first.

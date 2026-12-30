@@ -11,10 +11,11 @@ use crate::music::{
     player::PlaySource,
     policy::Sticky,
     queue::{self, new_track},
-    shelf::QUEUE_LIMIT,
+    shelf::{Shelf, QUEUE_LIMIT},
     view::Standing,
     PlaybackOwner,
 };
+use crate::saved_song::SavedSong;
 use crack_common::errors::CrackedError;
 
 /// `/play` of an uploaded file, which has no link that lasts.
@@ -313,4 +314,38 @@ async fn clearing_leaves_a_locked_copy() {
     assert_eq!(titles(&data, HERE), ["a0", "a1", "a2"]);
     let none = mine::clear(&data, ANN, actor(), HERE).await.unwrap();
     assert_eq!(none, Cleared::NoQueue);
+}
+
+/// Discord can submit a suggestion's label in place of its value.
+#[tokio::test]
+async fn a_queue_is_switched_to_by_the_label_it_was_offered_as() {
+    let (data, _) = world_with(5, Sticky::Off);
+    let long = "n".repeat(100);
+    for name in [None, None, Some(long.as_str()), Some("front")] {
+        let mut slot = data.slots.open(ANN).await.unwrap();
+        let id = slot.create(name.map(str::to_owned)).unwrap().id;
+        slot.add(id, vec![song("s")]).unwrap();
+        assert!(slot.commit().await);
+    }
+    let ids = |shelf: &Shelf| shelf.queues().map(|q| q.id).collect::<Vec<_>>();
+    let before = ids(&mine::show(&data, ANN).await.unwrap());
+    let switch = async |which: &str| match mine::switch(&data, ANN, actor(), which).await.unwrap() {
+        Switched::To { to, .. } => to.id,
+        other => panic!("{which}: {other:?}"),
+    };
+    // Two have one label: the nearer one.
+    assert_eq!(switch("Your queue · 1 song").await, before[2]);
+    // A label too long for a choice is submitted cut.
+    let cut = format!("{long} · 1 song")
+        .chars()
+        .take(100)
+        .collect::<String>();
+    assert_eq!(switch(&cut).await, before[1]);
+}
+
+fn song(title: &str) -> SavedSong {
+    SavedSong {
+        title: Some(title.to_owned()),
+        ..SavedSong::default()
+    }
 }

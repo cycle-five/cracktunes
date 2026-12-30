@@ -139,12 +139,12 @@ impl Notes {
     }
 
     /// What to say of them: `brought` first, what stayed, then each queue
-    /// dropped.
+    /// dropped. `kept`: how many queues a person has.
     #[must_use]
-    pub fn lines(&self) -> Vec<String> {
+    pub fn lines(&self, kept: usize) -> Vec<String> {
         let brought = (self.brought > 0).then(|| brought_along(self.brought));
         let stayed = (self.stayed > 0).then(|| uploads_stayed(self.stayed));
-        let dropped = self.dropped.iter().map(|&n| queue_made_room(n));
+        let dropped = self.dropped.iter().map(|&n| queue_made_room(n, kept));
         brought.into_iter().chain(stayed).chain(dropped).collect()
     }
 }
@@ -1766,14 +1766,15 @@ mod list_end_tests {
             dropped: vec![3],
         };
         assert_eq!(
-            notes.lines(),
+            notes.lines(3),
             [
                 "Brought your 1 song along.",
                 "2 uploaded files stayed behind.",
-                "Your oldest saved queue (3 songs) was dropped to make room.",
+                "Your oldest saved queue (3 songs) was dropped to make room. \
+                 You can keep 3: see `/myqueue show`.",
             ]
         );
-        assert!(Notes::default().lines().is_empty());
+        assert!(Notes::default().lines(2).is_empty());
     }
 
     async fn said(list: Option<ListOutcome>, failed: Option<CrackedError>) -> Vec<ReplyOp> {

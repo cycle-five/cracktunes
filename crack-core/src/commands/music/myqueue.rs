@@ -9,13 +9,13 @@ use crate::guild::operations::GuildSettingsOperations;
 use crate::messaging::courier::{self, PoiseReplies, ReplySink};
 use crate::messaging::message::CrackedMessage;
 use crate::messaging::messages::{
-    brought_here, myqueue_choice, myqueue_cleared, myqueue_header, myqueue_made_named,
-    myqueue_more, myqueue_other_saved, myqueue_removed, myqueue_renamed, myqueue_saved_songs,
-    myqueue_switched, queue_made_room, uploads_stayed, MYQUEUE_ALREADY_CURRENT,
-    MYQUEUE_ALREADY_SAVED, MYQUEUE_BAD_NAME, MYQUEUE_COPY_PLAYS, MYQUEUE_ELSEWHERE, MYQUEUE_HERE,
-    MYQUEUE_MADE, MYQUEUE_NONE, MYQUEUE_NOTHING_TO_SAVE, MYQUEUE_NO_SUCH_SONG, MYQUEUE_SAVED,
-    MYQUEUE_SAVE_FIRST, MYQUEUE_TITLE, NOTHING_BROUGHT, PLAY_NOTHING_SAVED, PLAY_QUEUE_EMPTY,
-    QUEUE_PLAYING_HERE, SHELF_NO_SUCH_QUEUE,
+    brought_here, myqueue_cleared, myqueue_header, myqueue_made_named, myqueue_more,
+    myqueue_other_saved, myqueue_removed, myqueue_renamed, myqueue_saved_songs, myqueue_switched,
+    queue_made_room, uploads_stayed, MYQUEUE_ALREADY_CURRENT, MYQUEUE_ALREADY_SAVED,
+    MYQUEUE_BAD_NAME, MYQUEUE_COPY_PLAYS, MYQUEUE_ELSEWHERE, MYQUEUE_HERE, MYQUEUE_MADE,
+    MYQUEUE_NONE, MYQUEUE_NOTHING_TO_SAVE, MYQUEUE_NO_SUCH_SONG, MYQUEUE_SAVED, MYQUEUE_SAVE_FIRST,
+    MYQUEUE_TITLE, NOTHING_BROUGHT, PLAY_NOTHING_SAVED, PLAY_QUEUE_EMPTY, QUEUE_PLAYING_HERE,
+    SHELF_NO_SUCH_QUEUE,
 };
 use crate::messaging::render::RenderCx;
 use crate::music::from_ctx::{ActorFromCtx, OpCxFromCtx};
@@ -38,7 +38,6 @@ use poise::serenity_prelude::{AutocompleteChoice, CreateAutocompleteResponse, Gu
 const SHOWN: usize = 10;
 /// Discord's limits on autocomplete choices.
 const CHOICES_MAX: usize = 25;
-const CHOICE_CHARS_MAX: usize = 100;
 const PAGE_SIZE: usize = 900;
 
 /// Your own queues, which follow you between servers.
@@ -90,7 +89,8 @@ async fn new(
         .map(|name| queue_name(&name))
         .transpose()?;
     let made = mine::create(&data, ctx.author().id, name.clone()).await?;
-    say(ctx, created_reply(&made, name.as_deref())).await
+    let reply = created_reply(&made, name.as_deref(), data.rules.limit);
+    say(ctx, reply).await
 }
 
 /// Save your queue, to bring it back anywhere.
@@ -365,13 +365,13 @@ fn show_lines(shelf: &Shelf, here: GuildId) -> Option<String> {
     (!queues.is_empty()).then(|| queues.join("\n\n"))
 }
 
-fn created_reply(made: &Created, name: Option<&str>) -> String {
+fn created_reply(made: &Created, name: Option<&str>, kept: usize) -> String {
     let Created::Made { dropped } = made else {
         return MYQUEUE_SAVE_FIRST.to_owned();
     };
     let mut reply = name.map_or_else(|| MYQUEUE_MADE.to_owned(), myqueue_made_named);
     if let Some(songs) = dropped.as_ref().map(|queue| queue.len()).filter(|&n| n > 0) {
-        reply = format!("{reply}\n{}", queue_made_room(songs));
+        reply = format!("{reply}\n{}", queue_made_room(songs, kept));
     }
     reply
 }
@@ -455,12 +455,8 @@ fn queue_choices(shelf: &Shelf, partial: &str) -> Vec<(String, String)> {
     shelf
         .queues()
         .skip(1)
-        .map(|queue| {
-            let label = myqueue_choice(queue.name.as_deref(), queue.len());
-            (label, queue.id.to_string())
-        })
+        .map(|queue| (mine::choice_label(queue), queue.id.to_string()))
         .filter(|(label, _)| label.to_lowercase().contains(&partial))
-        .map(|(label, id)| (label.chars().take(CHOICE_CHARS_MAX).collect(), id))
         .take(CHOICES_MAX)
         .collect()
 }

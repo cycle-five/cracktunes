@@ -226,7 +226,7 @@ async fn play(
     }
     let failed = loaded.err();
     let stop = failed.is_some();
-    let notes = trace.notes.lines();
+    let notes = trace.notes.lines(ctx.data().rules.limit);
     // The songs are queued by now: a lost edit must not fail the command.
     if let Err(err) = say_list_end(&PoiseReplies(ctx), &reply, trace.list.as_ref(), failed).await {
         tracing::warn!("playlist {}: could not end the reply: {err}", list.id);

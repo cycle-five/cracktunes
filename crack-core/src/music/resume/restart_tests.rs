@@ -349,7 +349,7 @@ async fn a_snapshot_of_v0_65_0_leaves_images_when_no_shelf_can_be_read() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_shelf_that_cannot_be_read_keeps_its_queue_out_of_the_room() {
     let store = Arc::new(Store::default());
     let old = three_playing(&store).await;
@@ -359,6 +359,8 @@ async fn a_shelf_that_cannot_be_read_keeps_its_queue_out_of_the_room() {
     resume(&new, HERE, &snapshot).await;
     assert_eq!(titles(&new, HERE), ["b0"], "the song that was playing");
     store.unreadable.store(false, Ordering::SeqCst);
+    // A read that failed is not tried again at once.
+    tokio::time::sleep(Duration::from_secs(30)).await;
     once(&new, &ALL).await;
 }
 

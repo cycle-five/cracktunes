@@ -392,9 +392,12 @@ pub(crate) fn add_echo(added: &ops::Added, at: At) -> Echo {
 }
 
 /// What an add did to the member's queues, in the words they are told it.
-fn told(added: &ops::Added) -> Vec<String> {
+fn told(added: &ops::Added, kept: usize) -> Vec<String> {
     let stayed = (added.stayed > 0).then(|| uploads_stayed(added.stayed));
-    let dropped = added.dropped.iter().map(|&songs| queue_made_room(songs));
+    let dropped = added
+        .dropped
+        .iter()
+        .map(|&songs| queue_made_room(songs, kept));
     stayed.into_iter().chain(dropped).collect()
 }
 
@@ -427,7 +430,7 @@ pub async fn add(
         .await
         .map_err(|r| AddRefused::from(&r))?;
     let echo = add_echo(done.outcome(), at);
-    let told = told(done.outcome());
+    let told = told(done.outcome(), cx.data.rules.limit);
     let (_, settle, connected) = done.into_parts();
     // The lease was released inside `ops::add`; announcing and settling run without it.
     tokio::spawn(async move {
@@ -836,10 +839,11 @@ mod test {
             stayed: 1,
         };
         assert_eq!(
-            super::told(&added),
+            super::told(&added, 2),
             [
                 "1 uploaded file stayed behind.",
-                "Your oldest saved queue (2 songs) was dropped to make room.",
+                "Your oldest saved queue (2 songs) was dropped to make room. \
+                 You can keep 2: see `/myqueue show`.",
             ]
         );
     }

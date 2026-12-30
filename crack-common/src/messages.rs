@@ -347,11 +347,12 @@ pub fn queues_saved(people: usize) -> String {
 }
 
 /// Told to the person whose oldest queue, of `count` songs, fell off their
-/// full shelf. It names nothing, so it may be seen by others.
+/// full shelf of `kept` queues. It names nothing, so it may be seen by others.
 #[must_use]
-pub fn queue_made_room(count: usize) -> String {
+pub fn queue_made_room(count: usize, kept: usize) -> String {
     format!(
-        "Your oldest saved queue ({}) was dropped to make room.",
+        "Your oldest saved queue ({}) was dropped to make room. \
+         You can keep {kept}: see `/myqueue show`.",
         songs_of(count)
     )
 }

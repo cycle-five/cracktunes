@@ -226,18 +226,19 @@ fn show_says_where_each_queue_is_and_lists_ten_songs() {
 fn a_new_queue_says_what_it_cost() {
     let made = |dropped| Created::Made { dropped };
     let plain = "Made a new queue. `/play` with a song adds to it.";
-    assert_eq!(created_reply(&made(None), None), plain);
+    assert_eq!(created_reply(&made(None), None, 2), plain);
     assert_eq!(
-        created_reply(&made(Some(queue(None, parked(0)))), None),
+        created_reply(&made(Some(queue(None, parked(0)))), None, 2),
         plain
     );
     assert_eq!(
-        created_reply(&made(Some(queue(None, parked(2)))), Some("a_b")),
+        created_reply(&made(Some(queue(None, parked(2)))), Some("a_b"), 2),
         "Made the queue **a\\_b**. `/play` with a song adds to it.\n\
-         Your oldest saved queue (2 songs) was dropped to make room."
+         Your oldest saved queue (2 songs) was dropped to make room. \
+         You can keep 2: see `/myqueue show`."
     );
     assert_eq!(
-        created_reply(&Created::Playing, Some("x")),
+        created_reply(&Created::Playing, Some("x"), 2),
         "Your queue is playing. Use `/myqueue save` first."
     );
 }
