@@ -10,13 +10,31 @@ checks both.
 
 ## Unreleased
 
+## v0.66.0 (2026-12-30)
+
 ### Added
 
+- **Your queue follows you.** The songs you ask for are your queue. `/play` with
+  no song brings it to the server you're in, and `/play` with a song brings it
+  too and adds the song at the end. By default the server you left keeps playing
+  a copy of those songs; `queue_sticky = "off"` (`QUEUE_STICKY`) takes them with
+  you instead. Uploaded files and paid plays stay where they are. Needs a
+  database.
+- **`/myqueue`**: `show`, `new`, `save`, `here`, `switch`, `rename`, `remove` and
+  `clear`. You have two queues, and only you see the replies.
 - `/auditlog` has four more kinds of change to filter by: Lift (someone's
   waiting songs taken out of the queue), Image (a copy of them left in the
   server), End image (that copy removed) and Put down (songs put into a queue).
-  They are for queues that will follow people between servers, and nothing
-  records them yet.
+
+### Changed
+
+- `/clear`, `/stop` and `/leave` still empty the queue, but other people's songs
+  are now saved for them; only the queue of whoever ran it is deleted. The reply
+  says how many were saved.
+- When you've been out of the bot's voice channel for two minutes, your queue is
+  saved. It's also saved when the bot is disconnected, leaves by itself or a game
+  starts.
+- `/play`'s song is now optional.
 
 ### Fixed
 
