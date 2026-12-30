@@ -403,19 +403,19 @@ fn returning(rows: &[SnapshotTrack], goes: &HashMap<UserId, Goes>) -> Vec<Snapsh
 /// it was saved in (tracks of one block join it however far apart they are).
 ///
 /// People's shelves are held meanwhile, and say which of their songs go back
-/// ([`homecoming`]).
+/// ([`homecoming`]). Returns how many songs that was.
 pub(crate) async fn restore<F, Fut>(
     data: &Data,
     guild: GuildId,
     snapshot: &QueueSnapshot,
     seek: F,
-) -> Result<(), CrackedError>
+) -> Result<usize, CrackedError>
 where
     F: FnOnce(uuid::Uuid, Duration) -> Fut,
     Fut: Future<Output = SeekOutcome>,
 {
     if snapshot.tracks.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let claims = claims(&snapshot.tracks);
     // Before the lease: no shelf is waited for under one.
@@ -468,7 +468,7 @@ where
     }
     drop(guard);
     data.set_autoplay(guild, snapshot.autoplay).await;
-    Ok(())
+    Ok(tracks.len())
 }
 
 pub(crate) async fn retire_old_status(
@@ -493,7 +493,12 @@ pub(crate) async fn announce_resumed(
     transport: &dyn Transport,
     guild: GuildId,
     s: &QueueSnapshot,
+    put_back: usize,
 ) -> Option<(GenericChannelId, MessageId)> {
+    // Nothing came back: there is nothing to pick up.
+    if put_back == 0 {
+        return None;
+    }
     let text = s.text_channel_id?;
     let text = GenericChannelId::new(text as u64);
     note_command_channel(data, guild, text).await;
@@ -566,17 +571,22 @@ pub async fn queue_resume_guild(data: &Data, ctx: &SerenityContext, guild: &Guil
     let (data, http, cache) = (data.clone(), ctx.http.clone(), ctx.cache.clone());
     tokio::spawn(async move {
         let own_queue = data.queue(guild_id);
-        if let Err(e) = restore(&data, guild_id, &snapshot, |id, to| {
+        let restored = restore(&data, guild_id, &snapshot, |id, to| {
             let own_queue = own_queue.clone();
             async move { queue::seek_current(&own_queue, id, to).await }
         })
-        .await
-        {
-            tracing::warn!("queue: rebuilding the queue in {guild_id}: {e}");
-            return;
+        .await;
+        let put_back = match restored {
+            Ok(put_back) => put_back,
+            Err(e) => {
+                tracing::warn!("queue: rebuilding the queue in {guild_id}: {e}");
+                return;
+            },
+        };
+        let anchor = announce_resumed(&data, &*transport, guild_id, &snapshot, put_back).await;
+        if put_back > 0 {
+            show_now_playing_after(&data, http, cache, guild_id, anchor).await;
         }
-        let anchor = announce_resumed(&data, &*transport, guild_id, &snapshot).await;
-        show_now_playing_after(&data, http, cache, guild_id, anchor).await;
     });
 }
 
@@ -632,7 +642,7 @@ mod tests {
     async fn the_resume_is_announced_in_the_text_channel() {
         let data = Data::default();
         let t = FakeTransport::default();
-        let anchor = announce_resumed(&data, &t, GUILD, &snap(0, false, false, false)).await;
+        let anchor = announce_resumed(&data, &t, GUILD, &snap(0, false, false, false), 1).await;
         assert_eq!(
             anchor,
             Some((GenericChannelId::new(20), MessageId::new(1000)))
@@ -655,7 +665,7 @@ mod tests {
         let t = FakeTransport::default();
         let mut s = snap(0, false, false, false);
         s.text_channel_id = None;
-        assert_eq!(announce_resumed(&data, &t, GUILD, &s).await, None);
+        assert_eq!(announce_resumed(&data, &t, GUILD, &s, 1).await, None);
         assert!(t.ops().is_empty());
     }
 

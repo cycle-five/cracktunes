@@ -166,6 +166,20 @@ impl GuildQueue {
         }
     }
 
+    /// Tell whoever looks up `owner`'s places still loading that they moved:
+    /// those [`Self::take_left`] would save.
+    pub(crate) fn mark_moving(&self, owner: UserId) {
+        let st = self.st();
+        let own: Vec<QueueEntry> = st
+            .waiting_of(owner)
+            .into_iter()
+            .map(|at| &st.entries[at])
+            .filter(|item| item.entry.standing == Standing::Own && item.song().is_some())
+            .map(|item| item.entry.clone())
+            .collect();
+        st.mark_moved(&own);
+    }
+
     /// Take every entry of `owner`'s own out of a dropped list, the playing
     /// one too, and return what [`Self::lift`] would have taken. With `keep`,
     /// the places still being looked up are marked as moved. `None`: there is

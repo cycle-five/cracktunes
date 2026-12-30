@@ -1,8 +1,9 @@
 //! A restart and a crash, over people's queues: two processes sharing one
 //! shelf store, and after each case every song in exactly one place.
 
-use super::{queue_shutdown, restore, shelf_shutdown, snapshot_call};
+use super::{announce_resumed, queue_shutdown, restore, shelf_shutdown, snapshot_call};
 use crate::db::queue_snapshot::{QueueNote, QueueSnapshot, SnapshotTrack};
+use crate::messaging::test_support::FakeTransport;
 use crate::music::audit::{Actor, BotReason};
 use crate::music::{queue, PlaybackOwner};
 use crate::{Data, DataInner};
@@ -699,4 +700,29 @@ async fn a_store_that_hangs_does_not_hang_the_shutdown() {
     tokio::time::timeout(Duration::from_secs(2), both)
         .await
         .expect("bounded");
+}
+
+/// Everything written down is on the shelves already, and nothing plays.
+#[tokio::test]
+async fn a_resume_that_puts_nothing_back_says_nothing() {
+    let store = Arc::new(Store::default());
+    let old = process(&store);
+    play(&old, ANN, HERE, &["a0", "a1"]).await;
+    let mut snapshot = shut_down(&old, HERE).await;
+    // There is somewhere to say it.
+    snapshot.text_channel_id = Some(20);
+    snapshot.tracks.retain(|row| !row.playing);
+    for row in &mut snapshot.tracks {
+        row.queue = None;
+        row.note = QueueNote::Unknown;
+    }
+    let new = process(&store);
+    let put_back = restore(&new, HERE, &snapshot, |_, _| async { SeekOutcome::Done })
+        .await
+        .unwrap();
+    assert_eq!(put_back, 0);
+    let transport = FakeTransport::default();
+    let anchor = announce_resumed(&new, &transport, HERE, &snapshot, put_back).await;
+    assert_eq!(anchor, None);
+    assert!(transport.ops().is_empty());
 }

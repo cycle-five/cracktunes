@@ -253,6 +253,27 @@ async fn a_kick_while_a_play_resolves_parks_the_song_as_it_was_asked_for() {
     assert!(entries(&data, HERE).is_empty());
 }
 
+/// The shelf is held, so the queue is saved later; the play is told at once
+/// that its song moved, before its lookup is ended.
+#[tokio::test]
+async fn a_kick_while_a_shelf_is_held_tells_a_play_its_song_moved() {
+    for (actor, saved) in [
+        (bot(BotReason::Kicked), true),
+        // Who makes the bot leave loses their queue: that song was removed.
+        (Actor::web(ANN, "test"), false),
+    ] {
+        let (data, _) = world();
+        let data = scripted(data, ScriptedBackend::new().hanging("slow"));
+        played(&data, ANN, HERE, "a0").await;
+        let place = play_loading(&data, ANN, HERE, "slow").await;
+        let moved = place.moved();
+        let held = data.slots.open(ANN).await.unwrap();
+        disconnect(&data, HERE, actor).await.unwrap();
+        assert_eq!(moved.is_set(), saved);
+        drop(held);
+    }
+}
+
 /// A command that took the lease before the list was dropped adds to it: the
 /// song is on the shelf.
 #[tokio::test]

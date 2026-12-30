@@ -497,7 +497,18 @@ pub(crate) fn leave(
             Ok(None) => {
                 let _ = list.take_left(owner, false);
             },
-            Err(_) => held.push(owner),
+            Err(_) => {
+                // Saved once the shelf is let go, but the lookups end before
+                // that: they are told now.
+                let here = matches!(
+                    data.slots.in_slot(owner),
+                    InSlot::Read(Some((there, _))) if there == guild
+                );
+                if here && policy::on_emptied(emptied_by(actor), owner) == Fate::Park {
+                    list.mark_moving(owner);
+                }
+                held.push(owner);
+            },
         }
     }
     let saved = list.dropped().map(|d| d.saved).unwrap_or_default();
