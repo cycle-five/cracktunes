@@ -24,10 +24,10 @@ use ::serenity::{
     async_trait,
 };
 use crack_gp::gp::{
-    gp_min_played, gp_post, gp_rendered, gp_warning_text, now, parse_custom_id, user_refs, GpCard,
-    GpClip, GpComponent, GpGuessOutcome, GpLikeOutcome, GpNext, GpPhase, GpPlayed, GpTrackStart,
-    GpWindowClosed, GpWindowOpened, WrongPromptCard, WrongPromptClipState, GP_DEAD_LINK,
-    GP_REVEAL_PAUSE_SECS, GP_WARNING_SECS,
+    gp_dropped_text, gp_min_played, gp_post, gp_rendered, gp_warning_text, now, parse_custom_id,
+    user_refs, GpCard, GpClip, GpComponent, GpGuessOutcome, GpLikeOutcome, GpNext, GpPhase,
+    GpPlayed, GpTrackStart, GpWindowClosed, GpWindowOpened, WrongPromptCard, WrongPromptClipState,
+    GP_DEAD_LINK, GP_REVEAL_PAUSE_SECS, GP_WARNING_SECS,
 };
 use crack_music::music::{
     playing::{PlayingTrack, TrackListener},
@@ -411,6 +411,9 @@ pub async fn gp_after_close(pb: GpPlayback, closed: GpWindowClosed) -> Result<()
             GpCard::PromptClosed((&closed).into()),
         )
         .await;
+    }
+    if let Some(text) = gp_dropped_text(&closed) {
+        gp_post(&*pb.transport, closed.text_channel, GpCard::Line(text)).await;
     }
     gp_follow(pb, closed.next, closed.text_channel, false).await
 }

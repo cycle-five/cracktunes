@@ -100,6 +100,14 @@ pub(crate) async fn state_of_queue(queue: &GuildQueue) -> QueueState {
     }
 }
 
+impl TrackSummary {
+    /// As [`QueueEntry::names_a_song`].
+    #[must_use]
+    pub fn names_a_song(&self) -> bool {
+        !self.pending || self.artist.is_some() || self.duration.is_some()
+    }
+}
+
 impl From<&QueueEntry> for TrackSummary {
     fn from(entry: &QueueEntry) -> Self {
         let meta = entry.meta.as_ref();

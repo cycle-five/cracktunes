@@ -136,13 +136,17 @@ pub fn audit_line(row: &AuditRow) -> String {
     )
 }
 
-/// `gp` itself or one of its subcommands (`gp skip`), not a command that
-/// merely starts with those letters.
+/// The game's command, `aa`, `auxanonymous` or its old name `gp`, or one
+/// of its subcommands (`aa skip`), not a command that merely starts with those letters. The bot's
+/// own rows for a game are recorded as `gp`.
 fn is_gp(command: &str) -> bool {
-    command == "gp" || command.starts_with("gp ")
+    matches!(
+        command.split(' ').next(),
+        Some("aa" | "auxanonymous" | "gp")
+    )
 }
 
-/// Whether a running `/gp` game hides this row: a `gp`/`gp …` command recorded
+/// Whether a running `/gp` game hides this row: one of the game's commands recorded
 /// at or after the game's start. Titles in those rows are the answers.
 #[must_use]
 pub fn hidden_by_game(row: &AuditRow, running_since: Option<DateTime<Utc>>) -> bool {
@@ -604,17 +608,23 @@ mod test {
     }
 
     #[test]
-    fn only_gp_and_its_subcommands_are_hidden() {
+    fn only_the_games_commands_are_hidden() {
         let start = Utc.timestamp_opt(1_790_843_000, 0).unwrap();
         let rows = vec![
             row("slash", "gpx", Some(7), Action::Pause),
             row("slash", "gp", Some(7), Action::Pause),
             row("slash", "gp skip", Some(7), Action::Pause),
+            row("slash", "aa", Some(7), Action::Pause),
+            row("slash", "aa skip", Some(7), Action::Pause),
+            row("slash", "auxanonymous skip", Some(7), Action::Pause),
+            row("slash", "aardvark", Some(7), Action::Pause),
         ];
         let (kept, hid) = hide_running_game(rows, Some(start));
         assert!(hid);
-        assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].command, "gpx");
+        assert_eq!(
+            kept.iter().map(|r| r.command.as_str()).collect::<Vec<_>>(),
+            vec!["gpx", "aardvark"]
+        );
     }
 
     fn many(n: usize) -> Vec<AuditRow> {
@@ -634,6 +644,9 @@ mod test {
         let rows = vec![
             row("bot", "gp", None, Action::Pause),
             row("slash", "gp skip", Some(7), Action::Pause),
+            row("slash", "aa", Some(7), Action::Pause),
+            row("slash", "aa skip", Some(7), Action::Pause),
+            row("slash", "auxanonymous skip", Some(7), Action::Pause),
         ];
         assert_eq!(
             compose_auditlog(rows, Some(start), None),

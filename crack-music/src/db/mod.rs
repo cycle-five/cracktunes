@@ -10,6 +10,7 @@ pub mod playlist;
 pub use playlist::PlaylistTrack;
 pub mod queue_audit;
 pub mod queue_snapshot;
+pub mod track_match;
 pub mod track_reaction;
 pub use track_reaction::TrackReaction;
 pub mod user;

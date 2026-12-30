@@ -1,43 +1,32 @@
 use super::playback::{gp_after_close, gp_open_round, gp_voice_players, GpPlayback};
+use super::{lobby, statistic};
 use crate::music::from_ctx::ActorFromCtx;
 use crate::{
     commands::cmd_check_music,
-    commands::music::gp_prompts::{
-        draw_prompts, draw_wrong_prompts, GpCategories, GpCategory, WrongPromptTheme,
-        WrongPromptThemes,
-    },
+    commands::music::gp_prompts::{draw_prompts, draw_wrong_prompts, GpCategory, WrongPromptTheme},
     commands::voice_or_join_author,
     errors::CrackedError,
     http_utils::SendMessageParams,
     messaging::message::CrackedMessage,
-    messaging::messages::{
-        GP_PICK_CANCELLED, GP_PICK_CHOSEN, GP_PICK_NOT_HOST, GP_PICK_TEXT, GP_PICK_TIMED_OUT,
-        GP_SCOREBOARD,
-    },
-    messaging::{
-        courier,
-        render::RenderCx,
-        transport::{DiscordPress, DiscordTransport, Press},
-    },
+    messaging::messages::GP_SCOREBOARD,
+    messaging::{courier, transport::DiscordTransport},
     music::queue::{force_skip_top_track, stop_queue},
     music::PlaybackOwner,
     poise_ext::PoiseContextExt,
     Context, CrackedResult, Error,
 };
 use ::serenity::all::{
-    AutocompleteChoice, ChannelId, ComponentInteractionDataKind, CreateAutocompleteResponse,
-    GuildId, ResolvedValue, UserId,
+    AutocompleteChoice, ChannelId, CreateAutocompleteResponse, GuildId, ResolvedValue, UserId,
 };
 use crack_gp::gp::{
-    gp_picked, gp_rendered, now, user_refs, GpCard, GpClip, GpPhase, GpReveal, GpVoteFullOutcome,
-    GpVoteSkipOutcome, GP_DEFAULT_CLIPS, GP_DEFAULT_CLIP_LENGTH_SECS, GP_DEFAULT_CLIP_START_SECS,
-    GP_DEFAULT_ROUNDS, GP_DEFAULT_TIMER_SECS, GP_MAX_CLIP_LENGTH_SECS, GP_MAX_CLIP_START_SECS,
-    GP_MAX_PLAYERS, GP_MAX_ROUNDS, GP_MAX_TIMER_SECS, GP_MIN_CLIP_LENGTH_SECS, GP_MIN_TIMER_SECS,
-    GP_PARK_GRACE_SECS, GP_PICK_CANCEL_ID, GP_PICK_START_ID, GP_PICK_TIMEOUT_SECS,
-    GP_WRONG_PROMPT_MIN_PLAYERS,
+    gp_rendered, now, user_refs, GpCard, GpJoinOutcome, GpLobby, GpPhase, GpReveal,
+    GpVoteFullOutcome, GpVoteSkipOutcome, LobbyMode, GP_DEFAULT_CLIPS, GP_DEFAULT_CLIP_LENGTH_SECS,
+    GP_DEFAULT_CLIP_START_SECS, GP_MAX_CLIP_LENGTH_SECS, GP_MAX_CLIP_START_SECS, GP_MAX_ROUNDS,
+    GP_MAX_TIMER_SECS, GP_MIN_CLIP_LENGTH_SECS, GP_MIN_TIMER_SECS, GP_PARK_GRACE_SECS,
+    STAT_NOT_ALLOWED,
 };
 use crack_music::intake::{classify, resolve_one};
-use poise::{serenity_prelude::CollectComponentInteractions, ChoiceParameter};
+use poise::ChoiceParameter;
 use std::{borrow::Cow, sync::Arc, time::Duration};
 
 // ------------------------------------------------------------------
@@ -61,6 +50,11 @@ fn gp_vc_members(ctx: Context<'_>, vc: ChannelId) -> Vec<UserId> {
 /// its voice channel. `/gp submit` needs only this much -- submitting is how you
 /// join -- while everything else also goes through [`gp_require_player`].
 fn gp_require_in_game_vc(ctx: Context<'_>, guild_id: GuildId) -> CrackedResult<ChannelId> {
+    if ctx.data().gp_stat_games.contains_key(&guild_id) {
+        return Err(CrackedError::Other(
+            "📊 Guess the Statistic has no songs. Pick who it is from the dropdown, or use `/aa status`, `/aa close` or `/aa end`.",
+        ));
+    }
     let game_vc = ctx
         .data()
         .gp_voice_channel(guild_id)
@@ -88,8 +82,9 @@ fn gp_playback(ctx: Context<'_>, guild_id: GuildId) -> GpPlayback {
     }
 }
 
-/// "What's your song?" party game: a prompt, secret submissions, guess whose is whose.
+/// Aux Anonymous: get a prompt, secretly submit a song, guess whose is whose.
 #[poise::command(
+    rename = "aa",
     category = "Games",
     slash_command,
     prefix_command,
@@ -97,6 +92,7 @@ fn gp_playback(ctx: Context<'_>, guild_id: GuildId) -> GpPlayback {
     aliases("guiltypleasure"),
     subcommands(
         "gp_start",
+        "gp_join",
         "gp_submit",
         "gp_close",
         "gp_skip",
@@ -105,6 +101,7 @@ fn gp_playback(ctx: Context<'_>, guild_id: GuildId) -> GpPlayback {
         "gp_status",
         "gp_end",
         "gp_saved",
+        "gp_statistic",
         "gp_help"
     )
 )]
@@ -113,136 +110,63 @@ pub async fn gp(ctx: Context<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-enum GpPromptPool {
-    Classic(GpCategories),
-    WrongPrompt(WrongPromptThemes),
-}
-
-impl GpPromptPool {
-    fn display(&self) -> String {
-        match self {
-            Self::Classic(categories) => categories.display(),
-            Self::WrongPrompt(themes) => format!("Wrong Prompt · {}", themes.display()),
-        }
-    }
-}
-
-enum GpPicker {
-    Classic(Vec<GpCategory>),
-    WrongPrompt(Vec<WrongPromptTheme>),
-}
-
-impl GpPicker {
-    fn instructions(&self) -> &'static str {
-        match self {
-            Self::Classic(_) => GP_PICK_TEXT,
-            Self::WrongPrompt(_) => "Tick the Wrong Prompt themes to play, then press **Start**.",
-        }
-    }
-
-    fn card(&self, text: &str, open: bool) -> GpCard {
-        match self {
-            Self::Classic(picked) => GpCard::Picker {
-                text: text.into(),
-                picked: picked.clone(),
-                open,
-            },
-            Self::WrongPrompt(picked) => GpCard::WrongPromptPicker {
-                text: text.into(),
-                picked: picked.clone(),
-                open,
-            },
-        }
-    }
-
-    fn update<'a>(&mut self, values: impl IntoIterator<Item = &'a str>) {
-        match self {
-            Self::Classic(picked) => *picked = gp_picked(values),
-            Self::WrongPrompt(picked) => {
-                *picked = values
-                    .into_iter()
-                    .filter_map(WrongPromptTheme::from_key)
-                    .collect();
-            },
-        }
-    }
-
-    fn selection(&self) -> Option<GpPromptPool> {
-        match self {
-            Self::Classic(picked) => {
-                GpCategories::new(picked.iter().copied()).map(GpPromptPool::Classic)
-            },
-            Self::WrongPrompt(picked) => {
-                WrongPromptThemes::new(picked.iter().copied()).map(GpPromptPool::WrongPrompt)
-            },
-        }
-    }
-}
-
-/// Collect the host's multi-select before the game exists. A cancellation or
-/// timeout retires the picker without starting anything.
-async fn gp_pick_prompts(
-    ctx: Context<'_>,
-    mut picker: GpPicker,
-) -> Result<Option<GpPromptPool>, Error> {
-    let host = ctx.author().id;
-    let instructions = picker.instructions();
-    let reply = courier::reply_as(ctx, picker.card(instructions, true).into(), true).await?;
-    let message_id = reply.message().await?.id;
-    loop {
-        // A collector per click, so the timeout is how long the host has sat
-        // idle rather than how long the whole pick has taken.
-        let Some(mci) = message_id
-            .collect_component_interactions(ctx.serenity_context())
-            .timeout(Duration::from_secs(GP_PICK_TIMEOUT_SECS))
-            .next()
-            .await
-        else {
-            courier::retire_reply(ctx, &reply, picker.card(GP_PICK_TIMED_OUT, false).into())
-                .await?;
-            return Ok(None);
-        };
-        let press = DiscordPress {
-            http: ctx.http(),
-            interaction: &mci,
-        };
-        // Only a prefix command's picker is public; from a slash command nobody
-        // else can see it.
-        if mci.user.id != host {
-            courier::respond(
-                &press,
-                &GpCard::Line(GP_PICK_NOT_HOST.into()).into(),
-                &RenderCx::now(),
-                true,
-            )
-            .await?;
-            continue;
-        }
-        let id = mci.data.custom_id.as_str();
-        if id == GP_PICK_CANCEL_ID {
-            gp_pick_update(&press, picker.card(GP_PICK_CANCELLED, false)).await?;
-            return Ok(None);
-        }
-        if id == GP_PICK_START_ID {
-            if let Some(selection) = picker.selection() {
-                let chosen = format!("{GP_PICK_CHOSEN} {}", selection.display());
-                gp_pick_update(&press, picker.card(&chosen, false)).await?;
-                return Ok(Some(selection));
-            }
-        } else if let ComponentInteractionDataKind::StringSelect { values } = &mci.data.kind {
-            picker.update(values.iter().map(String::as_str));
-        }
-        gp_pick_update(&press, picker.card(instructions, true)).await?;
-    }
-}
-
-/// Answer a picker click by redrawing the picker.
-async fn gp_pick_update(press: &dyn Press, card: GpCard) -> Result<(), Error> {
-    courier::update(press, &card.into(), &RenderCx::now()).await?;
+/// Aux Anonymous by its full name. Works the same as /aa.
+#[poise::command(
+    rename = "auxanonymous",
+    category = "Games",
+    slash_command,
+    prefix_command,
+    guild_only,
+    hide_in_help,
+    subcommands(
+        "gp_start",
+        "gp_join",
+        "gp_submit",
+        "gp_close",
+        "gp_skip",
+        "gp_voteskip",
+        "gp_votefull",
+        "gp_status",
+        "gp_end",
+        "gp_saved",
+        "gp_statistic",
+        "gp_help"
+    )
+)]
+pub async fn gp_full_name(ctx: Context<'_>) -> Result<(), Error> {
+    courier::reply_as(ctx, GpCard::Rules.into(), false).await?;
     Ok(())
 }
 
-/// Classic GP category names and the aliases prefix commands accept.
+/// The old name of /aa, Aux Anonymous. Both work the same.
+#[poise::command(
+    rename = "gp",
+    category = "Games",
+    slash_command,
+    prefix_command,
+    guild_only,
+    hide_in_help,
+    subcommands(
+        "gp_start",
+        "gp_join",
+        "gp_submit",
+        "gp_close",
+        "gp_skip",
+        "gp_voteskip",
+        "gp_votefull",
+        "gp_status",
+        "gp_end",
+        "gp_saved",
+        "gp_statistic",
+        "gp_help"
+    )
+)]
+pub async fn gp_old_name(ctx: Context<'_>) -> Result<(), Error> {
+    courier::reply_as(ctx, GpCard::Rules.into(), false).await?;
+    Ok(())
+}
+
+/// Classic category names and the aliases prefix commands accept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, poise::ChoiceParameter)]
 pub enum GpCategoryChoice {
     /// First, so it tops the dropdown; also what `/gp start` plays when no
@@ -357,12 +281,15 @@ impl From<GpRevealChoice> for GpReveal {
 /// Choose the rules used by the game. The first name is the Discord label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, poise::ChoiceParameter)]
 pub enum GpModeChoice {
-    #[name = "Classic GP"]
+    #[name = "Classic"]
     #[name = "classic"]
     Classic,
     #[name = "Wrong Prompt"]
     #[name = "wrong_prompt"]
     WrongPrompt,
+    #[name = "Guess the Statistic"]
+    #[name = "statistic"]
+    Statistic,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -391,28 +318,39 @@ impl GpCategorySelection {
             .map(Self::WrongPrompt)
     }
 
-    fn pool(self, mode: GpModeChoice) -> CrackedResult<Option<GpPromptPool>> {
-        match (mode, self) {
-            (_, Self::PickSeveral) => Ok(None),
-            (GpModeChoice::Classic, Self::Random) => {
-                Ok(Some(GpPromptPool::Classic(GpCategories::all())))
-            },
-            (GpModeChoice::WrongPrompt, Self::Random) => {
-                Ok(Some(GpPromptPool::WrongPrompt(WrongPromptThemes::all())))
-            },
-            (GpModeChoice::Classic, Self::Classic(category)) => {
-                Ok(GpCategories::new([category]).map(GpPromptPool::Classic))
-            },
-            (GpModeChoice::WrongPrompt, Self::WrongPrompt(theme)) => {
-                Ok(WrongPromptThemes::new([theme]).map(GpPromptPool::WrongPrompt))
-            },
-            (GpModeChoice::Classic, Self::WrongPrompt(_)) => Err(CrackedError::Other(
-                "Choose Wrong Prompt under mode to use that theme.",
-            )),
-            (GpModeChoice::WrongPrompt, Self::Classic(_)) => Err(CrackedError::Other(
-                "Choose a Wrong Prompt theme, Random, or Pick several under category.",
-            )),
+    /// The mode this category belongs to, when it says.
+    fn mode(self) -> Option<LobbyMode> {
+        match self {
+            Self::Random | Self::PickSeveral => None,
+            Self::Classic(_) => Some(LobbyMode::Classic),
+            Self::WrongPrompt(_) => Some(LobbyMode::WrongPrompt),
         }
+    }
+}
+
+/// The mode the lobby opens with: the one asked for, or the one the category
+/// belongs to. `None` leaves it to the lobby's buttons.
+pub(super) fn gp_lobby_mode(
+    mode: Option<GpModeChoice>,
+    category: Option<GpCategorySelection>,
+) -> CrackedResult<Option<LobbyMode>> {
+    let mode = mode.map(|mode| match mode {
+        GpModeChoice::Classic => LobbyMode::Classic,
+        GpModeChoice::WrongPrompt => LobbyMode::WrongPrompt,
+        GpModeChoice::Statistic => LobbyMode::Statistic,
+    });
+    let of_category = category.and_then(GpCategorySelection::mode);
+    match (mode, of_category) {
+        (Some(LobbyMode::Statistic), _) if category.is_some() => Err(CrackedError::Other(
+            "Guess the Statistic has no categories. Leave category empty.",
+        )),
+        (Some(LobbyMode::Classic), Some(LobbyMode::WrongPrompt)) => Err(CrackedError::Other(
+            "Choose Wrong Prompt under mode to use that theme.",
+        )),
+        (Some(LobbyMode::WrongPrompt), Some(LobbyMode::Classic)) => Err(CrackedError::Other(
+            "Choose a Wrong Prompt theme, Random, or Pick several under category.",
+        )),
+        _ => Ok(mode.or(of_category)),
     }
 }
 
@@ -453,7 +391,7 @@ impl<'a> poise::PopArgument<'a> for GpCategorySelection {
             <String as poise::PopArgument<'a>>::pop_from(args, attachment_index, ctx, msg).await?;
         let category = Self::from_name(&value).ok_or_else(|| {
             (
-                CrackedError::Other("Choose a valid GP category.").into(),
+                CrackedError::Other("Choose a valid category.").into(),
                 Some(value),
             )
         })?;
@@ -480,6 +418,7 @@ pub(super) fn gp_category_suggestions(
                 .into_iter()
                 .map(|theme| (theme.label(), theme.key())),
         ),
+        GpModeChoice::Statistic => suggestions.clear(),
     }
     let query = partial.trim().to_lowercase();
     suggestions
@@ -508,8 +447,8 @@ async fn gp_category_autocomplete<'a>(
     CreateAutocompleteResponse::new().set_choices(Cow::Owned(choices))
 }
 
-/// Start a game in your voice channel: pick a category, rounds, and the submission timer.
-// Live-Discord glue: it needs a poise Context (a voice channel, a picker the
+/// Set up a game in your voice channel: pick the mode, change its settings, start.
+// Live-Discord glue: it needs a poise Context (a voice channel, a lobby the
 // host answers). Its parts are tested; the choice conversions by
 // `the_gp_choices_keep_their_names`.
 #[cfg_attr(test, mutants::skip)]
@@ -526,15 +465,16 @@ pub async fn gp_start(
     ctx: Context<'_>,
     // Before `category`: its autocomplete reads `mode`, and Discord only
     // passes the options already filled in, which hosts fill in order.
-    #[description = "Play Classic GP (default) or Wrong Prompt."] mode: Option<GpModeChoice>,
+    #[description = "Skip the first step: Classic, Wrong Prompt or Guess the Statistic."]
+    mode: Option<GpModeChoice>,
     #[description = "Choose a category or theme for your mode. Defaults to Random."]
     #[autocomplete = "gp_category_autocomplete"]
     category: Option<GpCategorySelection>,
-    #[description = "Number of rounds (Classic GP: 5, Wrong Prompt: 3)."]
+    #[description = "Number of rounds (Classic: 5, Wrong Prompt: 3, Statistic: 5)."]
     #[min = 1]
     #[max = 20]
     rounds: Option<u32>,
-    #[description = "Seconds to submit each round (Classic GP: 180, Wrong Prompt: 90)."]
+    #[description = "Seconds to send a song (default 180), or to guess in Guess the Statistic (45)."]
     #[min = 30]
     #[max = 600]
     timer: Option<u32>,
@@ -556,55 +496,71 @@ pub async fn gp_start(
 ) -> Result<(), Error> {
     let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
     let data = ctx.data();
-    if data.gp_is_active(guild_id) {
+    if data.gp_is_active(guild_id) || data.gp_stat_games.contains_key(&guild_id) {
         return Err(CrackedError::GameAlreadyRunning.into());
     }
     let vc = ctx.author_vc().ok_or(CrackedError::NotConnected)?;
-    let mode = mode.unwrap_or(GpModeChoice::Classic);
-    let wrong_prompt = mode == GpModeChoice::WrongPrompt;
-    let prompt_pool = match category.unwrap_or(GpCategorySelection::Random).pool(mode) {
-        Ok(pool) => pool,
+    let host = ctx.author().id;
+    let mode = match gp_lobby_mode(mode, category) {
+        Ok(mode) => mode,
         Err(err) => {
             courier::reply_as(ctx, GpCard::Line(err.to_string()).into(), true).await?;
             return Ok(());
         },
     };
-    if wrong_prompt {
-        let player_count = gp_vc_members(ctx, vc).len();
-        let refusal = match (reveal, results) {
-            (Some(GpRevealChoice::Song), _) => {
-                Some("Wrong Prompt reveals the picks together after voting. Choose the end-of-round reveal.")
-            },
-            (_, Some(false)) => Some("Wrong Prompt needs round results to reveal both prompts and the votes."),
-            _ if player_count < GP_WRONG_PROMPT_MIN_PLAYERS => {
-                Some("Wrong Prompt needs at least four people in your voice channel.")
-            },
-            _ if player_count > GP_MAX_PLAYERS => {
-                Some("Wrong Prompt supports up to 25 players in your voice channel.")
-            },
-            _ => None,
-        };
-        if let Some(message) = refusal {
-            courier::reply_as(ctx, GpCard::Line(message.into()).into(), true).await?;
-            return Ok(());
-        }
+    // Asked before the lobby opens, so the host isn't refused only at Start.
+    let statistic_allowed = statistic::is_allowed(&data, guild_id).await;
+    if mode == Some(LobbyMode::Statistic) && !statistic_allowed {
+        courier::reply_as(ctx, GpCard::Line(STAT_NOT_ALLOWED.into()).into(), true).await?;
+        return Ok(());
     }
-    let prompt_pool = match prompt_pool {
-        Some(pool) => pool,
-        None => {
-            let picker = match mode {
-                GpModeChoice::Classic => GpPicker::Classic(Vec::new()),
-                GpModeChoice::WrongPrompt => GpPicker::WrongPrompt(Vec::new()),
-            };
-            match gp_pick_prompts(ctx, picker).await? {
-                Some(pool) => pool,
-                None => return Ok(()),
-            }
-        },
+    let (mut categories, mut themes) = (Vec::new(), Vec::new());
+    match category {
+        Some(GpCategorySelection::Classic(category)) => categories.push(category),
+        Some(GpCategorySelection::WrongPrompt(theme)) => themes.push(theme),
+        Some(GpCategorySelection::Random | GpCategorySelection::PickSeveral) | None => {},
+    }
+    let clip_length = clip_length
+        .map_or(GP_DEFAULT_CLIP_LENGTH_SECS, u64::from)
+        .clamp(GP_MIN_CLIP_LENGTH_SECS, GP_MAX_CLIP_LENGTH_SECS);
+    let clip_start = clip_start
+        .map_or(GP_DEFAULT_CLIP_START_SECS, u64::from)
+        .min(GP_MAX_CLIP_START_SECS);
+    let setup = GpLobby {
+        id: ctx.id(),
+        host,
+        voice: vc,
+        message: None,
+        mode,
+        categories,
+        themes,
+        rounds: rounds.map(|n| n.clamp(1, GP_MAX_ROUNDS)),
+        timer_secs: timer.map(|secs| u64::from(secs).clamp(GP_MIN_TIMER_SECS, GP_MAX_TIMER_SECS)),
+        clip_start: Duration::from_secs(clip_start),
+        clip_length: clips
+            .unwrap_or(GP_DEFAULT_CLIPS)
+            .then_some(Duration::from_secs(clip_length)),
+        reveal: reveal.map(GpReveal::from).unwrap_or_default(),
+        round_results: results.unwrap_or(true),
+        joined: vec![host],
+        statistic_allowed,
     };
-    // Looked up again: picking can take long enough to have left the channel.
-    let vc = ctx.author_vc().ok_or(CrackedError::NotConnected)?;
-    let host = ctx.author().id;
+    let Some(setup) = lobby::run(ctx, guild_id, setup).await? else {
+        return Ok(());
+    };
+    // Looked up again: the lobby can be open long enough for the host to have
+    // left the channel, or for someone to have started the mode that does not
+    // claim playback.
+    if data.gp_stat_games.contains_key(&guild_id) {
+        return Err(CrackedError::GameAlreadyRunning.into());
+    }
+    if ctx.author_vc() != Some(vc) {
+        return Err(CrackedError::NotInGameVoiceChannel.into());
+    }
+    if setup.mode == Some(LobbyMode::Statistic) {
+        let timer = u32::try_from(setup.timer_secs()).ok();
+        return statistic::start(ctx, guild_id, vc, Some(setup.rounds()), timer).await;
+    }
     let host_name = author_display_name(ctx).await;
 
     // Join (or reuse) the call, and make sure it is the host's channel.
@@ -615,75 +571,60 @@ pub async fn gp_start(
         }
     }
 
-    let (default_rounds, default_timer_secs) = if wrong_prompt {
-        (3, 90)
+    let rounds = setup.rounds() as usize;
+    let timer_secs = setup.timer_secs();
+    let clip = setup.clip();
+    let wrong_prompt = setup.mode == Some(LobbyMode::WrongPrompt);
+    // Wrong Prompt always reveals at the end of the round.
+    let reveal = if wrong_prompt {
+        GpReveal::Round
     } else {
-        (GP_DEFAULT_ROUNDS, GP_DEFAULT_TIMER_SECS)
+        setup.reveal
     };
-    let rounds = rounds.unwrap_or(default_rounds).clamp(1, GP_MAX_ROUNDS) as usize;
-    let timer_secs = timer
-        .map(u64::from)
-        .unwrap_or(default_timer_secs)
-        .clamp(GP_MIN_TIMER_SECS, GP_MAX_TIMER_SECS);
-    // The two dials only mean anything with clips on; off, they are ignored
-    // rather than quietly turning clips back on for a host who asked for whole
-    // songs.
-    let clip = clips.unwrap_or(GP_DEFAULT_CLIPS).then(|| GpClip {
-        start: Duration::from_secs(
-            clip_start
-                .map(u64::from)
-                .unwrap_or(GP_DEFAULT_CLIP_START_SECS)
-                .min(GP_MAX_CLIP_START_SECS),
-        ),
-        length: Duration::from_secs(
-            clip_length
-                .map(u64::from)
-                .unwrap_or(GP_DEFAULT_CLIP_LENGTH_SECS)
-                .clamp(GP_MIN_CLIP_LENGTH_SECS, GP_MAX_CLIP_LENGTH_SECS),
-        ),
-    });
-    let reveal = reveal.map(GpReveal::from).unwrap_or_default();
-    let round_results = results.unwrap_or(true) || reveal == GpReveal::Round;
-    let category = prompt_pool.display();
+    let round_results = setup.round_results || reveal == GpReveal::Round;
+    let category = if wrong_prompt {
+        format!("Wrong Prompt · {}", setup.themes().display())
+    } else {
+        setup.categories().display()
+    };
 
     // Create the game first so the global TrackEndHandler ignores the End
     // event that stopping an existing queue fires.
-    let opened = match prompt_pool {
-        GpPromptPool::Classic(categories) => {
-            let prompts = draw_prompts(&categories, rounds, &mut rand::rng());
-            data.gp_start(
-                guild_id,
-                host,
-                host_name,
-                vc,
-                ctx.channel_id(),
-                categories,
-                prompts,
-                timer_secs,
-                clip,
-                reveal,
-                round_results,
-                now(),
-            )?
-        },
-        GpPromptPool::WrongPrompt(themes) => {
-            let mut pairs = draw_wrong_prompts(&themes, &mut rand::rng());
-            let rounds = rounds.min(pairs.len());
-            // Game state takes each successive pair from the back of the deck.
-            pairs.reverse();
-            data.gp_data().gp_start_wrong_prompt(
-                guild_id,
-                host,
-                host_name,
-                vc,
-                ctx.channel_id(),
-                pairs,
-                rounds,
-                timer_secs,
-                clip,
-                now(),
-            )?
-        },
+    let opened = if wrong_prompt {
+        let mut pairs = draw_wrong_prompts(&setup.themes(), &mut rand::rng());
+        let rounds = rounds.min(pairs.len());
+        // Game state takes each successive pair from the back of the deck.
+        pairs.reverse();
+        data.gp_data().gp_start_wrong_prompt(
+            guild_id,
+            host,
+            host_name,
+            vc,
+            ctx.channel_id(),
+            setup.joined.clone(),
+            pairs,
+            rounds,
+            timer_secs,
+            clip,
+            now(),
+        )?
+    } else {
+        let categories = setup.categories();
+        let prompts = draw_prompts(&categories, rounds, &mut rand::rng());
+        data.gp_start(
+            guild_id,
+            host,
+            host_name,
+            vc,
+            ctx.channel_id(),
+            categories,
+            prompts,
+            timer_secs,
+            clip,
+            reveal,
+            round_results,
+            now(),
+        )?
     };
     // `data.gp_start` above claimed the lease, so the game owns playback by the
     // time we reach here and this must lock as `Game`; `Free` would be refused
@@ -715,31 +656,78 @@ pub async fn gp_start(
     // inline on songbird's event task, which must not wait out a send.
     drop(guard);
 
-    let acknowledgement = ctx
-        .send_reply(
-            GpCard::Started {
-                category,
-                rounds: opened.total_rounds,
-                timer_secs,
-                clip,
-                reveal,
-                round_results,
-                cleared_queue,
-                capped_from: (opened.total_rounds < rounds).then_some(rounds),
-            }
-            .into(),
-            true,
-        )
-        .await;
-    // The game exists and owns playback by now, so a lost acknowledgement must
-    // not stop its first round from opening: returning here would strand it
-    // until `/gp end`.
-    if let Err(e) = acknowledgement {
-        tracing::warn!("gp: acknowledging the start in {guild_id}: {e}");
-    }
+    // Best effort: the game exists and owns playback by now, so a lobby card
+    // that cannot be edited must not stop its first round from opening.
+    let started = GpCard::Started {
+        category,
+        rounds: opened.total_rounds,
+        timer_secs,
+        clip,
+        reveal,
+        round_results,
+        cleared_queue,
+        capped_from: (opened.total_rounds < rounds).then_some(rounds),
+    };
+    lobby::redraw(
+        &DiscordTransport::of(ctx.serenity_context()),
+        setup.message,
+        started,
+    )
+    .await;
 
     let pb = gp_playback(ctx, guild_id);
     gp_open_round(&pb, opened).await
+}
+
+/// Join the game being set up, or one that has started (from its next round).
+#[poise::command(
+    rename = "join",
+    category = "Games",
+    slash_command,
+    prefix_command,
+    guild_only,
+    ephemeral,
+    check = "cmd_check_music"
+)]
+pub async fn gp_join(ctx: Context<'_>) -> Result<(), Error> {
+    let msg = match gp_join_internal(ctx).await {
+        Ok(text) => GpCard::Line(text.into()).into(),
+        Err(e) => refuse_gp("join", ctx.author().id, ctx.guild_id(), e),
+    };
+    ctx.send_message(SendMessageParams::new(msg).with_ephemeral(true))
+        .await?;
+    Ok(())
+}
+
+async fn gp_join_internal(ctx: Context<'_>) -> CrackedResult<&'static str> {
+    let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
+    let data = ctx.data();
+    let user = ctx.author().id;
+    if data.gp_stat_games.contains_key(&guild_id) {
+        return Err(CrackedError::Other(
+            "📊 Guess the Statistic is only about the people who were in the voice channel when it started.",
+        ));
+    }
+    if !data.gp_is_active(guild_id) {
+        let transport = DiscordTransport::of(ctx.serenity_context());
+        let cache = &ctx.serenity_context().cache;
+        lobby::join(&data, &transport, guild_id, user, |voice| {
+            gp_voice_players(cache, guild_id, voice)
+        })
+        .await?;
+        return Ok("🙋 You're in. The game starts when the host presses Start.");
+    }
+    gp_require_in_game_vc(ctx, guild_id)?;
+    Ok(match data.gp_data().gp_join(guild_id, user)? {
+        GpJoinOutcome::ThisRound => {
+            "🙋 You're in. Send a song for this round with `/aa submit <song>`."
+        },
+        GpJoinOutcome::NextRound => "🙋 You're in from the next round.",
+        GpJoinOutcome::LastRound => {
+            "🙋 This is the last round, so you only play if it has to be replayed."
+        },
+        GpJoinOutcome::AlreadyIn => "You're already in.",
+    })
 }
 
 /// Secretly submit your song for the current prompt (link or search). Resubmitting replaces it.
@@ -901,7 +889,7 @@ pub async fn gp_submit_internal(ctx: Context<'_>, query: String) -> CrackedResul
     })
 }
 
-/// Close submissions early and start playing this round (host only).
+/// Close submissions early and start playing this round, or close the guessing (host only).
 #[poise::command(
     rename = "close",
     category = "Games",
@@ -913,6 +901,10 @@ pub async fn gp_submit_internal(ctx: Context<'_>, query: String) -> CrackedResul
 pub async fn gp_close(ctx: Context<'_>) -> Result<(), Error> {
     let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
     let data = ctx.data();
+    if statistic::close(&data, guild_id, ctx.author().id)? {
+        courier::reply_as(ctx, GpCard::Line("🔒 Guessing closed.".into()).into(), true).await?;
+        return Ok(());
+    }
     gp_require_player(ctx, guild_id)?;
     // Take the call *before* closing: `gp_close_window` commits the shuffle and
     // moves the game to `Playing`, and bailing after that would leave the round
@@ -1177,7 +1169,7 @@ async fn gp_votefull_internal(ctx: Context<'_>) -> CrackedResult<GpVoteAnswer> {
     )
 }
 
-/// How to play: both game modes, their scoring, and the commands.
+/// How to play: every game mode, their scoring, and the commands.
 #[poise::command(
     rename = "help",
     category = "Games",
@@ -1203,6 +1195,10 @@ pub async fn gp_help(ctx: Context<'_>) -> Result<(), Error> {
 )]
 pub async fn gp_status(ctx: Context<'_>) -> Result<(), Error> {
     let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
+    if let Some(card) = statistic::status(&ctx.data(), guild_id, ctx.author_vc())? {
+        courier::reply_as(ctx, card.into(), false).await?;
+        return Ok(());
+    }
     gp_require_player(ctx, guild_id)?;
     let status = ctx.data().gp_status(guild_id)?;
     courier::reply_as(ctx, GpCard::Status((&status).into()).into(), false).await?;
@@ -1226,6 +1222,26 @@ pub async fn gp_end(ctx: Context<'_>) -> Result<(), Error> {
         .await
         .map(|p| p.manage_guild())
         .unwrap_or(false);
+    if statistic::end(&data, guild_id, ctx.author().id, is_admin)? {
+        // The session posts the scoreboard, as it does when the rounds run out.
+        let by = author_display_name(ctx).await;
+        ctx.send_reply(CrackedMessage::GpEnded { by }, true).await?;
+        return Ok(());
+    }
+    if !data.gp_is_active(guild_id)
+        && lobby::end(
+            &data,
+            &DiscordTransport::of(ctx.serenity_context()),
+            guild_id,
+            ctx.author().id,
+            is_admin,
+        )
+        .await?
+    {
+        let by = author_display_name(ctx).await;
+        ctx.send_reply(CrackedMessage::GpEnded { by }, true).await?;
+        return Ok(());
+    }
     // Park and stop, but do not remove: `stop()` only queues the `End`, so removing
     // here would beat it to the map and hand the event to autoplay. The global
     // track-end handler collects the parked game when the `End` actually lands.
@@ -1309,7 +1325,7 @@ pub(super) fn gp_spawn_park_backstop(data: crate::Data, guild_id: GuildId, start
     });
 }
 
-/// Queue your privately saved GP songs in full, outside a game.
+/// Queue the full songs you saved during Aux Anonymous, outside a game.
 #[poise::command(
     category = "Games",
     slash_command,
@@ -1332,7 +1348,10 @@ pub async fn gp_saved(ctx: Context<'_>) -> Result<(), Error> {
     if tracks.is_empty() {
         courier::reply_as(
             ctx,
-            GpCard::Line("Your saved list is empty. Use 💾 Save during a GP song.".into()).into(),
+            GpCard::Line(
+                "Your saved list is empty. Use 💾 Save during an Aux Anonymous song.".into(),
+            )
+            .into(),
             true,
         )
         .await?;
@@ -1341,7 +1360,7 @@ pub async fn gp_saved(ctx: Context<'_>) -> Result<(), Error> {
     crate::commands::music_utils::voice_or_join_author(ctx).await?;
     let reply = courier::reply_as(
         ctx,
-        GpCard::Line("Queuing your saved GP songs.".into()).into(),
+        GpCard::Line("Queuing your saved songs.".into()).into(),
         true,
     )
     .await?;
@@ -1353,6 +1372,50 @@ pub async fn gp_saved(ctx: Context<'_>) -> Result<(), Error> {
         .map(crack_types::QueryType::VideoLink)
         .collect();
     let mut trace = crate::music::queue::PlayTrace::default();
-    crate::music::queue::queue_keyword_list_back(ctx, queries, &reply, &mut trace).await?;
+    let loaded = crate::music::queue::queue_keyword_list(
+        ctx,
+        queries,
+        crack_music::music::guild_queue::Place::Back,
+        &reply,
+        &mut trace,
+    )
+    .await;
+    if let Err(err) = &loaded {
+        tracing::warn!("aa saved: queuing failed: {err}");
+        crate::config::note_command_failed(&ctx.command().qualified_name);
+    }
+    // The songs are queued by now: a lost edit must not fail the command.
+    if let Err(err) = crate::music::queue::say_list_end(
+        &courier::PoiseReplies(ctx),
+        &reply,
+        trace.list.as_ref(),
+        loaded.err(),
+    )
+    .await
+    {
+        tracing::warn!("aa saved: could not end the reply: {err}");
+    }
+    Ok(())
+}
+
+/// Allow or stop Guess the Statistic here. It shows who queued what (Manage Server).
+#[poise::command(
+    category = "Games",
+    slash_command,
+    prefix_command,
+    guild_only,
+    required_permissions = "MANAGE_GUILD",
+    check = "cmd_check_music",
+    rename = "statistic"
+)]
+pub async fn gp_statistic(
+    ctx: Context<'_>,
+    #[description = "true to allow the mode on this server, false to stop it. Empty shows the setting."]
+    allow: Option<bool>,
+) -> Result<(), Error> {
+    let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
+    let text = statistic::setting(&ctx.data(), guild_id, ctx.author().id, allow).await?;
+    // In the channel for everyone: it is their history.
+    courier::reply_as(ctx, GpCard::Line(text.into()).into(), false).await?;
     Ok(())
 }

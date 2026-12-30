@@ -3,7 +3,6 @@
 
 pub mod bounty;
 pub mod cards;
-#[cfg(feature = "crack-coin")]
 pub mod coin;
 pub mod crowdfund;
 pub mod db;

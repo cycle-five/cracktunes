@@ -9,8 +9,7 @@ use std::future::Future;
 ///
 /// 🪤 rusty_ytdl talks to YouTube's private API and breaks when YouTube changes
 /// it, as its player requests did on 2026-09-05 (400s). Its search used to fall
-/// back to yt-dlp only when it found *nothing*: an error returned early, and the
-/// fallback after that (`ready_query`) searched with rusty_ytdl again. yt-dlp is
+/// back to yt-dlp only when it found *nothing*, and an error ended it. yt-dlp is
 /// slower but kept up to date, so it answers whenever rusty_ytdl can't: an error
 /// and an empty result alike. Here the rusty_ytdl error can only be logged: the
 /// signature has no way to turn `E` into `X`.
@@ -28,7 +27,7 @@ where
     match rusty {
         Ok(Some(hit)) => Ok(hit),
         Ok(None) => {
-            tracing::warn!("rusty_ytdl found nothing for {query:?}; asking yt-dlp");
+            tracing::warn!("rusty_ytdl found nothing that will do for {query:?}; asking yt-dlp");
             counted(SearchFallbackReason::Empty, ytdlp().await)
         },
         Err(e) => {

@@ -1923,55 +1923,6 @@ fn components_json() {
 }
 
 #[test]
-fn category_picker_json() {
-    let v = serde_json::to_value(rows_of(gp_pick_components(&[]))).unwrap();
-    let menu = &v[0]["components"][0];
-    assert_eq!(menu["custom_id"], GP_PICK_MENU_ID);
-    for id in [GP_PICK_MENU_ID, GP_PICK_START_ID, GP_PICK_CANCEL_ID] {
-        assert!(
-            !id.starts_with(GP_CUSTOM_ID_PREFIX),
-            "the global gp handler must leave {id} to the picker"
-        );
-    }
-    let options = menu["options"].as_array().unwrap();
-    assert_eq!(options.len(), GpCategory::CATEGORIES.len());
-    assert_eq!(menu["max_values"], GpCategory::CATEGORIES.len());
-    assert!(options.iter().all(|o| o["default"] != true));
-    let values: Vec<&str> = options
-        .iter()
-        .map(|o| o["value"].as_str().unwrap())
-        .collect();
-    assert_eq!(gp_picked(values), GpCategory::CATEGORIES.to_vec());
-    let buttons = &v[1]["components"];
-    assert_eq!(buttons[0]["custom_id"], GP_PICK_START_ID);
-    assert_eq!(
-        buttons[0]["disabled"], true,
-        "nothing picked, nothing to start"
-    );
-    assert_eq!(buttons[1]["custom_id"], GP_PICK_CANCEL_ID);
-
-    let v = serde_json::to_value(rows_of(gp_pick_components(&[
-        GpCategory::Car,
-        GpCategory::Chill,
-    ])))
-    .unwrap();
-    let ticked: Vec<&str> = v[0]["components"][0]["options"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|o| o["default"] == true)
-        .map(|o| o["value"].as_str().unwrap())
-        .collect();
-    assert_eq!(ticked, vec!["car", "chill"]);
-    assert_ne!(v[1]["components"][0]["disabled"], true);
-
-    assert_eq!(
-        gp_picked(["chill", "nope", "mixed"]),
-        vec![GpCategory::Chill]
-    );
-}
-
-#[test]
 fn prompt_embeds_json() {
     let opened = GpWindowOpened {
         wrong_prompt: false,
@@ -2003,6 +1954,7 @@ fn prompt_embeds_json() {
         category: None,
         prompt_message: None,
         count: 4,
+        dropped: Vec::new(),
         text_channel: TC,
         next: GpNext::Finished(vec![]),
     };
@@ -2234,6 +2186,13 @@ fn nowplaying_is_blocked_during_a_game() {
 fn gp_blocks_dedicate_and_jump() {
     assert!(GP_BLOCKED_COMMANDS.contains(&"shop dedicate"));
     assert!(GP_BLOCKED_COMMANDS.contains(&"shop jump"));
+}
+
+/// `addto` names the current song, which a round hides, and `play` queues.
+#[test]
+fn gp_blocks_playlist_addto_and_play() {
+    assert!(GP_BLOCKED_COMMANDS.contains(&"playlist addto"));
+    assert!(GP_BLOCKED_COMMANDS.contains(&"playlist play"));
 }
 
 // --- Playback lease ------------------------------------------------
@@ -2483,6 +2442,7 @@ fn every_card_renders_through_the_one_renderer() {
             category: None,
             prompt_message: None,
             count: 0,
+            dropped: Vec::new(),
             text_channel: TC,
             next: GpNext::Finished(vec![]),
         })
@@ -2557,28 +2517,6 @@ fn a_song_carries_its_controls_and_a_reveal_carries_none() {
     let reveal = render_card(&GpCard::Reveal((&res).into()), &cx());
     assert!(reveal.rows.is_empty(), "the reveal takes the dropdown away");
     assert!(!reveal.cards.is_empty());
-}
-
-#[test]
-fn the_picker_has_its_rows_only_while_open() {
-    let open = render_card(
-        &GpCard::Picker {
-            text: "pick".into(),
-            picked: vec![],
-            open: true,
-        },
-        &cx(),
-    );
-    let closed = render_card(
-        &GpCard::Picker {
-            text: "done".into(),
-            picked: vec![],
-            open: false,
-        },
-        &cx(),
-    );
-    assert_eq!(open.rows.len(), 2);
-    assert!(closed.rows.is_empty());
 }
 
 #[test]
@@ -2693,22 +2631,6 @@ fn gp_cards_render_as_before() {
     let cards = vec![
         ("rules", GpCard::Rules),
         ("status", GpCard::Status((&status).into())),
-        (
-            "picker",
-            GpCard::Picker {
-                text: "pick".into(),
-                picked: vec![GpCategory::Car, GpCategory::Chill],
-                open: true,
-            },
-        ),
-        (
-            "picker_empty",
-            GpCard::Picker {
-                text: "pick".into(),
-                picked: vec![],
-                open: true,
-            },
-        ),
         ("song", GpCard::Song((&start, G).into())),
         ("reveal", GpCard::Reveal((&res).into())),
         (
@@ -2726,11 +2648,11 @@ fn gp_cards_render_as_before() {
     // ruling P3: an unpicked option no longer writes `"default":false`. Discord
     // reads a missing `default` as false, so the picker behaves the same. Every
     // other byte is the base's, apart from the Save button added to the song (#592).
-    let expected: [(&str, &str, &str, &str); 8] = [
+    let expected: [(&str, &str, &str, &str); 6] = [
         (
             "rules",
             r##""##,
-            r##"{"title":"🎭 What's Your Song?","type":"rich","description":"The host picks where the prompts come from: one category, several ticked from a menu, or 🎲 Random (the default), which takes each round's prompt from a different category. Each round the bot posts a prompt and everyone in the voice channel secretly submits a song for it. The songs then play one by one: guess whose is whose, and 👍 the ones you like. Submitters are revealed at the end of each round (or, with `reveal:song`, as each song ends), and every round ends with its results: each song, whose it was, who got it, and the scores.","color":1165952,"fields":[{"name":"How to play","value":"• `/gp start [category] [rounds] [timer] [reveal]` — start in your voice channel (default 5 rounds, 3 minutes to submit; `reveal:song` names each submitter as their song ends instead of at the end of the round; `results:false` skips the round-results embed)\n• `/gp submit <song>` — your song for the current prompt; only you see the reply; submitting again replaces it\n• The window closes on the timer, as soon as everyone in the voice channel is in, or when the host runs `/gp close`\n• While a song plays: pick who submitted it from the dropdown (you can change your pick until it ends) and tap 👍 if you like it\n• `/gp skip` — host ends the current song · `/gp voteskip` — a majority ends it, or pulls it outright if it is your own (votes are anonymous) · `/gp votefull` — a majority hears it in full · `/gp status` — where things stand · `/gp end` — abort\n• You need to be in the game's voice channel, and to have submitted a song, to guess, 👍 or vote\n\n**Scoring:** +100 for a correct guess · +100 if nobody guesses you · +10 for every 👍 your song gets · +50 if the room votes to hear your song in full. Up to 25 people per round.\n\nBy default each song plays as a 45-second clip starting 30 seconds in, so a round moves; `/gp start ... clips:false` plays them whole, and `clip_start`/`clip_length` tune the clip when clips are on.","inline":false}]}"##,
+            r##"{"title":"🎭 Aux Anonymous","type":"rich","description":"The host picks where the prompts come from: one category, several ticked from a menu, or 🎲 Random (the default), which takes each round's prompt from a different category. Each round the bot posts a prompt and everyone in the voice channel secretly submits a song for it. The songs then play one by one: guess whose is whose, and 👍 the ones you like. Submitters are revealed at the end of each round (or, with `reveal:song`, as each song ends), and every round ends with its results: each song, whose it was, who got it, and the scores.\n\n**How to play**\n• `/aa start` — open a game in your voice channel: pick the mode, change the settings (default 5 rounds, 3 minutes to submit) and press **Start**. `results:false` skips the round-results embed\n• `/aa submit <song>` — your song for the current prompt; only you see the reply; submitting again replaces it\n• The window closes on the timer, as soon as everyone still playing is in, or when the host runs `/aa close`. Send no song and the next rounds don't wait for you; `/aa submit` or `/aa join` brings you back\n• While a song plays: pick who submitted it from the dropdown (you can change your pick until it ends) and tap 👍 if you like it\n• `/aa skip` — host ends the current song · `/aa voteskip` — a majority ends it, or pulls it outright if it is your own (votes are anonymous) · `/aa votefull` — a majority hears it in full · `/aa status` — where things stand · `/aa end` — abort\n• You need to be in the game's voice channel, and to have submitted a song, to guess, 👍 or vote\n\n**Scoring:** +100 for a correct guess · +100 if nobody guesses you · +10 for every 👍 your song gets · +50 if the room votes to hear your song in full. Up to 25 people per round.\n\nBy default each song plays as a 45-second clip starting 30 seconds in, so a round moves; the clip menu can play them whole, and `/aa start clip_start:…` moves where the clip starts.","color":1165952}"##,
             r##"[]"##,
         ),
         (
@@ -2738,18 +2660,6 @@ fn gp_cards_render_as_before() {
             r##""##,
             r##"{"title":"🎭 Round 1/3 · Song 2/4","type":"rich","color":7506394,"fields":[{"name":"Prompt","value":"What song?","inline":false},{"name":"Guessed this song","value":"alice","inline":false},{"name":"👍 Likes","value":"2","inline":true},{"name":"Scores","value":"1. <@100> — 3","inline":false}]}"##,
             r##"[]"##,
-        ),
-        (
-            "picker",
-            r##""##,
-            r##"{"title":"☑️ Pick the categories","type":"rich","description":"pick","color":1165952}"##,
-            r##"[{"type":1,"components":[{"custom_id":"gppick:menu","placeholder":"Categories to draw prompts from","min_values":1,"max_values":17,"type":3,"options":[{"label":"🥹 Nostalgia","value":"nostalgia"},{"label":"🔥 Slightly More Dangerous","value":"dangerous"},{"label":"🎶 The Really Good Game Prompts","value":"good_game"},{"label":"🚗 Car / Driving","value":"car","default":true},{"label":"🌿 Altered-State / Chill","value":"chill","default":true},{"label":"😭 Emotional","value":"emotional"},{"label":"🤢 Bad Music","value":"bad_music"},{"label":"🎧 Hyper-Specific","value":"hyper_specific"},{"label":"🖤 Weirdly Revealing","value":"revealing"},{"label":"😂 Game Chaos","value":"chaos"},{"label":"⚡ One-Worders","value":"one_worders"},{"label":"🎤 Social / Go-To","value":"social"},{"label":"😈 Guilty Pleasures / Secret Taste","value":"guilty"},{"label":"💋 Sex / Romance / Attraction","value":"romance"},{"label":"🥀 Emotional Damage","value":"damage"},{"label":"🕺 Chaotic / Funny","value":"funny"},{"label":"🧠 Personality Reveals","value":"personality"}]}]},{"type":1,"components":[{"style":3,"type":2,"custom_id":"gppick:start","label":"Start","disabled":false},{"style":2,"type":2,"custom_id":"gppick:cancel","label":"Cancel","disabled":false}]}]"##,
-        ),
-        (
-            "picker_empty",
-            r##""##,
-            r##"{"title":"☑️ Pick the categories","type":"rich","description":"pick","color":1165952}"##,
-            r##"[{"type":1,"components":[{"custom_id":"gppick:menu","placeholder":"Categories to draw prompts from","min_values":1,"max_values":17,"type":3,"options":[{"label":"🥹 Nostalgia","value":"nostalgia"},{"label":"🔥 Slightly More Dangerous","value":"dangerous"},{"label":"🎶 The Really Good Game Prompts","value":"good_game"},{"label":"🚗 Car / Driving","value":"car"},{"label":"🌿 Altered-State / Chill","value":"chill"},{"label":"😭 Emotional","value":"emotional"},{"label":"🤢 Bad Music","value":"bad_music"},{"label":"🎧 Hyper-Specific","value":"hyper_specific"},{"label":"🖤 Weirdly Revealing","value":"revealing"},{"label":"😂 Game Chaos","value":"chaos"},{"label":"⚡ One-Worders","value":"one_worders"},{"label":"🎤 Social / Go-To","value":"social"},{"label":"😈 Guilty Pleasures / Secret Taste","value":"guilty"},{"label":"💋 Sex / Romance / Attraction","value":"romance"},{"label":"🥀 Emotional Damage","value":"damage"},{"label":"🕺 Chaotic / Funny","value":"funny"},{"label":"🧠 Personality Reveals","value":"personality"}]}]},{"type":1,"components":[{"style":3,"type":2,"custom_id":"gppick:start","label":"Start","disabled":true},{"style":2,"type":2,"custom_id":"gppick:cancel","label":"Cancel","disabled":false}]}]"##,
         ),
         (
             "song",
@@ -2868,6 +2778,7 @@ fn gp_cards_keep_their_titles_and_colours() {
         category: None,
         prompt_message: None,
         count: 4,
+        dropped: Vec::new(),
         text_channel: TC,
         next: GpNext::Finished(vec![]),
     };
@@ -2882,7 +2793,6 @@ fn gp_cards_keep_their_titles_and_colours() {
         Some(0xC2_7C_0E)
     );
     assert_eq!(gp_rules_embed().colour, Some(0x11_CA_80));
-    assert_eq!(gp_pick_embed("x").colour, Some(0x11_CA_80));
     let submitting = GpStatus::Submitting {
         host: A,
         round: 1,
@@ -2925,6 +2835,16 @@ fn wrong_prompt_game(data: &GpData) -> GpWindowOpened {
 }
 
 fn wrong_prompt_game_with(data: &GpData, pairs: &[&str], rounds: usize) -> GpWindowOpened {
+    wrong_prompt_game_of(data, &[A, B, C, D], pairs, rounds)
+}
+
+/// As [`wrong_prompt_game_with`], with exactly `joined` opted in.
+fn wrong_prompt_game_of(
+    data: &GpData,
+    joined: &[UserId],
+    pairs: &[&str],
+    rounds: usize,
+) -> GpWindowOpened {
     use crate::gp_prompts::WrongPromptPair;
 
     let deck = pairs
@@ -2934,8 +2854,20 @@ fn wrong_prompt_game_with(data: &GpData, pairs: &[&str], rounds: usize) -> GpWin
             alternate: format!("{name} alternate"),
         })
         .collect();
-    data.gp_start_wrong_prompt(G, A, "alice".into(), VC, TC, deck, rounds, 90, None, NOW)
-        .unwrap()
+    data.gp_start_wrong_prompt(
+        G,
+        A,
+        "alice".into(),
+        VC,
+        TC,
+        joined.to_vec(),
+        deck,
+        rounds,
+        90,
+        None,
+        NOW,
+    )
+    .unwrap()
 }
 
 fn submit_wrong_prompt(data: &GpData, opened: &GpWindowOpened) -> GpTrackStart {
@@ -3213,7 +3145,7 @@ fn wrong_prompt_retries_when_the_alternate_player_sends_nothing() {
     let data = data();
     let e = UserId::new(600);
     let members = vec![A, B, C, D, e];
-    let opened = wrong_prompt_game(&data);
+    let opened = wrong_prompt_game_of(&data, &members, &["one", "two", "three"], 1);
     data.gp_prepare_wrong_prompt(G, opened.generation, members.clone(), &mut rng(), NOW)
         .unwrap();
     let odd = members
@@ -3280,4 +3212,238 @@ fn save_is_a_snapshot_without_votes_or_membership_changes() {
     let buttons =
         serde_json::to_value(rows_of(gp_components(&G.to_ref(), 0, 0, &[], false))).unwrap();
     assert_eq!(buttons[0]["components"][1]["custom_id"], "gp:s:1:0:0");
+}
+
+const E: UserId = UserId::new(500);
+const F: UserId = UserId::new(600);
+
+fn deal(data: &GpData, opened: &GpWindowOpened, present: &[UserId]) -> Result<i64, CrackedError> {
+    data.gp_prepare_wrong_prompt(G, opened.generation, present.to_vec(), &mut rng(), NOW)
+}
+
+/// Send a song from each of `players` and close the window.
+fn send_and_close(data: &GpData, players: &[UserId]) -> GpWindowClosed {
+    for &player in players {
+        let generation = data.gp_submission_generation(G, player).unwrap();
+        data.gp_submit_if(
+            G,
+            player,
+            player.to_string(),
+            track(&player.to_string()),
+            &[],
+            generation,
+        )
+        .unwrap();
+    }
+    data.gp_close_window(G, A, &mut rng(), NOW + 1).unwrap()
+}
+
+fn joined(data: &GpData) -> Vec<UserId> {
+    let mut joined = game(data).wrong_prompt.unwrap().joined;
+    joined.sort_unstable();
+    joined
+}
+
+fn retried(closed: GpWindowClosed) -> GpWindowOpened {
+    let GpNext::Retry { next, .. } = closed.next else {
+        panic!("too few songs should retry");
+    };
+    let GpNext::Window(opened) = *next else {
+        panic!("expected a fresh window");
+    };
+    opened
+}
+
+/// Being in the voice channel is not enough: only joined players are dealt to
+/// or waited for.
+#[test]
+fn wrong_prompt_deals_only_to_those_who_joined() {
+    let data = data();
+    let opened = wrong_prompt_game(&data);
+    deal(&data, &opened, &[A, B, C, D, E, F]).unwrap();
+    assert!(data.gp_wrong_prompt_card(G, opened.generation, D).is_ok());
+    let err = data
+        .gp_wrong_prompt_card(G, opened.generation, E)
+        .unwrap_err();
+    assert!(err.to_string().contains("/aa join"), "{err}");
+    assert!(data.gp_submission_generation(G, E).is_err());
+    // `submit_wrong_prompt` checks that the fourth song completes the room.
+    submit_wrong_prompt(&data, &opened);
+}
+
+#[test]
+fn wrong_prompt_needs_four_joined_players_in_voice() {
+    let data = data();
+    let opened = wrong_prompt_game(&data);
+    assert!(deal(&data, &opened, &[A, B, C, E, F]).is_err());
+}
+
+#[test]
+fn a_late_join_plays_from_the_next_round() {
+    let data = data();
+    let opened = wrong_prompt_game_with(&data, &["one", "two", "three"], 2);
+    deal(&data, &opened, &[A, B, C, D, E]).unwrap();
+    assert_eq!(data.gp_join(G, E).unwrap(), GpJoinOutcome::NextRound);
+    assert_eq!(data.gp_join(G, E).unwrap(), GpJoinOutcome::AlreadyIn);
+    let err = data
+        .gp_wrong_prompt_card(G, opened.generation, E)
+        .unwrap_err();
+    assert!(err.to_string().contains("next round"), "{err}");
+    let closed = send_and_close(&data, &[A, B, C, D]);
+    assert!(closed.dropped.is_empty(), "erin was never dealt in");
+    assert_eq!(joined(&data), [A, B, C, D, E]);
+
+    let GpNext::Track(start) = closed.next else {
+        panic!("four songs should play");
+    };
+    let GpNext::Retry { next, .. } = play_wrong_prompt_attempt(&data, *start, GpPlayed::CutShort)
+    else {
+        panic!("a retry");
+    };
+    let GpNext::Window(opened) = *next else {
+        panic!("a window");
+    };
+    deal(&data, &opened, &[A, B, C, D, E]).unwrap();
+    assert!(data.gp_wrong_prompt_card(G, opened.generation, E).is_ok());
+}
+
+#[test]
+fn sending_no_song_drops_a_player_until_they_join_again() {
+    let data = data();
+    let all = [A, B, C, D, E, F];
+    let opened = wrong_prompt_game_of(&data, &all, &["one", "two", "three", "four"], 3);
+    deal(&data, &opened, &all).unwrap();
+    let closed = send_and_close(&data, &[A, B, C, D]);
+    assert_eq!(closed.dropped, [E, F]);
+    let text = gp_dropped_text(&closed).unwrap();
+    assert!(text.contains("<@500>, <@600>") && text.contains("/aa join"));
+    assert_eq!(joined(&data), [A, B, C, D]);
+    assert_eq!(data.gp_join(G, F).unwrap(), GpJoinOutcome::NextRound);
+    assert_eq!(joined(&data), [A, B, C, D, F]);
+}
+
+/// Dropping someone from a four-player game would end it, so the first time
+/// they are let off and the round is replayed. The second time ends the game.
+#[test]
+fn a_four_player_game_survives_one_missed_window_but_not_two() {
+    let data = data();
+    let opened = wrong_prompt_game_with(&data, &["one", "two", "three", "four"], 2);
+    deal(&data, &opened, &[A, B, C, D]).unwrap();
+    let closed = send_and_close(&data, &[A, B, C]);
+    assert!(closed.dropped.is_empty());
+    let opened = retried(closed);
+    assert_eq!(joined(&data), [A, B, C, D]);
+    deal(&data, &opened, &[A, B, C, D]).unwrap();
+    let closed = send_and_close(&data, &[A, B, C]);
+    assert!(closed.dropped.is_empty(), "nothing to come back for");
+    let GpNext::Retry { next, .. } = closed.next else {
+        panic!("three songs cannot be played");
+    };
+    assert!(matches!(*next, GpNext::Finished(_)));
+}
+
+/// Someone who joined and then left the voice channel is not one of the players
+/// left, so the four who are there still get their replay.
+#[test]
+fn a_joined_player_out_of_voice_does_not_cost_the_others_their_replay() {
+    let data = data();
+    let opened = wrong_prompt_game_of(&data, &[A, B, C, D, E], &["one", "two", "three"], 2);
+    deal(&data, &opened, &[A, B, C, D]).unwrap();
+    let closed = send_and_close(&data, &[A, B, C]);
+    assert!(closed.dropped.is_empty(), "dave is let off");
+    let opened = retried(closed);
+    assert_eq!(joined(&data), [A, B, C, D, E]);
+    deal(&data, &opened, &[A, B, C, D]).expect("the same four play the replay");
+}
+
+/// The let-off is only mentioned when there is a replay to use it in: with no
+/// spare prompts the game ends here.
+#[test]
+fn a_replay_is_promised_only_when_there_is_one() {
+    for (pairs, promised) in [(&["one", "two"][..], true), (&["one"][..], false)] {
+        let data = data();
+        let opened = wrong_prompt_game_with(&data, pairs, 1);
+        deal(&data, &opened, &[A, B, C, D]).unwrap();
+        let GpNext::Retry { reason, next, .. } = send_and_close(&data, &[A, B, C]).next else {
+            panic!("three songs cannot be played");
+        };
+        assert_eq!(matches!(*next, GpNext::Window(_)), promised);
+        assert_eq!(reason.contains("Nobody is out"), promised, "{reason}");
+    }
+}
+
+#[test]
+fn a_full_window_earns_the_let_off_back() {
+    let data = data();
+    let opened = wrong_prompt_game_with(&data, &["one", "two", "three", "four"], 2);
+    deal(&data, &opened, &[A, B, C, D]).unwrap();
+    let opened = retried(send_and_close(&data, &[A, B, C]));
+    assert!(game(&data).wrong_prompt.unwrap().let_off);
+    deal(&data, &opened, &[A, B, C, D]).unwrap();
+    send_and_close(&data, &[A, B, C, D]);
+    assert!(!game(&data).wrong_prompt.unwrap().let_off);
+}
+
+#[test]
+fn classic_stops_waiting_for_whoever_sent_nothing() {
+    let data = data();
+    let vc = [A, B, C, D];
+    let send = |user: UserId| {
+        data.gp_submit(G, user, user.to_string(), track("song"), &vc)
+            .unwrap()
+    };
+    let close = || data.gp_close_window(G, A, &mut rng(), NOW).unwrap();
+    game_with(&data, &["one", "two", "three", "four"]);
+    for user in [A, B, C] {
+        assert!(!send(user).everyone_in, "round one waits for dave too");
+    }
+    // Dave never played, so there is nothing to announce.
+    assert!(close().dropped.is_empty());
+    play_out(&data, 0);
+
+    // Round two waits for the three who played, and carol misses it.
+    assert!(!send(A).everyone_in);
+    let out = send(B);
+    assert_eq!((out.everyone_in, out.of), (false, 3));
+    let closed = close();
+    assert_eq!(closed.dropped, [C]);
+    assert!(gp_dropped_text(&closed).unwrap().contains("/aa submit"));
+    play_out(&data, 1);
+
+    // Round three: dave asks in, so it waits for him; carol just sends.
+    assert_eq!(data.gp_join(G, D).unwrap(), GpJoinOutcome::ThisRound);
+    send(C);
+    send(A);
+    let out = send(B);
+    assert_eq!((out.everyone_in, out.of), (false, 4));
+    assert!(send(D).everyone_in);
+    assert!(close().dropped.is_empty());
+    play_out(&data, 2);
+
+    // The last round has no later one to come back for.
+    send(A);
+    send(B);
+    assert!(close().dropped.is_empty());
+    assert!(data.gp_join(G, C).is_err(), "no next round to join");
+}
+
+/// One song says nothing about who is still playing, and a window that waited
+/// for a single player would close on a round nobody can guess.
+#[test]
+fn a_one_song_classic_round_drops_nobody() {
+    let data = data();
+    game_with(&data, &["one", "two", "three"]);
+    submit(&data, A, "alice", "a");
+    submit(&data, B, "bob", "b");
+    data.gp_close_window(G, A, &mut rng(), NOW).unwrap();
+    play_out(&data, 0);
+    submit(&data, A, "alice", "a");
+    let closed = data.gp_close_window(G, A, &mut rng(), NOW).unwrap();
+    assert!(closed.dropped.is_empty());
+    play_out(&data, 1);
+    // Alice and bob have left voice; carol's song alone must not close it.
+    let out = data
+        .gp_submit(G, C, "carol".into(), track("c"), &[C, D])
+        .unwrap();
+    assert!(!out.everyone_in);
 }

@@ -3,7 +3,6 @@
 // depth it reports; stable still solves it inside the default limit.
 #![recursion_limit = "256"]
 
-#[cfg(feature = "crack-coin")]
 pub use crack_economy::coin;
 pub mod commands;
 pub mod config;
@@ -72,11 +71,8 @@ use tokio::sync::{mpsc::Sender, Mutex, RwLock};
 // ------------------------------------------------------------------
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
-pub type ArcTRwLock<T> = Arc<tokio::sync::RwLock<T>>;
 pub type ArcTMutex<T> = Arc<tokio::sync::Mutex<T>>;
-pub type ArcRwMap<K, V> = Arc<std::sync::RwLock<HashMap<K, V>>>;
 pub type ArcTRwMap<K, V> = Arc<tokio::sync::RwLock<HashMap<K, V>>>;
-pub type ArcMutDMap<K, V> = Arc<tokio::sync::Mutex<HashMap<K, V>>>;
 pub use crack_common::{CrackedHowResult, CrackedResult};
 
 pub type Command = poise::Command<Data, CommandError>;
@@ -410,12 +406,18 @@ pub struct DataInner {
     pub guild_cnt_map: dashmap::DashMap<GuildId, u64>,
     /// Guilty pleasure games, one per guild. See `commands::music::gp`.
     pub gp_games: Arc<dashmap::DashMap<GuildId, commands::music::gp::GpGame>>,
+    /// Guess the Statistic games, one per guild. They never own playback, so they
+    /// are not in `gp_games`. See `commands::music::gp`.
+    pub(crate) gp_stat_games: Arc<dashmap::DashMap<GuildId, crack_gp::gp::StatGame>>,
+    /// Aux Anonymous games being set up, one per guild.
+    pub(crate) gp_lobbies: Arc<dashmap::DashMap<GuildId, crack_gp::gp::GpLobby>>,
     /// Active Finish the Lyrics games, shared by the command and interaction handlers.
     pub(crate) finish_lyrics_games:
         Arc<dashmap::DashMap<GuildId, commands::music::finish_lyrics::LyricsGame>>,
-    /// Running song chains (`/chain`), one per guild. They own no playback, so
+    /// Running Connections games (`/connections`), one per guild. They own no playback, so
     /// nothing in `music/lease.rs` follows this map.
-    pub(crate) song_chains: Arc<dashmap::DashMap<GuildId, commands::music::chain::Chain>>,
+    pub(crate) connections_games:
+        Arc<dashmap::DashMap<GuildId, commands::music::connections::Chain>>,
     /// Where `gp_games` are written down, when there is a database. `None` runs
     /// the game in memory only. See `commands::music::gp_persist`.
     pub gp_persist:
@@ -475,6 +477,22 @@ impl std::fmt::Debug for DataInner {
     }
 }
 
+/// A lookup line that runs as many at once as `settings` says, over
+/// `ct_client`, keeping its matches in `database_pool` if there is one.
+fn resolver_over(
+    settings: &BotConfig,
+    ct_client: &CrackTrackClient<'static>,
+    database_pool: Option<&sqlx::PgPool>,
+) -> Arc<crack_music::music::resolver::Resolver> {
+    crack_music::music::resolver::Resolver::new(
+        settings.get_resolve_concurrency(),
+        Arc::new(crack_music::music::lookup::LocalBackend::new(
+            ct_client.clone(),
+            database_pool.cloned(),
+        )),
+    )
+}
+
 impl DataInner {
     /// The data a running bot starts from: the defaults, with `bot_settings`
     /// set and the lookup line built to its `resolve_concurrency`. The
@@ -491,20 +509,19 @@ impl DataInner {
     /// tests.
     pub fn with_bot_settings(&self, bot_settings: BotConfig) -> Self {
         Self {
-            resolver: crack_music::music::resolver::Resolver::new(
-                bot_settings.get_resolve_concurrency(),
-                Arc::new(crack_music::music::lookup::LocalBackend::new(
-                    self.ct_client.clone(),
-                )),
-            ),
+            resolver: resolver_over(&bot_settings, &self.ct_client, self.database_pool.as_ref()),
             bot_settings,
             ..self.clone()
         }
     }
 
     /// Set the database pool for the data.
+    ///
+    /// The result has its OWN resolver, whose lookups keep their matches in the
+    /// database: use it for setup and tests, as [`Self::with_bot_settings`].
     pub fn with_database_pool(&self, database_pool: sqlx::PgPool) -> Self {
         Self {
+            resolver: resolver_over(&self.bot_settings, &self.ct_client, Some(&database_pool)),
             database_pool: Some(database_pool),
             ..self.clone()
         }
@@ -516,14 +533,8 @@ impl DataInner {
     /// bot's data would split the bot-wide limit and hide the old resolver's
     /// jobs from `cancel_guild` and `snapshot`: use it for setup and tests.
     pub fn with_ct_client(&self, ct_client: CrackTrackClient<'static>) -> Self {
-        let backend: Arc<dyn crack_music::music::lookup::Backend> = Arc::new(
-            crack_music::music::lookup::LocalBackend::new(ct_client.clone()),
-        );
         Self {
-            resolver: crack_music::music::resolver::Resolver::new(
-                self.bot_settings.get_resolve_concurrency(),
-                backend,
-            ),
+            resolver: resolver_over(&self.bot_settings, &ct_client, self.database_pool.as_ref()),
             ct_client,
             ..self.clone()
         }
@@ -643,7 +654,7 @@ impl Default for DataInner {
             crack_music::music::lavalink::player_factory(voices.clone(), http_client.clone()),
         );
         let backend: Arc<dyn crack_music::music::lookup::Backend> = Arc::new(
-            crack_music::music::lookup::LocalBackend::new(CrackTrackClient::default()),
+            crack_music::music::lookup::LocalBackend::new(CrackTrackClient::default(), None),
         );
         Self {
             start_time: SystemTime::now(),
@@ -673,8 +684,10 @@ impl Default for DataInner {
             guild_command_msg_queue: Default::default(),
             guild_cnt_map: Default::default(),
             gp_games: Default::default(),
+            gp_stat_games: Default::default(),
+            gp_lobbies: Default::default(),
             finish_lyrics_games: Default::default(),
-            song_chains: Default::default(),
+            connections_games: Default::default(),
             gp_persist: None,
             audit_tx: None,
             http_client,
@@ -927,12 +940,6 @@ impl Data {
 mod lib_test {
     use super::*;
     use serde_json::json;
-
-    #[cfg(feature = "crack-coin")]
-    #[test]
-    fn coin_build_is_true_here() {
-        const { assert!(crate::COIN_BUILD) };
-    }
 
     /// Test the creation of a default EventLog
     #[tokio::test]
@@ -1237,6 +1244,116 @@ mod redaction_tests {
 }
 
 #[cfg(test)]
+mod match_cache_tests {
+    use super::*;
+
+    static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./test_migrations");
+
+    /// The bot's own data looks a song up in the match cache, and a track's end
+    /// reports a video that is gone to it.
+    #[crack_test_macros::db_test(migrator = "MIGRATOR")]
+    #[cfg_attr(
+        not(feature = "db-tests"),
+        ignore = "needs a postgres at DATABASE_URL; enable the db-tests feature"
+    )]
+    async fn a_song_matched_before_plays_from_the_cache_until_its_video_is_gone(
+        pool: sqlx::PgPool,
+    ) {
+        use crate::handlers::track_end::TrackEndHandler;
+        use ::serenity::all::{Cache, GuildId, Http};
+        use crack_metrics::{MatchGrade, MatchVia};
+        use crack_music::{
+            db::track_match::TrackMatch,
+            music::{
+                lookup::Lookup,
+                playing::QueueListener,
+                resolver::{Job, Kind},
+                view::{EndKind, Ending, Left, Requester, TrackEnded},
+            },
+        };
+        use crack_testing::{Matched, SongMatch};
+        use std::time::Duration;
+
+        const URL: &str = "https://www.youtube.com/watch?v=XFkzRNyygfk";
+        const GUILD: GuildId = GuildId::new(1);
+        let song = crack_types::Hint {
+            title: "Creep".into(),
+            artists: vec!["Radiohead".into()],
+            ..crack_types::Hint::default()
+        };
+        let kept = SongMatch {
+            url: URL.into(),
+            metadata: songbird::input::AuxMetadata {
+                title: Some("Radiohead - Creep".into()),
+                ..Default::default()
+            },
+            how: Matched {
+                via: MatchVia::Rusty,
+                grade: MatchGrade::Strong,
+            },
+            score: Some(0.9),
+        };
+        TrackMatch::put(&pool, &song, &kept).await.unwrap();
+
+        let data = Data(Arc::new(
+            DataInner::default().with_database_pool(pool.clone()),
+        ));
+        let job = Job {
+            guild: GUILD,
+            owner: Requester::Auto,
+            kind: Kind::Single,
+            block: None,
+            place: None,
+            label: "Creep".into(),
+        };
+        let lookup = Lookup {
+            query: crack_types::QueryType::Song(song.clone()),
+            starts_now: false,
+        };
+        let found = data.resolver.run(job, lookup).await.expect("cached");
+        let entry = crate::music::queue::enqueue_track_back(
+            &data
+                .lock_queue(
+                    GUILD,
+                    crate::music::PlaybackOwner::Free,
+                    crate::music::audit::Actor::bot(crate::music::audit::BotReason::Autoplay),
+                )
+                .await
+                .unwrap(),
+            found.into_track(None),
+        )
+        .await;
+        assert_eq!(entry.url(), Some(URL));
+        assert_eq!(entry.matched.map(|m| m.via), Some(MatchVia::Cache));
+
+        let handler = TrackEndHandler {
+            guild_id: GUILD,
+            data: Arc::new(data.clone()),
+            cache: Arc::new(Cache::default()),
+            http: Arc::new(Http::new(crack_types::get_valid_token())),
+        };
+        let gone = TrackEnded {
+            entry,
+            ending: Ending {
+                play_time: Duration::ZERO,
+                position: Duration::ZERO,
+                kind: EndKind::Failed {
+                    reason: crack_common::failure::FailReason::Open,
+                    error: "ERROR: [youtube] XFkzRNyygfk: Video unavailable".into(),
+                },
+            },
+            left: Left::Departing,
+            skipped_by: None,
+        };
+        for still_there in [true, false] {
+            handler.tracks_ended(std::slice::from_ref(&gone)).await;
+            let kept = TrackMatch::get(&pool, &song).await.unwrap();
+            assert_eq!(kept.is_some(), still_there);
+        }
+    }
+}
+
+#[cfg(test)]
 mod downvote_tests {
     use super::*;
 
@@ -1285,7 +1402,3 @@ mod downvote_tests {
         assert_eq!(unlogged.unwrap_err(), CrackedError::NoPlayLogged);
     }
 }
-
-/// Whether this binary was built with the CrackCoin devnet token. A plain `bool`
-/// so callers need no `cfg` of their own.
-pub const COIN_BUILD: bool = cfg!(feature = "crack-coin");

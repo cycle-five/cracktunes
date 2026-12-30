@@ -24,20 +24,38 @@ Everything below is optional, and the bot degrades rather than failing without i
 
 | variable | what you lose without it |
 | --- | --- |
-| `DATABASE_URL` | play history, track reactions, playlist storage, guild settings that survive a restart, `/gp` games that survive one too, and the autoplay cache |
-| `SLEEVENOTE_BASE_URL` | Spotify links in `/play`, `/gp submit`, `/spotify` and `/playlist loadspotify` |
+| `DATABASE_URL` | play history, track reactions, playlist storage, guild settings that survive a restart, Aux Anonymous (`/aa`) games that survive one too, and the autoplay cache |
+| `SLEEVENOTE_BASE_URL` | Spotify links in `/play`, `/aa submit`, `/spotify`, `/playlist addto` and `/playlist loadspotify` |
 | `MUSICATLAS_API_KEY` | musicatlas as autoplay's last resort, asked only when YouTube's Mix and Deezer both have nothing. It also needs `DATABASE_URL`, where its daily budget is counted |
 | `OPENAI_API_KEY` | ChatGPT commands |
 | `VIRUSTOTAL_API_KEY` | OSINT URL checking |
 
 `COMMAND_REGISTRATION` decides how the slash commands reach Discord. `global`, the default, registers every command globally at startup. `manual` registers only `/register` globally, for members with Manage Server: a server gets the rest when one of them runs `/register` and presses *Register in guild*, and keeps them (refreshed at each startup) until *Delete in guild*. Before switching a bot back to `global`, press *Delete in guild* in each server that registered, while it is still `manual`: those servers keep their own copy of the commands, and Discord would show every command twice. TuneTitan, the beta bot, runs `manual`, so it only shows up in the servers testing it.
 
-During `/gp`, press **💾 Save** next to 👍 to keep the current song in your
+During Aux Anonymous (`/aa`, once `/gp`), press **💾 Save** next to 👍 to keep the current song in your
 private saved list. Anyone in the game's voice channel can save, including the
 submitter. Saves need `DATABASE_URL`, persist immediately, and repeated clicks
 keep a single entry. The button is available while the song plays. After the
-game, `/gp saved` queues your list in full in your voice channel; the list
+game, `/aa saved` queues your list in full in your voice channel; the list
 follows your account across servers.
+
+`/playlist` keeps named lists of songs. `addto` adds the song that's playing,
+or what its `song` option finds (a search, or a link to a song, album or
+playlist), or all of another of your lists (`playlist`), and skips songs the
+list already has. `loadspotify` saves a Spotify playlist, album or track the
+same way. A new name makes the list. `create`, `list`, `get` and `delete`
+manage lists, `remove` takes one song out of a list (give its number from `get`,
+or words from its title or artist), and `play` queues one. Lists are private,
+only you see the replies, and they follow your account across servers. `addto`
+and `loadspotify` take at most 300 songs from a link, and `play` queues at most
+300 songs at a time, unless the bot's owner sets `playlist_limit`. Needs
+`DATABASE_URL`.
+
+Guess the Statistic (`/aa start mode:Guess the Statistic`) is a mode of Aux
+Anonymous that asks who in the voice channel a fact from the server's queue
+history is about. It is off on every server until someone with Manage Server
+runs `/aa statistic allow:true`, because it shows who queued what. It needs
+`DATABASE_URL`, and a game does not survive a restart.
 
 Finish the Lyrics (`/finishlyrics start`) plays a song in voice and cuts it
 off at a lyric cue; players then have the pack's answer window to privately
@@ -51,22 +69,22 @@ public-domain song, and `crack-core/src/commands/music/finish_lyrics/packs.rs`
 describes it. Anyone who may use the music commands can stop a game with
 `/finishlyrics end`.
 
-Song chain (`/chain start`) is for building the queue together. People in the
-bot's voice channel take turns adding a song that connects to the one before
+Connections (`/connections start`) is for building the queue together. People in
+the bot's voice channel take turns adding a song that connects to the one before
 it, and say how: a shared word, the same producer, a cover, anything they can
-explain. Use `/chain add` or the "Add a song" button; each card suggests an
-idea for whoever is stuck, and no song is used twice. Turns go round the voice
-channel, starting with whoever started the chain. Someone who takes longer than
-`turn_time` (120 seconds unless `/chain start` sets it) or leaves is skipped;
-once everyone in a row has been, anyone can add the next song and the turns
-resume from there. `/chain optout` sits you out, `/chain optin` brings you back,
-and `/chain kick` (Manage Server) removes someone until the next chain. Others
-vote a link Solid (a point for whoever
-added it) or a Stretch (worth nothing). A chain only adds to the back of the
-ordinary queue, so `/play`, `/skip` and the rest still work, and it follows the
-order songs were added: in the `round_robin` play mode they can play in another
-one. `/chain show` lists it so far and `/chain end` sums it up. It is kept in
-memory, and ends when the bot leaves voice or restarts.
+explain. Use `/connections add` or the "Add a song" button; each card suggests
+an idea for whoever is stuck, and no song is used twice. Turns go round the
+voice channel, starting with whoever started the game. Someone who takes longer
+than `turn_time` (120 seconds unless `/connections start` sets it) or leaves is
+skipped; once everyone in a row has been, anyone can add the next song and the
+turns resume from there. `/connections optout` sits you out, `/connections
+optin` brings you back, and `/connections kick` (Manage Server) removes someone
+until the next game. Others vote a link Solid (a point for whoever added it) or
+a Stretch (worth nothing). The game only adds to the back of the ordinary queue,
+so `/play`, `/skip` and the rest still work, and it follows the order songs were
+added: in the `round_robin` play mode they can play in another one.
+`/connections show` lists it so far and `/connections end` sums it up. It is
+kept in memory, and ends when the bot leaves voice or restarts.
 
 Autoplay (`/autoplay`) is off by default and lasts until the bot restarts. It
 picks the next track from the one that just ended: YouTube's own Mix for that

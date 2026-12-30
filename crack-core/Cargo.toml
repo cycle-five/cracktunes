@@ -27,7 +27,6 @@ default = [
 cache = ["serenity/cache", "poise/cache"]
 crack-activity = []
 crack-bf = ["dep:crack-bf"]
-crack-coin = ["crack-economy/crack-coin"]
 crack-telemetry = []
 crack-music = []
 crack-osint = ["dep:crack-osint", "crack-common/crack-osint"]
@@ -45,7 +44,7 @@ ignore-presence-log = []
 db-tests = ["crack-economy/db-tests", "crack-rooms/db-tests", "crack-guild/db-tests", "crack-music/db-tests", "crack-gp/db-tests"]
 
 # The features a cargo-mutants run needs, valid on any one crate: see .cargo/mutants.toml.
-mutation-testing = ["db-tests", "crack-coin"]
+mutation-testing = ["db-tests"]
 
 [dependencies]
 cfg-if = "1"
@@ -56,7 +55,6 @@ async-trait = "0.1"
 anyhow = "1.0"
 bytes = "1.7"
 colored = "3.1"
-const-random = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 rand = "0.10"
 uuid = "1"

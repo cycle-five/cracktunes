@@ -99,6 +99,80 @@ impl FromStr for CacheStatus {
     }
 }
 
+/// The response header sleevenote names the producing path in, on a cache miss
+/// only (service 0.7.0 and later).
+pub const SOURCE_HEADER: &str = "x-source";
+
+/// Which path produced a response the cache did not have.
+///
+/// Since 0.8.0 the service tries, in order, the Spotify Web API (only when it
+/// holds a key), the direct path (no browser) and the headless browser. Like
+/// [`CacheStatus`], informational: a rising `Browser` share is what a broken
+/// direct path looks like from the outside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProducedBy {
+    /// The Spotify Web API fast path.
+    Api,
+    /// The direct path: Spotify's own queries over plain HTTP, no browser.
+    Direct,
+    /// The headless browser.
+    Browser,
+}
+
+impl ProducedBy {
+    /// The wire spelling.
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ProducedBy::Api => "api",
+            ProducedBy::Direct => "direct",
+            ProducedBy::Browser => "browser",
+        }
+    }
+}
+
+impl fmt::Display for ProducedBy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ProducedBy {
+    type Err = ();
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "api" => Ok(ProducedBy::Api),
+            "direct" => Ok(ProducedBy::Direct),
+            "browser" => Ok(ProducedBy::Browser),
+            _ => Err(()),
+        }
+    }
+}
+
+/// How one successful response was served: from cache, or produced, and by
+/// which path. Either part is `None` when the service did not say (an older
+/// deployment, or a header with an unknown value).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Served {
+    /// The `X-Cache` disposition.
+    pub cache: Option<CacheStatus>,
+    /// The `X-Source` path; only sent on a miss.
+    pub produced_by: Option<ProducedBy>,
+}
+
+impl Served {
+    /// Read both headers off a response.
+    fn from_headers(headers: &reqwest::header::HeaderMap) -> Self {
+        let read = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+        Self {
+            cache: read(CACHE_HEADER).and_then(|value| value.parse().ok()),
+            produced_by: read(SOURCE_HEADER).and_then(|value| value.parse().ok()),
+        }
+    }
+}
+
 /// The answer from `GET /health`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Health {
@@ -401,6 +475,18 @@ impl Client {
     ///
     /// Any [`Error`]; see that type for the taxonomy.
     pub async fn track_with_cache(&self, id: &str) -> Result<(Track, Option<CacheStatus>)> {
+        self.fetch(Endpoint::Track, id)
+            .await
+            .map(|(value, served)| (value, served.cache))
+    }
+
+    /// `GET /v1/track/:id`, also reporting how it was served: `X-Cache` and,
+    /// on a miss, `X-Source`.
+    ///
+    /// # Errors
+    ///
+    /// Any [`Error`]; see that type for the taxonomy.
+    pub async fn track_served(&self, id: &str) -> Result<(Track, Served)> {
         self.fetch(Endpoint::Track, id).await
     }
 
@@ -421,6 +507,18 @@ impl Client {
     ///
     /// Any [`Error`]; see that type for the taxonomy.
     pub async fn album_with_cache(&self, id: &str) -> Result<(Album, Option<CacheStatus>)> {
+        self.fetch(Endpoint::Album, id)
+            .await
+            .map(|(value, served)| (value, served.cache))
+    }
+
+    /// `GET /v1/album/:id`, also reporting how it was served: `X-Cache` and,
+    /// on a miss, `X-Source`.
+    ///
+    /// # Errors
+    ///
+    /// Any [`Error`]; see that type for the taxonomy.
+    pub async fn album_served(&self, id: &str) -> Result<(Album, Served)> {
         self.fetch(Endpoint::Album, id).await
     }
 
@@ -441,6 +539,18 @@ impl Client {
     ///
     /// Any [`Error`]; see that type for the taxonomy.
     pub async fn playlist_with_cache(&self, id: &str) -> Result<(Playlist, Option<CacheStatus>)> {
+        self.fetch(Endpoint::Playlist, id)
+            .await
+            .map(|(value, served)| (value, served.cache))
+    }
+
+    /// `GET /v1/playlist/:id`, also reporting how it was served: `X-Cache` and,
+    /// on a miss, `X-Source`.
+    ///
+    /// # Errors
+    ///
+    /// Any [`Error`]; see that type for the taxonomy.
+    pub async fn playlist_served(&self, id: &str) -> Result<(Playlist, Served)> {
         self.fetch(Endpoint::Playlist, id).await
     }
 
@@ -474,7 +584,7 @@ impl Client {
         &self,
         endpoint: Endpoint,
         id: &str,
-    ) -> Result<(T, Option<CacheStatus>)> {
+    ) -> Result<(T, Served)> {
         // Validate ONCE, outside the loop: a bad id is not transient and
         // re-checking it per attempt only obscures where the error came from.
         validate_id(id)?;
@@ -507,17 +617,13 @@ impl Client {
         &self,
         endpoint: Endpoint,
         id: &str,
-    ) -> Result<(T, Option<CacheStatus>)> {
+    ) -> Result<(T, Served)> {
         let url = self.entity_url(endpoint, id)?;
         tracing::debug!(%url, "sleevenote request");
 
         let response = self.http.get(url).timeout(self.timeout).send().await?;
         let status = response.status().as_u16();
-        let cache = response
-            .headers()
-            .get(CACHE_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<CacheStatus>().ok());
+        let served = Served::from_headers(response.headers());
         let body = response.text().await?;
 
         if !(200..300).contains(&status) {
@@ -525,7 +631,7 @@ impl Client {
         }
 
         match serde_json::from_str::<T>(&body) {
-            Ok(value) => Ok((value, cache)),
+            Ok(value) => Ok((value, served)),
             Err(source) => Err(Error::Decode { source, body }),
         }
     }
@@ -693,6 +799,42 @@ mod tests {
         assert_eq!("miss".parse(), Ok(CacheStatus::Miss));
         assert_eq!("negative".parse(), Ok(CacheStatus::Negative));
         assert_eq!("FRESH".parse::<CacheStatus>(), Err(()));
+    }
+
+    #[test]
+    fn reads_how_a_response_was_served_from_both_headers() {
+        use reqwest::header::{HeaderMap, HeaderValue};
+        let mut miss = HeaderMap::new();
+        miss.insert(CACHE_HEADER, HeaderValue::from_static("miss"));
+        miss.insert(SOURCE_HEADER, HeaderValue::from_static("direct"));
+        assert_eq!(
+            Served::from_headers(&miss),
+            Served {
+                cache: Some(CacheStatus::Miss),
+                produced_by: Some(ProducedBy::Direct),
+            }
+        );
+
+        // A hit carries no X-Source; an unknown value is no answer, not an error.
+        let mut hit = HeaderMap::new();
+        hit.insert(CACHE_HEADER, HeaderValue::from_static("fresh"));
+        hit.insert(SOURCE_HEADER, HeaderValue::from_static("carrier-pigeon"));
+        assert_eq!(
+            Served::from_headers(&hit),
+            Served {
+                cache: Some(CacheStatus::Fresh),
+                produced_by: None,
+            }
+        );
+        assert_eq!(Served::from_headers(&HeaderMap::new()), Served::default());
+    }
+
+    #[test]
+    fn parses_the_documented_producing_paths() {
+        assert_eq!("api".parse(), Ok(ProducedBy::Api));
+        assert_eq!("direct".parse(), Ok(ProducedBy::Direct));
+        assert_eq!("browser".parse(), Ok(ProducedBy::Browser));
+        assert_eq!("Browser".parse::<ProducedBy>(), Err(()));
     }
 }
 

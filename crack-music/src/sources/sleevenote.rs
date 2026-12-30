@@ -27,9 +27,10 @@ use crack_common::messages::{
     SPOTIFY_TIMEOUT, SPOTIFY_UNREACHABLE,
 };
 use crack_sleevenote::{
-    Client as Sleevenote, ClientBuilder as SleevenoteBuilder, Error as SleevenoteError, Track,
-    BASE_URL_ENV,
+    CacheStatus, Client as Sleevenote, ClientBuilder as SleevenoteBuilder,
+    Error as SleevenoteError, ProducedBy, Served, Track, BASE_URL_ENV,
 };
+use crack_types::Hint;
 use crack_types::NewAuxMetadata;
 use songbird::input::AuxMetadata;
 use std::str::FromStr;
@@ -242,10 +243,10 @@ pub struct SpotifyResolution {
 }
 
 impl SpotifyResolution {
-    /// One YouTube search query per song, in listing order.
+    /// The songs to look for, in listing order.
     #[must_use]
-    pub fn queries(&self) -> Vec<String> {
-        self.tracks.iter().map(track_query).collect()
+    pub fn hints(&self) -> Vec<Hint> {
+        self.tracks.iter().map(track_hint).collect()
     }
 
     /// Storable metadata for each song, in listing order.
@@ -309,21 +310,16 @@ pub fn track_metadata(track: &Track) -> NewAuxMetadata {
     })
 }
 
-/// The YouTube search query for one Spotify track.
-///
-/// Title first, then artists, matching what the rspotify path built -- the
-/// search results this feeds have been tuned against that ordering.
-fn track_query(track: &Track) -> String {
-    let artists = track
-        .artists
-        .iter()
-        .map(|a| a.name.as_str())
-        .collect::<Vec<_>>()
-        .join(" ");
-    if artists.is_empty() {
-        track.name.clone()
-    } else {
-        format!("{} {}", track.name, artists)
+/// One Spotify track, as the song to look for.
+fn track_hint(track: &Track) -> Hint {
+    Hint {
+        title: track.name.clone(),
+        artists: track.artists.iter().map(|a| a.name.clone()).collect(),
+        album: track.album.as_ref().map(|album| album.name.clone()),
+        // A length of zero is one nobody knows: no video is that short.
+        duration: track.duration().filter(|length| !length.is_zero()),
+        cover: track.album.as_ref().and_then(|album| album.image.clone()),
+        spotify_id: Some(track.id.clone()).filter(|id| !id.is_empty()),
     }
 }
 
@@ -365,10 +361,10 @@ pub async fn resolve_spotify(url: &str) -> Result<SpotifyResolution, CrackedErro
     let id = parsed.media_id();
     let started = std::time::Instant::now();
     let resolution = match parsed.media_type() {
-        MediaType::Track => client.track(id).await.map(|track| {
+        MediaType::Track => client.track_served(id).await.map(|(track, served)| {
             let name = track.name.clone();
             let (tracks, episodes_skipped) = songs_only(vec![track]);
-            SpotifyResolution {
+            let resolution = SpotifyResolution {
                 media_type: MediaType::Track,
                 name,
                 tracks,
@@ -379,12 +375,13 @@ pub async fn resolve_spotify(url: &str) -> Result<SpotifyResolution, CrackedErro
                 declared: None,
                 complete: true,
                 items_seen: 1,
-            }
+            };
+            (resolution, served)
         }),
-        MediaType::Album => client.album(id).await.map(|album| {
+        MediaType::Album => client.album_served(id).await.map(|(album, served)| {
             let items_seen = album.total_items();
             let (tracks, episodes_skipped) = songs_only(album.tracks);
-            SpotifyResolution {
+            let resolution = SpotifyResolution {
                 media_type: MediaType::Album,
                 name: album.name,
                 tracks,
@@ -395,12 +392,13 @@ pub async fn resolve_spotify(url: &str) -> Result<SpotifyResolution, CrackedErro
                 // Read before `album.tracks` was split: it counts every item
                 // the service saw, episodes and unresolved included.
                 items_seen,
-            }
+            };
+            (resolution, served)
         }),
-        MediaType::Playlist => client.playlist(id).await.map(|playlist| {
+        MediaType::Playlist => client.playlist_served(id).await.map(|(playlist, served)| {
             let items_seen = playlist.total_items();
             let (tracks, episodes_skipped) = songs_only(playlist.tracks);
-            SpotifyResolution {
+            let resolution = SpotifyResolution {
                 media_type: MediaType::Playlist,
                 name: playlist.name,
                 tracks,
@@ -411,19 +409,26 @@ pub async fn resolve_spotify(url: &str) -> Result<SpotifyResolution, CrackedErro
                 // Read before `playlist.tracks` was split: it counts every item
                 // the service saw, episodes and unresolved included.
                 items_seen,
-            }
+            };
+            (resolution, served)
         }),
     };
 
-    crack_metrics::sleevenote_request(
-        if resolution.is_ok() {
-            crack_metrics::RequestOutcome::Ok
-        } else {
-            crack_metrics::RequestOutcome::Error
-        },
-        started.elapsed(),
+    let (outcome, served_by) = match &resolution {
+        Ok((_, served)) => (crack_metrics::RequestOutcome::Ok, served_by(*served)),
+        Err(_) => (
+            crack_metrics::RequestOutcome::Error,
+            crack_metrics::SleevenoteServed::Unknown,
+        ),
+    };
+    crack_metrics::sleevenote_request(outcome, served_by, started.elapsed());
+    let (resolution, served) = resolution.map_err(|err| CrackedError::Other(user_message(&err)))?;
+    tracing::debug!(
+        cache = served.cache.map(|c| c.as_str()),
+        produced_by = served.produced_by.map(|p| p.as_str()),
+        "sleevenote served {}",
+        parsed.media_type().noun()
     );
-    let resolution = resolution.map_err(|err| CrackedError::Other(user_message(&err)))?;
 
     // Resolving to nothing is a success on the wire and a failure to the user:
     // a podcast-only playlist, or one that is nothing but local files.
@@ -431,6 +436,22 @@ pub async fn resolve_spotify(url: &str) -> Result<SpotifyResolution, CrackedErro
         return Err(CrackedError::Other(SPOTIFY_NOTHING_PLAYABLE));
     }
     Ok(resolution)
+}
+
+/// The metrics label for how sleevenote served a response: its cache
+/// disposition on a hit, or the path that produced it on a miss.
+#[must_use]
+pub fn served_by(served: Served) -> crack_metrics::SleevenoteServed {
+    use crack_metrics::SleevenoteServed as S;
+    match (served.cache, served.produced_by) {
+        (Some(CacheStatus::Fresh), _) => S::Fresh,
+        (Some(CacheStatus::Stale), _) => S::Stale,
+        (Some(CacheStatus::Negative), _) => S::Negative,
+        (_, Some(ProducedBy::Api)) => S::Api,
+        (_, Some(ProducedBy::Direct)) => S::Direct,
+        (_, Some(ProducedBy::Browser)) => S::Browser,
+        (Some(CacheStatus::Miss) | None, None) => S::Unknown,
+    }
 }
 
 /// The message to show a user for a sleevenote failure.
@@ -514,6 +535,33 @@ pub fn user_message(err: &SleevenoteError) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hit_is_labelled_by_its_cache_state_and_a_miss_by_its_path() {
+        use crack_metrics::SleevenoteServed as S;
+        let served = |cache, produced_by| Served { cache, produced_by };
+        assert_eq!(served_by(served(Some(CacheStatus::Fresh), None)), S::Fresh);
+        assert_eq!(served_by(served(Some(CacheStatus::Stale), None)), S::Stale);
+        assert_eq!(
+            served_by(served(Some(CacheStatus::Negative), None)),
+            S::Negative
+        );
+        assert_eq!(
+            served_by(served(Some(CacheStatus::Miss), Some(ProducedBy::Direct))),
+            S::Direct
+        );
+        assert_eq!(
+            served_by(served(Some(CacheStatus::Miss), Some(ProducedBy::Browser))),
+            S::Browser
+        );
+        assert_eq!(
+            served_by(served(Some(CacheStatus::Miss), Some(ProducedBy::Api))),
+            S::Api
+        );
+        // An older service, or a miss with no X-Source.
+        assert_eq!(served_by(served(Some(CacheStatus::Miss), None)), S::Unknown);
+        assert_eq!(served_by(Served::default()), S::Unknown);
+    }
 
     fn detail(status: u16) -> crack_sleevenote::ErrorDetail {
         crack_sleevenote::ErrorDetail {
@@ -651,7 +699,20 @@ mod tests {
         let track: Track = serde_json::from_str(TRACK_JSON).expect("fixture deserializes");
         // Title first, then artists -- the ordering the rspotify path used and
         // that the YouTube search results were tuned against.
-        assert_eq!(track_query(&track), "King Creole Elvis Presley");
+        assert_eq!(
+            track_hint(&track).search_text(),
+            "King Creole Elvis Presley"
+        );
+    }
+
+    #[test]
+    fn a_real_track_becomes_a_hint_with_all_it_says() {
+        let track: Track = serde_json::from_str(TRACK_JSON).expect("fixture deserializes");
+        let hint = track_hint(&track);
+        assert_eq!(hint.name(), "Elvis Presley - King Creole");
+        assert_eq!(hint.album.as_deref(), Some("60 Original Hits"));
+        assert_eq!(hint.duration, Some(Duration::from_millis(129_880)));
+        assert!(hint.cover.is_some_and(|c| c.starts_with("http")));
     }
 
     #[test]
@@ -680,7 +741,10 @@ mod tests {
         let (songs, episodes) = songs_only(album.tracks);
         assert_eq!(songs.len(), 60);
         assert_eq!(episodes, 0);
-        assert!(songs.iter().map(track_query).all(|q| !q.trim().is_empty()));
+        assert!(songs
+            .iter()
+            .map(|t| track_hint(t).search_text())
+            .all(|q| !q.trim().is_empty()));
     }
 
     #[test]
@@ -698,7 +762,10 @@ mod tests {
         // title search would return something that is not the episode.
         assert_eq!(episodes, 1);
         assert_eq!(songs.len(), 1);
-        assert_eq!(track_query(&songs[0]), "Oh Shit I'm Feeling It DjCorny");
+        assert_eq!(
+            track_hint(&songs[0]).search_text(),
+            "Oh Shit I'm Feeling It DjCorny"
+        );
         // Four items in, one song out: the counts are what keep that legible
         // instead of looking like a one-song playlist.
         assert_eq!(

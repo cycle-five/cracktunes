@@ -1,10 +1,10 @@
 #[cfg(test)]
 mod test {
-    use crack_core::db::playlist::Playlist;
+    use crack_core::db::playlist::{ListName, Playlist, Saver};
     use sqlx::PgPool;
     use std::env;
 
-    pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./test_migrations");
+    pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../crack-core/test_migrations");
 
     /// Point the db-tests at a database when nothing else has.
     ///
@@ -25,31 +25,32 @@ mod test {
         }
     }
 
-    //#[tokio::test]
     #[sqlx::test(migrator = "MIGRATOR")]
     #[cfg_attr(
         not(feature = "db-tests"),
         ignore = "needs a postgres at DATABASE_URL; enable the db-tests feature"
     )]
-    async fn test_delete_playlist_by_id(pool: PgPool) {
-        // Setup
-        let user_id = 1; // or fetch a user id for the test
-        let playlist_name = "Test Playlist";
-
-        // Create a new playlist entry
-        let playlist_id = Playlist::create(&pool, playlist_name, user_id)
+    async fn a_deleted_playlist_is_gone(pool: PgPool) {
+        let by = Saver {
+            user: 1,
+            username: "listener".to_owned(),
+            guild: 2,
+            channel: 3,
+        };
+        let name = ListName::parse("Test Playlist").expect("a good name");
+        let made = Playlist::create(&pool, &by, &name)
             .await
             .expect("Failed to create playlist");
+        assert!(made.is_some());
 
-        // Use the delete_playlist_by_id function to delete the playlist
-        Playlist::delete_playlist_by_id(&pool, playlist_id.id, user_id)
+        let deleted = Playlist::delete(&pool, by.user, name.as_str())
             .await
             .expect("Failed to delete playlist");
+        assert_eq!(deleted, made);
 
-        // Verify that the playlist is no longer present in the database
-        let res = Playlist::get_playlist_by_id(&pool, playlist_id.id).await;
-        assert!(!res.is_ok(), "Playlist was not deleted successfully");
-
-        //Ok(())
+        let found = Playlist::find(&pool, by.user, name.as_str())
+            .await
+            .expect("Failed to look for the playlist");
+        assert_eq!(found, None);
     }
 }

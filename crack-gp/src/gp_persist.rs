@@ -54,7 +54,8 @@ use crate::db::{
 };
 use crate::gp::{
     gp_post, gp_rendered, user_refs, wrong_prompt_results, GpCard, GpClip, GpData, GpGame, GpPhase,
-    GpPlayed, GpReveal, GpRound, GpTrack, WrongPromptCard, GP_WRONG_PROMPT_MIN_PLAYERS,
+    GpPlayed, GpReveal, GpRound, GpTrack, GpWrongPrompt, WrongPromptCard,
+    GP_WRONG_PROMPT_MIN_PLAYERS,
 };
 use crate::gp_prompts::{GpCategories, GpCategory};
 use ::serenity::all::{ChannelId, GenericChannelId, Guild, GuildId, MessageId, UserId};
@@ -348,12 +349,22 @@ impl GpGame {
             PHASE_FINISHED => GpPhase::Finished,
             other => return Err(GpLoadError(format!("unknown phase {other:?}"))),
         };
-        let wrong_prompt = g
+        let mut wrong_prompt: Option<GpWrongPrompt> = g
             .wrong_prompt
             .as_ref()
             .map(|payload| serde_json::from_value(payload.clone()))
             .transpose()
             .map_err(|err| GpLoadError(format!("invalid Wrong Prompt state: {err}")))?;
+        if let Some(wrong) = &mut wrong_prompt {
+            if wrong.joined.is_empty() {
+                // Saved before joining was a thing: whoever was dealt in is in.
+                let dealt = wrong.rounds.iter().flatten().flat_map(|r| &r.roster);
+                let mut joined: Vec<UserId> = dealt.copied().collect();
+                joined.sort_unstable();
+                joined.dedup();
+                wrong.joined = joined;
+            }
+        }
         if matches!(phase, GpPhase::Discussing | GpPhase::Voting) && wrong_prompt.is_none() {
             return Err(GpLoadError(format!(
                 "missing Wrong Prompt state for {phase:?}"
@@ -505,6 +516,7 @@ impl GpGame {
             generation: g.generation.max(0) as u64,
             parked_for_end: false,
             wrong_prompt,
+            joined: HashSet::new(),
             players,
             scores,
         };
@@ -1318,6 +1330,8 @@ mod test {
         saved.game.phase = PHASE_VOTING.into();
         saved.game.reveal = GpReveal::Round.slug().into();
         saved.game.wrong_prompt = Some(serde_json::json!({
+            "joined": [A, B, C, d],
+            "let_off": false,
             "deck": [],
             "rounds": [{
                 "pair": {"majority": "Your villain entrance", "alternate": "Your wrestling entrance"},
@@ -1328,6 +1342,14 @@ mod test {
                 "ballot_message": ballot_message,
             }],
         }));
+
+        // A game saved before players joined: whoever was dealt in is in.
+        let mut before_joining = saved.clone();
+        let payload = before_joining.game.wrong_prompt.as_mut().unwrap();
+        payload.as_object_mut().unwrap().remove("joined");
+        payload.as_object_mut().unwrap().remove("let_off");
+        let resumed = GpGame::from_saved(&before_joining).unwrap();
+        assert_eq!(resumed.wrong_prompt.unwrap().joined, [A, B, C, d]);
 
         let resumed = GpGame::from_saved(&saved).unwrap();
         let window = resumed.wrong_prompt_window().unwrap();

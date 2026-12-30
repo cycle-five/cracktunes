@@ -84,7 +84,7 @@ rule: the member must be in the bot's voice channel and the server must be premi
 Free servers see them disabled with the Patreon note; otherwise 403 (`not_allowed`).
 They post to `POST /g/<id>/add`. The bot keeps the hits a search found for 10
 minutes, or until that member searches again, and an add names a hit by its id, so the
-browser never supplies a link; an expired id is refused. An add during a `/gp` game, or
+browser never supplies a link; an expired id is refused. An add during an `/aa` game, or
 after the bot has left voice, is refused and nothing is queued.
 
 Each add posts one line in Discord, where the controls' lines go, unless the server has
@@ -106,7 +106,7 @@ debugging and support; in a server they're not in, they open
 
 The page polls `/g/<id>/history.json` every 10 s for new rows and pages older
 ones with `before=<id>`. Rows are ordered by id, which is insertion order.
-While a `/gp` game runs, its rows are hidden: their titles are the answers.
+While an `/aa` game runs, its rows are hidden: their titles are the answers.
 
 Free servers see the last 24 hours of history, and premium servers
 (`guild_settings.premium`) see all of it. When older rows exist, the page says older

@@ -1,20 +1,40 @@
-//! Build script: stamps build- and git-derived constants into the binary.
+//! Build script: gives the binary the commit it was built from, as
+//! `CRACKTUNES_GIT_SHA`, for `/version`.
 //!
-//! `vergen-gitcl` 10 dropped the fallible `*Builder::all_*()` constructors in
-//! favour of infallible `Build::all_build()` / `Gitcl::all_git()`.
-use vergen_gitcl::{Build, Emitter, Gitcl};
+//! This lives here and not in crack-core on purpose: it reruns on every commit,
+//! and a rerun in crack-core would recompile the slowest crate in the workspace.
+use std::{env, process::Command};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // NOTE: See the specific builder documentation for configuration options.
-    let build = Build::all_build();
-    let git = Gitcl::all_git();
+const SHORT_SHA_LEN: usize = 8;
 
-    // `emit` is idempotent by default: when the source tree has no `.git`
-    // (release tarballs, `docker build` from a COPY'd context) the git
-    // variables fall back to placeholders instead of failing the build.
-    Emitter::default()
-        .add_instructions(&build)?
-        .add_instructions(&git)?
-        .emit()?;
-    Ok(())
+fn main() {
+    // The image build has no `.git` (.dockerignore), so docker.yml passes the commit.
+    println!("cargo::rerun-if-env-changed=GIT_SHA");
+    let sha = env::var("GIT_SHA")
+        .ok()
+        .filter(|sha| !sha.is_empty())
+        .or_else(head_sha);
+    if let Some(short) = sha.as_deref().and_then(|sha| sha.get(..SHORT_SHA_LEN)) {
+        println!("cargo::rustc-env=CRACKTUNES_GIT_SHA={short}");
+    }
+}
+
+/// HEAD's commit, or `None` outside a git checkout (a source tarball).
+fn head_sha() -> Option<String> {
+    // The reflog gains a line whenever HEAD moves. `--git-path` finds it in a worktree too.
+    if let Some(reflog) = git(&[
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "logs/HEAD",
+    ]) {
+        println!("cargo::rerun-if-changed={reflog}");
+    }
+    git(&["rev-parse", "HEAD"])
+}
+
+fn git(args: &[&str]) -> Option<String> {
+    let output = Command::new("git").args(args).output().ok()?;
+    let stdout = String::from_utf8(output.stdout).ok()?;
+    output.status.success().then(|| stdout.trim().to_owned())
 }

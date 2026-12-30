@@ -1,15 +1,15 @@
 pub mod admin;
 #[cfg(feature = "crack-bf")]
 pub mod bf;
+pub mod economy;
 pub mod help;
+pub mod modlog;
 pub mod music;
 pub mod music_utils;
 #[cfg(feature = "crack-osint")]
 pub mod osint;
 pub mod permissions;
-//pub mod playlist;
-pub mod economy;
-pub mod modlog;
+pub mod playlist;
 pub mod premium;
 pub mod register;
 pub mod registration;
@@ -57,6 +57,7 @@ pub fn all_commands() -> Vec<crate::Command> {
         register(),
         premium::premium(),
         status::status(),
+        playlist::playlist(),
         #[cfg(feature = "crack-bf")]
         bf(),
         #[cfg(feature = "crack-osint")]
@@ -68,14 +69,13 @@ pub fn all_commands() -> Vec<crate::Command> {
     //.chain(music::game_commands())
     .chain(music::gp_commands())
     .chain(cfg!(feature = "crack-music").then(music::finish_lyrics::finishlyrics))
-    .chain(cfg!(feature = "crack-music").then(music::chain::chain))
+    .chain(cfg!(feature = "crack-music").then(music::connections::connections))
     .chain(utility::utility_commands())
     .chain(rooms::commands())
     .chain(modlog::commands())
     .chain(economy::commands())
     //.chain(settings::commands())
     //.chain(admin::commands())
-    //.chain(playlist::commands())
     .collect()
 }
 
@@ -220,6 +220,25 @@ mod test {
             check(&command, "", &mut lost);
         }
         assert!(lost.is_empty(), "arguments never registered: {lost:?}");
+    }
+
+    /// The block is matched on the qualified name, so an entry that names no
+    /// command, or one that runs no check, blocks nothing.
+    #[test]
+    fn every_blocked_command_is_registered_and_checked() {
+        let commands = commands_to_register();
+        for blocked in super::music::gp::GP_BLOCKED_COMMANDS {
+            let mut words = blocked.split(' ');
+            let first = words.next().unwrap_or_default();
+            let found = words.fold(
+                commands.iter().find(|c| c.name == first),
+                |command, word| command?.subcommands.iter().find(|c| c.name == word),
+            );
+            assert!(
+                found.is_some_and(|c| !c.checks.is_empty()),
+                "{blocked} is blocked but is no registered command with a check"
+            );
+        }
     }
 
     /// Every command we register must be invocable as a slash or context-menu

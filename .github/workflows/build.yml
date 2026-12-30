@@ -68,6 +68,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ${{ matrix.cache-key }}
+          # Only master's cache can be read by other branches, and the repository
+          # gets 10 GB in all: caches saved by PRs evicted the image's layers.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Install sqlx-cli
         run: cargo install sqlx-cli --no-default-features --features postgres
@@ -116,8 +119,8 @@ jobs:
         # They are ignored by default so the suite is green without one.
         # nextest does not run doctests, so `cargo test --doc` keeps them running.
         run: |
-          cargo nextest run --profile ci --locked --workspace --features crack-core/db-tests,cracktunes/db-tests,crack-voting/db-tests,crack-core/crack-coin,crack-test-db/db-tests,crack-economy/db-tests,crack-economy/crack-coin,crack-rooms/db-tests,crack-guild/db-tests,crack-music/db-tests,crack-gp/db-tests
-          cargo test --doc --locked --workspace --features crack-core/db-tests,cracktunes/db-tests,crack-voting/db-tests,crack-core/crack-coin,crack-test-db/db-tests,crack-economy/db-tests,crack-economy/crack-coin,crack-rooms/db-tests,crack-guild/db-tests,crack-music/db-tests,crack-gp/db-tests
+          cargo nextest run --profile ci --locked --workspace --features crack-core/db-tests,cracktunes/db-tests,crack-voting/db-tests,crack-test-db/db-tests,crack-economy/db-tests,crack-rooms/db-tests,crack-guild/db-tests,crack-music/db-tests,crack-gp/db-tests
+          cargo test --doc --locked --workspace --features crack-core/db-tests,cracktunes/db-tests,crack-voting/db-tests,crack-test-db/db-tests,crack-economy/db-tests,crack-rooms/db-tests,crack-guild/db-tests,crack-music/db-tests,crack-gp/db-tests
 
       # A master-only "Build Release Binary" step (`cargo build --release
       # --locked`) used to end this job: about 4.7 min a leg, and its binary

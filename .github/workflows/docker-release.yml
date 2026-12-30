@@ -1,0 +1,91 @@
+name: Docker Release
+
+# Names a release's images. It compiles nothing: a release tag points at a master
+# commit, and master's CI has built that commit's images or is building them now.
+# So this waits for them and adds `vX.Y.Z` and `latest`.
+#
+# Tag a commit master never built (a hotfix branch, or a commit whose CI run a
+# later merge cancelled), and it builds the images first.
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+jobs:
+  find:
+    name: Find master's images
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: read
+      actions: read
+    outputs:
+      found: ${{ steps.wait.outputs.found }}
+    steps:
+      - name: Repository Checkout
+        uses: actions/checkout@v7
+
+      # 🔑 A tag must name the version the code declares (#424). A tag pushed
+      # before the bump would otherwise publish the previous release's code as
+      # `cracktunes:vX.Y.Z`, the exact name the homelab compose files pin to.
+      # cargo-dist's release reads the same version, but this doesn't wait for it.
+      - name: Tag matches the declared version
+        run: |
+          declared="$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "cracktunes") | .version')"
+          if [ "v${declared}" != "${GITHUB_REF_NAME}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match version '${declared}' in Cargo.toml [workspace.package]. Bump it on master and tag that commit."
+            exit 1
+          fi
+          echo "tag ${GITHUB_REF_NAME} matches the declared version ${declared}"
+
+      - name: Registry Login
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Wait for the images
+        id: wait
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/wait_for_image.sh "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build
+    needs: find
+    if: needs.find.outputs.found == 'false'
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker.yml
+
+  tag:
+    name: Name the images
+    needs: [find, build]
+    # `build` is skipped when master's images were found, and a skipped need
+    # would skip this job too without `!cancelled()`.
+    if: >-
+      !cancelled() && needs.find.result == 'success'
+      && (needs.build.result == 'success' || needs.build.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Repository Checkout
+        uses: actions/checkout@v7
+
+      - name: Registry Login
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Add the release's names
+        run: scripts/image_retag.sh "$GITHUB_SHA" "$GITHUB_REF_NAME" latest

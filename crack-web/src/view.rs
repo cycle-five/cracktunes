@@ -152,15 +152,15 @@ fn track_view(t: TrackSummary, name_of: &impl Fn(UserId) -> Option<String>) -> T
     let pending = t.pending;
     TrackView {
         id: t.id,
-        // A place still resolving reads "loading…" where its title would be,
-        // as the Discord queue does.
-        title: if pending {
-            PROGRESS_LOADING.to_owned()
-        } else {
+        // A place still resolving that is known only by its label, which may be
+        // a raw link, reads "loading…" where its title would be.
+        title: if t.names_a_song() {
             t.title.unwrap_or_else(|| "Unknown title".to_owned())
+        } else {
+            PROGRESS_LOADING.to_owned()
         },
         url: t.url.filter(|u| !pending && is_web_url(u)),
-        duration_secs: t.duration.filter(|_| !pending).map(|d| d.as_secs()),
+        duration_secs: t.duration.map(|d| d.as_secs()),
         pending,
         requester: match t.requester {
             Some(Requester::Auto) => Some("(auto)".to_owned()),
@@ -284,6 +284,7 @@ mod test {
     fn a_pending_track_reads_loading_with_no_link_or_length() {
         let mut loading = t(2, Some("Queued label"), Some(Requester::Auto));
         loading.pending = true;
+        loading.duration = None;
         let v = view_from_state(playing(vec![t(1, Some("A"), None), loading]), names);
         let QueueView::Playing { upcoming, .. } = v else {
             panic!("playing")
@@ -297,6 +298,22 @@ mod test {
             json.contains("\"pending\":true") && !json.contains("href"),
             "{json}"
         );
+    }
+
+    #[test]
+    fn a_pending_song_reads_as_its_title_and_length() {
+        let mut loading = t(2, Some("Queen - Under Pressure"), Some(Requester::Auto));
+        loading.pending = true;
+        loading.artist = Some("Queen".into());
+        loading.duration = Some(Duration::from_secs(248));
+        let v = view_from_state(playing(vec![t(1, Some("A"), None), loading]), names);
+        let QueueView::Playing { upcoming, .. } = v else {
+            panic!("playing")
+        };
+        let row = &upcoming[0];
+        assert!(row.pending);
+        assert_eq!(row.title, "Queen - Under Pressure");
+        assert_eq!((row.url.as_deref(), row.duration_secs), (None, Some(248)));
     }
 
     #[test]

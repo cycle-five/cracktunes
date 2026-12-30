@@ -95,14 +95,6 @@ pub fn gp_min_played(intended: Option<Duration>) -> Duration {
 }
 /// Component custom ids look like `gp:<g|l>:<guild_id>:<round_idx>:<track_idx>`.
 pub const GP_CUSTOM_ID_PREFIX: &str = "gp:";
-/// Custom ids on `/gp start`'s category picker. Deliberately not under
-/// [`GP_CUSTOM_ID_PREFIX`]: the picker's own collector answers them, and the
-/// global handler, finding no game, would answer them first.
-pub const GP_PICK_MENU_ID: &str = "gppick:menu";
-pub const GP_PICK_START_ID: &str = "gppick:start";
-pub const GP_PICK_CANCEL_ID: &str = "gppick:cancel";
-/// How long the category picker waits on the host's next click.
-pub const GP_PICK_TIMEOUT_SECS: u64 = 120;
 /// Music commands refused while a game owns playback, because each would leave
 /// playback in a state the game's own state machine never produced: injecting or
 /// reordering tracks (`play`, `shuffle`, `remove`, ...), advancing or stalling the
@@ -154,12 +146,15 @@ pub const GP_BLOCKED_COMMANDS: &[&str] = &[
     // The paid plays run `/play`'s path, so a game refuses them too.
     "shop dedicate",
     "shop jump",
-    // A song chain queues songs too; its buttons are checked as `chain add`.
-    "chain start",
-    "chain add",
+    // Connections queues songs too; its buttons are checked as `connections add`.
+    "connections start",
+    "connections add",
     // Mutates nothing, but names the song a round is hiding (the floating
     // status spec, rule 7). Matched on `qualified_name`, so `np` is covered.
     "nowplaying",
+    // `addto` names the current song; `play` queues.
+    "playlist addto",
+    "playlist play",
 ];
 
 /// The subset of [`GP_BLOCKED_COMMANDS`] that would stall the game outright: the
@@ -487,6 +482,14 @@ impl GpRound {
 /// rounds. A retry replaces the current entry with an unused pair.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GpWrongPrompt {
+    /// Who has opted in. Only they are dealt a prompt. Missing from a game saved
+    /// before joining was a thing; see `GpGame::from_saved`.
+    #[serde(default)]
+    pub(crate) joined: Vec<UserId>,
+    /// The last window got too few songs, and whoever sent none was let off,
+    /// once: dropping them could leave too few players for another round.
+    #[serde(default)]
+    pub(crate) let_off: bool,
     pub(crate) deck: Vec<WrongPromptPair>,
     pub(crate) rounds: Vec<Option<GpWrongPromptRound>>,
 }
@@ -600,6 +603,10 @@ pub struct GpGame {
     pub phase: GpPhase,
     pub categories: GpCategories,
     pub wrong_prompt: Option<GpWrongPrompt>,
+    /// Classic players the next window waits for although they had no song in
+    /// the last round: they ran `/gp join`. Not saved, since a restart only
+    /// costs them the wait, not their place.
+    pub joined: HashSet<UserId>,
     /// Pre-drawn, one per prompt.
     pub rounds: Vec<GpRound>,
     pub current_round: usize,
@@ -653,6 +660,7 @@ impl GpGame {
             phase: GpPhase::Submitting,
             categories,
             wrong_prompt: None,
+            joined: HashSet::new(),
             rounds: prompts.into_iter().map(GpRound::new).collect(),
             current_round: 0,
             current_track: 0,
@@ -675,6 +683,60 @@ impl GpGame {
         self.rounds.iter().any(|r| {
             r.submissions.contains_key(&user) || r.tracks.iter().any(|t| t.submitter == user)
         })
+    }
+
+    /// The last round before `idx` that enough people played to say who is in.
+    fn last_played(&self, idx: usize) -> Option<&GpRound> {
+        self.rounds[..idx].iter().rev().find(|r| r.guessable())
+    }
+
+    /// Does Classic's window in round `idx` wait for this member of the voice
+    /// channel? Until a round has been played, for everyone; after that, for
+    /// whoever had a song in the last one or has asked back in. Anyone else can
+    /// still submit, which puts them back in.
+    fn waits_for(&self, idx: usize, user: UserId) -> bool {
+        self.joined.contains(&user)
+            || self
+                .last_played(idx)
+                .is_none_or(|r| r.tracks.iter().any(|t| t.submitter == user))
+    }
+
+    /// Drop the players who sent no song to the window that is closing, and say
+    /// who they were. Call it while the round still has its submissions.
+    fn drop_missing(&mut self) -> Vec<UserId> {
+        let idx = self.current_round;
+        let sent = &self.rounds[idx].submissions;
+        let mut missing: Vec<UserId> = match self.wrong_prompt_round(idx) {
+            Some(wrong) => wrong.roster.clone(),
+            // One song or none says nothing about who is still playing.
+            None if sent.len() < 2 => return Vec::new(),
+            None => {
+                let played = self.last_played(idx).into_iter().flat_map(|r| &r.tracks);
+                played
+                    .map(|t| t.submitter)
+                    .chain(self.joined.iter().copied())
+                    .collect()
+            },
+        };
+        missing.retain(|user| !sent.contains_key(user));
+        missing.sort_unstable();
+        missing.dedup();
+        let enough = sent.len() >= GP_WRONG_PROMPT_MIN_PLAYERS;
+        let Some(wrong) = &mut self.wrong_prompt else {
+            self.joined.clear();
+            return missing;
+        };
+        // Counted in songs, not in `joined`: someone can have joined and then
+        // left the voice channel, and the replay could not be dealt to them.
+        if !enough && !wrong.let_off {
+            wrong.let_off = true;
+            return Vec::new();
+        }
+        if enough {
+            wrong.let_off = false;
+        }
+        wrong.joined.retain(|user| !missing.contains(user));
+        missing
     }
 
     fn name_of(&self, id: UserId) -> String {
@@ -826,6 +888,19 @@ impl GpGame {
         }
     }
 
+    /// Why someone without a prompt this round has none.
+    fn not_dealt(&self, user: UserId) -> CrackedError {
+        let joined = self
+            .wrong_prompt
+            .as_ref()
+            .is_some_and(|wrong| wrong.joined.contains(&user));
+        CrackedError::Other(if joined {
+            "This round's prompts are already dealt. You're in from the next round."
+        } else {
+            "You're not in this game. Run `/aa join` to come in next round."
+        })
+    }
+
     fn wrong_prompt_round(&self, idx: usize) -> Option<&GpWrongPromptRound> {
         self.wrong_prompt.as_ref()?.rounds.get(idx)?.as_ref()
     }
@@ -902,6 +977,7 @@ impl GpGame {
             .map(|r| r.tracks.iter().map(|t| t.submitter).collect())
             .unwrap_or_default();
         let category = self.shown_category(idx);
+        let mut dropped = self.drop_missing();
         let round = &mut self.rounds[idx];
         // Sort before shuffling so a seeded rng gives the same order regardless
         // of HashMap iteration order.
@@ -918,9 +994,16 @@ impl GpGame {
         let prompt_message = round.prompt_message;
         let next = if let Some(wrong) = self.wrong_prompt_round(idx) {
             if count < GP_WRONG_PROMPT_MIN_PLAYERS {
+                let let_off = if dropped.is_empty() && self.can_replay() {
+                    " Nobody is out this time: send a song in the replay to stay in."
+                } else {
+                    ""
+                };
                 self.retry_wrong_prompt(
                     now,
-                    format!("Fewer than {GP_WRONG_PROMPT_MIN_PLAYERS} players submitted a song."),
+                    format!(
+                        "Fewer than {GP_WRONG_PROMPT_MIN_PLAYERS} players submitted a song.{let_off}"
+                    ),
                 )
             } else if !self.rounds[idx]
                 .tracks
@@ -936,6 +1019,12 @@ impl GpGame {
         } else {
             self.start_playing()
         };
+        // With no window left to come back for, there is nothing to tell them.
+        let replayed =
+            matches!(&next, GpNext::Retry { next, .. } if matches!(**next, GpNext::Window(_)));
+        if self.phase == GpPhase::Finished || (idx + 1 >= total_rounds && !replayed) {
+            dropped.clear();
+        }
         GpWindowClosed {
             round_idx: idx,
             total_rounds,
@@ -943,6 +1032,7 @@ impl GpGame {
             category,
             prompt_message,
             count,
+            dropped,
             text_channel: self.text_channel,
             next,
             wrong_prompt: self.wrong_prompt.is_some(),
@@ -981,12 +1071,15 @@ impl GpGame {
         GpNext::Finished(self.sorted_scores())
     }
 
+    /// Is there an unused pair of prompts, and enough players to deal it to?
+    fn can_replay(&self) -> bool {
+        self.wrong_prompt.as_ref().is_some_and(|wrong| {
+            !wrong.deck.is_empty() && wrong.joined.len() >= GP_WRONG_PROMPT_MIN_PLAYERS
+        })
+    }
+
     fn retry_wrong_prompt(&mut self, now: i64, reason: impl Into<Cow<'static, str>>) -> GpNext {
-        let next = if self
-            .wrong_prompt
-            .as_ref()
-            .is_some_and(|wrong| !wrong.deck.is_empty())
-        {
+        let next = if self.can_replay() {
             self.rounds[self.current_round] = GpRound::wrong_prompt();
             GpNext::Window(self.open_window(now))
         } else {
@@ -1111,6 +1204,9 @@ pub struct GpWindowClosed {
     pub category: Option<GpCategory>,
     pub prompt_message: Option<(GenericChannelId, MessageId)>,
     pub count: usize,
+    /// Who is out for sending no song, when there is a later window to come
+    /// back for.
+    pub dropped: Vec<UserId>,
     pub text_channel: GenericChannelId,
     pub next: GpNext,
     pub wrong_prompt: bool,
@@ -1131,13 +1227,24 @@ pub struct GpSubmitOutcome {
     pub replaced: bool,
     /// Songs in so far this round.
     pub submitted: usize,
-    /// Every non-bot member of the voice channel has a song in.
+    /// Everyone the window waits for has a song in.
     pub everyone_in: bool,
     /// Who the window waits for: the dealt roster in Wrong Prompt, else the
-    /// voice channel's members.
+    /// voice channel's members who are still playing.
     pub of: usize,
     /// Pass to `gp_close_window_if` to close early.
     pub generation: u64,
+}
+
+/// What `gp_join` did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpJoinOutcome {
+    /// Classic's window is open: they can send a song right now.
+    ThisRound,
+    NextRound,
+    /// In, but only a replay of the last round would deal to them.
+    LastRound,
+    AlreadyIn,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1353,6 +1460,7 @@ impl GpData {
         host_name: String,
         voice_channel: ChannelId,
         text_channel: GenericChannelId,
+        joined: Vec<UserId>,
         pairs: Vec<WrongPromptPair>,
         rounds: usize,
         timer_secs: u64,
@@ -1379,6 +1487,8 @@ impl GpData {
         );
         game.rounds = (0..rounds).map(|_| GpRound::wrong_prompt()).collect();
         game.wrong_prompt = Some(GpWrongPrompt {
+            joined,
+            let_off: false,
             deck: pairs,
             rounds: vec![None; rounds],
         });
@@ -1409,7 +1519,8 @@ impl GpData {
         Ok(opened)
     }
 
-    /// Freeze the non-bot voice roster before announcing the new window.
+    /// Deal the new window to the joined players who are in voice (`members`),
+    /// before it is announced.
     /// A restored window keeps any assignment already made.
     pub fn gp_prepare_wrong_prompt(
         &self,
@@ -1431,6 +1542,9 @@ impl GpData {
             .closes_at
             .ok_or(CrackedError::WindowClosed)?;
         let closes_at = now + game.timer_secs as i64;
+        if let Some(mode) = &game.wrong_prompt {
+            members.retain(|user| mode.joined.contains(user));
+        }
         let wrong = game
             .wrong_prompt_round_mut(idx)
             .ok_or(CrackedError::StaleRound)?;
@@ -1441,7 +1555,7 @@ impl GpData {
         members.dedup();
         if members.len() < GP_WRONG_PROMPT_MIN_PLAYERS {
             return Err(CrackedError::Other(
-                "Wrong Prompt needs at least four players in voice.",
+                "Wrong Prompt needs at least four players who have joined and are in the voice channel.",
             ));
         }
         members.shuffle(rng);
@@ -1451,6 +1565,46 @@ impl GpData {
         game.rounds[idx].closes_at = Some(closes_at);
         self.gp_snapshot(&game);
         Ok(closes_at)
+    }
+
+    /// Bring someone into a running game: from the next round in Wrong Prompt,
+    /// whose current one is already dealt; at once in Classic, if its window is
+    /// open.
+    pub fn gp_join(&self, guild_id: GuildId, user: UserId) -> CrackedResult<GpJoinOutcome> {
+        let mut entry = self
+            .gp_games
+            .get_mut(&guild_id)
+            .ok_or(CrackedError::NoGameInProgress)?;
+        let game: &mut GpGame = &mut entry;
+        if game.phase == GpPhase::Finished {
+            return Err(CrackedError::NoGameInProgress);
+        }
+        let last_round = game.current_round + 1 >= game.rounds.len();
+        if let Some(wrong) = &mut game.wrong_prompt {
+            if wrong.joined.contains(&user) {
+                return Ok(GpJoinOutcome::AlreadyIn);
+            }
+            if wrong.joined.len() >= GP_MAX_PLAYERS {
+                return Err(CrackedError::TooManyPlayers(GP_MAX_PLAYERS));
+            }
+            wrong.joined.push(user);
+            self.gp_snapshot(game);
+        } else {
+            if game.phase != GpPhase::Submitting && last_round {
+                return Err(CrackedError::Other(
+                    "This is the last round, so there isn't a next one to join.",
+                ));
+            }
+            game.joined.insert(user);
+            if game.phase == GpPhase::Submitting {
+                return Ok(GpJoinOutcome::ThisRound);
+            }
+        }
+        Ok(if last_round {
+            GpJoinOutcome::LastRound
+        } else {
+            GpJoinOutcome::NextRound
+        })
     }
 
     pub fn gp_wrong_prompt_card(
@@ -1470,9 +1624,7 @@ impl GpData {
             .wrong_prompt_round(game.current_round)
             .ok_or(CrackedError::StaleRound)?;
         if !wrong.roster.contains(&user) {
-            return Err(CrackedError::Other(
-                "This round has been dealt. You can join next round.",
-            ));
+            return Err(game.not_dealt(user));
         }
         Ok(if wrong.odd_player == Some(user) {
             wrong.pair.alternate.clone()
@@ -1511,9 +1663,7 @@ impl GpData {
             return Ok(None);
         };
         if !wrong.roster.contains(&user) {
-            return Err(CrackedError::Other(
-                "This round has been dealt. You can join next round.",
-            ));
+            return Err(game.not_dealt(user));
         }
         Ok(Some(game.generation))
     }
@@ -1561,7 +1711,6 @@ impl GpData {
             Some(_) => return Err(CrackedError::StaleRound),
             None => None,
         };
-        let members = roster.as_deref().unwrap_or(vc_members);
         let round = &mut game.rounds[idx];
         let is_new = !round.submissions.contains_key(&user);
         if is_new && round.submissions.len() >= GP_MAX_PLAYERS {
@@ -1570,6 +1719,21 @@ impl GpData {
         game.players.insert(user, name);
         let replaced = round.submissions.insert(user, track).is_some();
         let submitted = round.submissions.len();
+        let members = roster.unwrap_or_else(|| {
+            let round = &game.rounds[idx];
+            let expected: Vec<UserId> = vc_members
+                .iter()
+                .copied()
+                .filter(|u| round.submissions.contains_key(u) || game.waits_for(idx, *u))
+                .collect();
+            // Down to one, the window would close on a round nobody can guess.
+            if expected.len() < 2 {
+                vc_members.to_vec()
+            } else {
+                expected
+            }
+        });
+        let round = &game.rounds[idx];
         let everyone_in =
             !members.is_empty() && members.iter().all(|u| round.submissions.contains_key(u));
         // A submission is one of the two moments the game is written down.
@@ -1799,7 +1963,7 @@ impl GpData {
             .ok_or(CrackedError::NoGameInProgress)?;
         let game: &mut GpGame = &mut entry;
         if game.wrong_prompt.is_some() {
-            return Err(CrackedError::Other("Likes are available in Classic GP."));
+            return Err(CrackedError::Other("Likes are available in Classic mode."));
         }
         if game.phase != GpPhase::Playing {
             return Err(CrackedError::GameNotPlaying);
@@ -1840,7 +2004,7 @@ impl GpData {
         let game: &mut GpGame = &mut entry;
         if game.wrong_prompt.is_some() {
             return Err(CrackedError::Other(
-                "Player skip votes are available in Classic GP.",
+                "Player skip votes are available in Classic mode.",
             ));
         }
         if game.phase != GpPhase::Playing {
@@ -1904,7 +2068,7 @@ impl GpData {
         let game: &mut GpGame = &mut entry;
         if game.wrong_prompt.is_some() {
             return Err(CrackedError::Other(
-                "Full-song votes are available in Classic GP.",
+                "Full-song votes are available in Classic mode.",
             ));
         }
         if game.phase != GpPhase::Playing {
@@ -2511,8 +2675,8 @@ impl GpData {
         self.gp_snapshot(&game);
     }
 
-    /// Who may act in a running game: anyone who has submitted, plus the host, so
-    /// that whoever is running the game can always see where it stands. The play
+    /// Who may act in a running game: anyone who has joined or submitted, plus the
+    /// host, so that whoever is running the game can always see where it stands. The play
     /// actions themselves (guess, 👍, vote to skip) are stricter -- they require an
     /// actual submission, host or not.
     pub fn gp_require_player(&self, guild_id: GuildId, user: UserId) -> CrackedResult<()> {
@@ -2520,7 +2684,11 @@ impl GpData {
             .gp_games
             .get(&guild_id)
             .ok_or(CrackedError::NoGameInProgress)?;
-        if game.host == user || game.has_submitted(user) {
+        let joined = match &game.wrong_prompt {
+            Some(wrong) => wrong.joined.contains(&user),
+            None => game.joined.contains(&user),
+        };
+        if game.host == user || joined || game.has_submitted(user) {
             Ok(())
         } else {
             Err(CrackedError::NotAGamePlayer)

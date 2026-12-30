@@ -455,8 +455,8 @@ most `12:00:00`).
 - A member can have **one** theme waiting at a time.
 - **Where it plays.** If CrackTunes is already in that channel, the theme is
   mixed over the music. If CrackTunes is idle in the server, it joins, plays,
-  and leaves about 30 seconds later, unless someone started music or a `/gp`
-  game in the meantime. If CrackTunes is busy in another channel, a `/gp` game
+  and leaves about 30 seconds later, unless someone started music or an `/aa`
+  game in the meantime. If CrackTunes is busy in another channel, an `/aa` game
   is running, or another theme is playing in the server, the theme waits for a
   later join.
 - **Volume.** It plays at the server's music volume.
@@ -486,7 +486,7 @@ most `12:00:00`).
   `spotify:` URI, a SoundCloud set) is refused with "Paid plays take one song,
   not a playlist." before anything is charged. Search text is always one song.
 - **The music rules apply:** the music channel. Dedications and jumps are
-  blocked while a `/gp` game is running.
+  blocked while an `/aa` game is running.
 - **Charging.** If nothing is queued, nothing is charged, and a blank song is
   refused. If the song was queued but Discord failed afterwards, the charge
   stands. A dedication or jump interrupted by a restart is refunded.
@@ -578,8 +578,7 @@ than you hold. Opted-out members can't play.
 
 ## CrackCoin
 
-Optional, and only in a build made with the `crack-coin` feature (the `-coin`
-image). Members can turn credits into CrackCoin, a worthless token on Solana's
+Optional, and off until the bot has a CrackCoin key and mint. Members can turn credits into CrackCoin, a worthless token on Solana's
 devnet test network, 1 credit for 1 coin, and see it in a crypto wallet. It
 never touches real money or mainnet. Admins turn it on per server with
 "CrackCoin withdrawals" on the dashboard's economy page (the economy must be on

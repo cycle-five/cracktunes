@@ -344,6 +344,13 @@ pub async fn poise_framework(
     )
     .map(Arc::new);
 
+    // The resolver comes from here: its limit is `resolve_concurrency`, and it
+    // keeps its matches in the database.
+    let base = DataInner::with_config(config.clone());
+    let base = match &database_pool {
+        Some(pool) => base.with_database_pool(pool.clone()),
+        None => base,
+    };
     let cloned_map = guild_settings_map.clone();
     let data = Data(Arc::new(DataInner {
         bot_settings: config.clone(),
@@ -357,7 +364,6 @@ pub async fn poise_framework(
             ),
         ),
         event_log_async,
-        database_pool,
         play_log_writer,
         gp_persist,
         audit_tx,
@@ -373,8 +379,7 @@ pub async fn poise_framework(
                 None
             },
         }),
-        // The resolver comes from here: its limit is `resolve_concurrency`.
-        ..DataInner::with_config(config.clone())
+        ..base
     }));
     // Before the gateway connects, so no purchase of this process is older.
     crate::economy::record_process_start(&data.economy_data()).await;

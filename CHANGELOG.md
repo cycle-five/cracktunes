@@ -12,19 +12,196 @@ checks both.
 
 ### Added
 
-- `/chain start` begins a song chain: people take turns queueing a song that
-  connects to the one before it, in any way they can explain. Add one with
-  `/chain add` or the button on each card. It picks up from the last song in
-  the queue, if there is one, and the rest of the music commands keep working.
-- Chain turns go round the voice channel. Whoever takes too long is skipped:
-  120 seconds, or `turn_time` on `/chain start`. `/chain optout` sits you out
-  and `/chain optin` brings you back; `/chain kick` (Manage Server) removes
-  someone for the rest of the chain.
+- **Connections**, a game for building the queue together. `/connections start`
+  begins one: each person in the voice channel gets a turn to queue a song that
+  connects to the one before it, in any way they can explain, with
+  `/connections add` or the button on each card. It picks up from the last song
+  in the queue, if there is one, and the other music commands keep working.
+- Whoever takes too long is skipped and the next person is up: 120 seconds, or
+  `turn_time` on `/connections start`. `/connections optout` sits you out and
+  `/connections optin` brings you back; `/connections kick` (Manage Server)
+  removes someone until the next game.
 - Everyone else in the voice channel can call a link Solid, worth a point to
-  whoever added it, or a Stretch. `/chain show` lists the chain so far, and
-  `/chain end` sums it up with the strongest link and the points; the songs
-  stay in the queue. A chain also ends when the bot leaves voice, and a restart
-  forgets it.
+  whoever added it, or a Stretch. `/connections show` lists the songs so far,
+  and `/connections end` sums the game up with the strongest link and the
+  points; the songs stay in the queue. A game also ends when the bot leaves
+  voice, and a restart forgets it.
+
+## v0.65.0 (2026-12-28)
+
+### Added
+
+- **Playlists are back**: `/playlist create`, `addto`, `list`, `get`, `play`,
+  `remove`, `delete` and `loadspotify`. `addto` saves the song that's playing, a
+  search, a link to a song, album or playlist, or all of another of your lists.
+  `loadspotify` saves a Spotify playlist, album or track, and `play` queues a
+  whole list. `remove` takes one song out, by its number or by words from its
+  title or artist. Adding skips songs the list already has. Your lists are private,
+  only you see the replies, and they follow you across servers. A link adds,
+  and `play` queues, at most 300 songs at a time, unless the bot's owner sets a
+  different limit (#753).
+
+### Fixed
+
+- `/aa saved` now says which songs it couldn't find.
+
+## v0.64.1 (2026-12-28)
+
+### Fixed
+
+- After a restart, the song that was playing picks up where it stopped instead
+  of starting again. The jump to its old position was sent while the song was
+  still loading, and the audio library threw it away. `/seek` just after a song
+  starts failed the same way (#727).
+
+## v0.64.0 (2026-12-28)
+
+### Added
+
+- **Guess the Statistic**, a third mode of Aux Anonymous
+  (`/aa start mode:Guess the Statistic`). Each round shows a fact from the
+  server's queue history, such as who has queued the most songs, whose most
+  queued artist it is or who skips the most, and players guess which person in
+  the voice channel it is about. There are no songs to send, and music keeps
+  playing. It needs at least three people in the channel with queue history on
+  the server.
+- The mode is **off** on every server until someone with Manage Server runs
+  `/aa statistic allow:true`, because its answers show who queued what, which
+  the bot otherwise keeps out of channels. `/aa statistic allow:false` turns it
+  off again and ends a running game. It needs a database.
+- `/aa start` opens a **lobby**: pick the mode with a button, change its
+  settings from menus, then press **Start**. Its options still work and fill
+  the settings in.
+- Wrong Prompt is **opt-in**. Players press **Join** in the lobby, and only they
+  get a prompt, so a busy voice channel no longer pulls everyone in.
+- `/aa join` joins a game from the lobby or after it has started. In Wrong
+  Prompt you come in from the next round.
+
+### Changed
+
+- The party game `/gp` is now **Aux Anonymous**, and its command is `/aa`
+  (#718): `/aa start`, `/aa submit` and so on. Its cards, its help and the
+  dashboard use the new name, and the mode "Classic GP" is now "Classic".
+- `/auxanonymous` is the same command under its full name, so the game can be
+  found by name in Discord's command list. `/gp` still works too.
+- The command metrics count each name on its own: `aa start`,
+  `auxanonymous start` and `gp start` are separate `command` values. A chart or
+  alert that filters on `gp` has to include all three.
+- A server that limited `/gp` to some roles or channels under Server Settings →
+  Integrations has to set the same limits on `/aa` and `/auxanonymous`: Discord
+  treats them as new commands.
+- A new list of saved songs is a playlist named "Aux Anonymous saved". A list
+  you already have keeps its name, "GP saved", and its songs.
+- Wrong Prompt gives 180 seconds to send a song by default, like Classic. It
+  was 90.
+- Sending no song puts you out of the game, and the room is told who is out.
+  In Wrong Prompt you get no more prompts until you `/aa join` again. In Classic
+  the next rounds don't wait for you until you send a song or run `/aa join`. If
+  fewer than four songs come in for Wrong Prompt, the round is replayed once
+  before anyone is dropped.
+
+### Fixed
+
+- The how-to-play card of a bare `!aa` was too long for Discord to accept.
+
+## v0.63.0 (2026-12-26)
+
+### Upgrading
+
+- There is one image now. The `vX.Y.Z-coin` tags end with v0.62.0; use `vX.Y.Z`.
+  CrackCoin is in every build and stays off, with no `/wallet` command and no
+  dashboard switch, until `CRACK_COIN_KEYPAIR` and `CRACK_COIN_MINT` are set.
+
+### Fixed
+
+- `/version` names the commit the bot was built from, and links to it. It said
+  "Unknown" in every build.
+
+### Changed
+
+- Dependency updates, among them zstd 0.13.6, which fixes several memory-safety
+  advisories. Dependencies nothing used are gone.
+- Release builds no longer use link-time optimisation. The binary is about 5%
+  smaller, and a release's image is compiled once instead of three times.
+
+## v0.62.0 (2026-12-26)
+
+### Added
+
+- Metrics for each stage of `/play`: how long a link takes to expand
+  (`cracktunes_expand_duration_seconds`), each step of a track lookup
+  (`cracktunes_lookup_step_duration_seconds`), and the time from an idle
+  queue to its next track becoming playable (`cracktunes_first_audio_seconds`).
+  Sleevenote requests are labelled by how sleevenote served them (cache,
+  direct path, browser or API), and their timings start at 0.1 s.
+  See docs/metrics.md.
+- A song from a Spotify or Lyra link shows its artist, title, length and cover
+  in the queue as soon as it is queued, while the bot is still finding it. Its
+  length counts towards the queue's time and the wait for later songs.
+- `cracktunes_matched_songs_total` counts the songs the bot found by searching,
+  and how many of them were skipped by whoever asked for them within 20 seconds,
+  a sign that it was the wrong video.
+- The bot remembers which video each song from a link was matched to, so a
+  playlist played again needs no searches. A match is looked up again after 30
+  days, and forgotten once its video has been found gone twice. It is kept in
+  the new `track_match` table, which holds no user or server.
+  `cracktunes_match_cache_total` counts how often it helps.
+- `cracktunes_match_score` records how well each song from a link fits the video
+  the bot picked for it.
+
+### Changed
+
+- A song that YouTube's search can't find is looked for once more through the
+  Lavalink node, on YouTube Music and then YouTube, before the bot gives up.
+- Songs from Spotify, Lyra and Deezer links are matched to a video by title,
+  artist and length, where the bot used to take YouTube's first result. It
+  prefers the studio recording to a live version, a cover, karaoke or a music
+  video with a long intro, unless that version is what the link names, and it
+  never takes a video more than 15% longer or shorter than the song. What you
+  type yourself still plays YouTube's first result.
+- A long playlist no longer holds up other servers. The bot finds the songs
+  that play next first, in the order they will play, shuffled or not, and the
+  rest only while nobody is waiting for a song, with at most half of its
+  lookups at a time. It searches for at most eight songs a second in all.
+- `cracktunes_resolver_wait_seconds` has a `kind` label, so the wait of a
+  single `/play` can be told from that of a playlist's later songs.
+- The bot no longer runs the same YouTube searches twice over for a song it
+  can't find.
+- A YouTube link played while nothing else is playing starts a little sooner:
+  its stream is got ready while its title is read.
+- Autoplay finds its songs the same way `/play` does. A blocked YouTube video
+  gets the same second chance through Lavalink, and `/stop` while autoplay is
+  still looking for a song no longer lets that song start afterwards.
+
+### Fixed
+
+- `/optplay` with `mode:shuffle` or `mode:reverse` queues a playlist shuffled
+  or last song first. Both used to queue it in its own order. A mode the bot
+  doesn't know is refused, and `jump`, which never worked, is gone.
+- Playing by mentioning the bot no longer takes the first word of a song for a
+  mode: "allentown billy joel" was searched for as "billy joel".
+- `/playnext` looks a song up exactly as `/play` does. It used to skip the
+  first way of finding a song, and the second chance a blocked YouTube link
+  gets, so a song `/play` could play might fail with `/playnext`.
+- `/playnext` with a YouTube playlist link reads the playlist the way `/play`
+  does. It used an older reader that fails on the pages YouTube serves today,
+  and then looked every song up again; now the songs go in right after the
+  current track at once, in playlist order.
+- A Spotify or Lyra playlist longer than the bot's playlist limit (300 by
+  default) queues its first 300 songs and says so, as YouTube playlists
+  already did. It used to queue every song, so a very long playlist could
+  hold up lookups for every server for minutes.
+
+### Internal
+
+- About 1,100 lines of play code that nothing used any more are gone.
+
+### Notes
+
+- To go back to an older version after this one has started, change only the bot
+  image and keep the v0.62.0 migrate image. An older migrate image stops on the
+  new `track_match` migration, which it doesn't know, and the bot waits for it.
+  An older bot runs fine with the new table.
 
 ## v0.61.0 (2026-12-22)
 

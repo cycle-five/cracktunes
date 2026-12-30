@@ -91,7 +91,7 @@ cargo check -p crack-core --features crack-osint \
 ```
 
 ```bash
-cargo check -p crack-core --features crack-coin \
+cargo check -p crack-core \
   --config 'patch."https://github.com/cycle-five/crack-coin".crack-coin.path="../crack-coin"'
 ```
 

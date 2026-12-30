@@ -1,3 +1,5 @@
+use crate::format::{cap, escape};
+
 pub const ADDED_QUEUE: &str = "📃 Added to queue!";
 pub const AUTOPAUSE_OFF: &str = "🤖 Autopause OFF!";
 pub const AUTOPAUSE_ON: &str = "🤖 Autopause ON!";
@@ -170,17 +172,149 @@ pub const PAGINATION_COMPLETE: &str =
 pub const PASSWORD_PWNED: &str = "⚠️ This password has been pwned!";
 pub const PASSWORD_SAFE: &str = "🔒 This password is safe!";
 pub const PAUSED: &str = "⏸️ Paused!";
-pub const PLAYLIST_CREATED: &str = "📃 Created playlist!";
 pub const PLAYLIST_DELETED: &str = "❌ Deleted playlist!";
 pub const PLAYLIST_ADD: &str = "📃 Added to playlist!";
 pub const PLAYLIST_REMOVE: &str = "❌ Removed from playlist!";
-pub const PLAYLIST_LIST_EMPTY: &str = "📃 You have no playlists currently.";
-pub const PLAYLIST_EMPTY: &str = "📃 This playlist has no songs!";
+pub const PLAYLIST_BAD_NAME: &str = "A playlist's name has 1 to 100 characters.";
+pub const PLAYLIST_NO_LASTING_LINK: &str =
+    "I can't save this one: it was uploaded as a file, so there's no link that lasts.";
+pub const PLAYLIST_NONE: &str = "You have no playlists yet. `/playlist create` makes one, and `/playlist loadspotify` saves one from Spotify.";
+pub const PLAYLIST_NOT_SPOTIFY: &str =
+    "That isn't a Spotify link. `/playlist addto` takes other links, and searches too.";
+pub const PLAYLIST_NOTHING_FOUND: &str = "I found no songs there.";
+
+const PLAYLIST_HOW_TO_ADD: &str =
+    "`/playlist addto` puts songs in: the one playing, a search or a link.";
+
+// The `/playlist` replies that name a list or a song. Each escapes what it is
+// given.
+
+#[must_use]
+pub fn playlist_created(name: &str) -> String {
+    let name = escape(name);
+    format!("📃 Made **{name}**. {PLAYLIST_HOW_TO_ADD}")
+}
+
+#[must_use]
+pub fn playlist_taken(name: &str) -> String {
+    format!("You already have a playlist called **{}**.", escape(name))
+}
+
+#[must_use]
+pub fn playlist_added(title: &str, name: &str) -> String {
+    format!("📃 Added **{}** to **{}**.", escape(title), escape(name))
+}
+
+#[must_use]
+pub fn playlist_made_and_added(name: &str, title: &str) -> String {
+    format!(
+        "📃 Made **{}** and added **{}**.",
+        escape(name),
+        escape(title)
+    )
+}
+
+#[must_use]
+pub fn playlist_already(title: &str, name: &str) -> String {
+    format!("**{}** is already in **{}**.", escape(title), escape(name))
+}
+
+#[must_use]
+pub fn playlist_added_many(added: usize, already: usize, name: &str) -> String {
+    let songs = if added == 1 { "song" } else { "songs" };
+    let text = format!("📃 Added {added} {songs} to **{}**.", escape(name));
+    match already {
+        0 => text,
+        1 => format!("{text} 1 was already there."),
+        _ => format!("{text} {already} were already there."),
+    }
+}
+
+#[must_use]
+pub fn playlist_all_there(songs: usize, name: &str) -> String {
+    format!("All {songs} songs are already in **{}**.", escape(name))
+}
+
+#[must_use]
+pub fn playlist_first_saved(kept: usize) -> String {
+    format!(
+        "⚠️ Took the first **{kept}** songs: that's the most I take from one playlist at a time."
+    )
+}
+
+#[must_use]
+pub fn playlist_left_out(songs: usize) -> String {
+    let noun = if songs == 1 { "song" } else { "songs" };
+    format!("⚠️ Left out {songs} {noun} with no lasting link.")
+}
+
+#[must_use]
+pub fn playlist_unknown(name: &str) -> String {
+    // As typed, so it may be far too long for one message.
+    let name = escape(&cap(name, 100));
+    format!("You don't have a playlist called **{name}**. `/playlist list` shows yours.")
+}
+
+#[must_use]
+pub fn playlist_no_songs(name: &str) -> String {
+    let name = escape(name);
+    format!("**{name}** has no songs yet. {PLAYLIST_HOW_TO_ADD}")
+}
+
+#[must_use]
+pub fn playlist_deleted(name: &str) -> String {
+    format!("🗑️ Deleted **{}**.", escape(name))
+}
+
+#[must_use]
+pub fn playlist_loaded(songs: usize, name: &str) -> String {
+    let name = escape(name);
+    let (noun, them) = if songs == 1 {
+        ("song", "it")
+    } else {
+        ("songs", "them")
+    };
+    format!("📃 Saved {songs} {noun} as **{name}**. `/playlist play` queues {them}.")
+}
+
+#[must_use]
+pub fn playlist_load_cut(kept: usize, total: usize) -> String {
+    format!(
+        "⚠️ Took the first **{kept} of {total}** songs: that's the most I take from one playlist at a time."
+    )
+}
+
+#[must_use]
+pub fn playlist_removed(title: &str, name: &str) -> String {
+    format!(
+        "🗑️ Removed **{}** from **{}**.",
+        escape(title),
+        escape(name)
+    )
+}
+
+#[must_use]
+pub fn playlist_no_such_song(name: &str) -> String {
+    let name = escape(name);
+    format!("**{name}** has no song like that. `/playlist get` shows what's in it.")
+}
+
+#[must_use]
+pub fn playlist_several_fit(songs: usize, name: &str) -> String {
+    let name = escape(name);
+    format!("That fits {songs} songs in **{name}**. Pick one from the suggestions, or give its number from `/playlist get`.")
+}
+
+#[must_use]
+pub fn playlist_changed(name: &str) -> String {
+    let name = escape(name);
+    format!("**{name}** changed just now, so nothing was removed. Try again.")
+}
+
 pub const PLAYLISTS: &str = "Playlists";
 pub const PLAY_FAILED_BLOCKED_DOMAIN: &str =
     "**is either not allowed in this server or is not supported!** \n\nTo explicitely allow this domain, ask a moderator to run the `/managesources` command. [Click to see a list of supported sources.](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md)";
-pub const PLAY_ALL_FAILED: &str =
-    "⚠️ Cannot fetch playlist via keywords! Try passing this command an URL.";
+pub const PLAY_UNKNOWN_MODE: &str = "⚠️ I don't know that mode. Try `next`, `reverse`, `shuffle`, `search`, `downloadmp3` or `downloadmkv`, or leave it out.";
 pub const PLAY_PLAYLIST: &str = "📃 Added playlist to queue!";
 pub const PLAY_SEARCH: &str = "🔎 Searching...";
 pub const PLAY_QUEUE: &str = "📃 Added to queue!";
@@ -203,7 +337,7 @@ pub const STATUS_SETTINGS: &str = "Settings";
 pub const STATUS_PREMIUM: &str = "👑 Premium";
 pub const STATUS_FREE: &str = "Free: queue history goes back 24 hours.";
 pub const STATUS_IDLE: &str = "Idle: not playing here.";
-pub const STATUS_GAME: &str = "🎭 A /gp game is on.";
+pub const STATUS_GAME: &str = "🎭 An Aux Anonymous game is on.";
 pub const STATUS_UNTITLED: &str = "(untitled)";
 pub const STATUS_MORE_QUEUED: &str = "more in the queue.";
 pub const STATUS_IDLE_TIMEOUT: &str = "Idle timeout";
@@ -389,6 +523,9 @@ pub const SLEEVENOTE_UNCONFIGURED_LOG: &str = "sleevenote: SLEEVENOTE_BASE_URL i
 /// Says what happened without implying the bot failed: the tracks that were
 /// recovered are queued and playing, and this is the footnote.
 pub const SPOTIFY_LISTING_SHORT: &str = "couldn't be recovered";
+/// Tail of the line `/play` adds when a listing was cut to `playlist_limit`.
+pub const LISTING_CAPPED: &str =
+    "queued: that's the most songs I take from one playlist at a time.";
 pub const SPOTIFY_INVALID_QUERY: &str =
     "⚠️ **Could not find any tracks with that link!**\nAre you sure that is a valid Spotify URL?";
 // Spotify resolution through sleevenote (`sources::sleevenote`). These stay
@@ -500,39 +637,35 @@ pub const INVITE_LINK_TEXT: &str = "Invite Crack Tunes to your server!";
 pub const INVITE_LINK_TEXT_SHORT: &str = "invite";
 pub const INVITE_URL: &str = "https://discord.com/oauth2/authorize?client_id=1115229568006103122&permissions=551940115520&scope=bot+applications.commands";
 
-// ---- `/gp` party game (`commands::music::gp`) ----
-pub const GP_TITLE: &str = "🎭 What's Your Song?";
+// ---- Aux Anonymous, the `/aa` party game (`commands::music::gp`) ----
+pub const GP_TITLE: &str = "🎭 Aux Anonymous";
 pub const GP_RULES_TEXT: &str = "The host picks where the prompts come from: one category, several ticked from a menu, or 🎲 Random (the default), which takes each round's prompt from a different category. Each round the bot posts a prompt and everyone in the voice channel secretly submits a song for it. The songs then play one by one: guess whose is whose, and 👍 the ones you like. Submitters are revealed at the end of each round (or, with `reveal:song`, as each song ends), and every round ends with its results: each song, whose it was, who got it, and the scores.";
 pub const GP_HOW_TO_TITLE: &str = "How to play";
-pub const GP_HOW_TO: &str = "• `/gp start [category] [rounds] [timer] [reveal]` — start in your voice channel (default 5 rounds, 3 minutes to submit; `reveal:song` names each submitter as their song ends instead of at the end of the round; `results:false` skips the round-results embed)\n• `/gp submit <song>` — your song for the current prompt; only you see the reply; submitting again replaces it\n• The window closes on the timer, as soon as everyone in the voice channel is in, or when the host runs `/gp close`\n• While a song plays: pick who submitted it from the dropdown (you can change your pick until it ends) and tap 👍 if you like it\n• `/gp skip` — host ends the current song · `/gp voteskip` — a majority ends it, or pulls it outright if it is your own (votes are anonymous) · `/gp votefull` — a majority hears it in full · `/gp status` — where things stand · `/gp end` — abort\n• You need to be in the game's voice channel, and to have submitted a song, to guess, 👍 or vote\n\n**Scoring:** +100 for a correct guess · +100 if nobody guesses you · +10 for every 👍 your song gets · +50 if the room votes to hear your song in full. Up to 25 people per round.\n\nBy default each song plays as a 45-second clip starting 30 seconds in, so a round moves; `/gp start ... clips:false` plays them whole, and `clip_start`/`clip_length` tune the clip when clips are on.";
-pub const GP_HELP_TITLE: &str = "🎭 What's Your Song? · How to play";
-pub const GP_HELP_TEXT: &str = "Everyone in your voice channel plays. Join it, then run `/gp start` and choose a **mode**, then a category or theme.
+pub const GP_HOW_TO: &str = "• `/aa start` — open a game in your voice channel: pick the mode, change the settings (default 5 rounds, 3 minutes to submit) and press **Start**. `results:false` skips the round-results embed\n• `/aa submit <song>` — your song for the current prompt; only you see the reply; submitting again replaces it\n• The window closes on the timer, as soon as everyone still playing is in, or when the host runs `/aa close`. Send no song and the next rounds don't wait for you; `/aa submit` or `/aa join` brings you back\n• While a song plays: pick who submitted it from the dropdown (you can change your pick until it ends) and tap 👍 if you like it\n• `/aa skip` — host ends the current song · `/aa voteskip` — a majority ends it, or pulls it outright if it is your own (votes are anonymous) · `/aa votefull` — a majority hears it in full · `/aa status` — where things stand · `/aa end` — abort\n• You need to be in the game's voice channel, and to have submitted a song, to guess, 👍 or vote\n\n**Scoring:** +100 for a correct guess · +100 if nobody guesses you · +10 for every 👍 your song gets · +50 if the room votes to hear your song in full. Up to 25 people per round.\n\nBy default each song plays as a 45-second clip starting 30 seconds in, so a round moves; the clip menu can play them whole, and `/aa start clip_start:…` moves where the clip starts.";
+pub const GP_HELP_TITLE: &str = "🎭 Aux Anonymous · How to play";
+pub const GP_HELP_TEXT: &str = "Join a voice channel and run `/aa start`. Pick a **mode**, change its settings if you like, and press **Start**.
 
-**🎭 Classic GP** (the default)
-Each round the bot posts a prompt, and everyone secretly sends a song for it with `/gp submit`. The songs then play one by one. While a song plays, pick who you think sent it from the dropdown, 👍 the ones you like, and 💾 save any you want to keep (`/gp saved` queues them later). Submitters are revealed at the end of the round, or after each song with `reveal:song`.
+**🎭 Classic** (the default)
+Each round the bot posts a prompt, and everyone secretly sends a song for it with `/aa submit`. The songs then play one by one. While a song plays, pick who you think sent it from the dropdown, 👍 the ones you like, and 💾 save any you want to keep (`/aa saved` queues them later). Submitters are revealed at the end of the round, or after each song if the host picks that. Send no song and the next rounds don't wait for you, until you send one again.
 **Scoring:** +100 for each right guess · +100 if nobody guesses your song · +10 for each 👍 · +50 if the room votes to hear your song in full.
 
 **🕵️ Wrong Prompt** (4 to 25 players)
-Each round, press **See my prompt** to read your prompt in private. Everyone gets the same prompt except one player, who gets a different but similar one, and nobody is told who. Send a song for your prompt with `/gp submit`. The songs play as anonymous numbered clips, then you get 20 seconds to discuss and 20 seconds to vote in private: which clip came from the other prompt? The end of the round shows both prompts and the votes. Keep your prompt's wording to yourself!
+Press **Join** before it starts, or run `/aa join` later to come in from the next round. Each round, press **See my prompt** to read your prompt in private. Everyone gets the same prompt except one player, who gets a different but similar one, and nobody is told who. Send a song for your prompt with `/aa submit`. The songs play as anonymous numbered clips, then you get 20 seconds to discuss and 20 seconds to vote in private: which clip came from the other prompt? The end of the round shows both prompts and the votes. Keep your prompt's wording to yourself! Send no song and you're out until you `/aa join` again.
 **Scoring:** +1 for a vote on the right clip · +2 for the player with the other prompt if they aren't caught (to catch them, their clip needs more votes than any other).
 A round is replayed with a fresh pair of prompts if too few songs could be heard, the other prompt's player sent nothing, or nobody voted.
 
+**📊 Guess the Statistic** (3 to 25 players, no songs to send)
+Each round shows a fact from this server's queue history about one person in the voice channel. Pick who it is from the dropdown. It is off until someone who can manage the server runs `/aa statistic allow:true`, because it shows who queued what.
+**Scoring:** +100 for each right guess · +100 to the person it was about if they were guessed at and nobody got it.
+
 **Commands**
-• `/gp start` starts a game. Options: `mode`, `category`, `rounds`, `timer`, `clips`, `clip_start`, `clip_length`, `reveal`, `results`
-• `/gp submit <song>` sends your song, or replaces it. Only you see the reply.
-• Submissions close on the timer, when everyone has sent a song, or when the host runs `/gp close`.
-• `/gp skip` (host) ends the current song · `/gp voteskip` votes to end it · `/gp votefull` votes to hear it in full (Classic)
-• `/gp status` shows where things stand · `/gp end` ends the game · `/gp saved` queues the songs you saved
-• `/gp help` shows this message";
-pub const GP_PICK_TITLE: &str = "☑️ Pick the categories";
-pub const GP_PICK_TEXT: &str = "Tick the categories to draw prompts from, then press **Start**. Each round's prompt comes from a different one of them.";
-pub const GP_PICK_PLACEHOLDER: &str = "Categories to draw prompts from";
-pub const GP_PICK_START: &str = "Start";
-pub const GP_PICK_CANCEL: &str = "Cancel";
-pub const GP_PICK_CHOSEN: &str = "✅ Starting with";
-pub const GP_PICK_CANCELLED: &str = "Cancelled — no game started.";
-pub const GP_PICK_TIMED_OUT: &str = "⏳ Nobody pressed Start, so no game was started.";
-pub const GP_PICK_NOT_HOST: &str = "🙅 Only whoever ran `/gp start` can pick the categories.";
+• `/aa start` sets up a game. Options, all optional: `mode`, `category`, `rounds`, `timer`, `clips`, `clip_start`, `clip_length`, `reveal`, `results`
+• `/aa submit <song>` sends your song, or replaces it. Only you see the reply.
+• `/aa join` joins a game, also after it has started.
+• Submissions close on the timer, when everyone has sent a song, or when the host runs `/aa close`.
+• `/aa skip` (host) ends the current song · `/aa voteskip` votes to end it · `/aa votefull` votes to hear it in full (Classic)
+• `/aa status` shows where things stand · `/aa end` ends the game · `/aa saved` queues the songs you saved
+• `/aa help` shows this message";
 pub const GP_STARTED: &str = "🎭 Game on!";
 pub const GP_STARTED_ROUNDS: &str = "rounds of";
 pub const GP_STARTED_TIMER: &str = "to submit each round.";
@@ -543,10 +676,9 @@ pub const GP_ROUND_TITLE: &str = "🎭 Round";
 pub const GP_SONG_TITLE: &str = "Song";
 pub const GP_PROMPT_HOW_TO_TITLE: &str = "How";
 pub const GP_PROMPT_HOW_TO: &str =
-    "`/gp submit <song>` — one song each, only you see the reply, submitting again replaces it.";
+    "`/aa submit <song>` — one song each, only you see the reply, submitting again replaces it.";
 pub const GP_PROMPT_CLOSES_TITLE: &str = "Submissions close";
-pub const GP_PROMPT_CLOSES_EARLY: &str =
-    "— or as soon as everyone in the voice channel has submitted.";
+pub const GP_PROMPT_CLOSES_EARLY: &str = "— or as soon as everyone still playing has submitted.";
 pub const GP_WINDOW_WARNING: &str = "⏳ 30 seconds left!";
 pub const GP_WINDOW_WARNING_IN: &str = "in so far, closing";
 pub const GP_WINDOW_CLOSED: &str = "🔒 Submissions closed —";
@@ -561,7 +693,7 @@ pub const GP_ROUND_HINT: &str =
 pub const GP_LIKE_HINT: &str = "Tap 👍 if you like it (+10 to whoever submitted it).";
 pub const GP_SELECT_PLACEHOLDER: &str = "Whose song is this?";
 pub const GP_SAVE_LABEL: &str = "Save";
-pub const GP_SAVED: &str = "Saved to your list. Queue the full songs with /gp saved.";
+pub const GP_SAVED: &str = "Saved to your list. Queue the full songs with /aa saved.";
 pub const GP_ALREADY_SAVED: &str = "Already in your list.";
 pub const GP_LIKE_LABEL: &str = "Like";
 pub const GP_LIKED: &str = "👍 Liked";
@@ -625,14 +757,14 @@ pub const GP_FULL_SONG: &str = "🎶 Played in full";
 pub const GP_FULL_SONG_NOTE: &str =
     "The room voted to hear the whole thing (+50 to whoever submitted it).";
 pub const GP_ABORTED: &str =
-    "🎭 The game could not post to this channel, so it was ended. `/gp start` to try again.";
+    "🎭 The game could not post to this channel, so it was ended. `/aa start` to try again.";
 
 pub const FAIL_GP_ALREADY_RUNNING: &str =
-    "🎭 A game is already running here. `/gp status` to see it, `/gp end` to abort.";
-pub const FAIL_GP_NO_GAME: &str = "🎭 No game is running. `/gp start` to begin one.";
+    "🎭 A game is already running here. `/aa status` to see it, `/aa end` to abort.";
+pub const FAIL_GP_NO_GAME: &str = "🎭 No game is running. `/aa start` to begin one.";
 pub const FAIL_GP_NOT_PLAYING: &str = "🎭 No song is playing right now.";
 pub const FAIL_GP_OWNS_PLAYBACK: &str =
-    "🎭 A game is using voice playback. End it with `/gp end` (the host) or `/finishlyrics end`.";
+    "🎭 A game is using voice playback. End it with `/aa end` (the host) or `/finishlyrics end`.";
 pub const FAIL_GP_NOT_HOST: &str = "🎭 Only the game's host can do that.";
 pub const FAIL_GP_NOT_IN_GAME_VC: &str = "🎭 You need to be in the game's voice channel for that.";
 pub const FAIL_GP_TOO_MANY: &str = "🎭 That's the maximum number of players this round:";
@@ -650,7 +782,7 @@ pub const FAIL_GP_OWN_SONG_FULL: &str =
 pub const FAIL_GP_NOT_CLIPS: &str =
     "🎭 This game is playing whole songs already, so there's nothing to vote up.";
 pub const FAIL_GP_NOT_A_GAME_PLAYER: &str =
-    "🎭 You're not in this game — `/gp submit <song>` on the next prompt to join in.";
+    "🎭 You're not in this game — `/aa submit <song>` on the next prompt to join in.";
 
 pub const AUDITLOG_TITLE: &str = "📜 Queue history";
 pub const AUDITLOG_NO_DATABASE: &str =
@@ -662,7 +794,7 @@ pub const AUDITLOG_FAILED: &str =
 pub const AUDITLOG_EMPTY: &str = "📜 Nothing in the queue history matches that.";
 pub const AUDITLOG_TRUNCATED: &str = "_Showing the newest 200. Narrow it with `since` or `user`._";
 pub const AUDITLOG_GP_HIDDEN: &str =
-    "_Entries from the `/gp` game in progress are hidden until it ends._";
+    "_Entries from the `/aa` game in progress are hidden until it ends._";
 pub const AUDITLOG_ONLY_OLDER: &str =
     "📜 Nothing in the queue history matches that in the last 24 hours.";
 /// Shown where the free 24-hour window hid older history: in `/auditlog`

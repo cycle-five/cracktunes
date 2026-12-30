@@ -1,7 +1,6 @@
 //! A local reproduction of autoplay's recommendation path, against the live
 //! services. It runs what a track end runs, minus Discord and the database:
-//! the query's metadata exactly as `/play` attaches it (`ct_client` first, the
-//! `ready_query` fallback only if that fails), `raw_track`, the seed
+//! the query's metadata exactly as `/play` attaches it, `raw_track`, the seed
 //! each resolver would produce, then `MusicReco::next_tracks` as
 //! `build_musicreco` wires it in production (no musicatlas key, no pool).
 //!
@@ -16,7 +15,7 @@
 //! nothing and the fallbacks answer.
 
 use crate::music::autoplay::{build_musicreco, raw_track, to_query, REFILL_SIZE};
-use crate::music::query::NewQueryType;
+use crate::music::lookup::{Backend as _, LocalBackend, Lookup};
 use crack_musicreco::{MusicBrainz, SeedResolver, TitleParseResolver};
 use crack_testing::CrackTrackClient;
 use crack_types::QueryType;
@@ -47,23 +46,20 @@ async fn autoplay_probe() {
         } else {
             QueryType::Keywords(query.to_string())
         };
-        // The same order as `queue_track_back`: `ct_client` first, whose
-        // `ResolvedTrack.metadata` is what `build_track` puts on the track, and
-        // `ready_query`'s `get_track_source_and_metadata` only if that fails.
-        let meta = match CrackTrackClient::new().resolve_track(qt.clone()).await {
-            Ok(resolved) => {
-                println!("path: ct_client.resolve_track");
-                resolved.metadata
+        // As `/play` looks it up.
+        let backend = LocalBackend::new(CrackTrackClient::new(), None);
+        let lookup = Lookup {
+            query: qt,
+            starts_now: false,
+        };
+        let meta = match backend.resolve(lookup).await {
+            Ok(found) => {
+                println!("found: {:?}", found.via);
+                found.metadata
             },
             Err(e) => {
-                println!("path: ct_client failed ({e}); falling back to ready_query");
-                match NewQueryType(qt).get_track_source_and_metadata(None).await {
-                    Ok((_source, metas)) => metas.first().map(|m| m.0.clone()),
-                    Err(e) => {
-                        println!("metadata: ERROR {e}");
-                        continue;
-                    },
-                }
+                println!("metadata: ERROR {e}");
+                continue;
             },
         };
         let Some(meta) = meta else {
