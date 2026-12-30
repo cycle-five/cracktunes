@@ -233,6 +233,7 @@ pub async fn remove(
     let Some(at) = number.checked_sub(1) else {
         return Ok(Removed::NoSuch);
     };
+    let asked = slot.slot().map(|queue| queue.id);
     if let Some(guild) = active_in(&slot) {
         let guard = data.lock_queue(guild, PlaybackOwner::Free, actor).await?;
         // The bot may have left while the lease was waited for: the songs are
@@ -258,6 +259,10 @@ pub async fn remove(
     let Some(front) = slot.slot() else {
         return Ok(Removed::NoQueue);
     };
+    // The number is of the queue that was asked about, not one behind it.
+    if Some(front.id) != asked {
+        return Ok(Removed::NoSuch);
+    }
     let Whereabouts::Parked { songs, .. } = &front.at else {
         return Ok(Removed::NoSuch);
     };
