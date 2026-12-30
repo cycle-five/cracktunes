@@ -252,6 +252,7 @@ async fn rows_in(db: impl PgExecutor<'_>, list: i32) -> CrackedResult<Vec<(i32, 
                     .ok()
                     .filter(|secs| *secs > 0)
                     .map(Duration::from_secs),
+                at: None,
             };
             (row.id, song)
         })
@@ -537,6 +538,7 @@ mod tests {
             album: None,
             cover: None,
             duration: None,
+            at: None,
         };
         assert!(nothing.query().is_none());
     }

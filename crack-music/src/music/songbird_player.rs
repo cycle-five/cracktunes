@@ -333,6 +333,11 @@ pub async fn play_clip_beside_queue(
     Ok(PlayingTrack::new(Arc::new(clip)))
 }
 
+/// Where the preload mark goes, on the time the track has played.
+fn preload_mark(preload_at: Option<Duration>, start_at: Option<Duration>) -> Option<Duration> {
+    preload_at.map(|at| at.saturating_sub(start_at.unwrap_or_default()))
+}
+
 #[derive(Default)]
 struct Slots {
     current: Option<(Uuid, TrackHandle)>,
@@ -394,6 +399,9 @@ pub struct SongbirdPlayer {
     /// Ids passed to `halt`.
     #[cfg(test)]
     halted: Mutex<Vec<Uuid>>,
+    /// The start seeks sent.
+    #[cfg(test)]
+    sought: Mutex<Vec<(Uuid, Duration)>>,
 }
 
 impl SongbirdPlayer {
@@ -414,6 +422,8 @@ impl SongbirdPlayer {
             handed: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             halted: Mutex::default(),
+            #[cfg(test)]
+            sought: Mutex::default(),
         })
     }
 
@@ -462,6 +472,7 @@ impl SongbirdPlayer {
             warm,
             volume,
             preload_at,
+            start_at,
         } = req;
         let warm_input = warm.and_then(|warm| match warm.take::<Input>() {
             Ok(input) => Some(input),
@@ -516,7 +527,8 @@ impl SongbirdPlayer {
             ),
             Duration::ZERO,
         );
-        if let Some(at) = preload_at {
+        // A delayed event counts the time played, not the place in the song.
+        if let Some(at) = preload_mark(preload_at, start_at) {
             track.events.add_event(
                 EventData::new(
                     Event::Delayed(at),
@@ -560,6 +572,20 @@ impl SongbirdPlayer {
     )]
     fn start(handle: &TrackHandle) -> bool {
         handle.play().is_ok()
+    }
+
+    /// [`Self::start`], at `from`. 🔑 The seek is sent first: the driver takes
+    /// a track's commands in order, and mixes nothing of a track between the
+    /// seek and its place, so nothing from before it is heard. A seek that
+    /// fails ends the track, which the queue answers.
+    fn start_from(&self, id: Uuid, handle: &TrackHandle, from: Option<Duration>) -> bool {
+        if let Some(from) = from {
+            #[cfg(test)]
+            lock_any(&self.sought).push((id, from));
+            tracing::debug!(%id, ?from, "starting part-way");
+            drop(handle.seek(from));
+        }
+        Self::start(handle)
     }
 
     #[expect(
@@ -717,6 +743,7 @@ impl Player for SongbirdPlayer {
     async fn play(&self, req: PlayRequest) {
         let id = req.id;
         let volume = req.volume;
+        let start_at = req.start_at;
         let mut announce_playable = false;
         let mut promoted_flags = None;
         let promoted = {
@@ -740,10 +767,11 @@ impl Player for SongbirdPlayer {
             if let Some(volume) = volume {
                 let _ = handle.set_volume(volume);
             }
-            if announce_playable {
+            // With a place, the driver says `Playable` again once it is there.
+            if announce_playable && start_at.is_none() {
                 self.send(PlayerEvent::Playable(id));
             }
-            if Self::start(&handle) {
+            if self.start_from(id, &handle, start_at) {
                 return;
             }
             // The prepared track died before its turn (it failed to open).
@@ -771,7 +799,7 @@ impl Player for SongbirdPlayer {
                     slots.current_played = Some(played);
                     slots.mark_passed = false;
                 }
-                if !Self::start(&handle) {
+                if !self.start_from(id, &handle, start_at) {
                     self.fail_to_open(id, "the track ended before it could start".to_owned());
                 }
             },
@@ -920,6 +948,7 @@ mod tests {
             warm: None,
             volume: None,
             preload_at: None,
+            start_at: None,
         }
     }
 
@@ -1167,6 +1196,66 @@ mod tests {
         assert!(rx.try_recv().is_err());
         player.play(request(b)).await;
         assert_eq!(rx.try_recv().ok(), Some(PlayerEvent::Playable(b)));
+    }
+
+    #[tokio::test]
+    async fn a_song_with_a_place_is_sought_before_it_plays_built_or_prepared() {
+        let (player, _rx, _call) = player();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let at = Duration::from_secs(60);
+        player
+            .play(PlayRequest {
+                start_at: Some(at),
+                ..request(a)
+            })
+            .await;
+        let next = || PlayRequest {
+            start_at: Some(at),
+            ..request(b)
+        };
+        player.prepare(next()).await;
+        assert_eq!(*lock_any(&player.sought), [(a, at)], "not while it waits");
+        player.play(next()).await;
+        assert_eq!(*lock_any(&player.sought), [(a, at), (b, at)]);
+        assert_eq!(player.tracks_handed_to_the_call(), 2);
+        player.play(request(Uuid::new_v4())).await;
+        assert_eq!(lock_any(&player.sought).len(), 2, "no place, no seek");
+    }
+
+    /// A readied track is not playable at its place until the seek is done,
+    /// which the driver then says.
+    #[tokio::test]
+    async fn a_preloaded_track_with_a_place_is_not_playable_as_it_starts() {
+        let (player, mut rx, _call) = player();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let next = || PlayRequest {
+            start_at: Some(Duration::from_secs(60)),
+            ..request(b)
+        };
+        player.play(request(a)).await;
+        player.prepare(next()).await;
+        let handle = lock(&player.slots).prepared.as_ref().unwrap().1.clone();
+        let playable = PlayableHandler {
+            played: lock(&player.slots).prepared_played.clone().unwrap(),
+            events: player.events.clone(),
+        };
+        let state = TrackState::default();
+        let tracks = [(&state, &handle)];
+        playable.act(&EventContext::Track(&tracks)).await;
+        player.play(next()).await;
+        assert!(rx.try_recv().is_err());
+        playable.act(&EventContext::Track(&tracks)).await;
+        assert_eq!(rx.try_recv().ok(), Some(PlayerEvent::Playable(b)));
+    }
+
+    /// The mark counts the time played, which starts at the place.
+    #[test]
+    fn the_preload_mark_of_a_late_start_comes_sooner() {
+        let s = Duration::from_secs;
+        assert_eq!(preload_mark(Some(s(190)), None), Some(s(190)));
+        assert_eq!(preload_mark(Some(s(190)), Some(s(60))), Some(s(130)));
+        assert_eq!(preload_mark(Some(s(190)), Some(s(195))), Some(s(0)));
+        assert_eq!(preload_mark(None, Some(s(60))), None);
     }
 
     #[tokio::test]

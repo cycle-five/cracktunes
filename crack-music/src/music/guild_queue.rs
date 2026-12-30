@@ -19,11 +19,12 @@ use crate::music::{
     queue::preload_from_metadata,
     turn::Turn,
     view::{
-        BlockView, EndKind, Left, Playback, QueueEntry, QueueView, Requester, SeekOutcome,
+        BlockView, EndKind, Ending, Left, Playback, QueueEntry, QueueView, Requester, SeekOutcome,
         SignalKind, Standing, TrackEnded, TrackGone, TrackSignal, Watch,
     },
     voice::{Voice, Voices},
 };
+use crack_common::failure::FailReason;
 use crack_types::QueryType;
 use dashmap::DashMap;
 use futures::FutureExt;
@@ -44,7 +45,9 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
+mod clock;
 mod lift;
+use clock::Clock;
 pub use lift::{Lifted, PutDown};
 
 /// One entry to add: what readers see, and how to play it.
@@ -344,6 +347,8 @@ struct State {
     playing: Option<Uuid>,
     /// The entry the player holds as next.
     prepared: Option<Uuid>,
+    /// Times the entry in `playing`.
+    clock: Option<Clock>,
     /// The mode in force: `chosen`, or linear while a game owns playback.
     mode: PlayMode,
     /// The mode the guild asked for.
@@ -557,6 +562,8 @@ pub struct GuildQueue {
     voice: Voice,
     cmds: mpsc::UnboundedSender<Cmd>,
     announce: mpsc::UnboundedSender<Announce>,
+    /// Itself, for a task that may outlast the call that started it.
+    me: Weak<GuildQueue>,
 }
 
 impl std::fmt::Debug for GuildQueue {
@@ -575,7 +582,8 @@ impl GuildQueue {
         let (cmds, cmd_rx) = mpsc::unbounded_channel();
         let (announce, announce_rx) = mpsc::unbounded_channel();
         let player = factory(guild, events_tx);
-        let queue = Arc::new(Self {
+        let queue = Arc::new_cyclic(|me| Self {
+            me: me.clone(),
             guild,
             state: Mutex::new(State::default()),
             player: player.clone(),
@@ -774,6 +782,15 @@ impl GuildQueue {
         })
     }
 
+    /// The current entry and how far into its song it is, by the queue's own
+    /// clock: the player is not asked.
+    #[must_use]
+    pub fn position(&self) -> Option<(Uuid, Duration)> {
+        let st = self.st();
+        let clock = st.clock.as_ref().filter(|c| st.playing == Some(c.id))?;
+        Some((clock.id, clock.position(st.looping)))
+    }
+
     // ---- listeners ----
 
     pub fn add_listener(&self, listener: Arc<dyn QueueListener>) {
@@ -970,10 +987,17 @@ impl GuildQueue {
             .entries
             .iter_mut()
             .find(|i| i.entry.id == id && !i.ready())?;
+        // What was found may be too short to hold the place.
+        let start_at = item
+            .entry
+            .start_at
+            .or(new.entry.start_at)
+            .filter(|at| new.entry.duration().is_none_or(|length| *at < length));
         item.entry = QueueEntry {
             id,
             standing: item.entry.standing,
             requester: item.entry.requester,
+            start_at,
             ..new.entry
         };
         item.asked = None;
@@ -1536,6 +1560,14 @@ impl GuildQueue {
         }
         if st.paused != paused {
             st.paused = paused;
+            let (looping, frozen) = (st.looping, st.dropped.is_some());
+            if let Some(clock) = &mut st.clock {
+                if paused {
+                    clock.stop(looping);
+                } else if clock.playable && !frozen {
+                    clock.run();
+                }
+            }
             if paused {
                 // Songbird may not ready a paused track until it is resumed.
                 st.cold_start = None;
@@ -1552,6 +1584,12 @@ impl GuildQueue {
             return false;
         }
         if st.looping != on {
+            // Fold the time run so far the old way.
+            let looping = st.looping;
+            if let Some(clock) = &mut st.clock {
+                let position = clock.position(looping);
+                clock.set(position);
+            }
             st.looping = on;
             self.send(Cmd::Looping(on));
         }
@@ -1575,13 +1613,18 @@ impl GuildQueue {
     ) -> SeekOutcome {
         let (tx, rx) = oneshot::channel();
         {
-            let st = self.st();
+            let mut st = self.st();
             if st
                 .entries
                 .front()
                 .is_none_or(|i| i.entry.id != id || !i.ready())
             {
                 return SeekOutcome::Failed;
+            }
+            // Past its start, a seek that fails is the asker's, not the
+            // start's.
+            if let Some(clock) = st.clock.as_mut().filter(|c| c.playable) {
+                clock.starting = false;
             }
             self.send(Cmd::Barrier(tx));
         }
@@ -1591,19 +1634,41 @@ impl GuildQueue {
             if rx.await.is_err() {
                 return SeekOutcome::Failed;
             }
-            match self.player.seek(id, to).await {
-                Ok(()) => SeekOutcome::Done,
-                Err(error) => {
-                    tracing::warn!(%id, %error, "the player could not seek");
-                    SeekOutcome::Failed
-                },
-            }
+            // Its own task: a seek that confirms after `limit` still moves
+            // the clock.
+            let (player, queue) = (self.player.clone(), self.me.clone());
+            let seek = tokio::spawn(async move {
+                match player.seek(id, to).await {
+                    Ok(()) => {
+                        if let Some(queue) = queue.upgrade() {
+                            queue.sought(id, to);
+                        }
+                        SeekOutcome::Done
+                    },
+                    Err(error) => {
+                        tracing::warn!(%id, %error, "the player could not seek");
+                        SeekOutcome::Failed
+                    },
+                }
+            });
+            seek.await.unwrap_or(SeekOutcome::Failed)
         };
         match limit {
             Some(limit) => tokio::time::timeout(limit, run)
                 .await
                 .unwrap_or(SeekOutcome::TimedOut),
             None => run.await,
+        }
+    }
+
+    /// The player moved `id` to `to`.
+    fn sought(&self, id: Uuid, to: Duration) {
+        let mut st = self.st();
+        if st.dropped.is_some() || st.playing != Some(id) {
+            return;
+        }
+        if let Some(clock) = st.clock.as_mut().filter(|c| c.id == id) {
+            clock.set(to);
         }
     }
 
@@ -1655,6 +1720,7 @@ impl GuildQueue {
             warm: item.warm.take(),
             volume,
             preload_at: preload_from_metadata(item.entry.meta.as_ref()),
+            start_at: item.entry.start_at,
         })
     }
 
@@ -1701,6 +1767,11 @@ impl GuildQueue {
             st.playing = current;
             st.paused = false;
             st.looping = false;
+            st.clock = st
+                .entries
+                .front()
+                .filter(|_| current.is_some())
+                .map(|front| Clock::new(&front.entry));
             // Playback stopped into loading entries: the end is owed if
             // they are all lost.
             if stopped && !st.entries.is_empty() {
@@ -1765,6 +1836,10 @@ impl GuildQueue {
         }
         match event {
             PlayerEvent::Ended(id, ending) => {
+                if Self::starts_over(&st, id, &ending) {
+                    self.start_over(&mut st);
+                    return;
+                }
                 // A failed track's wait goes on: `reconcile` hands it over.
                 if !matches!(ending.kind, EndKind::Failed { .. })
                     && st.cold_start.is_some_and(|(started, ..)| started == id)
@@ -1816,11 +1891,66 @@ impl GuildQueue {
                     st.cold_start = None;
                     crack_metrics::first_audio(since, at.elapsed());
                 }
+                Self::started(&mut st, id);
                 self.signal(&st, id, TrackSignal::Playable);
             },
             PlayerEvent::Errored(id, ending) => {
-                self.signal(&st, id, TrackSignal::Errored(ending));
+                // Nobody hears of a failure that is about to be retried.
+                if !Self::starts_over(&st, id, &ending) {
+                    self.signal(&st, id, TrackSignal::Errored(ending));
+                }
             },
+        }
+    }
+
+    /// `id` is ready: its clock runs, and its place has been used.
+    fn started(st: &mut State, id: Uuid) {
+        if st.playing != Some(id) {
+            return;
+        }
+        let paused = st.paused;
+        if let Some(clock) = st.clock.as_mut().filter(|c| c.id == id) {
+            clock.playable = true;
+            if !paused {
+                clock.run();
+            }
+        }
+        if let Some(front) = st.entries.front_mut() {
+            front.entry.start_at = None;
+        }
+    }
+
+    /// Whether `id`, ending so, is to be played again from the top: it is the
+    /// current entry, was to start at a place, and never got there.
+    fn starts_over(st: &State, id: Uuid, ending: &Ending) -> bool {
+        let EndKind::Failed { reason, .. } = &ending.kind else {
+            return false;
+        };
+        // A track readied ahead may say `Playable` before its seek is done.
+        st.playing == Some(id)
+            && st.clock.as_ref().is_some_and(|c| {
+                c.id == id && c.starting && (!c.playable || *reason == FailReason::Seek)
+            })
+    }
+
+    /// Play the current entry again, from the top, as the same entry.
+    fn start_over(&self, st: &mut State) {
+        let (volume, paused, looping) = (st.volume, st.paused, st.looping);
+        let Some(front) = st.entries.front_mut() else {
+            return;
+        };
+        front.entry.start_at = None;
+        let clock = Clock::new(&front.entry);
+        let request = Self::request(front.entry.id, front, volume);
+        st.clock = Some(clock);
+        if let Some(request) = request {
+            self.send(Cmd::Play(request));
+            if paused {
+                self.send(Cmd::Pause);
+            }
+            if looping {
+                self.send(Cmd::Looping(true));
+            }
         }
     }
 
@@ -2097,7 +2227,8 @@ impl Queues {
 mod tests {
     use super::*;
     use crate::music::player::{FakeCall, FakePlayer};
-    use crate::music::view::Ending;
+    use crate::music::{audit::BotReason, view::Ending};
+    use crack_common::failure::FailReason;
     use serenity::async_trait;
     use songbird::input::AuxMetadata;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2229,6 +2360,7 @@ mod tests {
                     warm: false,
                     volume: None,
                     preload_at: Some(SECS(190)),
+                    start_at: None,
                 },
                 FakeCall::Prepare { id: v[1] },
             ]
@@ -4684,5 +4816,349 @@ mod tests {
             q.settled().await;
         });
         assert_eq!(first_audio(&c, "play"), 0);
+    }
+
+    // ---- the clock, and a place to start ----
+
+    fn entry_at(title: &str, at: u64) -> NewEntry {
+        let mut new = entry(title);
+        new.entry.start_at = Some(SECS(at));
+        new
+    }
+
+    fn push_at(q: &GuildQueue, title: &str, at: u64) -> Uuid {
+        let new = vec![entry_at(title, at)];
+        q.push_back(NewBlock::of(&new), new).1[0].id
+    }
+
+    /// Every `Play`: the id and where it was to start.
+    fn starts(fake: &FakePlayer) -> Vec<(Uuid, Option<Duration>)> {
+        fake.calls()
+            .iter()
+            .filter_map(|c| match c {
+                FakeCall::Play { id, start_at, .. } => Some((*id, *start_at)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn at(q: &GuildQueue) -> u64 {
+        q.position().expect("something is current").1.as_secs()
+    }
+
+    async fn pass(q: &GuildQueue, secs: u64) {
+        q.settled().await;
+        tokio::time::advance(SECS(secs)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_clock_runs_from_playable_and_stops_while_paused() {
+        let (q, fake) = queue();
+        assert_eq!(q.position(), None);
+        let id = push(&q, &["a"])[0];
+        pass(&q, 30).await;
+        assert_eq!(q.position(), Some((id, SECS(0))), "not playable yet");
+        fake.playable(id);
+        pass(&q, 40).await;
+        assert_eq!(at(&q), 40);
+        assert!(q.set_paused(true));
+        pass(&q, 3600).await;
+        assert_eq!(at(&q), 40);
+        // A player says `Playable` again after some seeks: still paused.
+        fake.playable(id);
+        pass(&q, 10).await;
+        assert_eq!(at(&q), 40);
+        assert!(q.set_paused(false));
+        pass(&q, 5).await;
+        fake.playable(id);
+        pass(&q, 5).await;
+        assert_eq!(at(&q), 50);
+        pass(&q, 1000).await;
+        assert_eq!(at(&q), 200, "never past the end");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_resume_before_playable_does_not_start_the_clock() {
+        let (q, fake) = queue();
+        let id = push(&q, &["a"])[0];
+        assert!(q.set_paused(true));
+        assert!(q.set_paused(false));
+        pass(&q, 20).await;
+        assert_eq!(at(&q), 0);
+        fake.playable(id);
+        pass(&q, 2).await;
+        assert_eq!(at(&q), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_clock_is_set_by_a_seek_that_succeeded() {
+        let (q, fake) = queue();
+        let id = push(&q, &["a"])[0];
+        fake.playable(id);
+        pass(&q, 10).await;
+        assert_eq!(q.seek(id, SECS(90), None).await, SeekOutcome::Done);
+        pass(&q, 5).await;
+        assert_eq!(at(&q), 95);
+        fake.set_seek_result(Err(TrackGone("no".into())));
+        assert_eq!(q.seek(id, SECS(10), None).await, SeekOutcome::Failed);
+        assert_eq!(at(&q), 95);
+        fake.set_seek_result(Ok(()));
+        assert!(q.set_paused(true));
+        assert_eq!(q.seek(id, SECS(20), None).await, SeekOutcome::Done);
+        pass(&q, 7).await;
+        assert_eq!(at(&q), 20);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_clock_wraps_on_repeat() {
+        let (q, fake) = queue();
+        let id = push(&q, &["a"])[0];
+        fake.playable(id);
+        q.settled().await;
+        assert!(q.set_looping(true));
+        pass(&q, 450).await;
+        assert_eq!(at(&q), 50);
+        assert!(q.set_looping(false));
+        pass(&q, 10).await;
+        assert_eq!(at(&q), 60);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_frozen_list_stops_its_clock_for_good() {
+        let (q, fake) = queue();
+        let id = push(&q, &["a"])[0];
+        fake.playable(id);
+        pass(&q, 25).await;
+        let _ = q.freeze(&Actor::bot(BotReason::Autopause), None);
+        pass(&q, 60).await;
+        assert_eq!(q.position(), Some((id, SECS(25))));
+        q.set_paused(true);
+        q.set_paused(false);
+        fake.playable(id);
+        let _ = q.seek(id, SECS(100), None).await;
+        pass(&q, 60).await;
+        assert_eq!(q.position(), Some((id, SECS(25))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_song_starts_at_its_place_first_or_after_its_turn() {
+        let (q, fake) = queue();
+        let a = push_at(&q, "a", 60);
+        let b = push_at(&q, "b", 80);
+        q.settled().await;
+        assert_eq!(starts(&fake), [(a, Some(SECS(60)))]);
+        assert!(fake.calls().contains(&FakeCall::Prepare { id: b }));
+        assert_eq!(q.position(), Some((a, SECS(60))));
+        fake.playable(a);
+        pass(&q, 5).await;
+        assert_eq!(at(&q), 65);
+        assert_eq!(
+            q.current().expect("a").start_at,
+            None,
+            "it has started there"
+        );
+        fake.finish(a, SECS(5));
+        q.settled().await;
+        assert_eq!(starts(&fake).last(), Some(&(b, Some(SECS(80)))));
+        assert_eq!(q.position(), Some((b, SECS(80))));
+    }
+
+    #[tokio::test]
+    async fn a_filled_place_keeps_where_it_was() {
+        let (q, fake) = queue();
+        let held = |q: &Arc<GuildQueue>| {
+            let r = q.reserve(user(1), "x".into(), Place::Back);
+            let mut st = q.st();
+            let item = st.entries.iter_mut().find(|i| i.entry.id == r.id());
+            item.expect("held").entry.start_at = Some(SECS(70));
+            drop(st);
+            r
+        };
+        let first = held(&q);
+        let filled = q.fill(first.id(), entry("x")).expect("filled");
+        assert_eq!(filled.start_at, Some(SECS(70)));
+        let second = held(&q);
+        q.fill(second.id(), entry("y")).expect("filled");
+        q.settled().await;
+        fake.finish(first.id(), SECS(1));
+        q.settled().await;
+        assert_eq!(
+            starts(&fake),
+            [(first.id(), Some(SECS(70))), (second.id(), Some(SECS(70)))]
+        );
+        // What was found is shorter than the place: from the top.
+        let third = held(&q);
+        let mut short = entry("z");
+        short.entry.meta.as_mut().expect("meta").duration = Some(SECS(70));
+        let filled = q.fill(third.id(), short).expect("filled");
+        assert_eq!(filled.start_at, None);
+    }
+
+    /// A song told to start at 60 s, with a listener and a watcher.
+    async fn placed() -> (
+        Arc<GuildQueue>,
+        Arc<FakePlayer>,
+        Arc<Heard>,
+        Arc<Signals>,
+        Uuid,
+    ) {
+        let (q, fake) = queue();
+        let heard = Arc::new(Heard::default());
+        q.add_listener(heard.clone());
+        let a = push_at(&q, "a", 60);
+        let signals = Signals::new(Watch::Keep);
+        q.watch(
+            a,
+            &[SignalKind::Errored, SignalKind::Ended],
+            signals.clone(),
+        )
+        .expect("queued");
+        q.settled().await;
+        (q, fake, heard, signals, a)
+    }
+
+    fn fail_seek(fake: &FakePlayer, id: Uuid) {
+        let ending = Ending {
+            play_time: Duration::ZERO,
+            position: Duration::ZERO,
+            kind: EndKind::Failed {
+                reason: FailReason::Seek,
+                error: "cannot seek".into(),
+            },
+        };
+        fake.emit(PlayerEvent::Errored(id, ending.clone()));
+        fake.emit(PlayerEvent::Ended(id, ending));
+    }
+
+    #[tokio::test]
+    async fn a_start_that_fails_is_played_once_from_the_top() {
+        // Before it was playable; and a seek that failed after it was.
+        for (playable, seek) in [(false, false), (false, true), (true, true)] {
+            let (q, fake, heard, signals, a) = placed().await;
+            let b = push(&q, &["b"])[0];
+            if playable {
+                fake.playable(a);
+            }
+            if seek {
+                fail_seek(&fake, a);
+            } else {
+                fake.fail(a, "403");
+            }
+            q.settled().await;
+            assert_eq!(starts(&fake), [(a, Some(SECS(60))), (a, None)]);
+            assert_eq!(ids(&q), [a, b]);
+            assert_eq!(q.position(), Some((a, SECS(0))));
+            assert!(heard.ended().is_empty(), "{:?}", heard.ended());
+            assert!(signals.heard().is_empty(), "{:?}", signals.heard());
+            // The second failure is the song's.
+            fake.fail(a, "403 again");
+            q.settled().await;
+            assert_eq!(heard.ids(), [a]);
+            assert_eq!(signals.heard().len(), 2);
+            assert_eq!(q.current().map(|e| e.id), Some(b));
+            assert_eq!(starts(&fake).len(), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn starting_over_keeps_the_pause_and_the_repeat() {
+        let (q, fake, _heard, _signals, a) = placed().await;
+        assert!(q.set_paused(true));
+        assert!(q.set_looping(true));
+        q.settled().await;
+        fake.clear_calls();
+        fake.fail(a, "403");
+        q.settled().await;
+        let calls = fake.calls();
+        assert!(
+            matches!(
+                calls.as_slice(),
+                [
+                    FakeCall::Play { start_at: None, .. },
+                    FakeCall::Pause,
+                    FakeCall::Looping(true)
+                ]
+            ),
+            "{calls:?}"
+        );
+        assert!(q.paused() && q.looping());
+    }
+
+    #[tokio::test]
+    async fn a_song_that_breaks_off_after_it_started_is_not_played_again() {
+        let (q, fake, heard, _signals, a) = placed().await;
+        fake.playable(a);
+        let ending = Ending {
+            play_time: SECS(9),
+            position: SECS(69),
+            kind: EndKind::Failed {
+                reason: FailReason::BrokeOff,
+                error: "reset".into(),
+            },
+        };
+        fake.emit(PlayerEvent::Ended(a, ending));
+        q.settled().await;
+        assert_eq!(heard.ids(), [a]);
+        assert!(q.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_seek_somebody_asked_for_fails_as_it_always_did() {
+        let (q, fake, heard, _signals, a) = placed().await;
+        fake.playable(a);
+        q.settled().await;
+        fake.set_seek_result(Err(TrackGone("no".into())));
+        let _ = q.seek(a, SECS(90), None).await;
+        fail_seek(&fake, a);
+        q.settled().await;
+        assert_eq!(heard.ids(), [a]);
+        assert_eq!(starts(&fake).len(), 1);
+    }
+
+    /// A player whose seek confirms twenty seconds late.
+    struct LateSeek(Arc<FakePlayer>);
+
+    #[async_trait]
+    impl Player for LateSeek {
+        async fn play(&self, req: PlayRequest) {
+            self.0.play(req).await;
+        }
+        async fn prepare(&self, _req: PlayRequest) {}
+        async fn forget_prepared(&self) {}
+        async fn stop(&self, _id: Uuid) {}
+        async fn pause(&self) {}
+        async fn resume(&self) {}
+        async fn set_volume(&self, _volume: f32) {}
+        async fn set_looping(&self, _on: bool) {}
+        async fn seek(&self, _id: Uuid, _to: Duration) -> Result<(), TrackGone> {
+            tokio::time::sleep(SECS(20)).await;
+            Ok(())
+        }
+        async fn progress(&self, _id: Uuid) -> Option<Progress> {
+            None
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_seek_that_confirms_late_still_moves_the_clock() {
+        let made: Arc<Mutex<Option<Arc<FakePlayer>>>> = Arc::default();
+        let keep = made.clone();
+        let factory: PlayerFactory = Arc::new(move |_, events| {
+            let fake = FakePlayer::new(events);
+            *keep.lock().unwrap() = Some(fake.clone());
+            Arc::new(LateSeek(fake))
+        });
+        let q = GuildQueue::new(G, Voices::offline().of(G), &factory);
+        let fake = made.lock().unwrap().clone().expect("made");
+        let id = push(&q, &["a"])[0];
+        fake.playable(id);
+        q.settled().await;
+        assert_eq!(
+            q.seek(id, SECS(90), Some(SECS(10))).await,
+            SeekOutcome::TimedOut
+        );
+        tokio::time::sleep(SECS(15)).await;
+        // It confirmed at 20 s, five seconds ago.
+        assert_eq!(at(&q), 95);
     }
 }

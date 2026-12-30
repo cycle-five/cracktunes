@@ -22,6 +22,9 @@ pub struct SavedSong {
     pub(crate) album: Option<String>,
     pub(crate) cover: Option<String>,
     pub(crate) duration: Option<Duration>,
+    /// Where in the song to start it; `None`: from the top.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) at: Option<Duration>,
 }
 
 impl SavedSong {
@@ -39,6 +42,7 @@ impl SavedSong {
             album: meta.album,
             cover: meta.thumbnail,
             duration: meta.duration,
+            at: None,
         }
     }
 
@@ -82,6 +86,7 @@ impl SavedSong {
             album: meta.album.clone(),
             cover: meta.thumbnail.clone(),
             duration: meta.duration,
+            at: None,
         })
     }
 
@@ -195,6 +200,20 @@ mod tests {
             duration: Some(Duration::from_secs(238)),
             ..AuxMetadata::default()
         }
+    }
+
+    #[test]
+    fn a_song_is_read_with_or_without_its_place() {
+        let old: SavedSong = serde_json::from_str(r#"{"title":"Creep"}"#).expect("an old row");
+        assert_eq!(old.at, None);
+        let kept = serde_json::to_string(&old).expect("written");
+        assert!(!kept.contains("\"at\""), "{kept}");
+        let new = SavedSong {
+            at: Some(Duration::from_secs(61)),
+            ..old
+        };
+        let text = serde_json::to_string(&new).expect("written");
+        assert_eq!(serde_json::from_str::<SavedSong>(&text).expect("read"), new);
     }
 
     #[test]

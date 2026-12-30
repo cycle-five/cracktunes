@@ -28,6 +28,7 @@ use crate::music::queue::{self, enqueue_saved_runs, SavedRun};
 use crate::music::PlaybackOwner;
 use crate::Data;
 use crack_music::music::homecoming::{self, Goes, Was};
+use crack_music::music::pick_up::{resume_point, PickUp};
 use crack_music::music::shelf::{InSlot, Slots};
 use crack_music::music::turn::Turn;
 use crack_music::music::view::{BlockView, Playback, QueueEntry, Requester, SeekOutcome, Standing};
@@ -268,8 +269,6 @@ const LEASE_WAIT: Duration = Duration::from_secs(1);
 const RESUME_LEASE_WAIT: Duration = Duration::from_secs(10);
 
 pub const QUEUE_RESUME_WINDOW_SECS: i64 = 300;
-pub const QUEUE_RESUME_MIN_SEEK: Duration = Duration::from_secs(5);
-pub const QUEUE_RESUME_REWIND: Duration = Duration::from_secs(3);
 
 /// What to do with a claimed snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -440,8 +439,7 @@ where
         let position = Duration::from_millis(snapshot.position_ms.max(0) as u64);
         if let Some(entry) = current.entries.first() {
             let id = entry.id;
-            if position >= QUEUE_RESUME_MIN_SEEK {
-                let to = position.saturating_sub(QUEUE_RESUME_REWIND);
+            if let PickUp::At(to) = resume_point(position, entry.duration()) {
                 if seek(id, to).await == SeekOutcome::Failed {
                     tracing::warn!("queue: resuming at {to:?} failed; playing from the top");
                     // songbird may not have removed it yet; either way, it goes.
@@ -1172,6 +1170,25 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(*asked.lock().unwrap(), Some(Duration::from_millis(2_000)));
+    }
+
+    /// A live stream has no length, and a song with seconds left no place.
+    #[tokio::test]
+    async fn no_seek_without_a_length_or_with_seconds_left() {
+        for (length, position_ms) in [(None, 61_000), (Some(200), 195_000)] {
+            let (data, _rx) = data_with_audit();
+            let mut snapshot = snap(position_ms, false, false, false);
+            snapshot.tracks[0].duration_secs = length;
+            let asked = std::sync::Mutex::new(false);
+            restore(&data, GUILD, &snapshot, |_, _| {
+                *asked.lock().unwrap() = true;
+                async { SeekOutcome::Done }
+            })
+            .await
+            .unwrap();
+            assert!(!*asked.lock().unwrap(), "{length:?}");
+            assert_eq!(now_queued(&data).await.len(), 3);
+        }
     }
 
     /// Review Focus 3: songbird removes a track whose seek failed; the restore

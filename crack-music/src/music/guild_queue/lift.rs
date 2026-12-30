@@ -46,8 +46,10 @@ impl Item {
 
     /// What of the entry would last.
     fn kept(&self) -> Option<SavedSong> {
+        let at = self.entry.start_at;
         if !self.ready() {
-            return self.asked.as_ref().and_then(SavedSong::of_asked);
+            let song = self.asked.as_ref().and_then(SavedSong::of_asked);
+            return song.map(|song| SavedSong { at, ..song });
         }
         let mut meta = self.entry.meta.clone().unwrap_or_default();
         if meta.source_url.is_none() {
@@ -55,7 +57,7 @@ impl Item {
                 meta.source_url = Some(link.clone());
             }
         }
-        SavedSong::from_playing(&meta)
+        SavedSong::from_playing(&meta).map(|song| SavedSong { at, ..song })
     }
 }
 
@@ -146,6 +148,10 @@ impl GuildQueue {
     /// later finds the list frozen.
     pub(super) fn freeze(&self, by: &Actor, room: Option<ChannelId>) -> Vec<UserId> {
         let mut st = self.st();
+        let looping = st.looping;
+        if let Some(clock) = &mut st.clock {
+            clock.stop(looping);
+        }
         st.dropped = Some(Dropped {
             by: by.clone(),
             room,
@@ -341,7 +347,10 @@ impl GuildQueue {
         };
         let mut put = PutDown::default();
         let mut items = Vec::with_capacity(songs.len());
-        for query in songs.iter().filter_map(SavedSong::query) {
+        let asked = songs
+            .iter()
+            .filter_map(|song| Some((song.query()?, song.at)));
+        for (query, at) in asked {
             let ready = match &query {
                 QueryType::NewYoutubeDl((_, meta)) => {
                     meta.source_url.clone().map(|link| (link, meta.clone()))
@@ -349,7 +358,9 @@ impl GuildQueue {
                 _ => None,
             };
             if let Some((link, meta)) = ready {
-                let new = new_track(PlaySource::url(link), Some(meta), user).into_new_entry();
+                let mut new = new_track(PlaySource::url(link), Some(meta), user).into_new_entry();
+                new.entry.start_at =
+                    at.filter(|at| new.entry.duration().is_none_or(|length| *at < length));
                 put.ready += 1;
                 items.push(Item {
                     entry: new.entry,
@@ -361,7 +372,8 @@ impl GuildQueue {
                     moved: None,
                 });
             } else {
-                let item = Item::pending(held_of(&query), block, requester);
+                let mut item = Item::pending(held_of(&query), block, requester);
+                item.entry.start_at = at;
                 let place = Reservation {
                     queue: self.clone(),
                     id: item.entry.id,
@@ -1096,5 +1108,28 @@ mod tests {
         assert_eq!(titles(&data)[0], "a1");
         queue::force_skip_top_track(&g).await.unwrap();
         assert!(!titles(&data).contains(&"a1".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn a_songs_place_goes_down_with_it_and_comes_up_again() {
+        let (data, _rx) = server(PlayMode::Linear);
+        let g = guard(&data).await;
+        add(&g, BOB, "playing").await;
+        let at = Some(std::time::Duration::from_secs(70));
+        let song = |link: Option<String>, title: &str| SavedSong {
+            link,
+            title: Some(title.to_owned()),
+            at,
+            ..SavedSong::default()
+        };
+        let songs = [song(Some(link("ready")), "ready"), song(None, "words")];
+        let turn = turn(Requester::User(ANN));
+        let put = queue::put_down(&g, &turn, "l", &songs).await;
+        assert_eq!((put.ready, put.loading.len()), (1, 1));
+        let places: Vec<_> = entries(&data).iter().map(|e| e.start_at).collect();
+        assert_eq!(places, [None, at, at]);
+        let lifted = queue::lift(&g, ANN).await;
+        let places: Vec<_> = lifted.songs.iter().map(|s| s.at).collect();
+        assert_eq!(places, [at, at]);
     }
 }

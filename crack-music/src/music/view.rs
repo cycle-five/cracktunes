@@ -63,6 +63,9 @@ pub struct QueueEntry {
     /// be the wrong one. `None`: the video itself was asked for.
     pub matched: Option<Matched>,
     pub standing: Standing,
+    /// Where in the song to start it; `None`: from the top. `None` again once
+    /// it has started there.
+    pub start_at: Option<Duration>,
 }
 
 impl QueueEntry {
@@ -76,6 +79,7 @@ impl QueueEntry {
             requester,
             pending: false,
             matched: None,
+            start_at: None,
             standing: match requester {
                 Some(Requester::User(_)) => Standing::Own,
                 Some(Requester::Auto) | None => Standing::House,

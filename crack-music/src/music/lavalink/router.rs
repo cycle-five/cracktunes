@@ -58,10 +58,12 @@ enum Backend {
 }
 
 /// A track the router has sent somewhere.
+#[derive(Clone)]
 struct Routed {
     backend: Backend,
     link: PlayLink,
     volume: Option<f32>,
+    start_at: Option<Duration>,
 }
 
 #[derive(Default)]
@@ -200,7 +202,7 @@ impl RoutedPlayer {
     /// The link to retry `id` on Lavalink with, if its failure allows it:
     /// songbird could not start the current track (it never played), the
     /// track is not a Discord attachment, and it has not been retried.
-    fn retry_link(&self, id: Uuid, ending: &Ending) -> Option<(PlayLink, Option<f32>)> {
+    fn retry_link(&self, id: Uuid, ending: &Ending) -> Option<Routed> {
         let EndKind::Failed { reason, .. } = &ending.kind else {
             return None;
         };
@@ -215,7 +217,7 @@ impl RoutedPlayer {
             && !st.started.contains(&id)
             && !st.retried.contains(&id)
             && !matches!(track.link, PlayLink::Direct(_));
-        retriable.then(|| (track.link.clone(), track.volume))
+        retriable.then(|| track.clone())
     }
 
     async fn on_songbird(&self, event: PlayerEvent) {
@@ -228,8 +230,8 @@ impl RoutedPlayer {
                 }
             },
             PlayerEvent::Ended(id, ending) => {
-                if let Some((link, volume)) = self.retry_link(id, &ending) {
-                    self.retry(id, link, volume).await;
+                if let Some(track) = self.retry_link(id, &ending) {
+                    self.retry(id, track).await;
                     return;
                 }
                 let held = self.st().held.remove(&id);
@@ -247,7 +249,7 @@ impl RoutedPlayer {
     }
 
     /// Play `id` again on Lavalink: songbird could not start it.
-    async fn retry(&self, id: Uuid, link: PlayLink, volume: Option<f32>) {
+    async fn retry(&self, id: Uuid, track: Routed) {
         tracing::info!(%id, "songbird could not start the track; trying it on Lavalink");
         {
             let mut st = self.st();
@@ -262,10 +264,11 @@ impl RoutedPlayer {
         self.lavalink
             .play(PlayRequest {
                 id,
-                link,
+                link: track.link,
                 warm: None,
-                volume,
+                volume: track.volume,
                 preload_at: None,
+                start_at: track.start_at,
             })
             .await;
     }
@@ -284,6 +287,7 @@ impl Player for RoutedPlayer {
                     backend,
                     link: req.link.clone(),
                     volume: req.volume,
+                    start_at: req.start_at,
                 },
             );
             st.current = Some(req.id);
@@ -313,6 +317,7 @@ impl Player for RoutedPlayer {
                 backend,
                 link: req.link.clone(),
                 volume: req.volume,
+                start_at: req.start_at,
             },
         );
         match backend {
@@ -514,6 +519,7 @@ mod tests {
             warm: None,
             volume: Some(0.8),
             preload_at: None,
+            start_at: None,
         }
     }
 
@@ -805,5 +811,39 @@ mod tests {
             .seek(Uuid::new_v4(), Duration::ZERO)
             .await
             .is_err());
+    }
+
+    fn starts(player: &FakePlayer) -> Vec<Option<Duration>> {
+        player
+            .calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                FakeCall::Play { start_at, .. } => Some(start_at),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn whoever_plays_is_told_where_to_start() {
+        let at = Some(Duration::from_secs(60));
+        let started = |id, link| PlayRequest {
+            start_at: at,
+            ..request(id, link)
+        };
+        // songbird cannot start it, so Lavalink takes over.
+        let mut r = rig(Route::Fallback, true);
+        let id = Uuid::new_v4();
+        r.router.play(started(id, PlayLink::Url(YT.into()))).await;
+        r.songbird.fail(id, GATE);
+        drain(&mut r).await;
+        assert_eq!(starts(&r.songbird), [at]);
+        assert_eq!(starts(&r.lavalink.inner), [at]);
+        // The node's own link, with no node: songbird takes over.
+        let r = rig(Route::Fallback, false);
+        r.router
+            .play(started(Uuid::new_v4(), PlayLink::Lavalink(YT.into())))
+            .await;
+        assert_eq!(starts(&r.songbird), [at]);
     }
 }

@@ -18,6 +18,7 @@ pub mod moves;
 pub mod ops;
 pub mod pace;
 pub mod perms;
+pub mod pick_up;
 pub mod play_order;
 pub mod player;
 pub mod playing;
