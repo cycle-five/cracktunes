@@ -18,10 +18,13 @@ checks both.
   no song brings it to the server you're in, and `/play` with a song brings it
   too and adds the song at the end. By default the server you left keeps playing
   a copy of those songs; `queue_sticky = "off"` (`QUEUE_STICKY`) takes them with
-  you instead. Uploaded files and paid plays stay where they are. Needs a
-  database.
+  you instead. Uploaded files and paid plays stay where they are. `/play` on
+  its own also gets a paused room playing, and with nothing to bring it says so
+  without joining. Needs a database.
 - **`/myqueue`**: `show`, `new`, `save`, `here`, `switch`, `rename`, `remove` and
-  `clear`. You have two queues, and only you see the replies.
+  `clear`. You have two queues, and only you see the replies. `save` and `switch`
+  say when a copy keeps playing, and `clear` also removes your copy from the
+  server you run it in.
 - `/auditlog` has four more kinds of change to filter by: Lift (someone's
   waiting songs taken out of the queue), Image (a copy of them left in the
   server), End image (that copy removed) and Put down (songs put into a queue).

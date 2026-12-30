@@ -390,6 +390,8 @@ pub const MYQUEUE_NONE: &str = "You have no queue yet. `/play` with a song start
 pub const MYQUEUE_MADE: &str = "Made a new queue. `/play` with a song adds to it.";
 pub const MYQUEUE_SAVE_FIRST: &str = "Your queue is playing. Use `/myqueue save` first.";
 pub const MYQUEUE_ALREADY_SAVED: &str = "Your queue is already saved.";
+/// Said when a save left the songs playing as a copy.
+pub const MYQUEUE_COPY_PLAYS: &str = "A copy keeps playing there.";
 pub const MYQUEUE_NOTHING_TO_SAVE: &str = "There was nothing left to save.";
 pub const MYQUEUE_ALREADY_CURRENT: &str = "That's already your current queue.";
 pub const MYQUEUE_BAD_NAME: &str = "A queue's name has 1 to 100 characters.";

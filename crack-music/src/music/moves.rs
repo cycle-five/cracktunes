@@ -30,6 +30,8 @@ pub struct Moved {
     pub songs: usize,
     /// How many of the owner's own could not be brought and did not come.
     pub stayed: usize,
+    /// Whether a copy of the songs was left in the server, as an image.
+    pub copied: bool,
 }
 
 /// What [`move_to`] did.
@@ -103,7 +105,11 @@ pub(crate) async fn park_from_server_as(
     // The bot may have left while the lease was waited for: the songs are then
     // in the list it left, and this lease is on an empty one.
     if let Some(songs) = door::take_left(data, slot) {
-        return Ok(Moved { songs, stayed: 0 });
+        return Ok(Moved {
+            songs,
+            stayed: 0,
+            copied: false,
+        });
     }
     let taken = match image {
         None => queue::lift_in(&guard, room, owner),
@@ -115,6 +121,7 @@ pub(crate) async fn park_from_server_as(
     Ok(Moved {
         songs,
         stayed: taken.stayed,
+        copied: image.is_some() && songs > 0,
     })
 }
 

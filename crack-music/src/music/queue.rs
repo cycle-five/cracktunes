@@ -550,6 +550,27 @@ pub(crate) fn end_image_in(
     moved: bool,
 ) -> usize {
     let gone = guard.queue().end_image(owner, moved);
+    record_image_end(guard, room, owner, &gone);
+    gone.len()
+}
+
+/// [`end_image_in`] for an image nobody locked: a locked one stays.
+pub(crate) fn end_loose_image_in(
+    guard: &QueueGuard,
+    room: Option<ChannelId>,
+    owner: UserId,
+) -> usize {
+    let gone = guard.queue().end_loose_image(owner);
+    record_image_end(guard, room, owner, &gone);
+    gone.len()
+}
+
+fn record_image_end(
+    guard: &QueueGuard,
+    room: Option<ChannelId>,
+    owner: UserId,
+    gone: &[QueueEntry],
+) {
     if !gone.is_empty() {
         guard.record_in(
             room,
@@ -559,7 +580,6 @@ pub(crate) fn end_image_in(
             },
         );
     }
-    gone.len()
 }
 
 /// Queue `songs` at the back on `turn`, in one block labelled `label`.

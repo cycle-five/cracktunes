@@ -101,6 +101,16 @@ fn play_takes_its_query_or_nothing_and_playnext_needs_one() {
     assert!(option("playnext").0);
 }
 
+#[test]
+fn saving_is_described_as_keeping_a_queue_to_bring_back() {
+    let command = myqueue();
+    let save = command.subcommands.iter().find(|c| c.name == "save");
+    assert_eq!(
+        save.and_then(|c| c.description.as_deref()),
+        Some("Save your queue, to bring it back anywhere.")
+    );
+}
+
 #[tokio::test]
 async fn replies_are_sent_privately() {
     let replies = FakeReplies::default();
@@ -235,9 +245,26 @@ fn a_new_queue_says_what_it_cost() {
 #[test]
 fn saving_says_how_many_songs_and_uploads() {
     let now = |songs, stayed| Saved::Now {
-        moved: Moved { songs, stayed },
+        moved: Moved {
+            songs,
+            stayed,
+            copied: false,
+        },
         from: HERE,
     };
+    let copied = Saved::Now {
+        moved: Moved {
+            songs: 2,
+            stayed: 1,
+            copied: true,
+        },
+        from: HERE,
+    };
+    assert_eq!(
+        saved_reply(copied),
+        "Saved your queue (2 songs).\nA copy keeps playing there.\n\
+         1 uploaded file stayed behind."
+    );
     for (saved, reply) in [
         (now(3, 0), "Saved your queue (3 songs)."),
         (
@@ -269,6 +296,7 @@ fn switching_says_what_is_current_and_what_was_saved() {
     let moved = Moved {
         songs: 1,
         stayed: 0,
+        copied: false,
     };
     assert_eq!(
         switched_reply(&to(Some((moved, HERE)))),
@@ -277,10 +305,20 @@ fn switching_says_what_is_current_and_what_was_saved() {
     let moved = Moved {
         songs: 0,
         stayed: 1,
+        copied: false,
     };
     assert_eq!(
         switched_reply(&to(Some((moved, HERE)))),
         format!("{switched}\n1 uploaded file stayed behind.")
+    );
+    let moved = Moved {
+        songs: 3,
+        stayed: 0,
+        copied: true,
+    };
+    assert_eq!(
+        switched_reply(&to(Some((moved, HERE)))),
+        format!("{switched}\nSaved your other queue (3 songs).\nA copy keeps playing there.")
     );
     assert_eq!(
         switched_reply(&Switched::Current),
@@ -312,7 +350,11 @@ fn renaming_removing_and_clearing_have_their_replies() {
     );
     assert_eq!(removed_reply(&Removed::NoQueue), none);
 
-    let gone = |songs| Cleared::Gone { songs, from: None };
+    let gone = |songs| Cleared::Gone {
+        songs,
+        from: None,
+        copy: false,
+    };
     assert_eq!(cleared_reply(gone(0)), "Cleared your queue.");
     assert_eq!(cleared_reply(gone(1)), "Cleared your queue: 1 song gone.");
     assert_eq!(cleared_reply(gone(4)), "Cleared your queue: 4 songs gone.");

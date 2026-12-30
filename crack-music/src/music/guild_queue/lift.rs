@@ -71,6 +71,17 @@ impl State {
         }
     }
 
+    /// The waiting entries of `owner`'s image, in play order: those whose
+    /// lock `which` accepts.
+    fn image_of(&self, owner: UserId, which: impl Fn(bool) -> bool) -> Vec<QueueEntry> {
+        self.waiting_of(owner)
+            .into_iter()
+            .map(|at| &self.entries[at].entry)
+            .filter(|entry| matches!(entry.standing, Standing::Image { locked } if which(locked)))
+            .cloned()
+            .collect()
+    }
+
     /// Where `owner`'s waiting entries are stored, in play order: all they
     /// asked for but the one that is playing.
     fn waiting_of(&self, owner: UserId) -> Vec<usize> {
@@ -259,18 +270,26 @@ impl GuildQueue {
     /// looked up are marked as moved and not removed.
     pub(crate) fn end_image(&self, owner: UserId, moved: bool) -> Vec<QueueEntry> {
         let mut st = self.st();
-        let gone: Vec<QueueEntry> = st
-            .waiting_of(owner)
-            .into_iter()
-            .map(|at| &st.entries[at].entry)
-            .filter(|entry| matches!(entry.standing, Standing::Image { .. }))
-            .cloned()
-            .collect();
+        let gone = st.image_of(owner, |_| true);
         if moved {
             st.mark_moved(&gone);
         }
         self.take_waiting(&mut st, &gone);
         gone
+    }
+
+    /// Remove the waiting entries of `owner`'s image that nobody locked;
+    /// returns them.
+    pub(crate) fn end_loose_image(&self, owner: UserId) -> Vec<QueueEntry> {
+        let mut st = self.st();
+        let gone = st.image_of(owner, |locked| !locked);
+        self.take_waiting(&mut st, &gone);
+        gone
+    }
+
+    /// Whether [`Self::end_loose_image`] would remove anything.
+    pub(crate) fn has_loose_image(&self, owner: UserId) -> bool {
+        !self.st().image_of(owner, |locked| !locked).is_empty()
     }
 
     /// Remove `gone`, none of them playing, given in play order.

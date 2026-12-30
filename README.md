@@ -68,12 +68,12 @@ the room doesn't go quiet, unless the bot's owner sets `queue_sticky`
 | `/play` | with no song: brings your queue here, or resumes it |
 | `/myqueue show` | your queues, where each is, and its first ten songs |
 | `/myqueue new [name]` | a new queue in front; the current one waits behind it |
-| `/myqueue save` | saves your queue, taking it out of the server it plays in |
+| `/myqueue save` | saves your queue, to bring it back anywhere; by default a copy keeps playing where it was |
 | `/myqueue here` | brings your queue here, as `/play` with no song does |
 | `/myqueue switch <queue>` | brings the waiting queue forward, saving the current one |
 | `/myqueue rename <name>` | names your current queue |
 | `/myqueue remove <number>` | removes one song, numbered as `show` numbers them |
-| `/myqueue clear` | deletes your current queue and its waiting songs |
+| `/myqueue clear` | deletes your current queue and its waiting songs, and your copy of them in this server |
 
 Only you see the replies of `/myqueue`. Queues that survive a restart need
 `DATABASE_URL`; without it songs stay in the server they were asked for in.

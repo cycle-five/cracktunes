@@ -67,10 +67,13 @@ pub enum Removed {
 /// What [`clear`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cleared {
-    /// The queue is gone, and `songs` waiting songs with it.
+    /// `songs` waiting songs are gone: the queue's, which was in `from` if in
+    /// a server, and with `copy` also those of its owner's loose image in the
+    /// server asked from.
     Gone {
         songs: usize,
         from: Option<GuildId>,
+        copy: bool,
     },
     NoQueue,
 }
@@ -275,33 +278,68 @@ pub async fn remove(
 }
 
 /// Destroy the slot's queue, its waiting songs in a server included, whatever
-/// the sticky setting. The song that is playing goes on.
+/// the sticky setting, and end `user`'s loose image in `here`. A locked image
+/// stays, as does one in another server. The song that is playing goes on.
 ///
 /// # Errors
 ///
 /// The shelf cannot be read, or the queue is in a server with a game.
-pub async fn clear(data: &MusicData, user: UserId, actor: Actor) -> Result<Cleared, CrackedError> {
+pub async fn clear(
+    data: &MusicData,
+    user: UserId,
+    actor: Actor,
+    here: GuildId,
+) -> Result<Cleared, CrackedError> {
     let mut slot = open(data, user).await?;
-    let Some(front) = slot.slot() else {
-        return Ok(Cleared::NoQueue);
-    };
-    let (id, mut songs) = (front.id, front.len());
+    let copy_here = data
+        .queues
+        .existing(here)
+        .is_some_and(|queue| queue.has_loose_image(user));
+    let front = slot.slot().map(|queue| (queue.id, queue.len()));
     let from = active_in(&slot);
-    if let Some(guild) = from {
-        let guard = data.lock_queue(guild, PlaybackOwner::Free, actor).await?;
-        let room = guard.room().await;
-        // The bot may have left while the lease was waited for.
-        if let Some(parked) = door::take_left(data, &mut slot) {
-            songs = parked;
-        } else {
-            songs = queue::lift_in(&guard, room, user).songs.len();
-            // Uploads cannot be lifted out, and go all the same.
-            for (entry, _) in guard.queue().own_waiting(user) {
-                songs += usize::from(queue::remove_by_id(&guard, entry).await);
+    let mut songs = front.map_or(0, |(_, songs)| songs);
+    if let Some((id, _)) = front {
+        if let Some(guild) = from {
+            let guard = data
+                .lock_queue(guild, PlaybackOwner::Free, actor.clone())
+                .await?;
+            let room = guard.room().await;
+            // The bot may have left while the lease was waited for.
+            if let Some(parked) = door::take_left(data, &mut slot) {
+                songs = parked;
+            } else {
+                songs = queue::lift_in(&guard, room, user).songs.len();
+                // Uploads cannot be lifted out, and go all the same.
+                for (entry, _) in guard.queue().own_waiting(user) {
+                    songs += usize::from(queue::remove_by_id(&guard, entry).await);
+                }
             }
         }
+        slot.destroy(id);
+        done(data, slot);
+    } else {
+        drop(slot);
     }
-    slot.destroy(id);
-    done(data, slot);
-    Ok(Cleared::Gone { songs, from })
+    let mut copied = 0;
+    if copy_here {
+        match data.lock_queue(here, PlaybackOwner::Free, actor).await {
+            Ok(guard) => {
+                let room = guard.room().await;
+                copied = queue::end_loose_image_in(&guard, room, user);
+            },
+            // The queue is gone by now, and that is what is told.
+            Err(error) if front.is_some() => {
+                tracing::warn!(%user, %here, %error, "a copy was not cleared");
+            },
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if front.is_none() && copied == 0 {
+        return Ok(Cleared::NoQueue);
+    }
+    Ok(Cleared::Gone {
+        songs: songs + copied,
+        from,
+        copy: copied > 0,
+    })
 }

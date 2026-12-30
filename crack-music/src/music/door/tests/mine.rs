@@ -87,6 +87,7 @@ async fn saving_takes_the_songs_out_and_leaves_what_the_rules_say() {
         let moved = moves::Moved {
             songs: 2,
             stayed: 1,
+            copied: sticky == Sticky::Always,
         };
         assert_eq!(saved, Saved::Now { moved, from: HERE }, "{sticky:?}");
         assert_eq!(shelf(&data, ANN).await, [kept(None, &["a1", "a2"])]);
@@ -135,6 +136,7 @@ async fn switching_saves_the_queue_in_use_and_brings_the_other_forward() {
     let moved = moves::Moved {
         songs: 2,
         stayed: 0,
+        copied: false,
     };
     assert_eq!(saved, Some((moved, HERE)));
     assert_eq!(
@@ -189,16 +191,17 @@ async fn clearing_destroys_the_queue_and_its_waiting_songs() {
     playing(&data).await;
     played(&data, BOB, HERE, "b").await;
     upload(&data).await;
-    let cleared = mine::clear(&data, ANN, actor()).await.unwrap();
+    let cleared = mine::clear(&data, ANN, actor(), HERE).await.unwrap();
     let gone = Cleared::Gone {
         songs: 3,
         from: Some(HERE),
+        copy: false,
     };
     assert_eq!(cleared, gone);
     assert_eq!(titles(&data, HERE), ["a0", "b"]);
     assert_eq!(shelf(&data, ANN).await, []);
     assert!(stored(&store, ANN).await.is_empty());
-    let none = mine::clear(&data, ANN, actor()).await.unwrap();
+    let none = mine::clear(&data, ANN, actor(), HERE).await.unwrap();
     assert_eq!(none, Cleared::NoQueue);
 }
 
@@ -207,12 +210,13 @@ async fn clearing_a_saved_queue_says_how_many_went() {
     let (data, _) = world();
     playing(&data).await;
     parked(&data, ANN).await;
-    let cleared = mine::clear(&data, ANN, actor()).await.unwrap();
+    let cleared = mine::clear(&data, ANN, actor(), HERE).await.unwrap();
     assert_eq!(
         cleared,
         Cleared::Gone {
             songs: 2,
-            from: None
+            from: None,
+            copy: false
         }
     );
     assert_eq!(shelf(&data, ANN).await, []);
@@ -235,7 +239,7 @@ async fn a_game_where_the_queue_is_refuses_and_changes_nothing() {
     let game = |e: CrackedError| assert!(matches!(e, CrackedError::GameInProgress), "{e}");
     game(mine::save(&data, ANN, actor()).await.unwrap_err());
     game(mine::remove(&data, ANN, actor(), 1).await.unwrap_err());
-    game(mine::clear(&data, ANN, actor()).await.unwrap_err());
+    game(mine::clear(&data, ANN, actor(), HERE).await.unwrap_err());
     assert_eq!(shelf(&data, ANN).await, before);
     assert_eq!(titles(&data, HERE), ["a0", "a1", "a2"]);
 }
@@ -247,4 +251,66 @@ async fn the_server_a_queue_would_come_from_is_the_other_one_only() {
     playing(&data).await;
     assert_eq!(active_elsewhere(&data, ANN, HERE), None);
     assert_eq!(active_elsewhere(&data, ANN, THERE), Some(HERE));
+}
+
+/// Ann's `a1` and `a2` saved out of [`HERE`], where a copy of them plays on.
+async fn saved_with_a_copy(data: &crate::music::MusicData) {
+    playing(data).await;
+    mine::save(data, ANN, actor()).await.unwrap();
+    assert_eq!(titles(data, HERE), ["a0", "a1", "a2"]);
+}
+
+#[tokio::test]
+async fn clearing_ends_the_callers_loose_copy_where_it_is_run() {
+    let (data, _) = world_with(QUEUE_LIMIT, Sticky::Always);
+    saved_with_a_copy(&data).await;
+    played(&data, BOB, HERE, "b0").await;
+    played(&data, BOB, HERE, "b1").await;
+    mine::save(&data, BOB, actor()).await.unwrap();
+    let cleared = mine::clear(&data, ANN, actor(), HERE).await.unwrap();
+    let gone = Cleared::Gone {
+        songs: 4,
+        from: None,
+        copy: true,
+    };
+    assert_eq!(cleared, gone);
+    assert_eq!(titles(&data, HERE), ["a0", "b0", "b1"], "Bob's copy stays");
+    assert_eq!(shelf(&data, ANN).await, []);
+
+    // No queue any more, and a copy here: clear takes it.
+    let (data, _) = world_with(QUEUE_LIMIT, Sticky::Always);
+    saved_with_a_copy(&data).await;
+    mine::clear(&data, ANN, actor(), THERE).await.unwrap();
+    assert_eq!(titles(&data, HERE), ["a0", "a1", "a2"], "run elsewhere");
+    let cleared = mine::clear(&data, ANN, actor(), HERE).await.unwrap();
+    let gone = Cleared::Gone {
+        songs: 2,
+        from: None,
+        copy: true,
+    };
+    assert_eq!(cleared, gone);
+    assert_eq!(titles(&data, HERE), ["a0"]);
+    let none = mine::clear(&data, ANN, actor(), HERE).await.unwrap();
+    assert_eq!(none, Cleared::NoQueue);
+}
+
+#[tokio::test]
+async fn clearing_leaves_a_locked_copy() {
+    let (data, _) = world();
+    playing(&data).await;
+    let mut slot = data.slots.open(ANN).await.unwrap();
+    moves::save(&data, &mut slot, actor(), Some(true))
+        .await
+        .unwrap();
+    drop(slot);
+    let cleared = mine::clear(&data, ANN, actor(), HERE).await.unwrap();
+    let gone = Cleared::Gone {
+        songs: 2,
+        from: None,
+        copy: false,
+    };
+    assert_eq!(cleared, gone);
+    assert_eq!(titles(&data, HERE), ["a0", "a1", "a2"]);
+    let none = mine::clear(&data, ANN, actor(), HERE).await.unwrap();
+    assert_eq!(none, Cleared::NoQueue);
 }

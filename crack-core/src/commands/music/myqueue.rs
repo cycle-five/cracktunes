@@ -12,10 +12,10 @@ use crate::messaging::messages::{
     brought_here, myqueue_choice, myqueue_cleared, myqueue_header, myqueue_made_named,
     myqueue_more, myqueue_other_saved, myqueue_removed, myqueue_renamed, myqueue_saved_songs,
     myqueue_switched, queue_made_room, uploads_stayed, MYQUEUE_ALREADY_CURRENT,
-    MYQUEUE_ALREADY_SAVED, MYQUEUE_BAD_NAME, MYQUEUE_ELSEWHERE, MYQUEUE_HERE, MYQUEUE_MADE,
-    MYQUEUE_NONE, MYQUEUE_NOTHING_TO_SAVE, MYQUEUE_NO_SUCH_SONG, MYQUEUE_SAVED, MYQUEUE_SAVE_FIRST,
-    MYQUEUE_TITLE, NOTHING_BROUGHT, PLAY_NOTHING_SAVED, PLAY_QUEUE_EMPTY, QUEUE_PLAYING_HERE,
-    SHELF_NO_SUCH_QUEUE,
+    MYQUEUE_ALREADY_SAVED, MYQUEUE_BAD_NAME, MYQUEUE_COPY_PLAYS, MYQUEUE_ELSEWHERE, MYQUEUE_HERE,
+    MYQUEUE_MADE, MYQUEUE_NONE, MYQUEUE_NOTHING_TO_SAVE, MYQUEUE_NO_SUCH_SONG, MYQUEUE_SAVED,
+    MYQUEUE_SAVE_FIRST, MYQUEUE_TITLE, NOTHING_BROUGHT, PLAY_NOTHING_SAVED, PLAY_QUEUE_EMPTY,
+    QUEUE_PLAYING_HERE, SHELF_NO_SUCH_QUEUE,
 };
 use crate::messaging::render::RenderCx;
 use crate::music::from_ctx::{ActorFromCtx, OpCxFromCtx};
@@ -93,7 +93,7 @@ async fn new(
     say(ctx, created_reply(&made, name.as_deref())).await
 }
 
-/// Save your queue, taking it out of the server it's playing in.
+/// Save your queue, to bring it back anywhere.
 #[poise::command(slash_command, guild_only, check = "cmd_check_music")]
 async fn save(ctx: Context<'_>) -> Result<(), Error> {
     let data = open(ctx).await?;
@@ -162,17 +162,18 @@ async fn remove(
     Ok(())
 }
 
-/// Delete your current queue and its waiting songs.
+/// Delete your current queue, and any copy of it playing here.
 #[poise::command(slash_command, guild_only, check = "cmd_check_music")]
 async fn clear(ctx: Context<'_>) -> Result<(), Error> {
     let data = open(ctx).await?;
-    let cleared = mine::clear(&data, ctx.author().id, Actor::from_ctx(&ctx)).await?;
+    let here = guild_of(ctx)?;
+    let cleared = mine::clear(&data, ctx.author().id, Actor::from_ctx(&ctx), here).await?;
     say(ctx, cleared_reply(cleared)).await?;
-    if let Cleared::Gone {
-        from: Some(from), ..
-    } = cleared
-    {
-        redraw_queue(ctx, from).await;
+    if let Cleared::Gone { from, copy, .. } = cleared {
+        let copy = (copy && from != Some(here)).then_some(here);
+        for server in from.into_iter().chain(copy) {
+            redraw_queue(ctx, server).await;
+        }
     }
     Ok(())
 }
@@ -375,6 +376,15 @@ fn created_reply(made: &Created, name: Option<&str>) -> String {
     reply
 }
 
+/// `reply`, saying too that a copy of the songs plays on.
+fn with_copy(reply: String, copied: bool) -> String {
+    if copied {
+        format!("{reply}\n{MYQUEUE_COPY_PLAYS}")
+    } else {
+        reply
+    }
+}
+
 /// `reply`, saying too how many uploads stayed where the queue was.
 fn with_stayed(reply: String, stayed: usize) -> String {
     match stayed {
@@ -388,7 +398,10 @@ fn saved_reply(saved: Saved) -> String {
         Saved::Now { moved, .. } if moved.songs == 0 => {
             with_stayed(MYQUEUE_NOTHING_TO_SAVE.to_owned(), moved.stayed)
         },
-        Saved::Now { moved, .. } => with_stayed(myqueue_saved_songs(moved.songs), moved.stayed),
+        Saved::Now { moved, .. } => {
+            let reply = with_copy(myqueue_saved_songs(moved.songs), moved.copied);
+            with_stayed(reply, moved.stayed)
+        },
         Saved::Already => MYQUEUE_ALREADY_SAVED.to_owned(),
         Saved::NoQueue => MYQUEUE_NONE.to_owned(),
     }
@@ -403,7 +416,7 @@ fn switched_reply(switched: &Switched) -> String {
             match saved {
                 Some((moved, _)) if moved.songs > 0 => {
                     let reply = format!("{reply}\n{}", myqueue_other_saved(moved.songs));
-                    with_stayed(reply, moved.stayed)
+                    with_stayed(with_copy(reply, moved.copied), moved.stayed)
                 },
                 Some((moved, _)) => with_stayed(reply, moved.stayed),
                 None => reply,

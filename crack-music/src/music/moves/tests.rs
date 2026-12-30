@@ -216,7 +216,8 @@ async fn save_parks_the_owners_waiting_songs() {
         moved,
         Moved {
             songs: 2,
-            stayed: 1
+            stayed: 1,
+            copied: false
         }
     );
     assert_eq!(titles(&data, HERE), ["b0", "up"]);
@@ -235,7 +236,8 @@ async fn save_with_an_image_leaves_the_songs_in_the_server() {
             moved,
             Moved {
                 songs: 2,
-                stayed: 0
+                stayed: 0,
+                copied: true
             }
         );
         assert_eq!(titles(&data, HERE), ["b0", "a1", "a2"]);
@@ -258,7 +260,8 @@ async fn save_with_nothing_to_take_uses_the_queue_up() {
             moved,
             Moved {
                 songs: 0,
-                stayed: 1
+                stayed: 1,
+                copied: false
             },
             "a paid one is not counted"
         );

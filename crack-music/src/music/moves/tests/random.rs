@@ -1202,7 +1202,13 @@ impl World {
         }
         let (taken, stayed) = to_take.expect("active");
         let songs = taken.len();
-        assert_eq!(saved.expect("saved"), Moved { songs, stayed });
+        let copied = image.is_some() && songs > 0;
+        let moved = Moved {
+            songs,
+            stayed,
+            copied,
+        };
+        assert_eq!(saved.expect("saved"), moved);
         self.count(match image {
             None => "save: lifted",
             Some(false) => "save: loose image",
