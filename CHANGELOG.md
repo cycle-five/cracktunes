@@ -14,6 +14,8 @@ checks both.
 
 - The topology tool reads the symbol names Rust 1.101 writes. It had been naming
   outside code wrongly in its map.
+- The build no longer needs a second, older copy of the Opus audio library, or the
+  CMake setting it took to compile it.
 
 ## v0.65.0 (2026-12-28)
 
