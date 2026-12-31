@@ -22,6 +22,16 @@ checks both.
   longer tells you before the answer that a statistic is about you, or isn't.
   The round now waits for everyone's guess, including the person it is about.
 
+### Internal
+
+- The topology tool reads the symbol names Rust 1.101 writes. It had been naming
+  outside code wrongly in its map.
+- The build no longer needs a second, older copy of the Opus audio library, or the
+  CMake setting it took to compile it.
+- The Opus audio codec is now written in Rust instead of C.
+- Dependency updates: 18 Rust crates, among them tokio 1.55.1, itertools 0.16 and
+  tokio-tungstenite 0.30.
+
 ## v0.65.0 (2026-12-28)
 
 ### Added

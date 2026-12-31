@@ -7,7 +7,7 @@ discord = ["serenity", "serenity-voice-model", "poise", "poise_macros", "songbir
 database = ["sqlx", "sqlx-*"]
 http = ["reqwest"]
 coin = ["crack-coin", "solana-*", "spl-*"]
-media = ["symphonia", "symphonia-*", "audiopus", "audiopus_sys", "rusty_ytdl"]
+media = ["symphonia", "symphonia-*", "opus-pure", "rusty_ytdl"]
 
 [rust_analyzer.env]
 SQLX_OFFLINE = "true"
