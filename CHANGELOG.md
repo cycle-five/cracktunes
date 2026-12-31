@@ -17,6 +17,8 @@ checks both.
 - The build no longer needs a second, older copy of the Opus audio library, or the
   CMake setting it took to compile it.
 - The Opus audio codec is now written in Rust instead of C.
+- Dependency updates: 18 Rust crates, among them tokio 1.55.1, itertools 0.16 and
+  tokio-tungstenite 0.30.
 
 ## v0.65.0 (2026-12-28)
 
