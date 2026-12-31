@@ -98,9 +98,11 @@ features = [
 # And one mixer fix: a seek sent while a track is still loading waits for it,
 # where it was dropped on the next tick (#727: a resumed queue lost its place).
 # The first was offered upstream as serenity-rs/songbird#317 and declined.
-# Return to serenity-rs/songbird once upstream has all three.
+# Its `driver::opus` is `opus-pure`, a codec written in Rust, where upstream
+# wraps libopus (C). That one stays ours: to go back to serenity-rs/songbird
+# once upstream has the other three is also to go back to libopus.
 git = "https://github.com/CycleFive/songbird"
-branch = "serenity-next-cracktunes"
+branch = "pure-rust-opus"
 version = "0.6"
 features = [
   "driver",

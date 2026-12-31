@@ -134,6 +134,9 @@ default `"all"`; `env`), `[timings]` (`rebuild_package`, `through_package`, `rep
 - **About 3,000 `ERROR` lines in rust-analyzer's log are normal** ("enclosing definition
   with no name", duplicate crate-root symbols). They are kept in `out/rust-analyzer.log`
   and counted; only a non-zero exit or a missing index is a failure.
+- **rust-analyzer's symbol names changed in 1.101.** They now start with the Cargo target
+  (`lib/a/f().`). The tool takes it off, so indexes from either side of that give the same
+  names. An index in yet another format is an error, not a wrong map.
 - **A tool or rust-analyzer change makes digests incomparable.** Both versions and the
   config hash are recorded in every output, and `diff` says when they differ.
 - Orphans (files no `mod` reaches with all features on) compile in no build and are not

@@ -20,7 +20,6 @@ use std::borrow::Cow;
 pub use std::error::Error as StdError;
 pub type Error = Box<dyn StdError + Send + Sync>;
 
-use audiopus::error::Error as AudiopusError;
 use crack_types::TrackResolveError;
 use rspotify::ClientError as RSpotifyClientError;
 use rusty_ytdl::VideoError;
@@ -445,13 +444,6 @@ impl From<CrackedError> for AudioStreamError {
 impl From<sqlx::Error> for CrackedError {
     fn from(err: sqlx::Error) -> Self {
         Self::SQLX(err)
-    }
-}
-
-/// Provides an implementation to convert a [`AudiopusError`] to a [`CrackedError`].
-impl From<AudiopusError> for CrackedError {
-    fn from(err: AudiopusError) -> Self {
-        Self::Poise(Box::new(err))
     }
 }
 
