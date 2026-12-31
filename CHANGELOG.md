@@ -17,7 +17,7 @@ checks both.
 - Wrong Prompt shows song names, while they play, in the vote and in the results,
   instead of "Clip 1", "Clip 2" and so on.
 - Wrong Prompt has a new set of 96 prompt pairs, up from 72. They are shorter,
-  and each one asks plainly for a song.
+  each one asks plainly for a song, and the two in a pair are opposites.
 - **Guess the Statistic** lets you pick yourself, for the usual points, and no
   longer tells you before the answer that a statistic is about you, or isn't.
   The round now waits for everyone's guess, including the person it is about.

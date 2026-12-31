@@ -2,157 +2,157 @@
   {
     "theme": "entrances",
     "pairs": [
-      ["A wrestler’s entrance song", "A movie villain’s entrance song"],
-      ["A song to walk down the aisle to", "A song for a first dance"],
-      ["A song for strutting into a club", "A song for strutting out of a job you just quit"],
-      ["A boxer’s walkout song", "A darts player’s walkout song"],
-      ["A song for your first day at a new school", "A song for your last day of school"],
-      ["A song for turning up an hour late", "A song for turning up uninvited"],
-      ["A song for someone gorgeous walking in, in slow motion", "A song for walking away from an explosion, in slow motion"],
-      ["A song for strutting down a catwalk", "A song for strutting round the supermarket"]
+      ["A hero’s entrance song", "A villain’s entrance song"],
+      ["A song for making a grand entrance", "A song for sneaking in unnoticed"],
+      ["A song for walking down the aisle", "A song for running away from the altar"],
+      ["A song for your first day at a job", "A song for quitting that job"],
+      ["A song for walking in like you own the place", "A song for walking in terrified"],
+      ["A champion’s walkout song", "A walkout song for someone about to lose badly"],
+      ["A song for turning up far too early", "A song for turning up hours late"],
+      ["A song for being welcomed home", "A song for being kicked out"]
     ]
   },
   {
     "theme": "nights_out",
     "pairs": [
-      ["A song that gets everyone on the dance floor", "A song everyone shouts along to at 1 a.m."],
-      ["A song for getting ready to go out", "A song for pre-drinks getting out of hand"],
+      ["A song that fills the dance floor", "A song that clears the dance floor"],
+      ["A song for getting ready to go out", "A song for cancelling plans and staying in"],
       ["The first song of the party", "The last song of the night"],
-      ["A song for the walk home at 4 a.m.", "A song for the morning after"],
-      ["A karaoke song you’d nail", "A karaoke song nobody should attempt"],
-      ["A song for dancing on a table", "A song for dancing alone in your kitchen"],
-      ["A song for a sweaty basement club", "A song for a beach party at sunset"],
-      ["A song that sounds like one drink too many", "A song that sounds like meeting someone at a club"]
+      ["A karaoke song you’d nail", "A karaoke song you’d ruin"],
+      ["A song for a packed club", "A song for an empty bar"],
+      ["A song for your best night out ever", "A song for your worst night out ever"],
+      ["A song for feeling amazing at midnight", "A song for feeling awful the next morning"],
+      ["A song for dancing with everyone", "A song for dancing alone"]
     ]
   },
   {
     "theme": "crushes_and_fallout",
     "pairs": [
-      ["A song for texting your ex", "A song for blocking your ex"],
-      ["A song for a crush who has no idea", "A song for a crush who likes you back"],
-      ["A song to cry to after a breakup", "A song to feel unstoppable after a breakup"],
-      ["A song for a first date", "A song for a first kiss"],
-      ["A song for starting a fight with your partner", "A song for making up after the fight"],
-      ["A love song that’s a bit creepy", "A love song that’s really a sad song"],
-      ["A song for the one that got away", "A song for the one you’re glad got away"],
-      ["A song for setting the mood", "A song for a slow dance"]
+      ["A song for falling in love", "A song for falling out of love"],
+      ["A song for getting back with your ex", "A song for blocking your ex"],
+      ["A song for a perfect first date", "A song for a disastrous first date"],
+      ["A song for being the one who gets dumped", "A song for being the one who does the dumping"],
+      ["A song for being happily single", "A song for being miserably single"],
+      ["A song for starting a fight", "A song for making up"],
+      ["A song for the one that got away", "A song for the one you’re glad to be rid of"],
+      ["A song for your wedding", "A song for your divorce"]
     ]
   },
   {
     "theme": "nostalgia_and_fresh_starts",
     "pairs": [
-      ["A song you loved as a teenager", "A song your parents played when you were a kid"],
-      ["A song that sounds like the start of summer", "A song that sounds like the end of summer"],
-      ["A song you were obsessed with at 15", "A song you’d have been embarrassed to like at 15"],
-      ["A song for leaving your hometown", "A song for coming back to your hometown"],
-      ["A song from every school disco", "A song from every family road trip"],
-      ["A song you haven’t heard in years", "A song you’ve never stopped playing"],
-      ["A song that reminds you of an old friend", "A song that reminds you of who you used to be"],
-      ["A song for starting over", "A song for midnight on New Year’s Eve"]
+      ["A song that makes you miss the past", "A song that makes you excited for the future"],
+      ["A song for the first day of summer", "A song for the last day of summer"],
+      ["A song you loved then and still love now", "A song you loved then and can’t stand now"],
+      ["A song for leaving your hometown for good", "A song for moving back to your hometown"],
+      ["A song that makes you feel like a kid", "A song that makes you feel old"],
+      ["A song from your happiest year", "A song from your worst year"],
+      ["A song for the first day of school", "A song for the last day of school"],
+      ["A song you’ve had on repeat for years", "A song you’d forgotten existed"]
     ]
   },
   {
     "theme": "movie_scenes",
     "pairs": [
-      ["A song for a training montage", "A song for a heist montage"],
-      ["A song for a car chase", "A song for a bar fight"],
       ["A song for the opening credits", "A song for the end credits"],
-      ["A song for the final battle", "A song for the night before the final battle"],
-      ["A song for a dash through the airport to stop someone leaving", "A song for a kiss in the rain"],
-      ["A song for driving off into the sunset", "A song for driving away from your old life"],
-      ["A song for a creepy scene in a horror film", "A song for a strange dream sequence"],
-      ["A song for a makeover scene", "A song for the cool kids walking down the corridor"]
+      ["A song for the hero winning", "A song for the villain winning"],
+      ["A song for a happy ending", "A song for a tragic ending"],
+      ["A song for a high-speed chase", "A song for a scene in slow motion"],
+      ["A song for the couple’s first kiss", "A song for the couple’s last goodbye"],
+      ["A song for a comedy", "A song for a horror film"],
+      ["A song for the calm before the battle", "A song for the middle of the battle"],
+      ["A song for falling in with the cool kids", "A song for eating lunch alone"]
     ]
   },
   {
     "theme": "tiny_dramas",
     "pairs": [
-      ["A song for running for the bus", "A song for running from the police"],
-      ["A song for a 3 a.m. trip to the fridge", "A song for sneaking out of the house"],
+      ["A song for running late", "A song for having all the time in the world"],
+      ["A song for waking up full of energy", "A song for not being able to get out of bed"],
       ["A song for singing in the shower", "A song for crying in the shower"],
-      ["A song for staring out of a rainy window", "A song for getting soaked without an umbrella"],
-      ["A song for being stuck in traffic", "A song for being stuck on hold"],
-      ["A song for angrily cleaning the kitchen", "A song for cooking with a glass of wine"],
-      ["A song for realising you hit Reply All", "A song for realising you left the oven on"],
-      ["A song for storming out of the room", "A song for being left on read"]
+      ["A song for a sunny day", "A song for a rainy day"],
+      ["A song for keeping your cool", "A song for losing your temper"],
+      ["A song for having the house to yourself", "A song for a house full of people"],
+      ["A song for cooking a feast", "A song for burning the toast"],
+      ["A song for saying sorry", "A song for not being sorry at all"]
     ]
   },
   {
     "theme": "discord_and_group_chats",
     "pairs": [
-      ["A song that sums up this server", "A song that sums up this call right now"],
-      ["A song someone here would skip in five seconds", "A song someone here would play on repeat"],
-      ["A song that belongs in a meme", "A song that works as a jump scare"],
-      ["A song for joining the call late", "A song for leaving the call without saying bye"],
-      ["A song for the person who never mutes", "A song for the person who never speaks"],
-      ["A song for a 3 a.m. call", "A song for a call that got too deep"],
-      ["A song for leaving the group chat", "A song for finding out there’s a group chat without you"],
-      ["A song for the friend who’s always online", "A song for the friend who’s always “five minutes away”"]
+      ["A song everyone here would love", "A song everyone here would hate"],
+      ["A song for joining the call", "A song for leaving the call"],
+      ["A song for the person who never shuts up", "A song for the person who never speaks"],
+      ["A song for a call full of laughter", "A song for an awkward silence"],
+      ["A song for the group chat blowing up", "A song for a dead group chat"],
+      ["A song for posting something hilarious", "A song for a joke nobody laughs at"],
+      ["A song for the friend who’s always online", "A song for the friend who never replies"],
+      ["A song for sharing good news", "A song for sharing bad news"]
     ]
   },
   {
     "theme": "games_and_competition",
     "pairs": [
-      ["A song for a final boss fight", "A song for the last lap of a race"],
-      ["A song for winning by one point", "A song for losing by one point"],
-      ["A song for a penalty shootout", "A song for a staring contest"],
-      ["A song for trash talking", "A song for rage quitting"],
-      ["A song for lifting the trophy", "A song for getting a participation medal"],
-      ["A song for exploring an open world", "A song for getting lost in the woods"],
-      ["A song for lifting something very heavy", "A song for an illegal street race"],
-      ["A song for a zombie apocalypse", "A song for the last two players in a battle royale"]
+      ["A song for winning", "A song for losing"],
+      ["A song for the best player on the team", "A song for the worst player on the team"],
+      ["A song for being miles ahead", "A song for being miles behind"],
+      ["A song for a gracious winner", "A song for a sore loser"],
+      ["A song for the tutorial level", "A song for the final boss"],
+      ["A song for charging in recklessly", "A song for hiding until it’s over"],
+      ["A song for the underdog", "A song for the favourite to win"],
+      ["A song for beating it first try", "A song for failing for the hundredth time"]
     ]
   },
   {
     "theme": "friends_and_family",
     "pairs": [
-      ["A song your dad would love", "A song your mum would love"],
-      ["A song for a road trip with your best friends", "A song for a road trip with your parents"],
-      ["A song for a family barbecue", "A song for a family argument"],
-      ["A song to cheer up a friend", "A song to tell a friend you’re proud of them"],
-      ["A song you’d sing to a baby", "A song you’d sing with your grandparents"],
-      ["A song that gets grandparents dancing", "A song that gets toddlers dancing"],
-      ["A song you’d dedicate to your best friend", "A song you’d dedicate to your worst enemy"],
-      ["A song for hosting a dinner party", "A song for getting the guests to go home"]
+      ["A song for your best friend", "A song for your worst enemy"],
+      ["A song your parents would love", "A song your parents would ban"],
+      ["A song for making a new friend", "A song for losing a friend"],
+      ["A song for a family reunion", "A song for avoiding your family"],
+      ["A song for guests arriving", "A song for getting guests to leave"],
+      ["A song to send a baby to sleep", "A song to wake the whole house up"],
+      ["A song for the golden child", "A song for the black sheep of the family"],
+      ["A song for a birthday party", "A song for a funeral"]
     ]
   },
   {
     "theme": "small_wins",
     "pairs": [
-      ["A song for finishing work on a Friday", "A song for calling in sick when you’re fine"],
-      ["A song for payday", "A song for being completely broke"],
-      ["A song for the first warm day of the year", "A song for a snow day"],
-      ["A song for a lazy Sunday morning", "A song for a productive Monday morning"],
-      ["A song for cleaning the whole house", "A song for doing nothing all day"],
-      ["A song for feeling great in a new outfit", "A song for feeling rich when you’re not"],
-      ["A song for getting away with it", "A song for being proved right"],
-      ["A song for the first coffee of the day", "A song for a glass of wine in the bath"]
+      ["A song for payday", "A song for being broke"],
+      ["A song for Friday evening", "A song for Monday morning"],
+      ["A song for being ridiculously productive", "A song for doing nothing all day"],
+      ["A song for everything going right", "A song for everything going wrong"],
+      ["A song for feeling gorgeous", "A song for feeling like a mess"],
+      ["A song for getting away with it", "A song for getting caught"],
+      ["A song for your first coffee of the day", "A song for falling asleep"],
+      ["A song for treating yourself", "A song for denying yourself"]
     ]
   },
   {
     "theme": "onstage_and_on_the_aux",
     "pairs": [
-      ["A song with an unbeatable intro", "A song with an unbeatable ending"],
-      ["A song with an incredible guitar solo", "A song with incredible drums"],
-      ["A cover that beats the original", "A song nobody should ever cover"],
-      ["A song to open a festival set", "A song to close a festival set"],
-      ["A song that shows off your good taste", "A song you pretend not to like"],
-      ["A one-hit wonder", "A song that’s been played to death"],
-      ["A song everyone knows the words to", "A song everyone gets the words wrong to"],
-      ["The first song you play when you get the aux", "A song that gets the aux taken off you"]
+      ["A song with a great intro", "A song with a great ending"],
+      ["A song to open a festival", "A song to close a festival"],
+      ["A song you’re proud to like", "A song you’re ashamed to like"],
+      ["A song everyone knows", "A song nobody here will know"],
+      ["A song that gets better every listen", "A song that gets worse every listen"],
+      ["A cover better than the original", "A cover that ruined the original"],
+      ["A song that deserves to be more popular", "A song that’s far too popular"],
+      ["A song to play as loud as possible", "A song to play very quietly"]
     ]
   },
   {
     "theme": "strange_scenes",
     "pairs": [
-      ["A song for making first contact with aliens", "A song for being abducted by aliens"],
-      ["A song for a haunted house", "A song for an abandoned theme park"],
-      ["A song for a robot falling in love", "A song for a robot uprising"],
-      ["A song for the end of the world", "A song for the day after the end of the world"],
-      ["A song for floating through space", "A song for sinking to the bottom of the sea"],
-      ["A song for a spa day", "A song for joining a cult"],
-      ["A song for a pirate ship", "A song for a cowboy showdown"],
-      ["A song for a cat plotting something", "A song for a dog waiting by the door"]
+      ["A song for the beginning of the world", "A song for the end of the world"],
+      ["A song for heaven", "A song for hell"],
+      ["A song for friendly aliens", "A song for hostile aliens"],
+      ["A song for floating up into space", "A song for sinking to the bottom of the sea"],
+      ["A song for a cat", "A song for a dog"],
+      ["A song for a robot learning to love", "A song for a robot learning to hate"],
+      ["A song for freezing in the Arctic", "A song for melting in the desert"],
+      ["A song for travelling to the distant past", "A song for travelling to the distant future"]
     ]
   }
 ]
