@@ -20,8 +20,9 @@ use std::{
 pub const GP_MAX_PLAYERS: usize = 25;
 pub const GP_REVEAL_PAUSE_SECS: u64 = 5;
 pub const GP_WRONG_PROMPT_MIN_PLAYERS: usize = 4;
-pub const GP_WRONG_PROMPT_DISCUSSION_SECS: i64 = 20;
-pub const GP_WRONG_PROMPT_BALLOT_SECS: i64 = 20;
+/// How long the ballot stays open when not everyone votes. It opens as soon as
+/// the last song ends.
+pub const GP_WRONG_PROMPT_BALLOT_SECS: i64 = 45;
 const GP_WRONG_PROMPT_PUBLIC: &str = "Open your private prompt and pick a song.";
 pub const GP_POINTS_CORRECT: u32 = 100;
 /// Points to the submitter when nobody guessed them.
@@ -247,7 +248,6 @@ impl GpClip {
 pub enum GpPhase {
     Submitting,
     Playing,
-    Discussing,
     Voting,
     /// Last song revealed; the game is torn down once the scoreboard is posted.
     Finished,
@@ -565,13 +565,15 @@ pub struct GpWrongPromptResult {
     pub caught: bool,
 }
 
-/// Public timing data for discussion or voting, without secret assignments.
+/// Public data for an open ballot, without secret assignments.
 #[derive(Clone, Debug)]
 pub struct GpWrongPromptWindow {
     pub round_idx: usize,
     pub total_rounds: usize,
     pub generation: u64,
     pub closes_at: i64,
+    /// The titles of the songs that can be voted for, in playing order.
+    pub songs: Vec<String>,
     pub text_channel: GenericChannelId,
     pub message: Option<(GenericChannelId, MessageId)>,
 }
@@ -907,7 +909,7 @@ impl GpGame {
     }
 
     pub fn wrong_prompt_window(&self) -> Option<GpWrongPromptWindow> {
-        if !matches!(self.phase, GpPhase::Discussing | GpPhase::Voting) {
+        if self.phase != GpPhase::Voting {
             return None;
         }
         let round = self.wrong_prompt_round(self.current_round)?;
@@ -916,6 +918,12 @@ impl GpGame {
             total_rounds: self.rounds.len(),
             generation: self.generation,
             closes_at: round.closes_at?,
+            songs: self.rounds[self.current_round]
+                .tracks
+                .iter()
+                .filter(|t| t.played == GpPlayed::Heard)
+                .map(|t| t.track.get_title())
+                .collect(),
             text_channel: self.text_channel,
             message: round.ballot_message,
         })
@@ -1090,7 +1098,7 @@ impl GpGame {
         }
     }
 
-    fn discuss_wrong_prompt(&mut self, now: i64) -> GpNext {
+    fn open_wrong_prompt_ballot(&mut self, now: i64) -> GpNext {
         let idx = self.current_round;
         let mut heard = self.rounds[idx]
             .tracks
@@ -1107,11 +1115,11 @@ impl GpGame {
             return self
                 .retry_wrong_prompt(now, "The alternate prompt's track could not be heard.");
         }
-        self.phase = GpPhase::Discussing;
+        self.phase = GpPhase::Voting;
         self.wrong_prompt_round_mut(idx)
             .expect("wrong prompt round")
-            .closes_at = Some(now + GP_WRONG_PROMPT_DISCUSSION_SECS);
-        GpNext::Discuss(self.wrong_prompt_window().expect("discussion is open"))
+            .closes_at = Some(now + GP_WRONG_PROMPT_BALLOT_SECS);
+        GpNext::Vote(self.wrong_prompt_window().expect("the ballot is open"))
     }
 
     pub(crate) fn track_start(&self) -> GpTrackStart {
@@ -1181,7 +1189,7 @@ pub enum GpNext {
     /// Boxed: a `ResolvedTrack` is a couple of KB and the other variants are tiny.
     Track(Box<GpTrackStart>),
     Window(GpWindowOpened),
-    Discuss(GpWrongPromptWindow),
+    Vote(GpWrongPromptWindow),
     Retry {
         round_idx: usize,
         total_rounds: usize,
@@ -2282,7 +2290,7 @@ impl GpData {
         let next = if !last_of_round {
             GpNext::Track(Box::new(game.track_start()))
         } else if wrong_prompt {
-            game.discuss_wrong_prompt(now)
+            game.open_wrong_prompt_ballot(now)
         } else {
             game.advance_round(now)
         };
@@ -2320,24 +2328,6 @@ impl GpData {
         self.gp_games.get(&guild_id)?.wrong_prompt_window()
     }
 
-    pub fn gp_open_wrong_prompt_ballot(
-        &self,
-        guild_id: GuildId,
-        generation: u64,
-        now: i64,
-    ) -> Option<GpWrongPromptWindow> {
-        let mut game = self.gp_games.get_mut(&guild_id)?;
-        if game.phase != GpPhase::Discussing || game.generation != generation {
-            return None;
-        }
-        let idx = game.current_round;
-        game.wrong_prompt_round_mut(idx)?.closes_at = Some(now + GP_WRONG_PROMPT_BALLOT_SECS);
-        game.phase = GpPhase::Voting;
-        game.generation += 1;
-        self.gp_snapshot(&game);
-        game.wrong_prompt_window()
-    }
-
     pub fn gp_set_wrong_prompt_ballot_message(
         &self,
         guild_id: GuildId,
@@ -2359,13 +2349,14 @@ impl GpData {
         true
     }
 
+    /// The songs `user` can vote for: each one's index in the round and title.
     pub fn gp_wrong_prompt_choices(
         &self,
         guild_id: GuildId,
         generation: u64,
         user: UserId,
         now: i64,
-    ) -> CrackedResult<Vec<usize>> {
+    ) -> CrackedResult<Vec<(usize, String)>> {
         let game = self
             .gp_games
             .get(&guild_id)
@@ -2374,7 +2365,7 @@ impl GpData {
             .iter()
             .enumerate()
             .filter(|(_, t)| t.submitter != user && t.played == GpPlayed::Heard)
-            .map(|(clip, _)| clip)
+            .map(|(idx, t)| (idx, t.track.get_title()))
             .collect())
     }
 
@@ -2403,7 +2394,7 @@ impl GpData {
             .any(|t| t.submitter == user && t.played == GpPlayed::Heard)
         {
             return Err(CrackedError::Other(
-                "You can vote only if your clip played this round.",
+                "You can vote only if your song played this round.",
             ));
         }
         Ok(tracks)
@@ -2429,7 +2420,7 @@ impl GpData {
             .is_some_and(|t| t.submitter != user && t.played == GpPlayed::Heard)
         {
             return Err(CrackedError::Other(
-                "Choose another player's clip that played this round.",
+                "Choose another player's song that played this round.",
             ));
         }
         let eligible = tracks
@@ -2703,7 +2694,7 @@ impl GpData {
         if game.wrong_prompt.is_some() {
             let count = match game.phase {
                 GpPhase::Submitting => round.submissions.len(),
-                GpPhase::Discussing | GpPhase::Voting => round
+                GpPhase::Voting => round
                     .tracks
                     .iter()
                     .filter(|t| t.played == GpPlayed::Heard)
@@ -2736,7 +2727,7 @@ impl GpData {
                 submitted: names(round.submissions.keys().copied().collect()),
                 scores: game.visible_scores(),
             },
-            GpPhase::Discussing | GpPhase::Voting | GpPhase::Playing | GpPhase::Finished => {
+            GpPhase::Voting | GpPhase::Playing | GpPhase::Finished => {
                 let t = round.tracks.get(game.current_track);
                 GpStatus::Playing {
                     round: round_idx + 1,
