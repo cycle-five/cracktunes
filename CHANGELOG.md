@@ -10,6 +10,11 @@ checks both.
 
 ## Unreleased
 
+### Internal
+
+- The topology tool reads the symbol names Rust 1.101 writes. It had been naming
+  outside code wrongly in its map.
+
 ## v0.65.0 (2026-12-28)
 
 ### Added
