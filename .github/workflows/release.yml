@@ -56,10 +56,7 @@ on:
     tags:
       - '**[0-9]+.[0-9]+.[0-9]+*'
 
-# 🪤 CMake 4 on ubuntu-26.04 refuses audiopus_sys's old
-# cmake_minimum_required; see build.yml.
 env:
-  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
   # 🪤 The cargo-dist installer fetches its binary from axo's artifact host
   # by default, which began answering 429 on 2026-12-19. The same file is on
   # the GitHub release. Set for the whole workflow: `plan` and each
