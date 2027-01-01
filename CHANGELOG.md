@@ -10,6 +10,23 @@ checks both.
 
 ## Unreleased
 
+### Added
+
+- **Connections**, a game for building the queue together. `/connections start`
+  begins one: each person in the voice channel gets a turn to queue a song that
+  connects to the one before it, in any way they can explain, with
+  `/connections add` or the button on each card. It picks up from the last song
+  in the queue, if there is one, and the other music commands keep working.
+- Whoever takes too long is skipped and the next person is up: 120 seconds, or
+  `turn_time` on `/connections start`. `/connections optout` sits you out and
+  `/connections optin` brings you back; `/connections kick` (Manage Server)
+  removes someone until the next game.
+- Everyone else in the voice channel can call a link Solid, worth a point to
+  whoever added it, or a Stretch. `/connections show` lists the songs so far,
+  and `/connections end` sums the game up with the strongest link and the
+  points; the songs stay in the queue. A game also ends when the bot leaves
+  voice, and a restart forgets it.
+
 ### Changed
 
 - **Wrong Prompt** voting opens as soon as the last song ends, and closes when

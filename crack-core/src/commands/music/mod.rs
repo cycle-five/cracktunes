@@ -3,6 +3,7 @@ pub mod autopause;
 pub mod autoplay;
 pub mod clear;
 pub mod collector;
+pub(crate) mod connections;
 pub mod diagnose;
 pub mod doplay;
 pub mod dosearch;

@@ -414,6 +414,10 @@ pub struct DataInner {
     /// Active Finish the Lyrics games, shared by the command and interaction handlers.
     pub(crate) finish_lyrics_games:
         Arc<dashmap::DashMap<GuildId, commands::music::finish_lyrics::LyricsGame>>,
+    /// Running Connections games (`/connections`), one per guild. They own no playback, so
+    /// nothing in `music/lease.rs` follows this map.
+    pub(crate) connections_games:
+        Arc<dashmap::DashMap<GuildId, commands::music::connections::Chain>>,
     /// Where `gp_games` are written down, when there is a database. `None` runs
     /// the game in memory only. See `commands::music::gp_persist`.
     pub gp_persist:
@@ -683,6 +687,7 @@ impl Default for DataInner {
             gp_stat_games: Default::default(),
             gp_lobbies: Default::default(),
             finish_lyrics_games: Default::default(),
+            connections_games: Default::default(),
             gp_persist: None,
             audit_tx: None,
             http_client,
