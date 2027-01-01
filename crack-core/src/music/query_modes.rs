@@ -206,5 +206,6 @@ pub async fn query_type_from_url(
         query,
         shortfall: resolved.shortfall,
         cap: resolved.cap,
+        stands_in: resolved.stands_in,
     }))
 }

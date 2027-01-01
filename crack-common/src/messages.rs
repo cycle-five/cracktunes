@@ -748,6 +748,10 @@ pub const SPOTIFY_LOOKUP_FAILED: &str =
 // or one that is nothing but local files. A success that plays nothing still
 // needs to say so.
 pub const SPOTIFY_NOTHING_PLAYABLE: &str = "⚠️ **Nothing playable at that link.**\nIt has no songs I can find — local files and podcast episodes don't work.";
+// A SoundCloud song with DRM: nothing can play it, but it can be found elsewhere.
+pub const SOUNDCLOUD_PROTECTED: &str = "⚠️ **That SoundCloud song is copy-protected, so I can't play it**, and I couldn't find it on YouTube.";
+pub const SOUNDCLOUD_STAND_IN: &str =
+    "ℹ️ That SoundCloud song is copy-protected, so this is the closest match on YouTube.";
 // yt-dlp refuses Suno on purpose, and a song's page names no audio file.
 pub const SUNO_UNSUPPORTED: &str = "⚠️ **I can't play Suno links.**\nIf you can download the song there, upload the file with `/playfile`.";
 // `/gp submit` takes exactly one song, and which song it is *is* the game, so
