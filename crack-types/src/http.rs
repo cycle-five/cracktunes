@@ -243,10 +243,11 @@ pub async fn ytdl_search(
 
 /// SoundCloud's format sort: MP3 first.
 ///
-/// 🪤 SoundCloud's best audio is AAC over HLS (`hls_aac_160k`), and symphonia
-/// rejects it ("adts: only 1 aac frame per adts packet is supported"). The
-/// track errors as it starts and the queue empties without a word. Every
-/// SoundCloud track also offers MP3 (`http_mp3_*`, `hls_mp3_*`), which plays.
+/// SoundCloud's best audio is AAC over HLS (`hls_aac_160k`), in fragmented MP4.
+/// It plays only with the CycleFive songbird, which fetches the section those
+/// fragments need; without it they fail with "adts: only 1 aac frame per adts
+/// packet is supported". Many tracks have nothing else. Where there is an MP3
+/// (`http_mp3_*`) it is one plain file, so it is still preferred.
 ///
 /// songbird appends its own `-f ba[abr>0][vcodec=none]/best` after these
 /// args, and a later `-f` wins, so the choice is steered with `-S` instead:

@@ -10,6 +10,20 @@ checks both.
 
 ## Unreleased
 
+## v0.66.1 (2027-01-01)
+
+### Fixed
+
+- SoundCloud songs that come only as AAC play. They used to fail as they started,
+  with "only 1 aac frame per adts packet is supported".
+- An uploaded MP4 or M4A plays wherever its index is, up to 64 MB. Most programs
+  put the index at the end, and those files failed with "missing moov atom".
+
+### Changed
+
+- A Suno link gets an answer that says what to do instead: download the song there
+  and upload it with `/playfile`. It can't be played from the link.
+
 ## v0.66.0 (2026-12-31)
 
 ### Added

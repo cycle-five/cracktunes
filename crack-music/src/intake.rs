@@ -12,6 +12,7 @@ use colored::Colorize as _;
 use crack_common::errors::{CrackedError, Error};
 use crack_common::messages::{
     LYRA_GP_ONE_SONG, LYRA_UNSUPPORTED_KIND, SPOTIFY_GP_ONE_SONG, SPOTIFY_NOTHING_PLAYABLE,
+    SUNO_UNSUPPORTED,
 };
 use crack_common::CrackedResult;
 use crack_metrics::{ExpandSource, ResolveOutcome};
@@ -38,6 +39,8 @@ pub enum Request {
     Attachment(serenity::all::Attachment),
     /// Any other link that has a host.
     OtherUrl(String),
+    /// A Suno link. yt-dlp refuses the site on purpose, so it is never asked.
+    Suno,
 }
 
 impl Request {
@@ -105,6 +108,7 @@ pub fn classify(input: &str, attachment: Option<serenity::all::Attachment>) -> R
             Request::Attachment(file)
         },
         Some(lyra::LYRA_HOST) => Request::Lyra(input.to_string()),
+        Some("suno.com" | "www.suno.com") => Request::Suno,
         Some("www.youtube.com") => {
             let has_list = url_data
                 .query_pairs()
@@ -192,6 +196,7 @@ pub async fn resolve(request: Request, limits: Limits) -> Result<ResolvedQuery, 
             })
         },
         Request::Attachment(file) => Ok(plain(QueryType::File(file))),
+        Request::Suno => Err(CrackedError::Other(SUNO_UNSUPPORTED).into()),
         Request::OtherUrl(raw) => {
             // 🔒 yt-dlp's generic extractor fetches whatever it is handed,
             // so a link to 127.0.0.1, the LAN or a metadata endpoint is
@@ -280,6 +285,7 @@ pub async fn resolve_one(request: Request) -> CrackedResult<QueryType> {
             }
         },
         Request::Attachment(file) => Ok(QueryType::File(file)),
+        Request::Suno => Err(CrackedError::Other(SUNO_UNSUPPORTED)),
     }
 }
 
@@ -315,6 +321,7 @@ mod tests {
             Request::Attachment(_) => "attachment",
             Request::OtherUrl(_) => "other-url",
             Request::Lyra(_) => "lyra",
+            Request::Suno => "suno",
         }
     }
 
@@ -555,6 +562,23 @@ mod tests {
         let url = "https://cdn.discordapp.com/attachments/1/2/a.mp3";
         let request = classify(url, Some(attachment(url)));
         assert!(matches!(resolve_one(request).await, Ok(QueryType::File(_))));
+    }
+
+    #[tokio::test]
+    async fn a_suno_link_is_answered_and_never_looked_up() {
+        for link in [
+            "https://suno.com/song/8d670622-4fa0-4c60-81da-71aff72bd459",
+            "https://www.suno.com/s/abc",
+        ] {
+            assert_eq!(kind(link), "suno", "{link}");
+            let limits = Limits { playlist: 1 };
+            let error = resolve(classify(link, None), limits).await.unwrap_err();
+            assert_eq!(error.to_string(), SUNO_UNSUPPORTED);
+            let error = resolve_one(classify(link, None)).await.unwrap_err();
+            assert_eq!(error.to_string(), SUNO_UNSUPPORTED);
+        }
+        assert_eq!(kind("https://suno.com.example.net/song/a"), "other-url");
+        assert_eq!(kind("suno"), "search");
     }
 
     #[test]
