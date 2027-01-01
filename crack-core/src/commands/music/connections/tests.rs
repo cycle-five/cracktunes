@@ -1,6 +1,13 @@
 use super::state::Vote;
 use super::*;
 use crate::messaging::test_support::{FakePress, PressOp};
+use crate::{music::PlaybackOwner, DataInner};
+use crack_music::music::{
+    ops::test_support::{test_music_data_in, titled},
+    play_order::PlayMode,
+    view::{Requester, Standing},
+};
+use crack_types::QueryType;
 use serenity::all::ModalInteractionData;
 
 const G: GuildId = GuildId::new(1);
@@ -258,4 +265,121 @@ fn the_modal_reads_back_by_field() {
         Some("a reason")
     );
     assert_eq!(typed(&data.components, "other"), None);
+}
+
+/// [`taking_turns`], with the bot in voice and queues that are kept.
+fn playing(mode: PlayMode) -> Data {
+    let music = test_music_data_in(VOICE);
+    let data = Data(Arc::new(DataInner {
+        voices: music.voices,
+        queues: music.queues,
+        slots: music.slots,
+        play_mode_default: mode,
+        ..DataInner::default()
+    }));
+    let chain = Chain::new(7, TEXT, None, vec![ANN, BOB], 120, 0);
+    data.connections_games.insert(G, chain);
+    data
+}
+
+fn found(name: &str) -> ResolvedTrack<'static> {
+    let url = format!("https://example.com/{name}");
+    let mut meta = titled(name);
+    meta.source_url = Some(url.clone());
+    ResolvedTrack::new(QueryType::VideoLink(url)).with_metadata(meta)
+}
+
+async fn chained(data: &Data, user: UserId, name: &str) -> Result<Chained, Refusal> {
+    let at = data.connections_games.get(&G).unwrap().position();
+    let who = Adder {
+        guild: G,
+        user,
+        channel: TEXT,
+        actor: Actor::button(user, ADD_COMMAND),
+    };
+    let song = found(name).with_user_id(user);
+    chain_song(data, &who, at, Some("because"), &song, |voice| {
+        require_same_voice(voice, Some(VOICE))?;
+        Ok(vec![ANN, BOB])
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_chained_song_is_its_adders_own_and_plays_in_the_servers_mode() {
+    let data = playing(PlayMode::RoundRobin);
+    let first = chained(&data, ANN, "one").await.unwrap();
+    assert_eq!(first.link.unwrap().0, 1);
+    assert!(first.started);
+    let second = chained(&data, BOB, "two").await.unwrap();
+    assert_eq!(second.link.unwrap().0, 2);
+    assert!(!second.started);
+
+    let queue = data.queue(G);
+    assert_eq!(queue.mode(), PlayMode::RoundRobin);
+    let owners: Vec<_> = queue
+        .entries()
+        .iter()
+        .map(|e| (e.requester, e.standing))
+        .collect();
+    assert_eq!(
+        owners,
+        [ANN, BOB].map(|user| (Some(Requester::User(user)), Standing::Own))
+    );
+    // Theirs to take along: each one's queue is active here.
+    for user in [ANN, BOB] {
+        let elsewhere = GuildId::new(2);
+        assert_eq!(
+            door::active_elsewhere(&data.music_data(), user, elsewhere),
+            Some(G)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_song_the_chain_refuses_is_not_queued() {
+    let data = playing(PlayMode::Linear);
+    chained(&data, ANN, "one").await.unwrap();
+    let again = chained(&data, BOB, "one").await.unwrap_err();
+    assert!(
+        matches!(&again, Refusal::Rule(text) if text.contains("already in this game")),
+        "{again:?}"
+    );
+    assert_eq!(data.queue(G).len(), 1);
+    assert_eq!(data.connections_games.get(&G).unwrap().position().len, 1);
+}
+
+#[tokio::test]
+async fn a_queue_in_another_server_comes_along_and_is_told_of() {
+    let there = GuildId::new(2);
+    let data = playing(PlayMode::Linear);
+    let music = data.music_data();
+    let old = build_track(&found("old").with_user_id(ANN), &data.http_client).unwrap();
+    let by = Actor::button(ANN, ADD_COMMAND);
+    door::adding(&music, ANN, there, by, async |guard, turn| {
+        enqueue_track_back(guard, turn, old).await;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let added = chained(&data, ANN, "one").await.unwrap();
+    assert_eq!(added.notes.brought, 1);
+    assert!(added.started, "the song that was brought started");
+    let titles: Vec<_> = data
+        .queue(G)
+        .entries()
+        .iter()
+        .map(|e| e.meta.as_ref().and_then(|m| m.title.clone()).unwrap())
+        .collect();
+    assert_eq!(titles, ["old", "one"]);
+}
+
+#[tokio::test]
+async fn a_song_is_not_queued_while_a_game_owns_playback() {
+    let data = playing(PlayMode::Linear);
+    data.claim_playback(G, PlaybackOwner::FinishLyrics).unwrap();
+    let refused = chained(&data, ANN, "one").await.unwrap_err();
+    assert!(matches!(refused, Refusal::Failed(_)), "{refused:?}");
+    assert_eq!(data.queue(G).len(), 0);
 }

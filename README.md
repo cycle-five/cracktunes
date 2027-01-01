@@ -24,7 +24,7 @@ Everything below is optional, and the bot degrades rather than failing without i
 
 | variable | what you lose without it |
 | --- | --- |
-| `DATABASE_URL` | play history, track reactions, playlist storage, guild settings that survive a restart, Aux Anonymous (`/aa`) games that survive one too, and the autoplay cache |
+| `DATABASE_URL` | play history, track reactions, playlist storage, guild settings that survive a restart, queues that follow people between servers (`/myqueue`), Aux Anonymous (`/aa`) games that survive one too, and the autoplay cache |
 | `SLEEVENOTE_BASE_URL` | Spotify links in `/play`, `/aa submit`, `/spotify`, `/playlist addto` and `/playlist loadspotify` |
 | `MUSICATLAS_API_KEY` | musicatlas as autoplay's last resort, asked only when YouTube's Mix and Deezer both have nothing. It also needs `DATABASE_URL`, where its daily budget is counted |
 | `OPENAI_API_KEY` | ChatGPT commands |
@@ -50,6 +50,37 @@ only you see the replies, and they follow your account across servers. `addto`
 and `loadspotify` take at most 300 songs from a link, and `play` queues at most
 300 songs at a time, unless the bot's owner sets `playlist_limit`. Needs
 `DATABASE_URL`.
+
+### Your queue follows you
+
+The songs you ask for are your queue. Join a voice channel in another server and
+run `/play` with nothing after it, and your songs come along; `/play` with a
+song brings them too, and adds it at the end. The song that's playing comes
+with them when it is yours, and picks up where it was, a few seconds early.
+When you have been out of the bot's voice channel for two minutes, your queue is
+saved to your account; a song of yours that's playing finishes, and still comes
+along if you take your queue somewhere before it ends.
+`/clear`, `/stop` and `/leave` delete the queue of whoever runs them and save
+everyone else's (`/clear` lets the current song finish). You have two queues:
+the current one, and one waiting behind it. When your queue leaves a server, a
+copy of your songs stays there so the room doesn't go quiet, unless the bot's
+owner sets `queue_sticky` (`QUEUE_STICKY`) to `off`. Uploaded files and paid
+plays never move.
+
+| command | does |
+| --- | --- |
+| `/play` | with no song: brings your queue here, or resumes it |
+| `/myqueue show` | your queues, where each is, and its first ten songs |
+| `/myqueue new [name]` | a new queue in front; the current one waits behind it |
+| `/myqueue save` | saves your queue, to bring it back anywhere; by default a copy keeps playing where it was |
+| `/myqueue here` | brings your queue here, as `/play` with no song does |
+| `/myqueue switch <queue>` | brings the waiting queue forward, saving the current one |
+| `/myqueue rename <name>` | names your current queue |
+| `/myqueue remove <number>` | removes one song, numbered as `show` numbers them |
+| `/myqueue clear` | deletes your current queue and its waiting songs, and your copy of them in this server |
+
+Only you see the replies of `/myqueue`. Queues that survive a restart need
+`DATABASE_URL`; without it songs stay in the server they were asked for in.
 
 Guess the Statistic (`/aa start mode:Guess the Statistic`) is a mode of Aux
 Anonymous that asks who in the voice channel a fact from the server's queue

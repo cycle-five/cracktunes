@@ -34,7 +34,7 @@ use crack_core::messaging::messages::{
     DASH_ECONOMY_UNKNOWN_CHANNEL, DASH_MODLOG_UNKNOWN_CHANNEL, DASH_SETTINGS_FAILED,
     DASH_SETTINGS_NEEDS_MANAGE, DASH_SETTINGS_NOT_LOADED, DASH_SETTINGS_TOO_MANY,
     DASH_SETTINGS_UNKNOWN_CHANNEL, DASH_SETTINGS_UNREADABLE, MODLOG_SETTINGS_NOT_LOADED,
-    MODLOG_SETTINGS_SAVE_FAILED,
+    MODLOG_SETTINGS_SAVE_FAILED, QUEUE_LOCKED_PREFIX, QUEUE_LOCKED_SUFFIX, QUEUE_LOCKED_UNNAMED,
 };
 use crack_model::{CommunityRef, UserRef};
 use crack_types::discord::from_snowflake;
@@ -535,6 +535,13 @@ async fn move_track<B: Backend>(
         },
         Err(MoveRefused::GameInProgress) => answer(StatusCode::LOCKED, MoveResult::GameInProgress),
         Err(MoveRefused::NotPlaying) => answer(StatusCode::CONFLICT, MoveResult::NotPlaying),
+        Err(MoveRefused::Locked { name }) => {
+            let message = name.map_or_else(
+                || QUEUE_LOCKED_UNNAMED.to_owned(),
+                |name| format!("{QUEUE_LOCKED_PREFIX}{name}{QUEUE_LOCKED_SUFFIX}"),
+            );
+            answer(StatusCode::CONFLICT, MoveResult::Locked { message })
+        },
     }
 }
 
@@ -1183,6 +1190,7 @@ mod test {
     struct Answer {
         result: String,
         view: Option<QueueView>,
+        message: Option<String>,
     }
 
     #[tokio::test]
@@ -1302,6 +1310,33 @@ mod test {
     }
 
     #[tokio::test]
+    async fn a_locked_song_is_refused_in_the_commands_words() {
+        for (name, words) in [
+            (Some("Ann"), "That's Ann's queue, and it's locked here."),
+            (None, "That's someone's queue, and it's locked here."),
+        ] {
+            let fake = controller();
+            *fake.move_result.lock().unwrap() = Err(MoveRefused::Locked {
+                name: name.map(str::to_owned),
+            });
+            let r = post_move(
+                fake,
+                Some(&session(9)),
+                Some("application/json"),
+                Some(ORIGIN),
+                MOVE,
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::CONFLICT);
+            let a: Answer = serde_json::from_str(&body(r).await).unwrap();
+            assert_eq!(
+                (a.result.as_str(), a.message.as_deref()),
+                ("locked", Some(words))
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn backend_refusals_map_to_their_answers() {
         let cases = [
             (MoveRefused::Absent, StatusCode::CONFLICT, "conflict", true),
@@ -1326,7 +1361,7 @@ mod test {
         ];
         for (refusal, status, result, has_view) in cases {
             let fake = controller();
-            *fake.move_result.lock().unwrap() = Err(refusal);
+            *fake.move_result.lock().unwrap() = Err(refusal.clone());
             let r = post_move(
                 fake,
                 Some(&session(9)),

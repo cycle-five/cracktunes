@@ -21,7 +21,7 @@ use crate::messaging::messages::{
 };
 use crate::messaging::render::RenderCx;
 use crate::music::query::{spotify_query, ListingCap, ListingShortfall};
-use crate::music::queue::{label_of, queue_keyword_list, say_list_end, PlayTrace};
+use crate::music::queue::{label_of, queue_keyword_list, say_list_end, tell_privately, PlayTrace};
 use crate::poise_ext::ContextExt as _;
 use crate::utils::{create_paged_embed, PagedStyle};
 use crate::{Context, Data, Error};
@@ -226,10 +226,12 @@ async fn play(
     }
     let failed = loaded.err();
     let stop = failed.is_some();
+    let notes = trace.notes.lines(ctx.data().rules.limit);
     // The songs are queued by now: a lost edit must not fail the command.
     if let Err(err) = say_list_end(&PoiseReplies(ctx), &reply, trace.list.as_ref(), failed).await {
         tracing::warn!("playlist {}: could not end the reply: {err}", list.id);
     }
+    tell_privately(&PoiseReplies(ctx), notes).await;
     if stop {
         return Ok(());
     }
@@ -597,7 +599,7 @@ fn list_line(list: &PlaylistSummary) -> String {
 }
 
 /// The title, else the track's name, else "(untitled)". Blank counts as none.
-fn title_of(meta: &AuxMetadata) -> &str {
+pub(crate) fn title_of(meta: &AuxMetadata) -> &str {
     [&meta.title, &meta.track]
         .into_iter()
         .filter_map(|text| text.as_deref())
@@ -673,7 +675,12 @@ fn song_lines(songs: &[SavedSong]) -> String {
     lines.join("\n")
 }
 
-fn song_line(n: usize, song: &SavedSong) -> String {
+pub(crate) fn song_line(n: usize, song: &SavedSong) -> String {
+    format!("`{n}.` {}", song_text(song))
+}
+
+/// A song's title, linked where it can be, and its length.
+pub(crate) fn song_text(song: &SavedSong) -> String {
     let label = TrackLabel::from_metadata(&song.metadata());
     let title = label.title_text(INLINE_TITLE_MAX);
     let title = match http_url(label.url.as_deref()) {
@@ -683,7 +690,7 @@ fn song_line(n: usize, song: &SavedSong) -> String {
     let length = duration_text(label.duration)
         .map(|length| format!(" `{length}`"))
         .unwrap_or_default();
-    format!("`{n}.` {title}{length}")
+    format!("{title}{length}")
 }
 
 /// The songs of a query that needs no lookup. `typed` is what was asked for.

@@ -124,7 +124,10 @@
       for (const b of buttons) delete b.dataset.busy;
     }
     const result = body && body.result;
-    if (result === "added") dash.say(at === "next" ? `Up next: ${title}.` : `Added ${title}.`);
+    if (result === "added") {
+      const added = at === "next" ? `Up next: ${title}.` : `Added ${title}.`;
+      dash.say([added, ...(body.notes || [])].join(" "));
+    }
     else if (result === "expired") { dash.say("Those results expired — search again."); results.replaceChildren(); }
     else if (result === "not_allowed") dash.say("Join the bot's voice channel to add tracks.");
     else if (result === "premium_required") dash.say("Adding from the dashboard is a premium feature.");

@@ -13,18 +13,18 @@ use crate::{
     failure,
     format::{duration_to_string, TrackLabel, INLINE_TITLE_MAX},
     messages::{
-        ADDED_QUEUE, ALREADY_HERE, AUTOPAUSE_OFF, AUTOPAUSE_ON, AUTOPLAY_OFF, AUTOPLAY_ON,
-        AUTO_ROLE, BANNED, BUG, BUG_END, CATEGORY_CREATED, CHANNEL_DELETED, CHANNEL_SIZE_SET,
-        CLEANED, CLEARED, COINFLIP, DEAFENED, DEAFENED_FAIL, ERROR, FAIL_INVALID_IP,
-        GP_CLOSED_BY_HOST, GP_ENDED_BY, GP_ROUND_SKIPPED, GP_SUBMITTED, GP_SUBMITTED_IN_VC,
-        GP_SUBMITTED_OF, GP_SUBMITTED_REPLACED, GP_VOTEFULL_ALREADY, GP_VOTEFULL_CARRIED,
-        GP_VOTEFULL_COUNTED, GP_VOTEFULL_NEEDED, GP_VOTEFULL_PASSED, GP_VOTEFULL_ROOM,
-        GP_VOTEFULL_ROOM_NEEDED, GP_VOTESKIP_CARRIED, GP_VOTESKIP_COUNTED, GP_VOTESKIP_NEEDED,
-        GP_VOTESKIP_OWN, GP_VOTESKIP_PASSED, GP_VOTESKIP_PULLED, GP_VOTESKIP_ROOM,
-        GP_VOTESKIP_ROOM_NEEDED, GP_VOTESKIP_SO_FAR, GP_WINDOW_CLOSED_SONGS, GRABBED_NOTICE,
-        INVITE_LINK_TEXT, INVITE_TEXT, INVITE_URL, IP_DETAILS, JOINING, KICKED, LEAVING,
-        LISTING_CAPPED, LOOP_DISABLED, LOOP_ENABLED, MUTED, NO_AUTO_ROLE, OLD_VOLUME, ONETWOFT,
-        OWNERS_ONLY, PAGINATION_COMPLETE, PASSWORD_PWNED, PASSWORD_SAFE, PAUSED,
+        queues_saved, ADDED_QUEUE, ALREADY_HERE, AUTOPAUSE_OFF, AUTOPAUSE_ON, AUTOPLAY_OFF,
+        AUTOPLAY_ON, AUTO_ROLE, BANNED, BUG, BUG_END, CATEGORY_CREATED, CHANNEL_DELETED,
+        CHANNEL_SIZE_SET, CLEANED, CLEARED, COINFLIP, DEAFENED, DEAFENED_FAIL, ERROR,
+        FAIL_INVALID_IP, GP_CLOSED_BY_HOST, GP_ENDED_BY, GP_ROUND_SKIPPED, GP_SUBMITTED,
+        GP_SUBMITTED_IN_VC, GP_SUBMITTED_OF, GP_SUBMITTED_REPLACED, GP_VOTEFULL_ALREADY,
+        GP_VOTEFULL_CARRIED, GP_VOTEFULL_COUNTED, GP_VOTEFULL_NEEDED, GP_VOTEFULL_PASSED,
+        GP_VOTEFULL_ROOM, GP_VOTEFULL_ROOM_NEEDED, GP_VOTESKIP_CARRIED, GP_VOTESKIP_COUNTED,
+        GP_VOTESKIP_NEEDED, GP_VOTESKIP_OWN, GP_VOTESKIP_PASSED, GP_VOTESKIP_PULLED,
+        GP_VOTESKIP_ROOM, GP_VOTESKIP_ROOM_NEEDED, GP_VOTESKIP_SO_FAR, GP_WINDOW_CLOSED_SONGS,
+        GRABBED_NOTICE, INVITE_LINK_TEXT, INVITE_TEXT, INVITE_URL, IP_DETAILS, JOINING, KICKED,
+        LEAVING, LISTING_CAPPED, LOOP_DISABLED, LOOP_ENABLED, MUTED, NO_AUTO_ROLE, OLD_VOLUME,
+        ONETWOFT, OWNERS_ONLY, PAGINATION_COMPLETE, PASSWORD_PWNED, PASSWORD_SAFE, PAUSED,
         PHONE_NUMBER_INFO_ERROR, PLAY_FAILED_BLOCKED_DOMAIN, PLAY_LOG, PLAY_PLAYLIST,
         PLAY_QUEUED_PENDING, PREFIXES, PREMIUM, PREMIUM_PLUG, PREMIUM_THANKS, PROGRESS_LOADING,
         QUEUE_NOW_PLAYING, REMOVED_QUEUE_MULTIPLE, RESUMED, ROLE_CREATED, ROLE_DELETED,
@@ -139,6 +139,11 @@ pub enum CrackedMessage {
     SkipAll,
     SkipTo(TrackLabel),
     Stop,
+    /// A reply to an emptied room, with the people whose queues were saved.
+    SavedQueues {
+        said: Box<CrackedMessage>,
+        people: usize,
+    },
     SubcommandNotFound {
         group: Cow<'static, String>,
         subcommand: Cow<'static, String>,
@@ -362,6 +367,21 @@ impl PartialEq for CrackedMessage {
     }
 }
 
+impl CrackedMessage {
+    /// This reply, saying too that `people`'s queues were saved; as it is when
+    /// nobody's was.
+    #[must_use]
+    pub fn saving(self, people: usize) -> Self {
+        if people == 0 {
+            return self;
+        }
+        Self::SavedQueues {
+            said: Box::new(self),
+            people,
+        }
+    }
+}
+
 /// A user's mention and raw id, the two ways the moderation lines name them.
 fn user_parts(id: &UserRef) -> (Mention, &str) {
     (Mention::User(id.clone()), id.raw().as_str())
@@ -479,6 +499,9 @@ impl Display for CrackedMessage {
             Self::RoleNotFound => f.write_str(ROLE_NOT_FOUND),
             Self::Shuffle => f.write_str(SHUFFLED_SUCCESS),
             Self::Stop => f.write_str(STOPPED),
+            Self::SavedQueues { said, people } => {
+                write!(f, "{said} {}", queues_saved(*people))
+            },
             Self::SubcommandNotFound { group, subcommand } => f.write_str(
                 &SUBCOMMAND_NOT_FOUND
                     .replace("{group}", group)

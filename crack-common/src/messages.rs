@@ -106,6 +106,18 @@ pub const TRACK_FAILED_SEEK: &str = "couldn't seek in it";
 pub const FAIL_NO_TRACK_PLAYING: &str = "No track playing";
 pub const OP_TRACK_ABSENT: &str = "That track is no longer queued";
 pub const OP_TRACK_PLAYING: &str = "That track is playing";
+/// Around the owner's name, which Discord shows in bold.
+pub const QUEUE_LOCKED_PREFIX: &str = "That's ";
+pub const QUEUE_LOCKED_SUFFIX: &str = "'s queue, and it's locked here.";
+pub const QUEUE_LOCKED_UNNAMED: &str = "That's someone's queue, and it's locked here.";
+/// What a block of songs brought from a person's queue is called.
+pub const SAVED_QUEUE_LABEL: &str = "Saved queue";
+pub const SHELF_SLOT_BUSY: &str = "Your current queue is still in use.";
+pub const SHELF_NO_SUCH_QUEUE: &str = "You don't have that queue.";
+pub const SHELF_NOT_PARKED: &str = "You have no saved queue like that to change.";
+pub const SHELF_NOTHING_ACTIVE: &str = "You have no queue in use.";
+pub const SHELF_NOTHING_PARKED: &str = "You have no saved songs to load.";
+pub const SHELF_NO_ROOM: &str = "There's no room for a new queue while yours is in use.";
 pub const BUTTON_OUT_OF_DATE: &str = "This button is out of date.";
 pub const NP_BUTTONS_DISABLED: &str = "The now-playing buttons are turned off in this server.";
 pub const OP_TRACK_STALE: &str = "That track is no longer playing";
@@ -311,6 +323,161 @@ pub fn playlist_changed(name: &str) -> String {
     format!("**{name}** changed just now, so nothing was removed. Try again.")
 }
 
+/// `count` as a number of songs.
+fn songs_of(count: usize) -> String {
+    match count {
+        1 => "1 song".to_owned(),
+        _ => format!("{count} songs"),
+    }
+}
+
+/// The note on a play that brought the person's queue from another server.
+#[must_use]
+pub fn brought_along(count: usize) -> String {
+    format!("Brought your {} along.", songs_of(count))
+}
+
+/// What an emptied room adds to its reply.
+#[must_use]
+pub fn queues_saved(people: usize) -> String {
+    match people {
+        1 => "Saved 1 person's queue for later.".to_owned(),
+        n => format!("Saved {n} people's queues for later."),
+    }
+}
+
+/// Told to the person whose oldest queue, of `count` songs, fell off their
+/// full shelf of `kept` queues. It names nothing, so it may be seen by others.
+#[must_use]
+pub fn queue_made_room(count: usize, kept: usize) -> String {
+    format!(
+        "Your oldest saved queue ({}) was dropped to make room. \
+         You can keep {kept}: see `/myqueue show`.",
+        songs_of(count)
+    )
+}
+
+/// Told to the person when their queue moved without some uploaded files.
+#[must_use]
+pub fn uploads_stayed(count: usize) -> String {
+    match count {
+        1 => "1 uploaded file stayed behind.".to_owned(),
+        _ => format!("{count} uploaded files stayed behind."),
+    }
+}
+
+/// The reply to a `/play` with nothing asked for that brought a queue over.
+#[must_use]
+pub fn brought_here(count: usize) -> String {
+    format!("Brought your {} here.", songs_of(count))
+}
+
+/// The reply to an empty `/play` whose every song stayed where it was.
+pub const NOTHING_BROUGHT: &str = "Nothing could be brought here.";
+/// The reply to an empty `/play` with an empty queue in front of a saved one.
+pub const PLAY_QUEUE_EMPTY: &str =
+    "Your current queue is empty. `/myqueue switch` brings back a saved one.";
+
+pub const QUEUE_PLAYING_HERE: &str = "Your queue is already playing here.";
+pub const PLAY_NOTHING_SAVED: &str = "There's nothing to play. Try `/play` with a song.";
+
+/// Marks the song of a queue that is playing, in `/myqueue show`.
+pub const MYQUEUE_PLAYING_MARK: &str = "▶";
+/// A queue's name in a reply, or what one with no name is called.
+pub const MYQUEUE_UNNAMED: &str = "Your queue";
+pub const MYQUEUE_HERE: &str = "playing in this server";
+pub const MYQUEUE_ELSEWHERE: &str = "playing in another server";
+pub const MYQUEUE_SAVED: &str = "saved";
+pub const MYQUEUE_TITLE: &str = "Your queues";
+pub const MYQUEUE_NONE: &str = "You have no queue yet. `/play` with a song starts one.";
+pub const MYQUEUE_MADE: &str = "Made a new queue. `/play` with a song adds to it.";
+pub const MYQUEUE_SAVE_FIRST: &str = "Your queue is playing. Use `/myqueue save` first.";
+pub const MYQUEUE_ALREADY_SAVED: &str = "Your queue is already saved.";
+/// Said when a save left the songs playing as a copy.
+pub const MYQUEUE_COPY_PLAYS: &str = "A copy keeps playing there.";
+pub const MYQUEUE_NOTHING_TO_SAVE: &str = "There was nothing left to save.";
+/// `/myqueue save` of a queue whose only song is finishing where it was asked.
+pub const MYQUEUE_FINISHING_HERE: &str =
+    "Your song is finishing in this room. `/play` brings it here before it ends.";
+/// As [`MYQUEUE_FINISHING_HERE`], for a song finishing in another server.
+pub const MYQUEUE_FINISHING_ELSEWHERE: &str =
+    "Your song is finishing in the other room. `/play` brings it here before it ends.";
+pub const MYQUEUE_ALREADY_CURRENT: &str = "That's already your current queue.";
+pub const MYQUEUE_BAD_NAME: &str = "A queue's name has 1 to 100 characters.";
+pub const MYQUEUE_NO_SUCH_SONG: &str =
+    "Your queue has no song with that number. `/myqueue show` numbers them.";
+
+/// The line for a queue in `/myqueue show`.
+#[must_use]
+pub fn myqueue_header(name: Option<&str>, place: &str, count: usize) -> String {
+    format!("**{}** · {place} · {}", queue_name(name), songs_of(count))
+}
+
+/// The songs `/myqueue show` did not list.
+#[must_use]
+pub fn myqueue_more(count: usize) -> String {
+    format!("…and {count} more")
+}
+
+/// A queue as `/myqueue switch` offers it. Not markdown, so not escaped.
+#[must_use]
+pub fn myqueue_choice(name: Option<&str>, count: usize) -> String {
+    format!("{} · {}", name.unwrap_or(MYQUEUE_UNNAMED), songs_of(count))
+}
+
+fn queue_name(name: Option<&str>) -> String {
+    name.map_or_else(|| MYQUEUE_UNNAMED.to_owned(), escape)
+}
+
+#[must_use]
+pub fn myqueue_made_named(name: &str) -> String {
+    format!(
+        "Made the queue **{}**. `/play` with a song adds to it.",
+        escape(name)
+    )
+}
+
+#[must_use]
+pub fn myqueue_saved_songs(count: usize) -> String {
+    format!("Saved your queue ({}).", songs_of(count))
+}
+
+#[must_use]
+pub fn myqueue_switched(name: Option<&str>, count: usize) -> String {
+    let name = queue_name(name);
+    let songs = songs_of(count);
+    format!("Switched to **{name}** ({songs}). `/play` on its own plays it.")
+}
+
+/// Said with [`myqueue_switched`] when the queue in use was saved first.
+#[must_use]
+pub fn myqueue_other_saved(count: usize) -> String {
+    format!("Saved your other queue ({}).", songs_of(count))
+}
+
+#[must_use]
+pub fn myqueue_renamed(name: &str) -> String {
+    format!("Renamed your queue to **{}**.", escape(name))
+}
+
+#[must_use]
+pub fn myqueue_removed(title: &str) -> String {
+    let title = escape(&cap(title, 100));
+    format!("Removed **{title}** from your queue.")
+}
+
+#[must_use]
+pub fn myqueue_cleared(count: usize) -> String {
+    match count {
+        0 => "Cleared your queue.".to_owned(),
+        _ => format!("Cleared your queue: {} gone.", songs_of(count)),
+    }
+}
+
+pub const SHELF_READ_SLOW: &str = "Your queues took too long to load. Try again.";
+
+pub const MOVE_FAILED: &str = "Couldn't move your queue. Try again.";
+
 pub const PLAYLISTS: &str = "Playlists";
 pub const PLAY_FAILED_BLOCKED_DOMAIN: &str =
     "**is either not allowed in this server or is not supported!** \n\nTo explicitely allow this domain, ask a moderator to run the `/managesources` command. [Click to see a list of supported sources.](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md)";
@@ -318,6 +485,7 @@ pub const PLAY_UNKNOWN_MODE: &str = "⚠️ I don't know that mode. Try `next`, 
 pub const PLAY_PLAYLIST: &str = "📃 Added playlist to queue!";
 pub const PLAY_SEARCH: &str = "🔎 Searching...";
 pub const PLAY_QUEUE: &str = "📃 Added to queue!";
+pub const PLAY_MOVED_WHILE_LOADING: &str = "That song moved with your queue.";
 pub const PLAY_QUEUED_PENDING: &str = "📃 Queued";
 pub const PLAY_REMOVED_WHILE_LOADING: &str = "That track was removed before it loaded.";
 pub const PLAY_TOP: &str = "📃 Added to top!";

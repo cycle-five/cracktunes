@@ -156,6 +156,9 @@ pub const GP_BLOCKED_COMMANDS: &[&str] = &[
     // `addto` names the current song; `play` queues.
     "playlist addto",
     "playlist play",
+    // As an empty `/play`. The rest of `/myqueue` is refused only for a queue
+    // that is in the game's server, by the lease.
+    "myqueue here",
 ];
 
 /// The subset of [`GP_BLOCKED_COMMANDS`] that would stall the game outright: the

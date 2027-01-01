@@ -13,7 +13,8 @@ use crate::messages::{
     FAIL_WRONG_CHANNEL, GUILD_ONLY, LYRA_LISTING_UNREADABLE_PREFIX, LYRA_LISTING_UNREADABLE_SUFFIX,
     MISSING_PERMS_FIX, NOT_IN_MUSIC_CHANNEL, NO_CHANNEL_ID, NO_DATABASE_POOL, NO_GUILD_CACHED,
     NO_GUILD_ID, NO_GUILD_SETTINGS, NO_METADATA, NO_PLAY_LOGGED, NO_SUMMON_CHANNEL,
-    NO_USER_AUTOPLAY, QUEUE_IS_EMPTY, ROLE_NOT_FOUND, SPOTIFY_AUTH_FAILED, UNAUTHORIZED_USER,
+    NO_USER_AUTOPLAY, QUEUE_IS_EMPTY, QUEUE_LOCKED_PREFIX, QUEUE_LOCKED_SUFFIX,
+    QUEUE_LOCKED_UNNAMED, ROLE_NOT_FOUND, SPOTIFY_AUTH_FAILED, UNAUTHORIZED_USER,
 };
 use std::borrow::Cow;
 pub use std::error::Error as StdError;
@@ -103,6 +104,10 @@ pub enum CrackedError {
     PoisonError(Error),
     Poise(Error),
     QueueEmpty,
+    /// The track is part of a locked image. `owner`: whose, by name.
+    QueueLocked {
+        owner: Option<String>,
+    },
     Reqwest(reqwest::Error),
     RoleNotFound(serenity::RoleId),
     RSpotify(RSpotifyClientError),
@@ -262,6 +267,11 @@ impl Display for CrackedError {
             Self::Poise(err) => write_boxed(f, err.as_ref()),
             Self::PoisonError(err) => f.write_str(&format!("{err}")),
             Self::QueueEmpty => f.write_str(QUEUE_IS_EMPTY),
+            Self::QueueLocked { owner: Some(name) } => f.write_fmt(format_args!(
+                "{QUEUE_LOCKED_PREFIX}**{}**{QUEUE_LOCKED_SUFFIX}",
+                crate::format::escape(name)
+            )),
+            Self::QueueLocked { owner: None } => f.write_str(QUEUE_LOCKED_UNNAMED),
             Self::Reqwest(err) => f.write_str(&format!("{err}")),
             //Self::ReqwestOld(err) => f.write_str(&format!("{err}")),
             Self::RoleNotFound(role_id) => {
@@ -372,6 +382,7 @@ impl PartialEq for CrackedError {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Other(l0), Self::Other(r0)) => l0 == r0,
+            (Self::QueueLocked { owner: l0 }, Self::QueueLocked { owner: r0 }) => l0 == r0,
             (Self::NotInRange(l0, l1, l2, l3), Self::NotInRange(r0, r1, r2, r3)) => {
                 l0 == r0 && l1 == r1 && l2 == r2 && l3 == r3
             },
@@ -899,5 +910,25 @@ mod test {
             use std::os::windows::process::ExitStatusExt;
             ExitStatus::from_raw(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod locked_queue_tests {
+    use super::CrackedError;
+
+    #[test]
+    fn a_locked_queue_names_its_owner_as_text_or_nobody() {
+        let by = |owner: Option<&str>| {
+            CrackedError::QueueLocked {
+                owner: owner.map(str::to_owned),
+            }
+            .to_string()
+        };
+        assert_eq!(
+            by(Some("@everyone*")),
+            "That's **\\@everyone\\***'s queue, and it's locked here."
+        );
+        assert_eq!(by(None), "That's someone's queue, and it's locked here.");
     }
 }

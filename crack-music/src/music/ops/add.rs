@@ -1,10 +1,15 @@
 //! Add one track the member chose (a dashboard search hit) to the end of the
 //! queue or to play next. The one op that queues; it closes the gap the ops
 //! layer left. Spec §2.
-use super::{begin, CrackedError, Done, GuildId, OpCx, OpRefused, QueueGuard, Settle};
+use super::{CrackedError, Done, GuildId, OpCx, OpRefused, QueueGuard, Settle};
 use crate::{
     db::play_log_writer::MetadataMsg,
-    music::queue::{enqueue_resolved_track_next, enqueue_resolved_tracks_back},
+    music::{
+        door,
+        queue::{enqueue_resolved_track_next, enqueue_resolved_tracks_back},
+        shelf::PersonQueue,
+        turn::Turn,
+    },
 };
 use crack_common::messages::ADD_UNPLAYABLE;
 use crack_testing::ResolvedTrack;
@@ -22,6 +27,10 @@ pub enum At {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Added {
     pub title: Option<String>,
+    /// The songs of each queue that made room for this one's.
+    pub dropped: Vec<usize>,
+    /// Uploaded files that stayed where the queue was.
+    pub stayed: usize,
 }
 
 /// Add `track` for the acting member. `member_name` is written to the play
@@ -43,8 +52,52 @@ pub async fn add(
     if !public {
         return Err(OpRefused::Invalid(ADD_UNPLAYABLE));
     }
-    let g = begin(cx).await?;
-    add_with(cx, &g, &track, at, user, member_name).await
+    let mut refused = None;
+    let from = door::active_elsewhere(&cx.data, user, cx.guild_id);
+    let entered = door::adding(
+        &cx.data,
+        user,
+        cx.guild_id,
+        cx.actor.clone(),
+        async |g, turn| {
+            if g.voice().channel().await.is_none() {
+                refused = Some(OpRefused::NotConnected);
+                return Err(CrackedError::NotConnected);
+            }
+            add_with(cx, g, turn, &track, at, user, member_name)
+                .await
+                .map_err(|r| {
+                    refused = Some(r);
+                    CrackedError::Other(ADD_UNPLAYABLE)
+                })
+        },
+    )
+    .await;
+    match entered {
+        Ok(entered) => {
+            let dropped: Vec<usize> = door::make_room(&cx.data, user)
+                .await
+                .iter()
+                .map(PersonQueue::len)
+                .filter(|&songs| songs > 0)
+                .collect();
+            let stayed = entered.stayed;
+            // The queue came from there, and its message still lists it.
+            if let Some(from) = from.filter(|_| entered.brought > 0 || stayed > 0) {
+                let there = OpCx {
+                    guild_id: from,
+                    ..cx.clone()
+                };
+                Settle::QueueMessages.now(&there, true).await;
+            }
+            Ok(entered.value.map(|added| Added {
+                dropped,
+                stayed,
+                ..added
+            }))
+        },
+        Err(e) => Err(refused.unwrap_or_else(|| not_entered(e))),
+    }
 }
 
 /// [`add`] past the lease and the call lookup, so a test can run all of it on
@@ -52,6 +105,7 @@ pub async fn add(
 async fn add_with(
     cx: &OpCx,
     g: &QueueGuard,
+    turn: &Turn,
     track: &SavedTrack,
     at: At,
     user: UserId,
@@ -60,7 +114,7 @@ async fn add_with(
     // A member queued something: autoplay's buffered picks no longer apply,
     // as for /play (Ruling 49).
     cx.data.autoplay_buffer.clear(cx.guild_id);
-    let added = add_on(g, track, at, user).await?;
+    let added = add_on(g, turn, track, at, user).await?;
     let channel = g.voice().channel().await;
     if let Some(tx) = &cx.data.play_log_writer {
         let msg = play_log_message(track, user, member_name, cx.guild_id, channel);
@@ -79,6 +133,7 @@ async fn add_with(
 /// The add itself, under `guard`. No Discord, no database.
 pub(crate) async fn add_on(
     guard: &QueueGuard,
+    turn: &Turn,
     track: &SavedTrack,
     at: At,
     user: UserId,
@@ -87,7 +142,7 @@ pub(crate) async fn add_on(
     let http = crate::http_utils::get_client_old().clone();
     match at {
         At::End => {
-            let inserted = enqueue_resolved_tracks_back(guard, vec![resolved], http)
+            let inserted = enqueue_resolved_tracks_back(guard, turn, vec![resolved], http)
                 .await
                 .map_err(unplayable)?;
             if inserted.count() == 0 {
@@ -95,14 +150,25 @@ pub(crate) async fn add_on(
             }
         },
         At::Next => {
-            enqueue_resolved_track_next(guard, resolved, http)
+            enqueue_resolved_track_next(guard, turn, resolved, http)
                 .await
                 .map_err(unplayable)?;
         },
     }
     Ok(Added {
         title: track.title.clone(),
+        dropped: Vec::new(),
+        stayed: 0,
     })
+}
+
+/// Why the door did not let the member in, in its own words.
+fn not_entered(e: CrackedError) -> OpRefused {
+    match e {
+        CrackedError::GameInProgress => OpRefused::GameInProgress,
+        CrackedError::NotConnected => OpRefused::NotConnected,
+        other => OpRefused::NotEntered(other),
+    }
 }
 
 /// An enqueue error as the refusal the member sees; the cause goes to the log.
@@ -131,11 +197,16 @@ pub(crate) fn play_log_message(
 
 #[cfg(test)]
 mod test {
-    use super::super::test_support::{guard, ids_of, queue_of, recorded, GUILD};
+    use super::super::test_support::{guard, ids_of, queue_of, recorded, turn, GUILD};
     use super::*;
     use crate::music::audit::{Action, AddAt};
+    use crate::music::view::{Requester, Standing};
     use crate::music::MusicData;
     use serenity::all::UserId;
+
+    fn member() -> Turn {
+        turn(Requester::User(UserId::new(42)))
+    }
 
     fn song(n: u32) -> SavedTrack {
         SavedTrack {
@@ -160,13 +231,15 @@ mod test {
     async fn end_appends_as_the_member_and_records_one_back_add() {
         let (data, ids, mut rx) = queue_of(3).await;
         let g = guard(&data).await;
-        let added = add_on(&g, &song(7), At::End, UserId::new(42))
+        let added = add_on(&g, &member(), &song(7), At::End, UserId::new(42))
             .await
             .unwrap();
         assert_eq!(
             added,
             Added {
-                title: Some("Song 7".into())
+                title: Some("Song 7".into()),
+                dropped: Vec::new(),
+                stayed: 0,
             }
         );
         let now = ids_of(&data).await;
@@ -185,7 +258,7 @@ mod test {
     async fn next_lands_right_behind_the_playing_track() {
         let (data, ids, mut rx) = queue_of(3).await;
         let g = guard(&data).await;
-        add_on(&g, &song(8), At::Next, UserId::new(42))
+        add_on(&g, &member(), &song(8), At::Next, UserId::new(42))
             .await
             .unwrap();
         let now = ids_of(&data).await;
@@ -208,7 +281,7 @@ mod test {
         for n in [0, 1] {
             let (data, ids, _rx) = queue_of(n).await;
             let g = guard(&data).await;
-            add_on(&g, &song(9), At::Next, UserId::new(42))
+            add_on(&g, &member(), &song(9), At::Next, UserId::new(42))
                 .await
                 .unwrap();
             let now = ids_of(&data).await;
@@ -274,6 +347,24 @@ mod test {
         ));
     }
 
+    /// What the door itself refuses with keeps its words.
+    #[test]
+    fn a_refusal_at_the_door_is_not_called_unplayable() {
+        for refused in [
+            CrackedError::Other("your queue is busy"),
+            CrackedError::NoDatabasePool,
+            CrackedError::GameInProgress,
+        ] {
+            let said = refused.to_string();
+            assert_eq!(CrackedError::from(not_entered(refused)).to_string(), said);
+        }
+        // A game still reads as one to a surface.
+        assert!(matches!(
+            not_entered(CrackedError::GameInProgress),
+            OpRefused::GameInProgress
+        ));
+    }
+
     #[test]
     fn the_play_log_message_names_the_member_and_the_track() {
         let msg = play_log_message(
@@ -323,9 +414,17 @@ mod test {
             data: data.clone(),
             ..super::super::test_support::cx_offline()
         };
-        let done = add_with(&cx, &g, &song(1), At::End, UserId::new(42), "lothrop")
-            .await
-            .unwrap();
+        let done = add_with(
+            &cx,
+            &g,
+            &member(),
+            &song(1),
+            At::End,
+            UserId::new(42),
+            "lothrop",
+        )
+        .await
+        .unwrap();
         assert_eq!(done.outcome().title.as_deref(), Some("Song 1"));
         let left = cx
             .data
@@ -337,5 +436,54 @@ mod test {
         assert_eq!(msg.username.as_deref(), Some("lothrop"));
         assert_eq!(msg.user_id, Some(UserId::new(42)));
         assert!(log.try_recv().is_err(), "exactly one write");
+    }
+
+    /// Two parked queues of the member's, then a dashboard add.
+    #[tokio::test]
+    async fn a_dashboard_add_says_what_made_room() {
+        let channel = serenity::all::ChannelId::new(5);
+        let cx = OpCx {
+            data: super::super::test_support::test_music_data_in(channel),
+            ..super::super::test_support::cx_offline()
+        };
+        let member = UserId::new(9);
+        {
+            let mut slot = cx.data.slots.open(member).await.unwrap();
+            for songs in [1, 2] {
+                let id = slot.create(None).unwrap().id;
+                let kept = vec![crate::saved_song::SavedSong::default(); songs];
+                slot.add(id, kept).unwrap();
+            }
+            assert!(slot.commit().await);
+        }
+        let track = SavedTrack {
+            url: "https://93.184.216.34/a.mp3".into(),
+            ..song(1)
+        };
+        let done = add(&cx, track, At::End, "m").await.unwrap();
+        assert_eq!(done.outcome().dropped, [1]);
+    }
+
+    #[tokio::test]
+    async fn a_dashboard_add_is_the_members_own() {
+        let channel = serenity::all::ChannelId::new(5);
+        let cx = OpCx {
+            data: super::super::test_support::test_music_data_in(channel),
+            ..super::super::test_support::cx_offline()
+        };
+        // An address, so that nothing is looked up.
+        let track = SavedTrack {
+            url: "https://93.184.216.34/a.mp3".into(),
+            ..song(1)
+        };
+        let _ = add(&cx, track, At::End, "m").await.unwrap();
+        let queue = cx.data.queues.get(GUILD);
+        let entry = &queue.entries()[0];
+        let member = Requester::User(UserId::new(9));
+        assert_eq!(
+            (entry.requester, entry.standing),
+            (Some(member), Standing::Own)
+        );
+        assert_eq!(queue.blocks()[0].owner, member);
     }
 }

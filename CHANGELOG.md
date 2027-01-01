@@ -10,8 +10,26 @@ checks both.
 
 ## Unreleased
 
+## v0.66.0 (2026-12-31)
+
 ### Added
 
+- **Your queue follows you.** The songs you ask for are your queue. `/play` with
+  no song brings it to the server you're in, and `/play` with a song brings it
+  too and adds the song at the end. The song that's playing comes along, when it
+  is yours, and picks up where it was, a few seconds early; the server you left
+  goes on to its next one. By default that server keeps playing a copy of your
+  songs, the one playing included; `queue_sticky = "off"` (`QUEUE_STICKY`) takes
+  them with you instead. Uploaded files and paid plays stay where they are.
+  `/play` on its own also gets a paused room playing, and with nothing to bring
+  it says so without joining. Needs a database.
+- **`/myqueue`**: `show`, `new`, `save`, `here`, `switch`, `rename`, `remove` and
+  `clear`. You have two queues, and only you see the replies. `save` and `switch`
+  say when a copy keeps playing, and `clear` also removes your copy from the
+  server you run it in.
+- `/auditlog` has four more kinds of change to filter by: Lift (someone's
+  waiting songs taken out of the queue), Image (a copy of them left in the
+  server), End image (that copy removed) and Put down (songs put into a queue).
 - **Connections**, a game for building the queue together. `/connections start`
   begins one: each person in the voice channel gets a turn to queue a song that
   connects to the one before it, in any way they can explain, with
@@ -29,6 +47,15 @@ checks both.
 
 ### Changed
 
+- `/clear`, `/stop` and `/leave` still empty the queue, but other people's songs
+  are now saved for them; only the queue of whoever ran it is deleted. The reply
+  says how many were saved.
+- When you've been out of the bot's voice channel for two minutes, your queue is
+  saved. A song of yours that's playing finishes; take your queue somewhere
+  before it ends and it still comes along. `/clear` does the same. The queue is
+  also saved, the song playing included, when the bot is disconnected, leaves by
+  itself or a game starts.
+- `/play`'s song is now optional.
 - **Wrong Prompt** voting opens as soon as the last song ends, and closes when
   everyone has voted or after 45 seconds. There is no countdown before it.
 - Wrong Prompt shows song names, while they play, in the vote and in the results,
@@ -38,6 +65,11 @@ checks both.
 - **Guess the Statistic** lets you pick yourself, for the usual points, and no
   longer tells you before the answer that a statistic is about you, or isn't.
   The round now waits for everyone's guess, including the person it is about.
+
+### Fixed
+
+- In round-robin mode, `/remove` with a range now removes the songs that
+  `/queue` shows at those numbers.
 
 ### Internal
 

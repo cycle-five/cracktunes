@@ -73,7 +73,7 @@
 
 use crack_common::errors::CrackedError;
 use dashmap::mapref::entry::Entry;
-use serenity::all::GuildId;
+use serenity::all::{ChannelId, GuildId};
 use std::sync::Arc;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -149,17 +149,28 @@ impl QueueGuard {
         &self.voice
     }
 
+    /// The channel the voice connection is in now: what a record names.
+    pub(crate) async fn room(&self) -> Option<ChannelId> {
+        self.voice.channel().await
+    }
+
     /// Record a change made under this guard, in the channel the voice
     /// connection is in now. Call it only after the change succeeded. Never
     /// fails: see `audit::emit`.
     pub async fn record(&self, action: crate::music::audit::Action) {
-        let voice = self.voice.channel().await;
+        let room = self.room().await;
+        self.record_in(room, action);
+    }
+
+    /// [`Self::record`] with the [`Self::room`] already asked, so that nothing
+    /// is waited for after the change.
+    pub(crate) fn record_in(&self, room: Option<ChannelId>, action: crate::music::audit::Action) {
         crate::music::audit::emit(
             self.audit_tx.as_ref(),
             crate::music::audit::AuditEvent {
                 at: chrono::Utc::now(),
                 guild_id: self.guild_id,
-                voice_channel: voice,
+                voice_channel: room,
                 actor: self.actor.clone(),
                 action,
             },

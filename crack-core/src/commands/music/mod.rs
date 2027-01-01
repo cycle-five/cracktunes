@@ -28,6 +28,7 @@ pub mod grab;
 pub mod leave;
 pub mod lyrics;
 pub mod manage_sources;
+pub mod myqueue;
 pub mod nowplaying;
 pub mod np_buttons;
 pub mod pause;
@@ -59,6 +60,7 @@ pub use gp::{gp, gp_full_name, gp_old_name, GpReveal};
 pub use grab::grab;
 pub use leave::leave;
 pub use lyrics::lyrics;
+pub use myqueue::myqueue;
 pub use nowplaying::nowplaying;
 pub use np_buttons::buttons;
 pub use pause::pause;
@@ -91,6 +93,7 @@ pub fn music_commands() -> Vec<crate::Command> {
             grab(),
             leave(),
             lyrics(),
+            myqueue(),
             nowplaying(),
             optplay(),
             pause(),

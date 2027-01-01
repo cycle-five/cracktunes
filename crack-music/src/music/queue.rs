@@ -3,15 +3,19 @@
 //! [`QueueGuard`] and records what it did.
 //!
 //! 🔑 The primitives edit the list and record; they never wait on the player.
+use crate::music::door::Saved;
 use crate::music::{
     audit::{track_ref_of, Action, AddAt},
     guild_queue::{GuildQueue, NewBlock, NewEntry, Place},
     ops::add_at,
     player::PlaySource,
     playing::PlayingTrack,
+    policy::Playing,
+    turn::Turn,
     view::{QueueEntry, QueueView, Requester, SeekOutcome, TrackGone},
     QueueGuard,
 };
+use crate::saved_song::SavedSong;
 use crack_common::errors::CrackedError;
 use crack_testing::{Matched, ResolvedTrack};
 use crack_types::ytdl_for_url;
@@ -19,6 +23,7 @@ use serenity::all::{ChannelId, UserId};
 use songbird::input::AuxMetadata;
 use std::time::Duration;
 
+pub use crate::music::guild_queue::{Lifted, PutDown};
 pub use crate::music::songbird_player::{play_clip_beside_queue, play_theme_beside_queue};
 
 fn view_in(channel: Option<ChannelId>, entries: Vec<QueueEntry>) -> QueueView {
@@ -39,16 +44,33 @@ async fn record_add(guard: &QueueGuard, added: &[QueueEntry], at: AddAt) {
         .await;
 }
 
+/// Give `new` the turn's standing.
+fn stamp_all(turn: &Turn, new: &mut [NewEntry]) {
+    for n in new {
+        turn.stamp(&mut n.entry);
+    }
+}
+
+/// The new block `turn` adds `new` in.
+fn block_on(turn: &Turn, new: &[NewEntry]) -> NewBlock {
+    NewBlock {
+        owner: turn.owner(),
+        ..NewBlock::of(new)
+    }
+}
+
 /// Queue one entry at the back, as a block of its own.
-fn push_one(queue: &GuildQueue, new: NewEntry) -> Vec<QueueEntry> {
-    let new = vec![new];
-    queue.push_back(NewBlock::of(&new), new).1
+fn push_one(queue: &GuildQueue, turn: &Turn, new: NewEntry) -> Vec<QueueEntry> {
+    let mut new = vec![new];
+    stamp_all(turn, &mut new);
+    queue.push_back(block_on(turn, &new), new).1
 }
 
 /// Queue one entry at index 1, as a block of its own.
-fn insert_one_next(queue: &GuildQueue, new: NewEntry) -> Vec<QueueEntry> {
-    let new = vec![new];
-    queue.insert_at(1, NewBlock::of(&new), new).1
+fn insert_one_next(queue: &GuildQueue, turn: &Turn, new: NewEntry) -> Vec<QueueEntry> {
+    let mut new = vec![new];
+    stamp_all(turn, &mut new);
+    queue.insert_at(1, block_on(turn, &new), new).1
 }
 
 /// Check that `resolved` has a link yt-dlp may be given, and say what to play.
@@ -167,6 +189,7 @@ impl Inserted {
 /// error message rather than a corrupted `/gp` round.
 pub async fn enqueue_resolved_tracks_back(
     guard: &QueueGuard,
+    turn: &Turn,
     tracks: Vec<ResolvedTrack<'static>>,
     http_client: reqwest::Client,
 ) -> Result<Inserted, CrackedError> {
@@ -177,7 +200,8 @@ pub async fn enqueue_resolved_tracks_back(
             Err(e) => tracing::warn!("Failed to enqueue {}: {e}", resolved.get_url()),
         }
     }
-    let entries = guard.queue().push_back(NewBlock::of(&built), built).1;
+    stamp_all(turn, &mut built);
+    let entries = guard.queue().push_back(block_on(turn, &built), built).1;
     record_add(guard, &entries, AddAt::Back).await;
     Ok(Inserted { entries })
 }
@@ -185,7 +209,7 @@ pub async fn enqueue_resolved_tracks_back(
 /// Queue one chunk of a playlist at `at`, in the playlist's block.
 ///
 /// `block` is `None` for the first chunk, which makes the block at `at`
-/// (labelled `label`, owned by the first track's requester, `loading`); later chunks
+/// (labelled `label`, owned by `turn`'s owner, `loading`); later chunks
 /// pass the id this returned and land after the block's last track, however
 /// much was queued in between. The block stays `loading` until
 /// [`ListLoad`] ends it.
@@ -195,6 +219,7 @@ pub async fn enqueue_resolved_tracks_back(
 /// messages.
 pub async fn enqueue_resolved_tracks_into(
     guard: &QueueGuard,
+    turn: &Turn,
     block: Option<uuid::Uuid>,
     label: &str,
     tracks: Vec<ResolvedTrack<'static>>,
@@ -208,11 +233,12 @@ pub async fn enqueue_resolved_tracks_into(
             Err(e) => tracing::warn!("Failed to enqueue {}: {e}", resolved.get_url()),
         }
     }
+    stamp_all(turn, &mut built);
     let queue = guard.queue();
     let (block, entries) = match block {
         Some(block) => (block, queue.append_to(block, built)),
         None => {
-            let mut new = NewBlock::of(&built);
+            let mut new = block_on(turn, &built);
             new.label = label.to_owned();
             new.loading = true;
             match at {
@@ -225,14 +251,15 @@ pub async fn enqueue_resolved_tracks_into(
     Ok((block, Inserted { entries }))
 }
 
-/// A run of tracks that belong in one block, as a saved queue is rebuilt.
+/// A run of tracks that belong in one block, as a saved queue is rebuilt. A
+/// block made for it is owned by its first track's turn.
 pub struct SavedRun {
     /// The block's id in the saved queue. Runs sharing one join one block,
     /// adjacent or not; `None` is a block of its own.
     pub saved_block: Option<uuid::Uuid>,
-    pub owner: Requester,
     pub label: String,
-    pub tracks: Vec<ResolvedTrack<'static>>,
+    /// Each with the place in the song it is still to start at.
+    pub tracks: Vec<(ResolvedTrack<'static>, Turn, Option<Duration>)>,
 }
 
 /// Queue `runs` at the back in the order given, each in its block: the first
@@ -252,20 +279,28 @@ pub async fn enqueue_saved_runs(
     let mut added = Vec::new();
     for run in runs {
         let mut built = Vec::with_capacity(run.tracks.len());
-        for resolved in &run.tracks {
+        let mut first = None;
+        for (resolved, turn, start_at) in &run.tracks {
             match build_track(resolved, &http_client) {
-                Ok(track) => built.push(track.0),
+                Ok(track) => {
+                    let mut new = track.0;
+                    let length = new.entry.duration();
+                    new.entry.start_at = start_at.filter(|at| length.is_none_or(|l| *at < l));
+                    turn.stamp(&mut new.entry);
+                    first.get_or_insert(turn);
+                    built.push(new);
+                },
                 Err(e) => tracing::warn!("Failed to enqueue {}: {e}", resolved.get_url()),
             }
         }
-        if built.is_empty() {
+        let Some(first) = first else {
             continue;
-        }
+        };
         match run.saved_block.and_then(|saved| live.get(&saved).copied()) {
             Some(block) => added.extend(queue.push_back_into(block, built)),
             None => {
                 let new = NewBlock {
-                    owner: run.owner,
+                    owner: first.owner(),
                     label: run.label,
                     loading: false,
                 };
@@ -310,11 +345,13 @@ impl ListLoad {
     pub async fn add(
         &mut self,
         guard: &QueueGuard,
+        turn: &Turn,
         tracks: Vec<ResolvedTrack<'static>>,
         http_client: reqwest::Client,
     ) -> Result<Inserted, CrackedError> {
         let (block, inserted) = enqueue_resolved_tracks_into(
             guard,
+            turn,
             self.block,
             &self.label,
             tracks,
@@ -346,6 +383,7 @@ impl Drop for ListLoad {
 /// own play-log message.
 pub async fn enqueue_resolved_track_next(
     guard: &QueueGuard,
+    turn: &Turn,
     track: ResolvedTrack<'static>,
     http_client: reqwest::Client,
 ) -> Result<QueueEntry, CrackedError> {
@@ -353,9 +391,9 @@ pub async fn enqueue_resolved_track_next(
     let queue = guard.queue();
     // Three or more entries once added: the new one goes to index 1.
     let mut added = if queue.len() >= 2 {
-        insert_one_next(queue, built.0)
+        insert_one_next(queue, turn, built.0)
     } else {
-        push_one(queue, built.0)
+        push_one(queue, turn, built.0)
     };
     record_add(guard, &added, AddAt::Front).await;
     added
@@ -414,9 +452,243 @@ pub fn new_track(
 /// error message rather than a corrupted `/gp` round.
 pub async fn clear_from(guard: &QueueGuard, from: usize) {
     let removed = guard.queue().drain(from..usize::MAX);
+    record_clear(guard, removed).await;
+}
+
+/// [`clear_from`] after [`door::empty`](crate::music::door::empty): the songs
+/// that arrived since stay.
+pub async fn clear_from_saved(guard: &QueueGuard, from: usize, saved: &Saved) -> usize {
+    let removed = guard
+        .queue()
+        .drain_if(from..usize::MAX, |entry| !saved.stays(entry));
+    record_clear(guard, removed).await;
+    removed
+}
+
+async fn record_clear(guard: &QueueGuard, removed: usize) {
     if removed > 0 {
         guard.record(Action::Clear { removed }).await;
     }
+}
+
+/// Take `owner`'s own songs out of the queue, in play order, the playing one
+/// as `playing` says.
+///
+/// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
+/// guild.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "a move uses the `_in` form, its room asked first")
+)]
+pub(crate) async fn lift(guard: &QueueGuard, owner: UserId, playing: Playing) -> Lifted {
+    let room = guard.room().await;
+    lift_in(guard, room, owner, playing)
+}
+
+/// [`lift`] with the [`QueueGuard::room`] already asked: it waits for nothing,
+/// so what leaves the list reaches the caller. So too the other `_in` forms.
+pub(crate) fn lift_in(
+    guard: &QueueGuard,
+    room: Option<ChannelId>,
+    owner: UserId,
+    playing: Playing,
+) -> Lifted {
+    let (lifted, gone) = guard.queue().lift(owner, playing);
+    if !gone.is_empty() {
+        guard.record_in(
+            room,
+            Action::Lift {
+                owner,
+                tracks: gone.iter().map(track_ref_of).collect(),
+            },
+        );
+    }
+    lifted
+}
+
+/// The songs [`lift`] would take, copied: they stay where they are, as an
+/// image of `owner`'s queue. `locked` holds for any image of theirs already
+/// there.
+///
+/// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
+/// guild.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "a move uses the `_in` form, its room asked first")
+)]
+pub(crate) async fn copy(
+    guard: &QueueGuard,
+    owner: UserId,
+    locked: bool,
+    playing: Playing,
+) -> Lifted {
+    let room = guard.room().await;
+    copy_in(guard, room, owner, locked, playing)
+}
+
+pub(crate) fn copy_in(
+    guard: &QueueGuard,
+    room: Option<ChannelId>,
+    owner: UserId,
+    locked: bool,
+    playing: Playing,
+) -> Lifted {
+    let (copied, marked) = guard.queue().copy(owner, locked, playing);
+    if !marked.is_empty() {
+        guard.record_in(
+            room,
+            Action::Image {
+                owner,
+                tracks: marked.iter().map(track_ref_of).collect(),
+                locked,
+            },
+        );
+    }
+    copied
+}
+
+/// Fetch the song playing as entry `id`, which `owner`'s queue is finishing:
+/// see [`GuildQueue::fetch_playing`].
+pub(crate) fn fetch_in(
+    guard: &QueueGuard,
+    room: Option<ChannelId>,
+    owner: UserId,
+    id: uuid::Uuid,
+) -> Option<SavedSong> {
+    let (song, gone) = guard.queue().fetch_playing(owner, id)?;
+    if let Some(entry) = gone {
+        guard.record_in(
+            room,
+            Action::Lift {
+                owner,
+                tracks: vec![track_ref_of(&entry)],
+            },
+        );
+    }
+    Some(song)
+}
+
+/// Make what is playing `owner`'s own again: the entry `finishing`, or an
+/// image of `next`, the first song about to be put down. `true`: it is that
+/// song, which is then not to be put down.
+pub(crate) fn reclaim_playing_in(
+    guard: &QueueGuard,
+    room: Option<ChannelId>,
+    owner: UserId,
+    finishing: Option<uuid::Uuid>,
+    next: Option<&SavedSong>,
+) -> bool {
+    let reclaimed = match finishing {
+        Some(id) => guard.queue().reclaim_entry(owner, id),
+        None => next.and_then(|song| guard.queue().reclaim_image(owner, song)),
+    };
+    let Some((entry, image)) = reclaimed else {
+        return false;
+    };
+    if image {
+        guard.record_in(
+            room,
+            Action::PutDown {
+                owner,
+                tracks: vec![track_ref_of(&entry)],
+            },
+        );
+    }
+    true
+}
+
+/// Remove the waiting songs of `owner`'s image; returns how many.
+///
+/// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
+/// guild.
+pub(crate) async fn end_image(guard: &QueueGuard, owner: UserId) -> usize {
+    let room = guard.room().await;
+    end_image_in(guard, room, owner, false)
+}
+
+/// [`end_image`], the room asked first. `moved`: the queue the image copies is
+/// being put down here.
+pub(crate) fn end_image_in(
+    guard: &QueueGuard,
+    room: Option<ChannelId>,
+    owner: UserId,
+    moved: bool,
+) -> usize {
+    let gone = guard.queue().end_image(owner, moved);
+    record_image_end(guard, room, owner, &gone);
+    gone.len()
+}
+
+/// [`end_image_in`] for an image nobody locked: a locked one stays.
+pub(crate) fn end_loose_image_in(
+    guard: &QueueGuard,
+    room: Option<ChannelId>,
+    owner: UserId,
+) -> usize {
+    let gone = guard.queue().end_loose_image(owner);
+    record_image_end(guard, room, owner, &gone);
+    gone.len()
+}
+
+fn record_image_end(
+    guard: &QueueGuard,
+    room: Option<ChannelId>,
+    owner: UserId,
+    gone: &[QueueEntry],
+) {
+    if !gone.is_empty() {
+        guard.record_in(
+            room,
+            Action::EndImage {
+                owner,
+                tracks: gone.iter().map(track_ref_of).collect(),
+            },
+        );
+    }
+}
+
+/// Queue `songs` at the back on `turn`, in one block labelled `label`.
+/// Nothing is looked up: the caller fills the places returned.
+///
+/// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
+/// guild.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "a move uses the `_in` form, its room asked first")
+)]
+pub(crate) async fn put_down(
+    guard: &QueueGuard,
+    turn: &Turn,
+    label: &str,
+    songs: &[SavedSong],
+) -> PutDown {
+    let room = guard.room().await;
+    put_down_in(guard, room, turn, label, songs)
+}
+
+pub(crate) fn put_down_in(
+    guard: &QueueGuard,
+    room: Option<ChannelId>,
+    turn: &Turn,
+    label: &str,
+    songs: &[SavedSong],
+) -> PutDown {
+    let (put, added) = guard.queue().put_down(turn, label, songs);
+    if !added.is_empty() {
+        let owner = match turn.owner() {
+            Requester::User(user) => user,
+            // As autoplay is stored.
+            Requester::Auto => UserId::new(1),
+        };
+        guard.record_in(
+            room,
+            Action::PutDown {
+                owner,
+                tracks: added.iter().map(track_ref_of).collect(),
+            },
+        );
+    }
+    put
 }
 
 /// Drop `count` tracks after the currently-playing one. Used by `/skip`.
@@ -436,12 +708,13 @@ pub async fn drain_after_current(guard: &QueueGuard, count: usize) {
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild. That is what makes forgetting a `GP_BLOCKED_COMMANDS` entry a worse
 /// error message rather than a corrupted `/gp` round.
-pub async fn shuffle_behind_current(guard: &QueueGuard) {
+pub async fn shuffle_behind_current(guard: &QueueGuard) -> usize {
     // Fewer than two upcoming tracks cannot be reordered, and are not recorded.
     let count = guard.queue().shuffle_upcoming();
     if count >= 2 {
         guard.record(Action::Shuffle { count }).await;
     }
+    count
 }
 
 /// Move a track from one queue index to another. Used by `/movesong`.
@@ -554,6 +827,18 @@ pub async fn remove_by_id(guard: &QueueGuard, id: uuid::Uuid) -> bool {
 /// The playing track is stopped by the queue's own task, after this returns.
 pub async fn stop_queue(guard: &QueueGuard) {
     let removed = guard.queue().stop_all();
+    record_stop(guard, removed).await;
+}
+
+/// [`stop_queue`] after [`door::empty`](crate::music::door::empty): the songs
+/// that arrived since stay.
+pub async fn stop_queue_saved(guard: &QueueGuard, saved: &Saved) -> usize {
+    let removed = guard.queue().stop_if(|entry| !saved.stays(entry));
+    record_stop(guard, removed).await;
+    removed
+}
+
+async fn record_stop(guard: &QueueGuard, removed: usize) {
     if removed > 0 {
         guard.record(Action::Stop { removed }).await;
     }
@@ -607,12 +892,13 @@ pub async fn resume_queue(guard: &QueueGuard) -> Result<(), TrackGone> {
 /// error message rather than a corrupted `/gp` round.
 pub async fn enqueue_playing_back(
     guard: &QueueGuard,
+    turn: &Turn,
     track: QueuedTrack,
     _preload: Option<Duration>,
 ) -> PlayingTrack {
     let id = track.id();
     let queue = guard.queue();
-    let added = push_one(queue, track.0);
+    let added = push_one(queue, turn, track.0);
     record_add(guard, &added, AddAt::Back).await;
     PlayingTrack::of_queue_entry(queue.clone(), id)
 }
@@ -623,9 +909,14 @@ pub async fn enqueue_playing_back(
 /// Requires a [`QueueGuard`]: the caller must hold playback exclusion for this
 /// guild. That is what makes forgetting a `GP_BLOCKED_COMMANDS` entry a worse
 /// error message rather than a corrupted `/gp` round.
-pub async fn enqueue_track_back(guard: &QueueGuard, track: QueuedTrack) -> QueueEntry {
+pub async fn enqueue_track_back(
+    guard: &QueueGuard,
+    turn: &Turn,
+    mut track: QueuedTrack,
+) -> QueueEntry {
+    turn.stamp(&mut track.0.entry);
     let entry = track.0.entry.clone();
-    let added = push_one(guard.queue(), track.0);
+    let added = push_one(guard.queue(), turn, track.0);
     record_add(guard, &added, AddAt::Back).await;
     entry
 }
@@ -681,9 +972,13 @@ mod test {
     use crate::music::audit::Actor;
     use crate::music::audit::{AuditEvent, BotReason, TrackRef};
     use crate::music::guild_queue::Queues;
+    use crate::music::guild_queue::Reservation;
     use crate::music::ops::test_support::*;
     use crate::music::player::{FakeCall, PlayLink, Player, PlayerFactory};
+    use crate::music::turn::Turn;
+    use crate::music::view::{Requester, Standing};
     use crate::music::{MusicData, PlaybackOwner};
+    use crate::saved_song::SavedSong;
     use std::sync::Arc;
 
     #[test]
@@ -899,7 +1194,7 @@ mod test {
             None,
         )
         .into_new_entry();
-        assert!(queue.fill(reserved.id(), new));
+        assert!(queue.fill(reserved.id(), new).is_some());
         queue.settled().await;
         let calls = fake.calls();
         let play = calls
@@ -927,9 +1222,14 @@ mod test {
                 })
             })
             .to_vec();
-        let inserted = enqueue_resolved_tracks_back(&guard, tracks, reqwest::Client::new())
-            .await
-            .unwrap();
+        let inserted = enqueue_resolved_tracks_back(
+            &guard,
+            &turn(Requester::Auto),
+            tracks,
+            reqwest::Client::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(inserted.count(), 1);
         assert!(matches!(
             rx.try_recv().expect("one record").action,
@@ -1066,9 +1366,14 @@ mod test {
                 .with_metadata(titled(&format!("t{i}")))
             })
             .collect::<Vec<_>>();
-        let inserted = enqueue_resolved_tracks_back(&guard, tracks, reqwest::Client::new())
-            .await
-            .expect("queued");
+        let inserted = enqueue_resolved_tracks_back(
+            &guard,
+            &turn(Requester::Auto),
+            tracks,
+            reqwest::Client::new(),
+        )
+        .await
+        .expect("queued");
         assert_eq!(inserted.entries.len(), 3);
         assert_eq!(
             next(&mut rx),
@@ -1110,25 +1415,40 @@ mod test {
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
             .unwrap();
-        load.add(&guard, playlist_tracks(&["c1a", "c1b"]), http.clone())
-            .await
-            .unwrap();
+        load.add(
+            &guard,
+            &turn(Requester::Auto),
+            playlist_tracks(&["c1a", "c1b"]),
+            http.clone(),
+        )
+        .await
+        .unwrap();
         drop(guard);
         let guard = data
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
             .unwrap();
-        enqueue_resolved_tracks_back(&guard, playlist_tracks(&["foreign"]), http.clone())
-            .await
-            .unwrap();
+        enqueue_resolved_tracks_back(
+            &guard,
+            &turn(Requester::Auto),
+            playlist_tracks(&["foreign"]),
+            http.clone(),
+        )
+        .await
+        .unwrap();
         drop(guard);
         let guard = data
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
             .unwrap();
-        load.add(&guard, playlist_tracks(&["c2a"]), http)
-            .await
-            .unwrap();
+        load.add(
+            &guard,
+            &turn(Requester::Auto),
+            playlist_tracks(&["c2a"]),
+            http,
+        )
+        .await
+        .unwrap();
         drop(guard);
         assert_eq!(titles_of(&data), ["c1a", "c1b", "c2a", "foreign"]);
         let blocks = data.queues.get(GUILD).blocks();
@@ -1148,9 +1468,14 @@ mod test {
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
             .unwrap();
-        load.add(&guard, playlist_tracks(&["a", "b"]), reqwest::Client::new())
-            .await
-            .unwrap();
+        load.add(
+            &guard,
+            &turn(Requester::Auto),
+            playlist_tracks(&["a", "b"]),
+            reqwest::Client::new(),
+        )
+        .await
+        .unwrap();
         drop(guard);
         assert!(data.queues.get(GUILD).blocks()[0].loading);
         // The next chunk's resolve failed: the command returns its error.
@@ -1177,9 +1502,14 @@ mod test {
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
             .unwrap();
-        load.add(&guard, playlist_tracks(titles), reqwest::Client::new())
-            .await
-            .unwrap();
+        load.add(
+            &guard,
+            &turn(Requester::Auto),
+            playlist_tracks(titles),
+            reqwest::Client::new(),
+        )
+        .await
+        .unwrap();
     }
 
     /// `/playnext` with a playlist: whole, in order, right after the current
@@ -1355,7 +1685,7 @@ mod test {
 
     #[tokio::test]
     async fn a_summary_carries_the_id_title_and_who_asked() {
-        use crate::music::remote::{Requester, TrackSummary};
+        use crate::music::remote::{Requester as Shown, TrackSummary};
         let data = test_music_data();
         let guard = data
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
@@ -1363,6 +1693,7 @@ mod test {
             .unwrap();
         let auto = enqueue_track_back(
             &guard,
+            &turn(Requester::Auto),
             new_track(
                 PlaySource::url("https://example.invalid/a"),
                 Some(titled("Auto Pick")),
@@ -1372,6 +1703,7 @@ mod test {
         .await;
         let asked = enqueue_resolved_track_next(
             &guard,
+            &turn(Requester::User(UserId::new(7))),
             ResolvedTrack::new(QueryType::VideoLink("https://example.invalid/b".to_owned()))
                 .with_metadata(titled("Asked For"))
                 .with_user_id(UserId::new(7)),
@@ -1386,11 +1718,11 @@ mod test {
 
         let by_id = |id| s.iter().find(|t| t.id == id).expect("summarized");
         assert_eq!(by_id(auto.id).title.as_deref(), Some("Auto Pick"));
-        assert!(matches!(by_id(auto.id).requester, Some(Requester::Auto)));
+        assert!(matches!(by_id(auto.id).requester, Some(Shown::Auto)));
         assert_eq!(by_id(asked.id).title.as_deref(), Some("Asked For"));
         assert!(matches!(
             by_id(asked.id).requester,
-            Some(Requester::User(u)) if u == UserId::new(7)
+            Some(Shown::User(u)) if u == UserId::new(7)
         ));
     }
 
@@ -1417,6 +1749,7 @@ mod test {
             .unwrap();
         let track = enqueue_resolved_track_next(
             &guard,
+            &turn(Requester::User(UserId::new(7))),
             ResolvedTrack::new(QueryType::VideoLink(
                 "https://example.invalid/next".to_owned(),
             ))
@@ -1444,6 +1777,7 @@ mod test {
 
         let titled_track = enqueue_track_back(
             &guard,
+            &turn(Requester::Auto),
             new_track(
                 PlaySource::url("https://example.invalid/a"),
                 Some(titled("Want You Bad")),
@@ -1453,6 +1787,7 @@ mod test {
         .await;
         let untitled_track = enqueue_track_back(
             &guard,
+            &turn(Requester::Auto),
             new_track(PlaySource::url("https://example.invalid/b"), None, None),
         )
         .await;
@@ -1460,5 +1795,170 @@ mod test {
         assert_eq!(titled_track.title(), Some("Want You Bad"));
         assert_eq!(titled_track.requester_id(), Some(UserId::new(1)));
         assert!(untitled_track.meta.is_none());
+    }
+
+    /// A ready track `who` asked for.
+    fn asked_by(who: u64, title: &str) -> QueuedTrack {
+        let url = format!("https://example.invalid/{title}");
+        new_track(
+            PlaySource::url(url),
+            Some(titled(title)),
+            Some(UserId::new(who)),
+        )
+    }
+
+    /// Each entry's requester and standing, then each block's owner.
+    fn whose(data: &MusicData) -> (Vec<(Option<Requester>, Standing)>, Vec<Requester>) {
+        let queue = data.queues.get(GUILD);
+        let entries = queue.entries();
+        let blocks = queue.blocks();
+        (
+            entries.iter().map(|e| (e.requester, e.standing)).collect(),
+            blocks.iter().map(|b| b.owner).collect(),
+        )
+    }
+
+    /// The queue one way of adding made, and the places it still holds.
+    type Added = (&'static str, MusicData, (Vec<Reservation>, Option<PutDown>));
+
+    /// Run every function that adds songs on `turn`, each on a queue of its
+    /// own, with songs `who` asked for.
+    async fn added_every_way(make: fn() -> Turn, who: u64) -> Vec<Added> {
+        use crate::music::ops;
+        use crack_types::QueryType::VideoLink;
+        let resolved = |title: &str| {
+            let url = format!("https://example.invalid/{title}");
+            ResolvedTrack::new(VideoLink(url))
+                .with_metadata(titled(title))
+                .with_user_id(UserId::new(who))
+        };
+        let song = |title: &str| SavedSong {
+            link: Some(format!("https://example.invalid/{title}")),
+            track: Some(title.to_owned()),
+            ..SavedSong::default()
+        };
+        let words = SavedSong {
+            track: Some("only words".to_owned()),
+            ..SavedSong::default()
+        };
+        let http = reqwest::Client::new();
+        let mut done = Vec::new();
+        let ways = [
+            "track back",
+            "playing back",
+            "tracks back",
+            "tracks into",
+            "track next",
+            "saved runs",
+            "put down",
+            "reserve",
+            "reserve many",
+        ];
+        for way in ways {
+            let turn = make();
+            let data = test_music_data();
+            let g = guard(&data).await;
+            let mut held = Vec::new();
+            let mut put = None;
+            match way {
+                "track back" => {
+                    enqueue_track_back(&g, &turn, asked_by(who, "a")).await;
+                },
+                "playing back" => {
+                    enqueue_playing_back(&g, &turn, asked_by(who, "a"), None).await;
+                },
+                "tracks back" => {
+                    enqueue_resolved_tracks_back(&g, &turn, vec![resolved("a")], http.clone())
+                        .await
+                        .unwrap();
+                },
+                "tracks into" => {
+                    let mut load = ListLoad::new(data.queues.get(GUILD), "l", Place::Back);
+                    for title in ["a", "b"] {
+                        load.add(&g, &turn, vec![resolved(title)], http.clone())
+                            .await
+                            .unwrap();
+                    }
+                },
+                "track next" => {
+                    enqueue_resolved_track_next(&g, &turn, resolved("a"), http.clone())
+                        .await
+                        .unwrap();
+                },
+                "saved runs" => {
+                    let run = SavedRun {
+                        saved_block: None,
+                        label: "l".to_owned(),
+                        tracks: vec![(resolved("a"), turn, None)],
+                    };
+                    enqueue_saved_runs(&g, vec![run], &mut Default::default(), http.clone()).await;
+                },
+                "put down" => {
+                    put = Some(put_down(&g, &turn, "l", &[song("a"), words.clone()]).await);
+                },
+                "reserve" => {
+                    held.push(ops::reserve(&g, &turn, "a".into(), Place::Back).await);
+                },
+                _ => {
+                    let songs = vec!["a".into(), "b".into()];
+                    held = ops::reserve_many(&g, &turn, "l".into(), songs, Place::Back).await;
+                },
+            }
+            drop(g);
+            // A place dropped unfilled is given up, so the places go back too.
+            done.push((way, data, (held, put)));
+        }
+        done
+    }
+
+    #[tokio::test]
+    async fn every_way_of_adding_takes_the_turns_standing_and_owner() {
+        const BOB: UserId = UserId::new(7);
+        let bob = Requester::User(BOB);
+        let auto = Requester::Auto;
+        // A person's turn makes every entry theirs, whatever its track says;
+        // on the others, who asked stays on the entry.
+        type Way = (fn() -> Turn, bool, Requester, Standing);
+        let turns: [Way; 4] = [
+            (|| Turn::own(BOB), true, bob, Standing::Own),
+            (|| Turn::bought(BOB), true, bob, Standing::Bought),
+            (Turn::house, false, auto, Standing::House),
+            (
+                || Turn::resumed(Requester::Auto, Standing::Image { locked: true }),
+                false,
+                auto,
+                Standing::Image { locked: true },
+            ),
+        ];
+        // The tracks say somebody else asked, or that autoplay picked them.
+        for ((make, claims, owner, standing), who) in
+            turns.into_iter().flat_map(|way| [(way, 8), (way, 1)])
+        {
+            for (way, data, _places) in added_every_way(make, who).await {
+                let (entries, blocks) = whose(&data);
+                let asked = match way {
+                    // Nothing but the turn says whose these are.
+                    "put down" | "reserve" | "reserve many" => owner,
+                    _ if claims => owner,
+                    _ => Requester::from_stored(UserId::new(who)),
+                };
+                for entry in &entries {
+                    assert_eq!(*entry, (Some(asked), standing), "{way}");
+                }
+                assert!(!blocks.is_empty(), "{way}");
+                assert!(blocks.iter().all(|b| *b == owner), "{way}: {blocks:?}");
+            }
+        }
+    }
+
+    /// `Own` changes nothing of an entry: autoplay's stays nobody's.
+    #[tokio::test]
+    async fn a_resumed_autoplay_pick_stays_the_houses() {
+        let data = test_music_data();
+        let g = guard(&data).await;
+        let turn = Turn::resumed(Requester::Auto, Standing::Own);
+        let pick = new_track(PlaySource::url("https://example.invalid/a"), None, None);
+        enqueue_track_back(&g, &turn, pick).await;
+        assert_eq!(whose(&data).0, [(Some(Requester::Auto), Standing::House)]);
     }
 }

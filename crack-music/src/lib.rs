@@ -8,6 +8,7 @@ pub mod http_utils;
 pub mod intake;
 pub mod music;
 pub mod proxy;
+pub mod saved_song;
 pub mod sources;
 
 #[cfg(test)]

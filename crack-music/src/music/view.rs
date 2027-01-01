@@ -4,6 +4,7 @@
 use crack_common::failure::FailReason;
 use crack_metrics::{FailureReason, MatchFate};
 use crack_testing::Matched;
+use serde::{Deserialize, Serialize};
 use serenity::all::{ChannelId, UserId};
 use songbird::input::AuxMetadata;
 use std::{collections::HashSet, time::Duration};
@@ -29,6 +30,22 @@ impl Requester {
     }
 }
 
+/// Whose an entry is, and what may be done with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Standing {
+    /// Its requester's, to take with them.
+    #[default]
+    Own,
+    /// Paid for in this room, where it stays.
+    Bought,
+    /// Part of a copy of someone's queue, left in this server. `locked`: a
+    /// moderator stickied it.
+    Image { locked: bool },
+    /// Nobody's.
+    House,
+}
+
 /// One queued track.
 #[derive(Debug, Clone)]
 pub struct QueueEntry {
@@ -45,10 +62,15 @@ pub struct QueueEntry {
     /// How a search picked this video for a song known only by name, so it may
     /// be the wrong one. `None`: the video itself was asked for.
     pub matched: Option<Matched>,
+    pub standing: Standing,
+    /// Where in the song to start it; `None`: from the top. `None` again once
+    /// it has started there.
+    pub start_at: Option<Duration>,
 }
 
 impl QueueEntry {
-    /// A ready entry: its track is known and can play.
+    /// A ready entry: its track is known and can play. A user's is their own;
+    /// autoplay's, or one with no requester, is the house's.
     #[must_use]
     pub fn new(id: Uuid, meta: Option<AuxMetadata>, requester: Option<Requester>) -> Self {
         Self {
@@ -57,6 +79,11 @@ impl QueueEntry {
             requester,
             pending: false,
             matched: None,
+            start_at: None,
+            standing: match requester {
+                Some(Requester::User(_)) => Standing::Own,
+                Some(Requester::Auto) | None => Standing::House,
+            },
         }
     }
 
@@ -211,6 +238,9 @@ pub struct TrackEnded {
     pub left: Left,
     /// Who skipped it, when a person did.
     pub skipped_by: Option<UserId>,
+    /// It was taken from the room while playing, with its owner's queue: it
+    /// was not skipped.
+    pub moved: bool,
 }
 
 /// How soon after a song starts a skip by the person who asked for it says
@@ -338,6 +368,7 @@ mod match_fate_tests {
             },
             left: Left::Nothing,
             skipped_by: Some(ASKER),
+            moved: false,
         }
     }
 

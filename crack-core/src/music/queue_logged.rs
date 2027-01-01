@@ -16,11 +16,18 @@ use crate::{
     poise_ext::ContextExt,
     Context as CrackContext, Error,
 };
+use crack_common::messages::{
+    brought_along, queue_made_room, uploads_stayed, PLAY_MOVED_WHILE_LOADING,
+};
 use crack_metrics::Source;
-use crack_music::music::guild_queue::{Held, Place, Reservation};
+use crack_music::music::door::{self, Entered, SOON};
+use crack_music::music::guild_queue::{MovedMark, Place, Reservation};
 use crack_music::music::lookup::{source_of, Lookup, Via};
 use crack_music::music::ops::{self, Filled};
+use crack_music::music::play_order::PlayMode;
 use crack_music::music::resolver::{Job, Kind, RunError};
+use crack_music::music::shelf::PersonQueue;
+use crack_music::music::turn::Turn;
 use crack_music::music::view::{QueueEntry, Requester};
 use crack_music::music::MusicData;
 use crack_testing::ResolvedTrack;
@@ -83,55 +90,7 @@ impl<'a, S: ReplySink> Noticing<'a, S> {
     }
 }
 
-/// The longest label a pending entry shows.
-pub const LABEL_MAX: usize = 80;
-
-/// `s` as a label: at most [`LABEL_MAX`] characters, the cut marked with `…`.
-#[must_use]
-pub fn truncate_label(s: &str) -> String {
-    if s.chars().count() <= LABEL_MAX {
-        return s.to_owned();
-    }
-    s.chars()
-        .take(LABEL_MAX - 1)
-        .chain(std::iter::once('…'))
-        .collect()
-}
-
-/// What a pending entry is called while its track resolves: the link, the
-/// keywords or the file name, cut to [`LABEL_MAX`].
-#[must_use]
-pub fn label_of(query: &QueryType) -> String {
-    let raw = match query {
-        QueryType::VideoLink(text) | QueryType::PlaylistLink(text) | QueryType::Keywords(text) => {
-            text.clone()
-        },
-        QueryType::Song(song) => song.name(),
-        QueryType::Songs(songs) => format!("{} tracks", songs.len()),
-        QueryType::File(file) => file.filename.to_string(),
-        QueryType::NewYoutubeDl((_, metadata)) => metadata
-            .title
-            .clone()
-            .or_else(|| metadata.source_url.clone())
-            .unwrap_or_else(|| "track".to_owned()),
-        QueryType::None => "track".to_owned(),
-    };
-    truncate_label(&raw)
-}
-
-/// The place to hold for `query` while its track resolves: a song shows what
-/// its source said of it, anything else only its label.
-#[must_use]
-pub fn held_of(query: &QueryType) -> Held {
-    let label = label_of(query);
-    match query {
-        QueryType::Song(song) => Held {
-            label,
-            meta: song.metadata(),
-        },
-        _ => label.into(),
-    }
-}
+pub use crack_music::music::held::{held_of, label_of, truncate_label, LABEL_MAX};
 
 /// What a `/play` learned while its track resolved, for the reply and the
 /// shop's refund.
@@ -143,6 +102,72 @@ pub struct PlayTrace {
     pub removed: bool,
     /// What a list load ended with, when this `/play` was a list.
     pub list: Option<ListOutcome>,
+    /// The play was paid for in the shop: its songs are bought for this room.
+    pub bought: bool,
+    /// The reserved place left with the person's queue before it loaded.
+    pub moved: bool,
+    /// What happened to the person's queues on the way in.
+    pub notes: Notes,
+}
+
+/// What a play did to the person's queues, for them to be told.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Notes {
+    /// Songs brought from another server.
+    pub brought: usize,
+    /// Uploaded files that stayed where the queue was.
+    pub stayed: usize,
+    /// The songs of each queue that made room for a new one.
+    pub dropped: Vec<usize>,
+}
+
+impl Notes {
+    pub(crate) fn of<T>(entered: &Entered<T>) -> Self {
+        Self {
+            brought: entered.brought,
+            stayed: entered.stayed,
+            dropped: Vec::new(),
+        }
+    }
+
+    /// Something the person asked for is really queued: a full shelf makes
+    /// room, and the queues that held songs are noted.
+    pub(crate) async fn queued(&mut self, data: &MusicData, user: UserId) {
+        let fell_off = door::make_room(data, user).await;
+        let songs = fell_off.iter().map(PersonQueue::len);
+        self.dropped.extend(songs.filter(|&count| count > 0));
+    }
+
+    /// What to say of them: `brought` first, what stayed, then each queue
+    /// dropped. `kept`: how many queues a person has.
+    #[must_use]
+    pub fn lines(&self, kept: usize) -> Vec<String> {
+        let brought = (self.brought > 0).then(|| brought_along(self.brought));
+        let stayed = (self.stayed > 0).then(|| uploads_stayed(self.stayed));
+        let dropped = self.dropped.iter().map(|&n| queue_made_room(n, kept));
+        brought.into_iter().chain(stayed).chain(dropped).collect()
+    }
+}
+
+/// Send the person each of `lines` privately. A lost one is logged.
+pub async fn tell_privately<S: ReplySink>(sink: &S, lines: Vec<String>) {
+    for line in lines {
+        let note = CrackedMessage::Other(line);
+        if let Err(e) = courier::reply_on(sink, &note, &RenderCx::now(), true).await {
+            tracing::warn!("could not tell of a queue: {e}");
+        }
+    }
+}
+
+impl PlayTrace {
+    /// The trace a shop play starts from.
+    #[must_use]
+    pub fn paid() -> Self {
+        Self {
+            bought: true,
+            ..Self::default()
+        }
+    }
 }
 
 /// What a list load ended with.
@@ -154,6 +179,10 @@ pub struct ListOutcome {
     pub total: usize,
     /// The labels of the tracks that could not be found, in list order.
     pub missing: Vec<String>,
+    /// Places that left with the person's queue before they were filled.
+    pub moved: usize,
+    /// What happened to the person's queues on the way in.
+    pub notes: Notes,
 }
 
 /// How many missing labels the reply names before it says "and M more".
@@ -167,7 +196,14 @@ pub fn list_reply_line(outcome: &ListOutcome) -> String {
         queued,
         total,
         missing,
+        moved,
+        ..
     } = outcome;
+    if *queued == 0 && *moved > 0 && missing.is_empty() {
+        return PLAY_MOVED_WHILE_LOADING.to_owned();
+    }
+    // A song that moved is queued, where the queue went.
+    let queued = &(queued + moved);
     if queued == total {
         return match total {
             1 => "Queued 1 track.".to_owned(),
@@ -234,40 +270,96 @@ pub enum PlayedInto {
     Removed,
     /// A game owns playback: the place was given up.
     GameInProgress,
+    /// The place left with the person's queue while the track resolved.
+    Moved,
+}
+
+/// Run `add` as `user`'s play. A paid one is bought for this room and goes
+/// straight in; their own goes through [`door::adding`].
+async fn entering<T>(
+    data: &MusicData,
+    user: UserId,
+    guild: GuildId,
+    actor: Actor,
+    bought: bool,
+    add: impl AsyncFnOnce(&QueueGuard, &Turn) -> Result<T, CrackedError>,
+) -> Result<Entered<T>, CrackedError> {
+    if !bought {
+        return door::adding(data, user, guild, actor, add).await;
+    }
+    let guard = data.lock_queue(guild, PlaybackOwner::Free, actor).await?;
+    let value = add(&guard, &Turn::bought(user)).await?;
+    Ok(Entered {
+        value,
+        brought: 0,
+        stayed: 0,
+    })
 }
 
 /// Hold a place in the queue for `query_type`, labelled with it, until the
-/// track is known. The lease is held for this and no longer.
+/// track is known. The shelf and the lease are held for this and no longer.
+/// What it did to the person's queues is left in `trace`.
 ///
 /// Dropping the reservation unfilled gives the place up.
 ///
 /// # Errors
-/// A game owns playback, or the command is not in a guild.
+/// A game owns playback, the bot is not connected, a move was refused, or the
+/// command is not in a guild.
 pub async fn reserve_track(
     ctx: CrackContext<'_>,
     query_type: &QueryType,
     at: Place,
+    trace: &mut PlayTrace,
 ) -> Result<Reservation, CrackedError> {
     let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
     // A user queued something, so autoplay's buffered picks -- chosen from
     // what played before -- no longer apply (Ruling 49).
     ctx.data().autoplay_buffer.clear(guild_id);
-    let guard = ctx
-        .data()
-        .lock_queue(guild_id, PlaybackOwner::Free, Actor::from_ctx(&ctx))
-        .await?;
-    Ok(hold(&guard, ctx.author().id, query_type, at).await)
+    let mode = crate::music::effective_play_mode(&ctx.data(), guild_id).await;
+    let from = door::active_elsewhere(&ctx.data().music_data(), ctx.author().id, guild_id);
+    let entered = hold_as(
+        &ctx.data().music_data(),
+        ctx.author().id,
+        guild_id,
+        Actor::from_ctx(&ctx),
+        trace.bought,
+        mode,
+        query_type,
+        at,
+    )
+    .await?;
+    trace.notes = Notes::of(&entered);
+    redraw_moved(ctx, from, guild_id, &trace.notes).await;
+    Ok(entered.value)
+}
+
+/// [`reserve_track`] past the context. The queue plays in `mode` from here:
+/// 🪤 the door's lease is `MusicData`'s, which knows no settings.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what a context holds, spelled out so that a test can run it"
+)]
+async fn hold_as(
+    data: &MusicData,
+    user: UserId,
+    guild: GuildId,
+    actor: Actor,
+    bought: bool,
+    mode: PlayMode,
+    query_type: &QueryType,
+    at: Place,
+) -> Result<Entered<Reservation>, CrackedError> {
+    entering(data, user, guild, actor, bought, async |guard, turn| {
+        ops::set_mode(guard, mode);
+        Ok(hold(guard, turn, query_type, at).await)
+    })
+    .await
 }
 
 /// The reservation itself, under a lease already held: one pending entry
-/// labelled with `query_type`, asked for by `user`.
-async fn hold(
-    guard: &QueueGuard,
-    user: serenity::all::UserId,
-    query_type: &QueryType,
-    at: Place,
-) -> Reservation {
-    ops::reserve(guard, Requester::User(user), held_of(query_type), at).await
+/// labelled with `query_type`, on `turn`.
+async fn hold(guard: &QueueGuard, turn: &Turn, query_type: &QueryType, at: Place) -> Reservation {
+    ops::reserve(guard, turn, held_of(query_type), at).await
 }
 
 /// Put what a resolve produced into the place `r` holds, or give the place up
@@ -285,16 +377,22 @@ pub async fn settle(
     r: Reservation,
     track: Result<QueuedTrack, CrackedError>,
 ) -> Result<PlayedInto, CrackedError> {
+    let moved = r.moved();
     let track = match track {
         Ok(track) => track,
         Err(e) => {
             ops::fail(r).await;
+            // Looked up again where it went: not this play's failure.
+            if moved.is_set() {
+                return Ok(PlayedInto::Moved);
+            }
             return Err(e);
         },
     };
     Ok(match ops::fill(data, actor, r, track).await? {
         Filled::Queued(entry) => PlayedInto::Queued(entry),
         Filled::Gone => PlayedInto::Removed,
+        Filled::Moved => PlayedInto::Moved,
         Filled::GameInProgress => PlayedInto::GameInProgress,
     })
 }
@@ -314,8 +412,14 @@ struct Ask<'a> {
 /// lookup produced metadata, before the fill and whether or not it succeeds: a
 /// play that fell back, or was rescued, is still a play.
 ///
+/// A song queued makes room on a full shelf, and `notes` says what went.
+///
 /// A lookup that `/stop` or `/leave` cancelled gives the place up quietly:
 /// nothing is queued and no error names the track.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what a context holds, spelled out so that a test can run it"
+)]
 async fn lookup_and_settle<S: ReplySink>(
     data: &MusicData,
     sink: &S,
@@ -324,6 +428,7 @@ async fn lookup_and_settle<S: ReplySink>(
     ask: Ask<'_>,
     query_type: &QueryType,
     log: impl FnOnce(AuxMetadata, Option<UserId>, Option<String>),
+    notes: &mut Notes,
 ) -> Result<PlayedInto, CrackedError> {
     let source = source_of(query_type);
     let job = Job {
@@ -341,8 +446,13 @@ async fn lookup_and_settle<S: ReplySink>(
     let notice = Noticing::new(sink);
     let queued = match data.resolver.run(job, lookup).await {
         Err(RunError::Cancelled) => {
+            let moved = r.moved();
             ops::fail(r).await;
-            return Ok(PlayedInto::Removed);
+            return Ok(if moved.is_set() {
+                PlayedInto::Moved
+            } else {
+                PlayedInto::Removed
+            });
         },
         Err(RunError::Lookup(e)) => Err(CrackedError::from(e)),
         Ok(found) => {
@@ -356,6 +466,10 @@ async fn lookup_and_settle<S: ReplySink>(
     let played = settle(data, actor, r, queued).await;
     if let Ok(PlayedInto::Queued(_)) = &played {
         note_started([source], ask.guild);
+    }
+    // Moved, it is queued where the queue went.
+    if let Ok(PlayedInto::Queued(_) | PlayedInto::Moved) = &played {
+        notes.queued(data, ask.user).await;
     }
     played
 }
@@ -372,6 +486,7 @@ pub async fn queue_into(
     ctx: CrackContext<'_>,
     query_type: &QueryType,
     r: Reservation,
+    notes: &mut Notes,
 ) -> Result<PlayedInto, CrackedError> {
     let guild_id = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
     // As when the place was reserved: autoplay may have refilled its buffer
@@ -391,6 +506,7 @@ pub async fn queue_into(
         },
         query_type,
         |metadata, user_id, username| ctx.queue_metadata_write(metadata, user_id, username),
+        notes,
     )
     .await
 }
@@ -408,7 +524,7 @@ pub async fn reserve_and_resolve(
     reply: &poise::ReplyHandle<'_>,
     trace: &mut PlayTrace,
 ) -> Result<(), CrackedError> {
-    let r = reserve_track(ctx, query_type, at).await?;
+    let r = reserve_track(ctx, query_type, at, trace).await?;
     let queued = (r.id(), r.at());
     let pending = CrackedMessage::QueuedPending {
         label: label_of(query_type),
@@ -419,9 +535,10 @@ pub async fn reserve_and_resolve(
     {
         tracing::warn!("Failed to show the pending track: {e:?}");
     }
-    match queue_into(ctx, query_type, r).await? {
+    match queue_into(ctx, query_type, r, &mut trace.notes).await? {
         PlayedInto::Queued(_) => trace.queued = Some(queued),
         PlayedInto::Removed => trace.removed = true,
+        PlayedInto::Moved => trace.moved = true,
         PlayedInto::GameInProgress => return Err(CrackedError::GameInProgress),
     }
     Ok(())
@@ -437,16 +554,13 @@ const REDRAW_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
 /// for the next result.
 const LIST_TICK: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// How many places behind the front of the queue a song counts as playing soon:
-/// it is looked up ahead of everything that plays later.
-const SOON: usize = 3;
-
 /// What one list load works on: the queries and whose places they fill.
 struct ListJob<'a> {
     data: &'a MusicData,
     guild: GuildId,
     actor: Actor,
-    owner: Requester,
+    /// Paid for in the shop: the songs are bought for this room.
+    bought: bool,
     /// Who asked, and their name, for every lookup of the load.
     user: UserId,
     username: String,
@@ -455,7 +569,7 @@ struct ListJob<'a> {
     /// [`MusicData`], which knows no settings and so sets no mode: a list
     /// loaded into a fresh queue (after a restart or a `/leave`) played
     /// linear whatever the guild's setting, v0.55.0 to v0.56.2.
-    mode: crack_music::music::play_order::PlayMode,
+    mode: PlayMode,
     /// Where the block goes: the back, or where a single play-next track goes.
     at: Place,
 }
@@ -473,7 +587,7 @@ struct ListJob<'a> {
 /// next only as one ends. A place removed meanwhile is never looked up. The load ends when none of its places is pending, or when
 /// `/stop` or `/leave` cancelled it.
 ///
-/// The lease is held for the reservation only. `log` writes the play-log line
+/// The shelf and the lease are held for the reservation only. `log` writes the play-log line
 /// of a found track, run only once its place is known to still be wanted; and
 /// `redraw` repaints the queue message. Neither runs with the lease held.
 ///
@@ -499,48 +613,53 @@ where
         data,
         guild,
         actor,
-        owner,
+        bought,
         user,
         username,
         queries,
         mode,
         at,
     } = job;
+    let owner = Requester::User(user);
     let total = queries.len();
     let mut outcome = ListOutcome {
-        queued: 0,
         total,
-        missing: Vec::new(),
+        ..ListOutcome::default()
     };
     if queries.is_empty() {
         return (outcome, Err(CrackedError::Other("No tracks to queue")));
     }
     let labels: Vec<String> = queries.iter().map(label_of).collect();
-    let guard = match data
-        .lock_queue(guild, PlaybackOwner::Free, actor.clone())
-        .await
-    {
-        Ok(guard) => guard,
-        Err(e) => return (outcome, Err(e)),
-    };
-    ops::set_mode(&guard, mode);
     // One block for the whole list; each place stops loading as it is given up
     // or filled, and the block when the last of them is.
-    let reservations = ops::reserve_many(
-        &guard,
-        owner,
-        truncate_label(&format!("{total} tracks")),
-        queries.iter().map(held_of).collect(),
-        at,
+    let label = truncate_label(&format!("{total} tracks"));
+    let held = queries.iter().map(held_of).collect();
+    let entered = entering(
+        data,
+        user,
+        guild,
+        actor.clone(),
+        bought,
+        async |guard, turn| {
+            ops::set_mode(guard, mode);
+            let places = ops::reserve_many(guard, turn, label, held, at).await;
+            Ok((places, guard.queue().clone()))
+        },
     )
     .await;
-    drop(guard);
+    let entered = match entered {
+        Ok(entered) => entered,
+        Err(e) => return (outcome, Err(e)),
+    };
+    outcome.notes = Notes::of(&entered);
+    let (reservations, queue) = entered.value;
+    let marks: Vec<MovedMark> = reservations.iter().map(Reservation::moved).collect();
 
     // The whole list is in the queue and its order settled: say so now.
     let said = ListOutcome {
         queued: total,
         total,
-        missing: Vec::new(),
+        ..ListOutcome::default()
     };
     let line = CrackedMessage::Other(list_reply_line(&said));
     if let Err(e) = courier::edit_reply_on(sink, reply, &line, &RenderCx::now()).await {
@@ -549,7 +668,6 @@ where
     }
     redraw().await;
 
-    let queue = data.queues.get(guild);
     let ids: Vec<uuid::Uuid> = reservations.iter().map(Reservation::id).collect();
     let mut failure: Option<CrackedError> = None;
     let mut last_redraw = tokio::time::Instant::now();
@@ -676,7 +794,8 @@ where
                                 outcome.queued += 1;
                                 note_started([source], guild);
                             },
-                            Ok(PlayedInto::Removed) => {},
+                            // Moved ones are counted by their marks.
+                            Ok(PlayedInto::Removed | PlayedInto::Moved) => {},
                             Ok(PlayedInto::GameInProgress) => {
                                 failure = Some(CrackedError::GameInProgress);
                                 break;
@@ -711,7 +830,12 @@ where
         }
     }
     redraw().await;
-    if failure.is_none() && outcome.queued == 0 && !outcome.missing.is_empty() {
+    outcome.moved = marks.iter().filter(|mark| mark.is_set()).count();
+    let found_none = outcome.queued == 0 && outcome.moved == 0;
+    if !found_none {
+        outcome.notes.queued(data, user).await;
+    }
+    if failure.is_none() && found_none && !outcome.missing.is_empty() {
         failure = Some(CrackedError::Other("None of the tracks could be found"));
     }
     (outcome, failure.map_or(Ok(()), Err))
@@ -733,14 +857,29 @@ fn end_list(
     result: Result<(), CrackedError>,
 ) -> Result<(), Error> {
     if result.is_ok() && outcome.queued == 0 {
-        trace.removed = true;
+        if outcome.moved > 0 {
+            trace.moved = true;
+        } else {
+            trace.removed = true;
+        }
     }
+    trace.notes = outcome.notes.clone();
     trace.list = Some(outcome);
     result.map_err(Into::into)
 }
 
+/// When a play brought the queue from `from`, repaint the queue message there
+/// and here.
+async fn redraw_moved(ctx: CrackContext<'_>, from: Option<GuildId>, here: GuildId, notes: &Notes) {
+    let Some(from) = from.filter(|_| notes.brought > 0 || notes.stayed > 0) else {
+        return;
+    };
+    redraw_queue(ctx, from).await;
+    redraw_queue(ctx, here).await;
+}
+
 /// Repaint the queue message from the queue as it is now.
-async fn redraw_queue(ctx: CrackContext<'_>, guild_id: GuildId) {
+pub(crate) async fn redraw_queue(ctx: CrackContext<'_>, guild_id: GuildId) {
     crate::messaging::queue_panel::redraw(
         &ctx.data(),
         std::sync::Arc::new(crate::messaging::transport::DiscordTransport::of(
@@ -772,11 +911,15 @@ pub async fn queue_keyword_list(
     // Once per command, not per track.
     let username = ctx.author().name.to_string();
     let data = ctx.data().music_data();
+    // The queue message where the queue comes from is redrawn with the first
+    // one here, not when the last lookup ends.
+    let from = door::active_elsewhere(&data, user, guild_id).filter(|_| !trace.bought);
+    let from = std::sync::Mutex::new(from);
     let job = ListJob {
         data: &data,
         guild: guild_id,
         actor: Actor::from_ctx(&ctx),
-        owner: Requester::User(user),
+        bought: trace.bought,
         user,
         username,
         queries,
@@ -788,10 +931,52 @@ pub async fn queue_keyword_list(
         reply,
         job,
         |metadata, user_id, username| ctx.queue_metadata_write(metadata, user_id, username),
-        || redraw_queue(ctx, guild_id),
+        || {
+            let from = from.lock().ok().and_then(|mut from| from.take());
+            async move {
+                redraw_queue(ctx, guild_id).await;
+                if let Some(from) = from {
+                    redraw_queue(ctx, from).await;
+                }
+            }
+        },
     )
     .await;
     end_list(trace, outcome, result)
+}
+
+/// [`queue_resolved_list`] past the context, playing in `mode` from here.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what a context holds, spelled out so that a test can run it"
+)]
+async fn add_resolved(
+    data: &MusicData,
+    user: UserId,
+    guild: GuildId,
+    actor: Actor,
+    bought: bool,
+    mode: PlayMode,
+    label: String,
+    tracks: Vec<ResolvedTrack<'static>>,
+    http_client: reqwest::Client,
+    at: Place,
+) -> Result<(usize, Notes), CrackedError> {
+    // Neither `build_track` nor the enqueue itself does I/O (tracks here are
+    // already resolved), so nothing slow happens inside.
+    let entered = entering(data, user, guild, actor, bought, async |guard, turn| {
+        ops::set_mode(guard, mode);
+        // One block for the whole playlist; it stops loading when this ends,
+        // on any path out.
+        let mut load = ListLoad::new(guard.queue().clone(), label, at);
+        Ok(load.add(guard, turn, tracks, http_client).await?.count())
+    })
+    .await?;
+    let mut notes = Notes::of(&entered);
+    if entered.value > 0 {
+        notes.queued(data, user).await;
+    }
+    Ok((entered.value, notes))
 }
 
 /// Queue an already-resolved list of tracks at `at`, as one block.
@@ -825,35 +1010,33 @@ pub async fn queue_resolved_list(
 
     ctx.send_resolved_metadata_write_msgs(&tracks);
 
-    // One block for the whole playlist; it stops loading when this ends, on
-    // any path out.
-    let mut load = ListLoad::new(ctx.data().queue(guild_id), truncate_label(label), at);
-    // Hold the guard across the enqueue AND the snapshot read right after it,
-    // closing the window a concurrent command's insert could otherwise land
-    // in. Neither `build_track` nor the enqueue itself does I/O (tracks here
-    // are already resolved), so this is never held across a slow operation.
-    // See #333.
-    let guard = ctx
-        .data()
-        .lock_queue(guild_id, PlaybackOwner::Free, Actor::from_ctx(&ctx))
-        .await?;
-    let inserted = load.add(&guard, tracks, client).await?;
-    let queued = inserted.count();
-    note_started(std::iter::repeat_n(Source::Youtube, queued), guild_id);
-    drop(guard);
-    crate::messaging::queue_panel::redraw(
-        &ctx.data(),
-        std::sync::Arc::new(crate::messaging::transport::DiscordTransport::of(
-            ctx.serenity_context(),
-        )),
+    let mode = crate::music::effective_play_mode(&ctx.data(), guild_id).await;
+    let from = door::active_elsewhere(&ctx.data().music_data(), user_id, guild_id);
+    let (queued, notes) = add_resolved(
+        &ctx.data().music_data(),
+        user_id,
         guild_id,
+        Actor::from_ctx(&ctx),
+        trace.bought,
+        mode,
+        truncate_label(label),
+        tracks,
+        client,
+        at,
     )
-    .await;
+    .await?;
+    note_started(std::iter::repeat_n(Source::Youtube, queued), guild_id);
+    redraw_queue(ctx, guild_id).await;
+    let from = from.filter(|_| notes.brought > 0 || notes.stayed > 0);
+    if let Some(from) = from {
+        redraw_queue(ctx, from).await;
+    }
 
     let outcome = ListOutcome {
         queued,
         total,
-        missing: Vec::new(),
+        notes,
+        ..ListOutcome::default()
     };
     let line = CrackedMessage::Other(list_reply_line(&outcome));
     if let Err(e) = courier::edit_reply_on(&PoiseReplies(ctx), reply, &line, &RenderCx::now()).await
@@ -1211,6 +1394,18 @@ mod lavalink_rescue_tests {
     }
 }
 
+/// Two parked queues on `user`'s shelf, the older of one song.
+#[cfg(test)]
+async fn full_shelf(data: &MusicData, user: UserId) {
+    use crack_music::saved_song::SavedSong;
+    let mut slot = data.slots.open(user).await.unwrap();
+    for songs in [1, 2] {
+        let id = slot.create(None).unwrap().id;
+        slot.add(id, vec![SavedSong::default(); songs]).unwrap();
+    }
+    assert!(slot.commit().await);
+}
+
 #[cfg(test)]
 mod reserve_tests {
     //! The reserve-then-fill half of `/play`, over a queue with no Discord:
@@ -1218,12 +1413,33 @@ mod reserve_tests {
     //! it does not.
     use super::*;
     use crate::commands::music::doplay::{queued_outcome, PlayOutcome};
-    use crack_music::music::ops::test_support::{test_music_data, titled, GUILD};
+    use crate::messaging::test_support::FakeReplies;
+    use crack_music::music::lookup::ScriptedBackend;
+    use crack_music::music::ops::test_support::{
+        test_music_data, test_music_data_in, titled, turn, GUILD,
+    };
     use crack_music::music::player::PlaySource;
+    use crack_music::music::policy::{Rules, Sticky};
     use crack_music::music::queue::new_track;
+    use crack_music::music::resolver::Resolver;
+    use crack_music::music::view::Standing;
     use serenity::all::UserId;
+    use std::sync::Arc;
 
     const USER: UserId = UserId::new(9);
+    const ROOM: serenity::all::ChannelId = serenity::all::ChannelId::new(5);
+
+    /// No image is left, so a move lifts the places.
+    fn songs_go_along() -> Rules {
+        Rules {
+            sticky: Sticky::Off,
+            ..Rules::default()
+        }
+    }
+
+    fn mine() -> Turn {
+        turn(Requester::User(USER))
+    }
 
     fn actor() -> Actor {
         Actor::web(USER, "test")
@@ -1248,7 +1464,7 @@ mod reserve_tests {
         let data = test_music_data();
         let query = QueryType::Keywords("some obscure song".to_owned());
         let guard = lease(&data).await;
-        let r = hold(&guard, USER, &query, Place::Back).await;
+        let r = hold(&guard, &mine(), &query, Place::Back).await;
         drop(guard);
         let view = data.queues.get(GUILD).view().await;
         assert_eq!(view.entries.len(), 1);
@@ -1257,6 +1473,50 @@ mod reserve_tests {
         assert_eq!(entry.id, r.id());
         assert_eq!(entry.title(), Some("some obscure song"));
         assert_eq!(entry.requester, Some(Requester::User(USER)));
+    }
+
+    /// Hold a place for `title` as `user`'s play does: `bought` is the
+    /// shop's mark.
+    async fn held_as_played(data: &MusicData, bought: bool, title: &str) -> Reservation {
+        let query = QueryType::Keywords(title.to_owned());
+        entering(data, USER, GUILD, actor(), bought, async |guard, turn| {
+            Ok(hold(guard, turn, &query, Place::Back).await)
+        })
+        .await
+        .unwrap()
+        .value
+    }
+
+    #[tokio::test]
+    async fn a_paid_play_is_bought_and_its_neighbours_are_not() {
+        let data = test_music_data_in(ROOM);
+        for (bought, title) in [(false, "a"), (true, "b"), (false, "c")] {
+            let r = held_as_played(&data, bought, title).await;
+            settle(&data, actor(), r, Ok(resolved(title)))
+                .await
+                .unwrap();
+        }
+        let entries = data.queues.get(GUILD).entries();
+        let standings: Vec<_> = entries.iter().map(|e| e.standing).collect();
+        assert_eq!(standings, [Standing::Own, Standing::Bought, Standing::Own]);
+        assert!(entries
+            .iter()
+            .all(|e| e.requester == Some(Requester::User(USER))));
+    }
+
+    #[tokio::test]
+    async fn the_shops_play_is_bought() {
+        let data = test_music_data();
+        let bought = PlayTrace::paid().bought;
+        entering(&data, USER, GUILD, actor(), bought, async |_, turn| {
+            assert_eq!(
+                (turn.owner(), turn.standing()),
+                (Requester::User(USER), Standing::Bought)
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 
     #[test]
@@ -1276,11 +1536,140 @@ mod reserve_tests {
         );
     }
 
+    /// The person's queue leaves for another server while their song is
+    /// looked up: the lookup's answer, or its failure, says so.
+    #[tokio::test]
+    async fn a_place_that_moved_is_not_called_removed() {
+        for failed in [false, true] {
+            let data = MusicData {
+                rules: songs_go_along(),
+                ..test_music_data_in(ROOM)
+            };
+            let r = held_as_played(&data, false, "slow").await;
+            let other = GuildId::new(2);
+            door::bring(&data, USER, other, actor()).await.unwrap();
+            let track = match failed {
+                false => Ok(resolved("slow")),
+                true => Err(CrackedError::Other("no luck")),
+            };
+            let played = settle(&data, actor(), r, track).await;
+            assert!(matches!(played, Ok(PlayedInto::Moved)), "{played:?}");
+        }
+    }
+
+    /// The door's lease knows no settings, so a play sets the mode itself.
+    #[tokio::test]
+    async fn a_held_place_leaves_the_queue_in_the_guilds_mode() {
+        let data = test_music_data_in(ROOM);
+        let query = QueryType::Keywords("k".to_owned());
+        let mode = PlayMode::RoundRobin;
+        let _held = hold_as(
+            &data,
+            USER,
+            GUILD,
+            actor(),
+            false,
+            mode,
+            &query,
+            Place::Back,
+        )
+        .await
+        .unwrap();
+        assert_eq!(data.queues.get(GUILD).mode(), mode);
+    }
+
+    #[tokio::test]
+    async fn a_resolved_list_leaves_the_queue_in_the_guilds_mode_and_makes_room() {
+        let data = test_music_data_in(ROOM);
+        full_shelf(&data, USER).await;
+        let url = "https://example.invalid/a".to_owned();
+        let track = ResolvedTrack::new(QueryType::VideoLink(url)).with_metadata(titled("a"));
+        let mode = PlayMode::RoundRobin;
+        let (queued, notes) = add_resolved(
+            &data,
+            USER,
+            GUILD,
+            actor(),
+            false,
+            mode,
+            "a list".to_owned(),
+            vec![track],
+            reqwest::Client::new(),
+            Place::Back,
+        )
+        .await
+        .unwrap();
+        assert_eq!(queued, 1);
+        assert_eq!(data.queues.get(GUILD).mode(), mode);
+        assert_eq!(notes.dropped, [1]);
+    }
+
+    /// A song that is found makes room on a full shelf; one that is not costs
+    /// nothing.
+    #[tokio::test]
+    async fn only_a_song_that_is_found_drops_a_saved_queue() {
+        for (found, dropped, kept) in [(true, vec![1], 2), (false, Vec::new(), 2)] {
+            let script = if found {
+                ScriptedBackend::new()
+            } else {
+                ScriptedBackend::new().failing("song")
+            };
+            let data = MusicData {
+                resolver: Resolver::new(2, Arc::new(script)),
+                ..test_music_data_in(ROOM)
+            };
+            full_shelf(&data, USER).await;
+            let query = QueryType::Keywords("song".to_owned());
+            let mode = PlayMode::Linear;
+            let held = hold_as(
+                &data,
+                USER,
+                GUILD,
+                actor(),
+                false,
+                mode,
+                &query,
+                Place::Back,
+            )
+            .await
+            .unwrap();
+            let ask = Ask {
+                guild: GUILD,
+                user: USER,
+                username: "Ada",
+            };
+            let mut notes = Notes::default();
+            let played = lookup_and_settle(
+                &data,
+                &FakeReplies::default(),
+                actor(),
+                held.value,
+                ask,
+                &query,
+                |_, _, _| {},
+                &mut notes,
+            )
+            .await;
+            assert_eq!(played.is_ok(), found);
+            assert_eq!(notes.dropped, dropped, "found: {found}");
+            // The queue a failed play started is retired here.
+            door::make_room(&data, USER).await;
+            let slot = data.slots.open(USER).await.unwrap();
+            assert_eq!(slot.queues().count(), kept, "found: {found}");
+        }
+    }
+
     #[tokio::test]
     async fn a_failed_resolve_leaves_no_entry() {
         let data = test_music_data();
         let guard = lease(&data).await;
-        let r = hold(&guard, USER, &QueryType::Keywords("k".into()), Place::Back).await;
+        let r = hold(
+            &guard,
+            &mine(),
+            &QueryType::Keywords("k".into()),
+            Place::Back,
+        )
+        .await;
         drop(guard);
         let failed = settle(&data, actor(), r, Err(CrackedError::Other("no luck"))).await;
         assert_eq!(
@@ -1295,8 +1684,20 @@ mod reserve_tests {
     async fn a_resolved_track_fills_the_place_it_held() {
         let data = test_music_data();
         let guard = lease(&data).await;
-        let first = hold(&guard, USER, &QueryType::Keywords("a".into()), Place::Back).await;
-        let second = hold(&guard, USER, &QueryType::Keywords("b".into()), Place::Back).await;
+        let first = hold(
+            &guard,
+            &mine(),
+            &QueryType::Keywords("a".into()),
+            Place::Back,
+        )
+        .await;
+        let second = hold(
+            &guard,
+            &mine(),
+            &QueryType::Keywords("b".into()),
+            Place::Back,
+        )
+        .await;
         let (first_id, second_id) = (first.id(), second.id());
         drop(guard);
         // The second resolves first. It keeps its id, and being the only
@@ -1318,7 +1719,13 @@ mod reserve_tests {
         let data = test_music_data();
         let before = data.queues.get(GUILD).view().await.ids();
         let guard = lease(&data).await;
-        let r = hold(&guard, USER, &QueryType::Keywords("k".into()), Place::Back).await;
+        let r = hold(
+            &guard,
+            &mine(),
+            &QueryType::Keywords("k".into()),
+            Place::Back,
+        )
+        .await;
         let id = r.id();
         // While it resolves the reservation is in the queue, which counts.
         drop(guard);
@@ -1340,6 +1747,36 @@ mod list_end_tests {
     use super::*;
     use crate::messaging::test_support::{FakeReplies, ReplyOp};
 
+    #[test]
+    fn songs_that_moved_count_as_queued() {
+        let list = ListOutcome {
+            queued: 2,
+            total: 3,
+            moved: 1,
+            ..ListOutcome::default()
+        };
+        assert_eq!(list_reply_line(&list), "Queued 3 tracks.");
+    }
+
+    #[test]
+    fn the_notes_name_nothing() {
+        let notes = Notes {
+            brought: 1,
+            stayed: 2,
+            dropped: vec![3],
+        };
+        assert_eq!(
+            notes.lines(3),
+            [
+                "Brought your 1 song along.",
+                "2 uploaded files stayed behind.",
+                "Your oldest saved queue (3 songs) was dropped to make room. \
+                 You can keep 3: see `/myqueue show`.",
+            ]
+        );
+        assert!(Notes::default().lines(2).is_empty());
+    }
+
     async fn said(list: Option<ListOutcome>, failed: Option<CrackedError>) -> Vec<ReplyOp> {
         let sink = FakeReplies::default();
         say_list_end(&sink, &7, list.as_ref(), failed.map(Into::into))
@@ -1353,6 +1790,7 @@ mod list_end_tests {
             queued,
             total,
             missing: missing.iter().map(|m| (*m).to_owned()).collect(),
+            ..ListOutcome::default()
         })
     }
 
@@ -1395,11 +1833,15 @@ mod backend_tests {
     use super::*;
     use crate::messaging::test_support::{FakeReplies, ReplyOp};
     use crack_music::music::lookup::ScriptedBackend;
-    use crack_music::music::ops::test_support::{test_music_data, GUILD};
+    use crack_music::music::ops::test_support::{test_music_data, turn, GUILD};
     use crack_music::music::resolver::{Outcome, Resolver};
     use std::sync::{Arc, Mutex};
 
     const USER: UserId = UserId::new(9);
+
+    fn mine() -> Turn {
+        turn(Requester::User(USER))
+    }
 
     fn actor() -> Actor {
         Actor::web(USER, "test")
@@ -1432,7 +1874,7 @@ mod backend_tests {
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
             .unwrap();
-        let r = hold(&guard, USER, query, Place::Back).await;
+        let r = hold(&guard, &mine(), query, Place::Back).await;
         drop(guard);
         let logs = Mutex::new(Vec::new());
         let played = lookup_and_settle(
@@ -1453,6 +1895,7 @@ mod backend_tests {
                     username,
                 });
             },
+            &mut Notes::default(),
         )
         .await;
         (logs.into_inner().unwrap(), replies, played)
@@ -1494,7 +1937,7 @@ mod backend_tests {
             .await
             .unwrap();
         let query = QueryType::Keywords("song".into());
-        let r = hold(&guard, USER, &query, Place::Next).await;
+        let r = hold(&guard, &mine(), &query, Place::Next).await;
         drop(guard);
         let played = lookup_and_settle(
             &data,
@@ -1508,6 +1951,7 @@ mod backend_tests {
             },
             &query,
             |_, _, _| {},
+            &mut Notes::default(),
         )
         .await;
         assert!(matches!(played, Ok(PlayedInto::Queued(_))), "{played:?}");
@@ -1526,7 +1970,7 @@ mod backend_tests {
                 .lock_queue(GUILD, PlaybackOwner::Free, actor())
                 .await
                 .unwrap();
-            let r = hold(&guard, USER, &query, Place::Next).await;
+            let r = hold(&guard, &mine(), &query, Place::Next).await;
             drop(guard);
             let ask = Ask {
                 guild: GUILD,
@@ -1534,9 +1978,18 @@ mod backend_tests {
                 username: "Ada",
             };
             let replies = FakeReplies::default();
-            lookup_and_settle(&data, &replies, actor(), r, ask, &query, |_, _, _| {})
-                .await
-                .expect("queued");
+            lookup_and_settle(
+                &data,
+                &replies,
+                actor(),
+                r,
+                ask,
+                &query,
+                |_, _, _| {},
+                &mut Notes::default(),
+            )
+            .await
+            .expect("queued");
         }
         let starts: Vec<bool> = scripted.lookups().iter().map(|l| l.starts_now).collect();
         assert_eq!(starts, [true, false]);
@@ -1562,7 +2015,7 @@ mod backend_tests {
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
             .unwrap();
-        let r = hold(&guard, USER, query, Place::Back).await;
+        let r = hold(&guard, &mine(), query, Place::Back).await;
         drop(guard);
         let id = r.id();
         let played = lookup_and_settle(
@@ -1577,6 +2030,7 @@ mod backend_tests {
             },
             query,
             |_, _, _| {},
+            &mut Notes::default(),
         )
         .await;
         (data, id, played)
@@ -1621,9 +2075,10 @@ mod backend_tests {
             .lock_queue(GUILD, PlaybackOwner::Free, actor())
             .await
             .unwrap();
-        let r = hold(&guard, USER, &query, Place::Back).await;
+        let r = hold(&guard, &mine(), &query, Place::Back).await;
         drop(guard);
         let replies = FakeReplies::default();
+        let mut notes = Notes::default();
         let play = lookup_and_settle(
             &data,
             &replies,
@@ -1636,6 +2091,7 @@ mod backend_tests {
             },
             &query,
             |_, _, _| {},
+            &mut notes,
         );
         let stop = async {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -1665,10 +2121,14 @@ mod list_tests {
     use super::*;
     use crate::messaging::test_support::{FakeReplies, ReplyOp};
     use crack_music::music::lookup::{Found, LookupError, ScriptedBackend};
-    use crack_music::music::ops::test_support::{fake_player, queue_on, test_music_data, GUILD};
+    use crack_music::music::ops::test_support::{
+        fake_player, queue_on, test_music_data_in, turn, GUILD,
+    };
     use crack_music::music::play_order::PlayMode;
     use crack_music::music::player::FakeCall;
+    use crack_music::music::policy::{Rules, Sticky};
     use crack_music::music::resolver::Resolver;
+    use crack_music::music::view::Standing;
     use serenity::async_trait;
     use std::future::Future;
     use std::pin::Pin;
@@ -1678,7 +2138,20 @@ mod list_tests {
     use std::time::Duration;
     use uuid::Uuid;
 
+    const ROOM: serenity::all::ChannelId = serenity::all::ChannelId::new(5);
+
+    fn songs_go_along() -> Rules {
+        Rules {
+            sticky: Sticky::Off,
+            ..Rules::default()
+        }
+    }
+
     const USER: UserId = UserId::new(9);
+
+    fn mine() -> Turn {
+        turn(Requester::User(USER))
+    }
 
     fn actor() -> Actor {
         Actor::web(USER, "test")
@@ -1742,6 +2215,64 @@ mod list_tests {
 
     /// `data` with a resolver of `limit` over `script`. Clones of `data` made
     /// before share its queues, so a hook can hold one.
+    /// A list whose places leave with the person's queue is neither missing
+    /// nor removed.
+    #[tokio::test]
+    async fn a_list_that_moved_while_it_loaded_says_so() {
+        let mut waiting = ScriptedBackend::new();
+        for i in 0..3 {
+            waiting = waiting.hanging(&format!("q{i}"));
+        }
+        // What the move looks up again never answers.
+        let base = MusicData {
+            resolver: Resolver::new(4, Arc::new(waiting)),
+            rules: songs_go_along(),
+            ..test_music_data_in(ROOM)
+        };
+        let brought = Arc::new(AtomicUsize::new(0));
+        let script = Arc::new(Probe::new(ScriptedBackend::new()).on_lookup(Box::new({
+            let data = base.clone();
+            move |_| {
+                let (data, brought) = (data.clone(), brought.clone());
+                Box::pin(async move {
+                    if brought.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let other = GuildId::new(2);
+                        door::bring(&data, USER, other, actor()).await.unwrap();
+                    }
+                })
+            }
+        })));
+        let data = over(base, &script, 1);
+        let replies = FakeReplies::default();
+        let (outcome, result) = load(&data, &replies, 3).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!((outcome.queued, outcome.moved), (0, 3));
+        assert!(outcome.missing.is_empty());
+        assert_eq!(list_reply_line(&outcome), PLAY_MOVED_WHILE_LOADING);
+        let mut trace = PlayTrace::default();
+        end_list(&mut trace, outcome, result).unwrap();
+        assert!(trace.moved && !trace.removed);
+    }
+
+    /// A list is `/playlist play`, `/aa saved` or a `/play` of one.
+    #[tokio::test]
+    async fn a_list_makes_room_only_when_something_of_it_was_found() {
+        for (found, dropped) in [(true, vec![1]), (false, Vec::new())] {
+            let mut scripted = ScriptedBackend::new();
+            if !found {
+                for i in 0..2 {
+                    scripted = scripted.failing(&format!("q{i}"));
+                }
+            }
+            let script = Arc::new(Probe::new(scripted));
+            let data = over(test_music_data_in(ROOM), &script, 2);
+            full_shelf(&data, USER).await;
+            let (outcome, result) = load(&data, &FakeReplies::default(), 2).await;
+            assert_eq!(result.is_ok(), found);
+            assert_eq!(outcome.notes.dropped, dropped, "found: {found}");
+        }
+    }
+
     fn over(data: MusicData, script: &Arc<Probe>, limit: usize) -> MusicData {
         MusicData {
             resolver: Resolver::new(limit, script.clone()),
@@ -1780,12 +2311,32 @@ mod list_tests {
             data,
             guild: GUILD,
             actor: actor(),
-            owner: Requester::User(USER),
+            bought: false,
             user: USER,
             username: "tester".to_owned(),
             queries,
             mode: PlayMode::Linear,
             at: Place::Back,
+        }
+    }
+
+    /// A list load is `/playlist play`, `/aa saved` and a `/play` of a list.
+    #[tokio::test]
+    async fn a_list_is_the_players_own_unless_paid_for() {
+        for (bought, standing) in [(false, Standing::Own), (true, Standing::Bought)] {
+            let script = Arc::new(Probe::new(ScriptedBackend::new()));
+            let data = over(test_music_data_in(ROOM), &script, 2);
+            let job = ListJob {
+                bought,
+                ..job(&data, queries(3))
+            };
+            let replies = FakeReplies::default();
+            let (outcome, result) = load_list(&replies, &7, job, |_, _, _| {}, || async {}).await;
+            result.unwrap();
+            assert_eq!(outcome.queued, 3);
+            let queue = data.queues.get(GUILD);
+            assert!(queue.entries().iter().all(|e| e.standing == standing));
+            assert_eq!(queue.blocks()[0].owner, Requester::User(USER));
         }
     }
 
@@ -1882,6 +2433,7 @@ mod list_tests {
                 queued,
                 total,
                 missing: missing.iter().map(|s| (*s).to_owned()).collect(),
+                ..ListOutcome::default()
             })
         };
         assert_eq!(line(27, 27, &[]), "Queued 27 tracks.");
@@ -1899,7 +2451,7 @@ mod list_tests {
 
     #[tokio::test]
     async fn a_list_is_in_the_queue_before_any_lookup_returns() {
-        let base = test_music_data();
+        let base = test_music_data_in(ROOM);
         let replies = Arc::new(FakeReplies::default());
         let seen = Arc::new(Mutex::new(None));
         let queue = base.queues.get(GUILD);
@@ -1932,7 +2484,7 @@ mod list_tests {
     /// source said; a search by words shows the words and nothing else.
     #[tokio::test]
     async fn a_named_songs_place_shows_what_its_source_said_until_it_is_found() {
-        let base = test_music_data();
+        let base = test_music_data_in(ROOM);
         let seen = Arc::new(Mutex::new(None));
         let queue = base.queues.get(GUILD);
         let script = Arc::new(Probe::new(ScriptedBackend::new()).on_lookup(Box::new({
@@ -1976,7 +2528,7 @@ mod list_tests {
         let script = Arc::new(Probe::new(
             ScriptedBackend::new().delay("q0", Duration::from_secs(5)),
         ));
-        let data = over(test_music_data(), &script, 4);
+        let data = over(test_music_data_in(ROOM), &script, 4);
         let replies = FakeReplies::default();
         let logs = Logs::default();
         let (outcome, result) = load_list(
@@ -2012,7 +2564,7 @@ mod list_tests {
     #[tokio::test(start_paused = true)]
     async fn a_slow_first_lookup_does_not_hold_the_rest() {
         let script = Arc::new(Probe::new(ScriptedBackend::new().hanging("q0")));
-        let data = over(test_music_data(), &script, 4);
+        let data = over(test_music_data_in(ROOM), &script, 4);
         let replies = FakeReplies::default();
         let look = async {
             tokio::time::sleep(Duration::from_secs(10)).await;
@@ -2035,7 +2587,7 @@ mod list_tests {
     #[tokio::test(start_paused = true)]
     async fn a_list_sets_the_queue_to_the_guilds_play_mode() {
         let script = Arc::new(Probe::new(ScriptedBackend::new()));
-        let data = over(test_music_data(), &script, 4);
+        let data = over(test_music_data_in(ROOM), &script, 4);
         let replies = FakeReplies::default();
         assert_eq!(
             data.queues.get(GUILD).mode(),
@@ -2060,7 +2612,7 @@ mod list_tests {
             scripted = scripted.delay(&format!("q{i}"), Duration::from_secs(2));
         }
         let script = Arc::new(Probe::new(scripted));
-        let data = over(test_music_data(), &script, 4);
+        let data = over(test_music_data_in(ROOM), &script, 4);
         let replies = FakeReplies::default();
         let draws = std::sync::atomic::AtomicUsize::new(0);
         // The first redraw (before any lookup) is instant; each later one
@@ -2099,7 +2651,7 @@ mod list_tests {
             scripted = scripted.delay(&format!("q{i}"), Duration::from_millis(15));
         }
         let script = Arc::new(Probe::new(scripted));
-        let data = over(test_music_data(), &script, 2);
+        let data = over(test_music_data_in(ROOM), &script, 2);
         let (a, b) = (FakeReplies::default(), FakeReplies::default());
         let ((one, _), (two, _)) = tokio::join!(load(&data, &a, 6), load(&data, &b, 6));
         assert_eq!((one.queued, two.queued), (6, 6));
@@ -2113,7 +2665,7 @@ mod list_tests {
     #[tokio::test]
     async fn a_next_list_belongs_to_the_requester_not_to_autoplay() {
         let script = Arc::new(Probe::new(ScriptedBackend::new()));
-        let data = over(test_music_data(), &script, 4);
+        let data = over(test_music_data_in(ROOM), &script, 4);
         let replies = FakeReplies::default();
         // The queue already has more than one entry, as when the bug showed.
         let (_, first) = load_at(&data, &replies, named("b", 3), Place::Back).await;
@@ -2141,7 +2693,7 @@ mod list_tests {
             scripted = scripted.delay(&format!("n{i}"), Duration::from_millis(15));
         }
         let script = Arc::new(Probe::new(scripted));
-        let data = over(test_music_data(), &script, 2);
+        let data = over(test_music_data_in(ROOM), &script, 2);
         let replies = FakeReplies::default();
         let (outcome, result) = load_at(&data, &replies, named("n", 8), Place::Next).await;
         assert!(result.is_ok());
@@ -2152,7 +2704,7 @@ mod list_tests {
     #[tokio::test]
     async fn a_next_list_plays_in_list_order_ahead_of_a_back_list() {
         let script = Arc::new(Probe::new(ScriptedBackend::new()));
-        let data = over(test_music_data(), &script, 4);
+        let data = over(test_music_data_in(ROOM), &script, 4);
         let replies = FakeReplies::default();
         load_at(&data, &replies, named("b", 3), Place::Back)
             .await
@@ -2172,7 +2724,7 @@ mod list_tests {
             scripted = scripted.hanging(&format!("n{i}"));
         }
         let script = Arc::new(Probe::new(scripted));
-        let data = over(test_music_data(), &script, 2);
+        let data = over(test_music_data_in(ROOM), &script, 2);
         let replies = FakeReplies::default();
         let started = tokio::time::Instant::now();
         let stop = async {
@@ -2196,7 +2748,7 @@ mod list_tests {
             scripted = scripted.hanging(&format!("q{i}"));
         }
         let script = Arc::new(Probe::new(scripted));
-        let data = over(test_music_data(), &script, 2);
+        let data = over(test_music_data_in(ROOM), &script, 2);
         let replies = FakeReplies::default();
         let started = tokio::time::Instant::now();
         let stop = async {
@@ -2229,7 +2781,7 @@ mod list_tests {
             .delay("z0", Duration::from_secs(1))
             .delay("z1", Duration::from_secs(1));
         let script = Arc::new(Probe::new(scripted));
-        let data = over(test_music_data(), &script, 2);
+        let data = over(test_music_data_in(ROOM), &script, 2);
         let replies = FakeReplies::default();
         // The command goes away mid-load.
         let cut = tokio::time::timeout(Duration::from_secs(5), load(&data, &replies, 6)).await;
@@ -2272,7 +2824,7 @@ mod list_tests {
             scripted = scripted.delay(&format!("q{i}"), Duration::from_secs(1));
         }
         let script = Arc::new(Probe::new(scripted));
-        let data = over(test_music_data(), &script, 2);
+        let data = over(test_music_data_in(ROOM), &script, 2);
         let (a, b) = (FakeReplies::default(), FakeReplies::default());
         let started = tokio::time::Instant::now();
         let single = async {
@@ -2282,7 +2834,7 @@ mod list_tests {
                 .lock_queue(GUILD, PlaybackOwner::Free, actor())
                 .await
                 .unwrap();
-            let r = hold(&guard, USER, &query, Place::Back).await;
+            let r = hold(&guard, &mine(), &query, Place::Back).await;
             drop(guard);
             let replies = FakeReplies::default();
             let played = lookup_and_settle(
@@ -2297,6 +2849,7 @@ mod list_tests {
                 },
                 &query,
                 |_, _, _| {},
+                &mut Notes::default(),
             )
             .await;
             (played, started.elapsed())
@@ -2311,7 +2864,7 @@ mod list_tests {
     #[tokio::test]
     async fn a_missing_track_gives_up_its_place_and_is_named() {
         let script = Arc::new(Probe::new(ScriptedBackend::new().failing("q0")));
-        let data = over(test_music_data(), &script, 4);
+        let data = over(test_music_data_in(ROOM), &script, 4);
         let replies = FakeReplies::default();
         let (outcome, result) = load(&data, &replies, 3).await;
         assert!(result.is_ok());
@@ -2321,6 +2874,7 @@ mod list_tests {
                 queued: 2,
                 total: 3,
                 missing: vec!["q0".to_owned()],
+                ..ListOutcome::default()
             }
         );
         let state = entries(&data);
@@ -2340,7 +2894,7 @@ mod list_tests {
         reason = "the queue's own stop, without the ops' Discord surface"
     )]
     async fn no_more_lookups_start_after_stop() {
-        let base = test_music_data();
+        let base = test_music_data_in(ROOM);
         let stopped_at = Arc::new(AtomicUsize::new(usize::MAX));
         let probe = Probe::new(
             ScriptedBackend::new()
@@ -2381,7 +2935,7 @@ mod list_tests {
     #[tokio::test(start_paused = true)]
     async fn a_lookup_that_never_returns_gives_up_its_place_after_the_limit() {
         let script = Arc::new(Probe::new(ScriptedBackend::new().hanging("q1")));
-        let data = over(test_music_data(), &script, 4);
+        let data = over(test_music_data_in(ROOM), &script, 4);
         let replies = FakeReplies::default();
         let (outcome, result) = load(&data, &replies, 3).await;
         assert!(result.is_ok());
@@ -2391,6 +2945,7 @@ mod list_tests {
                 queued: 2,
                 total: 3,
                 missing: vec!["q1".to_owned()],
+                ..ListOutcome::default()
             }
         );
         assert!(entries(&data).iter().all(|(_, pending)| !pending));
@@ -2398,7 +2953,7 @@ mod list_tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_discarded_queue_ends_the_load() {
-        let base = test_music_data();
+        let base = test_music_data_in(ROOM);
         let script = Arc::new(
             Probe::new(
                 ScriptedBackend::new()
@@ -2409,7 +2964,10 @@ mod list_tests {
                 let data = base.clone();
                 move |_| {
                     // `/leave`: the queue leaves the map; the loader still holds it.
-                    data.queues.discard(GUILD);
+                    let by = crack_music::music::audit::Actor::bot(
+                        crack_music::music::audit::BotReason::Kicked,
+                    );
+                    data.queues.discard(GUILD, &by, None);
                     Box::pin(async {})
                 }
             })),
@@ -2428,7 +2986,7 @@ mod list_tests {
         reason = "the queue's own stop, without the ops' Discord surface"
     )]
     async fn the_load_ends_after_stop_though_the_head_lookup_never_returns() {
-        let base = test_music_data();
+        let base = test_music_data_in(ROOM);
         let script = Arc::new(Probe::new(ScriptedBackend::new().hanging("q0")).on_lookup(
             Box::new({
                 let data = base.clone();
@@ -2458,7 +3016,7 @@ mod list_tests {
 
     #[tokio::test]
     async fn a_place_removed_while_its_lookup_ran_is_not_missing_and_not_logged() {
-        let base = test_music_data();
+        let base = test_music_data_in(ROOM);
         let logs = Logs::default();
         let script = Arc::new(Probe::new(ScriptedBackend::new().failing("q2")).on_lookup(
             Box::new({
@@ -2501,6 +3059,7 @@ mod list_tests {
                 queued: 1,
                 total: 3,
                 missing: vec![],
+                ..ListOutcome::default()
             }
         );
         assert_eq!(logs.titles(), ["q0"], "only q0 was logged");
@@ -2514,7 +3073,7 @@ mod list_tests {
                 .rescued("q2")
                 .rescued("q3"),
         ));
-        let data = over(test_music_data(), &script, 4);
+        let data = over(test_music_data_in(ROOM), &script, 4);
         let replies = FakeReplies::default();
         let (outcome, result) = load(&data, &replies, 4).await;
         assert!(result.is_ok(), "{result:?}");
@@ -2532,7 +3091,7 @@ mod list_tests {
         let script = Arc::new(Probe::new(
             ScriptedBackend::new().rescued("n0").rescued("n2"),
         ));
-        let data = over(test_music_data(), &script, 4);
+        let data = over(test_music_data_in(ROOM), &script, 4);
         let replies = FakeReplies::default();
         let (outcome, result) = load_at(&data, &replies, named("n", 3), Place::Next).await;
         assert!(result.is_ok(), "{result:?}");
@@ -2548,7 +3107,7 @@ mod list_tests {
     #[tokio::test]
     async fn a_list_track_is_queued_for_the_requester_and_logged_under_their_name() {
         let script = Arc::new(Probe::new(ScriptedBackend::new()));
-        let data = over(test_music_data(), &script, 2);
+        let data = over(test_music_data_in(ROOM), &script, 2);
         let scripted = script.scripted();
         let replies = FakeReplies::default();
         let logs = Logs::default();
@@ -2581,7 +3140,7 @@ mod list_tests {
 
     #[tokio::test]
     async fn the_play_log_gets_one_line_per_queued_track_and_none_for_a_removed_place() {
-        let base = test_music_data();
+        let base = test_music_data_in(ROOM);
         let logs = Logs::default();
         let script = Arc::new(Probe::new(ScriptedBackend::new()).on_lookup(Box::new({
             let data = base.clone();
@@ -2626,6 +3185,7 @@ mod list_tests {
             queued: 1,
             total: 1,
             missing: vec![],
+            ..ListOutcome::default()
         };
         assert_eq!(list_reply_line(&one), "Queued 1 track.");
     }
@@ -2642,7 +3202,7 @@ mod list_tests {
     #[tokio::test(start_paused = true)]
     async fn only_the_songs_that_play_soon_go_ahead_of_other_servers() {
         let script = Arc::new(Probe::new(ScriptedBackend::new()));
-        let data = over(test_music_data(), &script, 1);
+        let data = over(test_music_data_in(ROOM), &script, 1);
         let replies = FakeReplies::default();
         load(&data, &replies, 6).await.1.unwrap();
         let soon = |n: usize| if n <= SOON { Kind::List } else { Kind::Fill };
@@ -2651,7 +3211,7 @@ mod list_tests {
 
         // Behind a queue that will play for a while, none of them do.
         let script = Arc::new(Probe::new(ScriptedBackend::new()));
-        let data = over(test_music_data(), &script, 1);
+        let data = over(test_music_data_in(ROOM), &script, 1);
         queue_on(&data, 10).await;
         load(&data, &replies, 3).await.1.unwrap();
         assert!(kinds(&data).iter().all(|(_, kind)| *kind == Kind::Fill));
@@ -2664,7 +3224,7 @@ mod list_tests {
         reason = "a test moves a song, as /movesong would"
     )]
     async fn songs_are_looked_up_in_the_order_they_play() {
-        let base = test_music_data();
+        let base = test_music_data_in(ROOM);
         let script = Arc::new(Probe::new(ScriptedBackend::new()).on_lookup(Box::new({
             let data = base.clone();
             move |l| {
@@ -2695,7 +3255,7 @@ mod list_tests {
         let script = Arc::new(Probe::new(
             ScriptedBackend::new().delay("q0", Duration::from_secs(20)),
         ));
-        let data = over(test_music_data(), &script, 2);
+        let data = over(test_music_data_in(ROOM), &script, 2);
         queue_on(&data, 6).await;
         let replies = FakeReplies::default();
         let skip = async {
@@ -2725,7 +3285,7 @@ mod list_tests {
             scripted = scripted.delay(&format!("q{n}"), sec(5));
         }
         let script = Arc::new(Probe::new(scripted.delay("theirs", sec(5))));
-        let data = over(test_music_data(), &script, 4);
+        let data = over(test_music_data_in(ROOM), &script, 4);
         let replies = FakeReplies::default();
         // Another server wants every slot that comes free, so a fill waits.
         let others = async {
@@ -2760,7 +3320,7 @@ mod list_tests {
     /// the places around it still are.
     #[tokio::test]
     async fn a_place_removed_before_its_turn_gets_no_lookup() {
-        let base = test_music_data();
+        let base = test_music_data_in(ROOM);
         let script = Arc::new(Probe::new(ScriptedBackend::new()).on_lookup(Box::new({
             let data = base.clone();
             move |l| {
@@ -2788,7 +3348,7 @@ mod list_tests {
             scripted = scripted.delay(&format!("q{i}"), Duration::from_millis(15));
         }
         let script = Arc::new(Probe::new(scripted));
-        let data = over(test_music_data(), &script, 2);
+        let data = over(test_music_data_in(ROOM), &script, 2);
         let replies = FakeReplies::default();
         let (outcome, _) = load(&data, &replies, 6).await;
         assert_eq!(outcome.queued, 6);
@@ -2803,7 +3363,7 @@ mod list_tests {
                 .failing("q1")
                 .failing("q2"),
         ));
-        let data = over(test_music_data(), &script, 4);
+        let data = over(test_music_data_in(ROOM), &script, 4);
         let replies = FakeReplies::default();
         let (outcome, result) = load(&data, &replies, 3).await;
         assert_eq!(
@@ -2813,5 +3373,11 @@ mod list_tests {
         assert_eq!(outcome.queued, 0);
         assert_eq!(outcome.missing.len(), 3);
         assert!(entries(&data).is_empty());
+    }
+
+    #[test]
+    fn a_held_place_remembers_what_was_asked() {
+        let asked = held_of(&QueryType::Keywords("creep".into())).asked;
+        assert!(matches!(asked, Some(QueryType::Keywords(words)) if words == "creep"));
     }
 }

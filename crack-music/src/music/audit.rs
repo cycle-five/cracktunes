@@ -46,6 +46,10 @@ pub enum BotReason {
     JoinCleanup,
     /// A restart's queue, rebuilt.
     Resume,
+    /// A song that went with its owner's queue, looked up again.
+    Moved,
+    /// A queue saved because its owner left the voice channel.
+    Left,
     /// A walk-on theme: the bot joined to play one, and leaves after it.
     Theme,
 }
@@ -60,6 +64,8 @@ impl BotReason {
             BotReason::Kicked => "disconnected",
             BotReason::JoinCleanup => "join cleanup",
             BotReason::Resume => "resume",
+            BotReason::Moved => "moved queue",
+            BotReason::Left => "left voice",
             BotReason::Theme => "theme",
         }
     }
@@ -219,6 +225,28 @@ pub enum Action {
         label: String,
         at: AddAt,
     },
+    /// `owner`'s waiting songs were taken out, to go with them.
+    Lift {
+        owner: UserId,
+        tracks: Vec<TrackRef>,
+    },
+    /// Songs were made part of an image of `owner`'s queue, or its lock
+    /// changed.
+    Image {
+        owner: UserId,
+        tracks: Vec<TrackRef>,
+        locked: bool,
+    },
+    /// The waiting songs of `owner`'s image were removed.
+    EndImage {
+        owner: UserId,
+        tracks: Vec<TrackRef>,
+    },
+    /// `owner`'s songs were put into the queue.
+    PutDown {
+        owner: UserId,
+        tracks: Vec<TrackRef>,
+    },
     /// Read-only fallback for an action tag this build does not know (a row
     /// written by a newer or older binary). It is never written: `emit`
     /// refuses it.
@@ -243,6 +271,10 @@ impl Action {
             Action::Repeat { .. } => "repeat",
             Action::Leave { .. } => "leave",
             Action::Reserve { .. } => "reserve",
+            Action::Lift { .. } => "lift",
+            Action::Image { .. } => "image",
+            Action::EndImage { .. } => "end_image",
+            Action::PutDown { .. } => "put_down",
             Action::Unknown => "unknown",
         }
     }

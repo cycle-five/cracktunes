@@ -31,7 +31,7 @@ resolver = "2"
 # did not bump it. docker.yml refuses a tag that does not match this line, since
 # a mismatched tag would publish yesterday's code under the new image name that
 # the homelab compose files pin to.
-version = "0.65.0"
+version = "0.66.0"
 
 # The import lints (wildcard_imports, enum_glob_use) do not fire in test code:
 # clippy skips test crates and #[cfg(test)] modules. Review keeps globs out of

@@ -90,6 +90,9 @@ pub struct PlayRequest {
     pub volume: Option<f32>,
     /// When, on this track's own timeline, to ready whatever is prepared.
     pub preload_at: Option<Duration>,
+    /// Where in the song to start, with nothing before it heard; `None`: from
+    /// the top.
+    pub start_at: Option<Duration>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -159,6 +162,7 @@ mod fake {
             warm: bool,
             volume: Option<f32>,
             preload_at: Option<Duration>,
+            start_at: Option<Duration>,
         },
         Prepare {
             id: Uuid,
@@ -304,6 +308,7 @@ mod fake {
                 warm: req.warm.is_some(),
                 volume: req.volume,
                 preload_at: req.preload_at,
+                start_at: req.start_at,
             });
         }
 
@@ -375,6 +380,7 @@ mod tests {
             warm: None,
             volume: None,
             preload_at: None,
+            start_at: None,
         }
     }
 
@@ -401,7 +407,8 @@ mod tests {
                     link: PlayLink::Url("https://x/1".into()),
                     warm: false,
                     volume: None,
-                    preload_at: None
+                    preload_at: None,
+                    start_at: None
                 },
                 FakeCall::Prepare { id: b },
                 FakeCall::Pause,

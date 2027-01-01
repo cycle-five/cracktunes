@@ -1,14 +1,19 @@
 //! Picking the music queue back up after a restart (#595). Spec:
 //! docs/superpowers/specs/2026-10-09-queue-resume-design.md
 //!
-//! Shutdown writes each playing guild's queue down ([`queue_shutdown`]); the
-//! guild-create handler claims it and, if it is worth it, rejoins and rebuilds
-//! the queue ([`queue_resume_guild`], run from the guild-create handler).
+//! Shutdown puts people's shelves away ([`shelf_shutdown`]) and writes each
+//! playing guild's queue down ([`queue_shutdown`]); the guild-create handler
+//! claims it and, if it is worth it, rejoins and rebuilds the queue
+//! ([`queue_resume_guild`], run from the guild-create handler).
+//!
+//! A person's songs are in two places meanwhile, on their shelf and in the
+//! rows. [`restore`] agrees with the shelves on which of the two they come
+//! from, so that each comes back once.
 
 use crate::commands::music::gp_persist::vc_members;
 use crate::commands::music_utils::{join_permitted, set_global_handlers_with};
 use crate::db::queue_snapshot::claim;
-use crate::db::queue_snapshot::{save_all, QueueSnapshot, SnapshotTrack};
+use crate::db::queue_snapshot::{save_all, QueueNote, QueueSnapshot, SnapshotTrack};
 use crate::errors::CrackedError;
 use crate::guild::operations::GuildSettingsOperations;
 use crate::messaging::courier::{post, Destination};
@@ -22,7 +27,11 @@ use crate::music::perms::ensure_can_join;
 use crate::music::queue::{self, enqueue_saved_runs, SavedRun};
 use crate::music::PlaybackOwner;
 use crate::Data;
-use crack_music::music::view::{BlockView, Playback, QueueEntry, Requester, SeekOutcome};
+use crack_music::music::homecoming::{self, Goes, Was};
+use crack_music::music::pick_up::{resume_point, PickUp, REWIND};
+use crack_music::music::shelf::{InSlot, Slots};
+use crack_music::music::turn::Turn;
+use crack_music::music::view::{BlockView, Playback, QueueEntry, Requester, SeekOutcome, Standing};
 use crack_music::music::voice::VoiceState;
 use crack_testing::ResolvedTrack;
 use crack_types::SavedTrack;
@@ -65,6 +74,8 @@ pub(crate) fn keep(entry: QueueEntry) -> Option<SnapshotTrack> {
         return None;
     }
     let requester = entry.requester_id().map(|u| u.get() as i64);
+    let standing = entry.standing;
+    let start_at_ms = entry.start_at.map(|at| at.as_millis() as i64);
     let meta = entry.meta?;
     let url = meta.source_url.filter(|u| !u.is_empty())?;
     Some(SnapshotTrack {
@@ -77,7 +88,35 @@ pub(crate) fn keep(entry: QueueEntry) -> Option<SnapshotTrack> {
         block: None,
         block_label: None,
         block_owner: None,
+        standing,
+        queue: None,
+        note: QueueNote::Unsaid,
+        start_at_ms,
     })
+}
+
+/// Whose own song `row` is.
+fn own_of(row: &SnapshotTrack) -> Option<UserId> {
+    match row.requester {
+        Some(id) if id > 1 && row.standing == Standing::Own => Some(UserId::new(id as u64)),
+        _ => None,
+    }
+}
+
+/// Write on an own song's row which of its requester's queues it is part of,
+/// as their shelf has it. `steady`: the server's lease is held, so the shelf
+/// and the list agree.
+fn note_queue(slots: &Slots, guild: GuildId, steady: bool, row: &mut SnapshotTrack) {
+    let Some(owner) = own_of(row) else {
+        return;
+    };
+    match slots.in_slot(owner) {
+        // Nothing of theirs is on a shelf.
+        InSlot::Unread => {},
+        InSlot::Read(Some((there, id))) if there == guild => row.queue = Some(id),
+        InSlot::Read(_) if !steady => row.note = QueueNote::Unknown,
+        InSlot::Read(_) => row.note = QueueNote::Beside,
+    }
 }
 
 /// Who a block belongs to, as a row stores it (`Auto` is user 1).
@@ -114,6 +153,17 @@ pub(crate) async fn snapshot_call(
     if data.gp_is_active(guild) {
         return None;
     }
+    // With the lease no song moves between the list and a shelf while the two
+    // are read. Without it the rows say less, and the room still comes back.
+    let lease = data.lock_queue(
+        guild,
+        data.playback_owner(guild),
+        Actor::bot(BotReason::Resume),
+    );
+    let lease = tokio::time::timeout(LEASE_WAIT, lease)
+        .await
+        .ok()
+        .and_then(Result::ok);
     // One read of the queue (never called under the call's lock): the position
     // is the first entry's own, not whatever a skip made current in between.
     let queue = data.queue(guild);
@@ -130,9 +180,15 @@ pub(crate) async fn snapshot_call(
         .into_iter()
         .map(|e| {
             let block = block_of(e.id);
-            keep(e).map(|row| block.map_or(row.clone(), |b| in_block(row, b)))
+            let mut row = keep(e)?;
+            note_queue(&data.slots, guild, lease.is_some(), &mut row);
+            Some(match block {
+                Some(block) => in_block(row, block),
+                None => row,
+            })
         })
         .collect();
+    drop(lease);
     let (tracks, first_kept) = gather(per_entry);
     if tracks.is_empty() {
         return None;
@@ -160,6 +216,16 @@ pub(crate) async fn snapshot_call(
         autoplay: data.get_autoplay(guild).await,
         tracks,
     })
+}
+
+/// Stop saving queues for absences, note what every active one has left and
+/// write the shelves, for `budget` at most.
+pub async fn shelf_shutdown(data: &Data, budget: Duration) {
+    let music = data.music_data();
+    let work = homecoming::stand_down(&music);
+    if tokio::time::timeout(budget, work).await.is_err() {
+        tracing::warn!("queue: not every shelf was written within {budget:?}");
+    }
 }
 
 /// Write down every playing guild's queue, for the resume after this
@@ -195,9 +261,13 @@ pub async fn queue_shutdown(data: &Data, budget: Duration) {
     }
 }
 
+/// How long a snapshot waits for a server's lease.
+const LEASE_WAIT: Duration = Duration::from_secs(1);
+
+/// How long a resume waits for a server's lease, people's shelves held.
+const RESUME_LEASE_WAIT: Duration = Duration::from_secs(10);
+
 pub const QUEUE_RESUME_WINDOW_SECS: i64 = 300;
-pub const QUEUE_RESUME_MIN_SEEK: Duration = Duration::from_secs(5);
-pub const QUEUE_RESUME_REWIND: Duration = Duration::from_secs(3);
 
 /// What to do with a claimed snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,10 +314,6 @@ fn resolved(t: &SnapshotTrack) -> ResolvedTrack<'static> {
 /// with no block of its own is owned by its requester (autoplay without one)
 /// and labelled by its title, else its link.
 fn run_of(t: &SnapshotTrack) -> SavedRun {
-    let owner = match t.block_owner.or(t.requester) {
-        Some(id) if id > 1 => Requester::User(UserId::new(id as u64)),
-        _ => Requester::Auto,
-    };
     let label = t
         .block_label
         .clone()
@@ -255,10 +321,26 @@ fn run_of(t: &SnapshotTrack) -> SavedRun {
         .unwrap_or_else(|| t.url.clone());
     SavedRun {
         saved_block: t.block,
-        owner,
         label,
-        tracks: vec![resolved(t)],
+        tracks: vec![track_of(t)],
     }
+}
+
+/// `t` as a run holds it.
+fn track_of(t: &SnapshotTrack) -> (ResolvedTrack<'static>, Turn, Option<Duration>) {
+    let start_at = t
+        .start_at_ms
+        .map(|ms| Duration::from_millis(ms.max(0) as u64));
+    (resolved(t), turn_of(t), start_at)
+}
+
+/// The turn `t` goes back on: its block's owner, else its requester.
+fn turn_of(t: &SnapshotTrack) -> Turn {
+    let owner = match t.block_owner.or(t.requester) {
+        Some(id) if id > 1 => Requester::User(UserId::new(id as u64)),
+        _ => Requester::Auto,
+    };
+    Turn::resumed(owner, t.standing)
 }
 
 /// `tracks` as runs: neighbours of one saved block share a run, a track with
@@ -268,12 +350,50 @@ fn runs_of(tracks: &[SnapshotTrack]) -> Vec<SavedRun> {
     for t in tracks {
         match runs.last_mut() {
             Some(last) if t.block.is_some() && last.saved_block == t.block => {
-                last.tracks.push(resolved(t));
+                last.tracks.push(track_of(t));
             },
             _ => runs.push(run_of(t)),
         }
     }
     runs
+}
+
+/// What `rows` say of each requester's songs.
+fn claims(rows: &[SnapshotTrack]) -> Vec<(UserId, Was)> {
+    let mut claims: HashMap<UserId, Was> = HashMap::new();
+    for row in rows {
+        let Some(owner) = own_of(row) else {
+            continue;
+        };
+        claims.entry(owner).or_insert(match (row.queue, row.note) {
+            (Some(id), _) => Was::Queue(id),
+            (None, QueueNote::Unsaid) => Was::Unsaid,
+            (None, QueueNote::Unknown) => Was::Unknown,
+            (None, QueueNote::Beside) => Was::Beside,
+        });
+    }
+    claims.into_iter().collect()
+}
+
+/// What `goes` says of the one whose own song `row` is.
+fn goes_of(row: &SnapshotTrack, goes: &HashMap<UserId, Goes>) -> Option<Goes> {
+    own_of(row).and_then(|owner| goes.get(&owner).copied())
+}
+
+/// The rows that go back into the list, each as it goes: someone's own as
+/// `goes` says, the playing one like the others.
+fn returning(rows: &[SnapshotTrack], goes: &HashMap<UserId, Goes>) -> Vec<SnapshotTrack> {
+    rows.iter()
+        .filter_map(|row| {
+            let mut row = row.clone();
+            match goes_of(&row, goes) {
+                Some(Goes::Not) => return None,
+                Some(Goes::Image) => row.standing = Standing::Image { locked: false },
+                _ => {},
+            }
+            Some(row)
+        })
+        .collect()
 }
 
 /// Rebuild the queue from `snapshot`, as the bot. One guard for the
@@ -284,56 +404,85 @@ fn runs_of(tracks: &[SnapshotTrack]) -> Vec<SavedRun> {
 ///
 /// The tracks are in play order and go back in that order, each into the block
 /// it was saved in (tracks of one block join it however far apart they are).
+///
+/// People's shelves are held meanwhile, and say which of their songs go back
+/// ([`homecoming`]). Returns how many songs that was.
 pub(crate) async fn restore<F, Fut>(
     data: &Data,
     guild: GuildId,
     snapshot: &QueueSnapshot,
     seek: F,
-) -> Result<(), CrackedError>
+) -> Result<usize, CrackedError>
 where
     F: FnOnce(uuid::Uuid, Duration) -> Fut,
     Fut: Future<Output = SeekOutcome>,
 {
-    let Some((first, rest)) = snapshot.tracks.split_first() else {
-        return Ok(());
-    };
-    let guard = data
-        .lock_queue(guild, PlaybackOwner::Free, Actor::bot(BotReason::Resume))
-        .await?;
+    if snapshot.tracks.is_empty() {
+        return Ok(0);
+    }
+    let claims = claims(&snapshot.tracks);
+    // Before the lease: no shelf is waited for under one.
+    let mut homecoming = homecoming::hold(&data.music_data(), &claims).await;
+    let lease = data.lock_queue(guild, PlaybackOwner::Free, Actor::bot(BotReason::Resume));
+    // Given up, nothing has changed: the queues stay parked.
+    let guard = tokio::time::timeout(RESUME_LEASE_WAIT, lease)
+        .await
+        .map_err(|_| CrackedError::Other("the server's queue stayed busy"))??;
+    // All of them before anything is added.
+    let goes: HashMap<_, _> = claims
+        .iter()
+        .map(|&(owner, was)| (owner, homecoming.goes(&guard, owner, was)))
+        .collect();
+    let tracks = returning(&snapshot.tracks, &goes);
+    // The place and the repeat are the first row's: not the next one's.
+    let first = snapshot.tracks.first();
+    let first_back = first.is_some_and(|row| goes_of(row, &goes) != Some(Goes::Not));
     let http = data.http_client.clone();
     // Saved block id -> the block made here for it.
     let mut live = HashMap::new();
-    let current = enqueue_saved_runs(&guard, vec![run_of(first)], &mut live, http.clone()).await;
-    let position = Duration::from_millis(snapshot.position_ms.max(0) as u64);
-    if let Some(entry) = current.entries.first() {
-        let id = entry.id;
-        if position >= QUEUE_RESUME_MIN_SEEK {
-            let to = position.saturating_sub(QUEUE_RESUME_REWIND);
-            if seek(id, to).await == SeekOutcome::Failed {
-                tracing::warn!("queue: resuming at {to:?} failed; playing from the top");
-                // songbird may not have removed it yet; either way, it goes.
-                // `false`: songbird already dropped it, which is as good.
-                queue::remove_by_id(&guard, id).await;
-                // Its block went with it, if it was alone in it.
-                live.clear();
-                enqueue_saved_runs(&guard, vec![run_of(first)], &mut live, http.clone()).await;
+    if let Some((first, rest)) = tracks.split_first() {
+        let current =
+            enqueue_saved_runs(&guard, vec![run_of(first)], &mut live, http.clone()).await;
+        let position = Duration::from_millis(snapshot.position_ms.max(0) as u64);
+        if let Some(entry) = current.entries.first().filter(|_| first_back) {
+            let id = entry.id;
+            // With no known length there is no end to count back from, and the
+            // seek is tried all the same: it falls back to the top if it fails.
+            let length = entry.duration().filter(|d| !d.is_zero());
+            let to = match resume_point(position, length.or(Some(Duration::MAX))) {
+                PickUp::At(to) => Some(to),
+                // Nearly done is not played again from the top.
+                PickUp::Over => Some(position.saturating_sub(REWIND)),
+                PickUp::FromTheTop => None,
+            };
+            if let Some(to) = to {
+                if seek(id, to).await == SeekOutcome::Failed {
+                    tracing::warn!("queue: resuming at {to:?} failed; playing from the top");
+                    // songbird may not have removed it yet; either way, it goes.
+                    // `false`: songbird already dropped it, which is as good.
+                    queue::remove_by_id(&guard, id).await;
+                    // Its block went with it, if it was alone in it.
+                    live.clear();
+                    enqueue_saved_runs(&guard, vec![run_of(first)], &mut live, http.clone()).await;
+                }
             }
         }
+        enqueue_saved_runs(&guard, runs_of(rest), &mut live, http).await;
     }
-    enqueue_saved_runs(&guard, runs_of(rest), &mut live, http).await;
-    if snapshot.looping {
+    homecoming.done(&guard);
+    if snapshot.looping && first_back && !tracks.is_empty() {
         if let Err(e) = repeat_on(&guard, Some(true)).await {
             tracing::warn!("queue: restoring repeat in {guild} failed: {e:?}");
         }
     }
-    if snapshot.paused {
+    if snapshot.paused && !tracks.is_empty() {
         if let Err(e) = pause_on(&guard).await {
             tracing::warn!("queue: restoring pause in {guild} failed: {e:?}");
         }
     }
     drop(guard);
     data.set_autoplay(guild, snapshot.autoplay).await;
-    Ok(())
+    Ok(tracks.len())
 }
 
 pub(crate) async fn retire_old_status(
@@ -358,7 +507,12 @@ pub(crate) async fn announce_resumed(
     transport: &dyn Transport,
     guild: GuildId,
     s: &QueueSnapshot,
+    put_back: usize,
 ) -> Option<(GenericChannelId, MessageId)> {
+    // Nothing came back: there is nothing to pick up.
+    if put_back == 0 {
+        return None;
+    }
     let text = s.text_channel_id?;
     let text = GenericChannelId::new(text as u64);
     note_command_channel(data, guild, text).await;
@@ -431,29 +585,34 @@ pub async fn queue_resume_guild(data: &Data, ctx: &SerenityContext, guild: &Guil
     let (data, http, cache) = (data.clone(), ctx.http.clone(), ctx.cache.clone());
     tokio::spawn(async move {
         let own_queue = data.queue(guild_id);
-        if let Err(e) = restore(&data, guild_id, &snapshot, |id, to| {
+        let restored = restore(&data, guild_id, &snapshot, |id, to| {
             let own_queue = own_queue.clone();
             async move { queue::seek_current(&own_queue, id, to).await }
         })
-        .await
-        {
-            tracing::warn!("queue: rebuilding the queue in {guild_id}: {e}");
-            return;
+        .await;
+        let put_back = match restored {
+            Ok(put_back) => put_back,
+            Err(e) => {
+                tracing::warn!("queue: rebuilding the queue in {guild_id}: {e}");
+                return;
+            },
+        };
+        let anchor = announce_resumed(&data, &*transport, guild_id, &snapshot, put_back).await;
+        if put_back > 0 {
+            show_now_playing_after(&data, http, cache, guild_id, anchor).await;
         }
-        let anchor = announce_resumed(&data, &*transport, guild_id, &snapshot).await;
-        show_now_playing_after(&data, http, cache, guild_id, anchor).await;
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::music::ops::test_support::GUILD;
+    use crate::music::ops::test_support::{turn, GUILD};
     use crate::music::{
         audit::{Actor, BotReason},
         queue, PlaybackOwner,
     };
-    use crack_music::music::view::Requester;
+    use crack_music::music::view::{Requester, Standing};
     use serenity::all::{GenericChannelId, MessageId, UserId};
     use uuid::Uuid;
 
@@ -497,7 +656,7 @@ mod tests {
     async fn the_resume_is_announced_in_the_text_channel() {
         let data = Data::default();
         let t = FakeTransport::default();
-        let anchor = announce_resumed(&data, &t, GUILD, &snap(0, false, false, false)).await;
+        let anchor = announce_resumed(&data, &t, GUILD, &snap(0, false, false, false), 1).await;
         assert_eq!(
             anchor,
             Some((GenericChannelId::new(20), MessageId::new(1000)))
@@ -520,7 +679,7 @@ mod tests {
         let t = FakeTransport::default();
         let mut s = snap(0, false, false, false);
         s.text_channel_id = None;
-        assert_eq!(announce_resumed(&data, &t, GUILD, &s).await, None);
+        assert_eq!(announce_resumed(&data, &t, GUILD, &s, 1).await, None);
         assert!(t.ops().is_empty());
     }
 
@@ -547,7 +706,10 @@ mod tests {
                 Some(meta(i, *url)),
                 who.map(UserId::new),
             );
-            queue::enqueue_playing_back(&guard, t, None).await;
+            let added_on = turn(who.map_or(Requester::Auto, |id| {
+                Requester::from_stored(UserId::new(id))
+            }));
+            queue::enqueue_playing_back(&guard, &added_on, t, None).await;
         }
         data
     }
@@ -612,6 +774,10 @@ mod tests {
                         block: Some(blocks[0].id),
                         block_label: Some("t0".into()),
                         block_owner: Some(100),
+                        standing: Standing::Own,
+                        queue: None,
+                        note: QueueNote::Unsaid,
+                        start_at_ms: None,
                     },
                     SnapshotTrack {
                         url: "https://www.youtube.com/watch?v=b".into(),
@@ -624,6 +790,10 @@ mod tests {
                         block: Some(blocks[1].id),
                         block_label: Some("t1".into()),
                         block_owner: Some(1),
+                        standing: Standing::House,
+                        queue: None,
+                        note: QueueNote::Unsaid,
+                        start_at_ms: None,
                     },
                 ]
             );
@@ -775,6 +945,10 @@ mod tests {
             block: None,
             block_label: None,
             block_owner: None,
+            standing: Standing::Own,
+            queue: None,
+            note: QueueNote::Unsaid,
+            start_at_ms: None,
         }
     }
 
@@ -813,6 +987,10 @@ mod tests {
                 block: None,
                 block_label: None,
                 block_owner: None,
+                standing: Standing::Own,
+                queue: None,
+                note: QueueNote::Unsaid,
+                start_at_ms: None,
             })
         );
     }
@@ -901,6 +1079,10 @@ mod tests {
             block: None,
             block_label: None,
             block_owner: None,
+            standing: Standing::Own,
+            queue: None,
+            note: QueueNote::Unsaid,
+            start_at_ms: None,
         }
     }
 
@@ -1004,6 +1186,33 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(*asked.lock().unwrap(), Some(Duration::from_millis(2_000)));
+    }
+
+    /// A song with no known length is sought all the same. One with seconds
+    /// left is picked up where it was, not played whole again.
+    #[tokio::test]
+    async fn an_unknown_length_and_a_song_nearly_done_are_picked_up() {
+        for (length, position_ms, sought) in [
+            (None, 61_000, Some(58_000)),
+            (Some(0), 61_000, Some(58_000)),
+            (None, 4_000, None),
+            (Some(200), 195_000, Some(192_000)),
+            (Some(200), 4_000, None),
+        ] {
+            let (data, _rx) = data_with_audit();
+            let mut snapshot = snap(position_ms, false, false, false);
+            snapshot.tracks[0].duration_secs = length;
+            let asked = std::sync::Mutex::new(None);
+            restore(&data, GUILD, &snapshot, |_, to| {
+                *asked.lock().unwrap() = Some(to);
+                async { SeekOutcome::Done }
+            })
+            .await
+            .unwrap();
+            let want = sought.map(Duration::from_millis);
+            assert_eq!(*asked.lock().unwrap(), want, "{length:?} {position_ms}");
+            assert_eq!(now_queued(&data).await.len(), 3);
+        }
     }
 
     /// Review Focus 3: songbird removes a track whose seek failed; the restore
@@ -1122,7 +1331,8 @@ mod tests {
                 .iter()
                 .map(|n| resolved(&saved(*n, Some(*who))))
                 .collect();
-            queue::enqueue_resolved_tracks_back(&guard, tracks, reqwest::Client::new())
+            let added_on = turn(Requester::from_stored(UserId::new(*who as u64)));
+            queue::enqueue_resolved_tracks_back(&guard, &added_on, tracks, reqwest::Client::new())
                 .await
                 .unwrap();
         }
@@ -1318,7 +1528,7 @@ mod tests {
                 .lock_queue(GUILD, PlaybackOwner::Free, Actor::bot(BotReason::Autopause))
                 .await
                 .unwrap();
-            let held = reserve(&guard, who(200), "soon".into(), Place::Back).await;
+            let held = reserve(&guard, &turn(who(200)), "soon".into(), Place::Back).await;
             drop(guard);
             queued_blocks(&data, &[(300, &[2])]).await;
             assert_eq!(
@@ -1357,4 +1567,56 @@ mod tests {
         .await
         .expect("the playback read is bounded");
     }
+
+    /// The standing of each entry of the restored queue.
+    async fn standings(data: &Data) -> Vec<Standing> {
+        let queue = data.queue(GUILD);
+        queue
+            .view()
+            .await
+            .entries
+            .iter()
+            .map(|e| e.standing)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_old_snapshot_row_is_its_owners() {
+        let old = r#"[
+            {"url":"https://www.youtube.com/watch?v=a","title":"a","artist":null,
+             "duration_secs":200,"requester":100},
+            {"url":"https://www.youtube.com/watch?v=b","title":"b","artist":null,
+             "duration_secs":200,"requester":1}]"#;
+        let mut snapshot = snap(0, false, false, false);
+        snapshot.tracks = serde_json::from_str(old).unwrap();
+        let data = Data::default();
+        restore_now(&data, &snapshot).await;
+        assert_eq!(standings(&data).await, [Standing::Own, Standing::House]);
+    }
+
+    #[tokio::test]
+    async fn a_bought_song_is_still_bought_after_a_restart() {
+        let kinds = [
+            Standing::Bought,
+            Standing::Image { locked: true },
+            Standing::Image { locked: false },
+        ];
+        // One block, so the rows after the first are rebuilt as one run.
+        let mut snapshot = snap(0, false, false, false);
+        for (track, standing) in snapshot.tracks.iter_mut().zip(kinds) {
+            track.standing = standing;
+            track.block = Some(Uuid::from_u128(3));
+        }
+        let data = Data::default();
+        restore_now(&data, &snapshot).await;
+        assert_eq!(standings(&data).await, kinds);
+        // And it is written down again, as the database keeps it.
+        let saved = snapshot_call(&data, GUILD, VC).await.expect("a queue");
+        let json = serde_json::to_string(&saved.tracks).unwrap();
+        let back: Vec<SnapshotTrack> = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.iter().map(|t| t.standing).collect::<Vec<_>>(), kinds);
+    }
 }
+
+#[cfg(test)]
+mod restart_tests;

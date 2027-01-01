@@ -8,11 +8,12 @@
     reason = "poise::command generates an Err(Infallible) arm for a #[rest] String"
 )]
 
+use crate::commands::music::myqueue::{bring_here, Asked};
 use crate::commands::voice_or_join_author;
 use crate::commands::{cmd_check_music, help};
 use crate::music::query::{query_type_from_url, ResolvedQuery};
 use crate::music::query_modes::QueryModes;
-use crate::music::queue::{list_reply_line, ListOutcome, PlayTrace};
+use crate::music::queue::{list_reply_line, tell_privately, ListOutcome, PlayTrace};
 use crate::music::NewQueryType;
 use crate::CrackedResult;
 use crate::{
@@ -22,7 +23,10 @@ use crate::{
     messaging::courier,
     messaging::format::{duration_text, escape, http_url, TrackLabel},
     messaging::interface::now_playing_card,
-    messaging::messages::{PLAY_REMOVED_WHILE_LOADING, PLAY_UNKNOWN_MODE, TRACK_UNTITLED},
+    messaging::messages::{
+        brought_along, PLAY_MOVED_WHILE_LOADING, PLAY_REMOVED_WHILE_LOADING, PLAY_UNKNOWN_MODE,
+        TRACK_UNTITLED,
+    },
     messaging::placeholder::{discard_on_err, Placeholder},
     messaging::render::{render, RenderCx, Rendered},
     messaging::{
@@ -144,18 +148,24 @@ pub async fn autocomplete<'a>(
 pub async fn play(
     ctx: Context<'_>,
     #[rest]
-    #[description = "song link or search query."]
+    #[description = "Song link or search query. Leave it out to bring your queue here."]
     #[autocomplete = "autocomplete"]
-    query: String,
+    query: Option<String>,
 ) -> Result<(), Error> {
     // 🔑 Before anything else reads it: Discord can submit a suggestion's
     // label ("Title (02:53)") in place of the link behind it, and a search for
     // that label finds nothing. `query_from_label` gives back the link we
     // suggested it for, or failing that the label without its duration.
-    let query = query_from_label(&query);
-    // Split off the first part of the query for
-    let query = query.split("~").next().unwrap_or_default().to_string();
-    play_internal(ctx, Mode::End, None, Some(query)).await
+    let query = query.map(|typed| {
+        let query = query_from_label(&typed);
+        // Split off the first part of the query for
+        query.split("~").next().unwrap_or_default().to_string()
+    });
+    // Without a database nobody has a queue to bring.
+    match query_text(query) {
+        None if ctx.data().music_data().slots.available() => bring_here(ctx, Asked::Play).await,
+        query => play_internal(ctx, Mode::End, None, query).await,
+    }
 }
 
 /// Play a song with more options
@@ -619,13 +629,13 @@ async fn fill_search_reply(
     // found by what is new. A playlist or a search adds no single track the
     // reply is about.
     let queued_id = watch.trace.queued;
+    let gone = |line: &str| render(&CrackedMessage::Other(line.to_string()), &RenderCx::now());
     let reply = if watch.trace.removed {
-        render(
-            &CrackedMessage::Other(PLAY_REMOVED_WHILE_LOADING.to_string()),
-            &RenderCx::now(),
-        )
+        gone(PLAY_REMOVED_WHILE_LOADING)
     } else if let Some(list) = &watch.trace.list {
         list_reply(list, text_perms.as_ref())
+    } else if watch.trace.moved {
+        gone(PLAY_MOVED_WHILE_LOADING)
     } else {
         build_play_reply(
             &queue_now,
@@ -640,12 +650,16 @@ async fn fill_search_reply(
         )
         .await
     };
+    let brought = watch.trace.notes.brought;
+    let reply = with_brought(reply, brought);
+    // A song that was brought may be what started.
     let post_status = post_status(
         queued_id.map(|(id, _)| id),
         watch.trace.removed,
         &queue_now,
         was_empty,
-    );
+    ) || (brought > 0
+        && crate::messaging::status::play_started_song(was_empty, queue_now.len()));
 
     let after_embed = std::time::Instant::now();
 
@@ -665,6 +679,19 @@ async fn fill_search_reply(
         after_refetch_queue,
         after_embed,
     })
+}
+
+/// `reply` saying how many songs were brought along, when any were.
+fn with_brought(reply: Rendered, brought: usize) -> Rendered {
+    if brought == 0 {
+        return reply;
+    }
+    let note = brought_along(brought);
+    let content = match &reply.content {
+        Some(said) => format!("{said}\n{note}"),
+        None => note,
+    };
+    reply.with_content(content)
 }
 
 /// Did a `/play` put anything in the queue?
@@ -696,7 +723,7 @@ pub fn play_outcome(
 ) -> PlayOutcome {
     if trace.removed {
         PlayOutcome::NothingQueued
-    } else if trace.queued.is_some() {
+    } else if trace.queued.is_some() || trace.moved {
         PlayOutcome::Queued
     } else if let Some(list) = &trace.list {
         // A list's own places are in the queue while they load, so the id
@@ -768,23 +795,38 @@ pub async fn play_internal(
     file: Option<serenity::Attachment>,
     query_or_url: Option<String>,
 ) -> Result<(), Error> {
-    play_core(ctx, mode, file, query_or_url)
+    play_core(ctx, mode, file, query_or_url, PlayTrace::default())
         .await
         .map(|_| ())
         .map_err(|failed| failed.err)
 }
 
 /// [`play_internal`]'s body, saying whether it queued anything: the paid
-/// shop plays settle their charge on it.
+/// shop plays settle their charge on it, and pass [`PlayTrace::paid`].
 //#[tracing::instrument(skip(ctx))]
 pub async fn play_core(
     ctx: Context<'_>,
     mode: Mode,
     file: Option<serenity::Attachment>,
     query_or_url: Option<String>,
+    trace: PlayTrace,
 ) -> Result<PlayOutcome, PlayError> {
-    let mut watch = QueueWatch::default();
-    match play_body(ctx, mode, file, query_or_url, &mut watch).await {
+    let mut watch = QueueWatch {
+        trace,
+        ..QueueWatch::default()
+    };
+    let played = play_body(ctx, mode, file, query_or_url, &mut watch).await;
+    // The reply says what was brought; a failed play has none that does.
+    let mut notes = watch.trace.notes.clone();
+    if played.is_ok() {
+        notes.brought = 0;
+    }
+    tell_privately(
+        &courier::PoiseReplies(ctx),
+        notes.lines(ctx.data().rules.limit),
+    )
+    .await;
+    match played {
         Ok(outcome) => Ok(outcome),
         Err(err) => Err(PlayError {
             outcome: watch.outcome().await,
@@ -1641,6 +1683,7 @@ mod tests {
             queued: None,
             removed: true,
             list: None,
+            ..PlayTrace::default()
         };
         // Someone else's track (a new id) landed in the same window.
         assert_eq!(
@@ -1651,6 +1694,7 @@ mod tests {
             queued: Some((Uuid::from_u128(5), Place::Back)),
             removed: false,
             list: None,
+            ..PlayTrace::default()
         };
         assert_eq!(
             play_outcome(&filled, &ids(&[1]), &ids(&[1])),
@@ -1665,12 +1709,37 @@ mod tests {
     /// A list's own loading places are new ids, so the diff would keep the
     /// charge for a list where nothing was found.
     #[test]
+    fn a_song_that_moved_was_queued() {
+        let moved = PlayTrace {
+            moved: true,
+            ..PlayTrace::default()
+        };
+        let none = HashSet::new();
+        assert_eq!(play_outcome(&moved, &none, &none), PlayOutcome::Queued);
+    }
+
+    #[test]
+    fn the_reply_says_what_was_brought_along() {
+        let reply = Rendered::text("note");
+        assert_eq!(with_brought(reply.clone(), 0), reply);
+        assert_eq!(
+            with_brought(reply, 2).content.as_deref(),
+            Some("note\nBrought your 2 songs along.")
+        );
+        assert_eq!(
+            with_brought(Rendered::default(), 2).content.as_deref(),
+            Some("Brought your 2 songs along.")
+        );
+    }
+
+    #[test]
     fn a_list_is_queued_when_at_least_one_place_was_filled() {
         let list = |queued| PlayTrace {
             list: Some(ListOutcome {
                 queued,
                 total: 3,
                 missing: vec![],
+                ..ListOutcome::default()
             }),
             ..PlayTrace::default()
         };
@@ -1691,6 +1760,7 @@ mod tests {
             queued: 25,
             total: 27,
             missing: vec!["A".into(), "B".into()],
+            ..ListOutcome::default()
         };
         let out = list_reply(&list, None);
         let v = serde_json::to_value(

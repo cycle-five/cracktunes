@@ -28,14 +28,15 @@ use crate::{
     },
     music::{
         audit::Actor,
+        effective_play_mode,
         from_ctx::ActorFromCtx,
         queue::{build_track, enqueue_track_back},
-        PlaybackOwner,
+        queue_logged::Notes,
     },
     Context, Data, Error,
 };
 use crack_music::intake::{classify, resolve_one};
-use crack_music::music::view::QueueEntry;
+use crack_music::music::{door, ops, view::QueueEntry};
 use crack_testing::{query_from_label, ResolvedTrack};
 use rand::seq::IndexedRandom;
 use serenity::all::{
@@ -495,7 +496,7 @@ async fn add_song(
         guild,
         user,
         channel,
-        actor,
+        ..
     } = who;
     // Refused before the lookup where it can be: that takes seconds.
     let voice = data.voices.of(guild).channel().await;
@@ -512,42 +513,21 @@ async fn add_song(
     }
     let resolved = resolved?.with_user_id(user);
 
-    let (number, card, started) = {
-        // 🔑 Every add holds this guard from its last check to its push, so
-        // two songs cannot both connect to the same one.
-        let guard = data.lock_queue(guild, PlaybackOwner::Free, actor).await?;
-        let voice = guard.voice().channel().await;
+    let from = door::active_elsewhere(&data.music_data(), user, guild);
+    let chained = chain_song(data, &who, at, connection, &resolved, |voice| {
         require_same_voice(voice, voice_of(&ctx.cache, guild, user))?;
-        let listeners = listeners(&ctx.cache, guild, voice);
-        let song = resolved_song(&resolved);
-        let allowed = checked(data, guild, |chain| {
-            chain.check(user, at, connection)?;
-            chain.check_new(&song)
-        });
-        if allowed.is_err() {
-            hold_clock(data, guild, user, false);
-        }
-        allowed?;
-        let was_empty = guard.queue().is_empty();
-        let track = build_track(&resolved, &data.http_client)?;
-        enqueue_track_back(&guard, track).await;
-        // `/connections end` does not take the guard, so the chain may be gone.
-        let added = data
-            .connections_games
-            .get_mut(&guild)
-            .filter(|chain| chain.id() == at.chain)
-            .and_then(|mut chain| {
-                let number = chain.push(song, user, connection, idea());
-                chain.advance(&listeners, Passed::Added(user), now());
-                let (card, rows) = chain.link_card(number)?;
-                Some((number, chain.with_turn(card, rows)))
-            });
-        let started = status::play_started_song(was_empty, guard.queue().len());
-        match added {
-            Some((number, card)) => (Some(number), Some(card), started),
-            None => (None, None, started),
-        }
-    };
+        Ok(listeners(&ctx.cache, guild, voice))
+    })
+    .await;
+    if chained.is_err() {
+        hold_clock(data, guild, user, false);
+    }
+    let Chained {
+        link,
+        started,
+        notes,
+    } = chained?;
+    let (number, card) = link.unzip();
 
     if number.is_some() {
         start_timer(data, ctx, guild);
@@ -561,6 +541,10 @@ async fn add_song(
         status::show_now_playing_after(data, ctx.http.clone(), ctx.cache.clone(), guild, posted)
             .await;
     }
+    // The songs came from there, and its message still lists them.
+    if let Some(from) = from.filter(|_| notes.brought > 0 || notes.stayed > 0) {
+        queue_panel::redraw(data, transport.clone(), from).await;
+    }
     queue_panel::redraw(data, transport, guild).await;
 
     let text = match (number, posted) {
@@ -570,7 +554,86 @@ async fn add_song(
         },
         (None, _) => "Your song is queued, but the game ended while I looked it up.".to_owned(),
     };
-    Ok(Rendered::text(text))
+    let mut lines = vec![text];
+    lines.extend(notes.lines(data.rules.limit));
+    Ok(Rendered::text(lines.join("\n")))
+}
+
+/// What [`chain_song`] did.
+#[derive(Debug)]
+struct Chained {
+    /// The song's number and its card; `None` if the game ended meanwhile.
+    link: Option<(usize, Rendered)>,
+    /// Nothing played here before, and something does now.
+    started: bool,
+    /// What it did to the person's queues.
+    notes: Notes,
+}
+
+/// Queue `resolved` at the back as `who`'s own song, as `/play` does, and add
+/// it to the chain. `listening` is who hears the bot's channel, or why `who`
+/// may not add there.
+async fn chain_song(
+    data: &Data,
+    who: &Adder,
+    at: Position,
+    connection: Option<&str>,
+    resolved: &ResolvedTrack<'static>,
+    listening: impl Fn(Option<ChannelId>) -> Result<Vec<UserId>, CrackedError>,
+) -> Result<Chained, Refusal> {
+    let Adder { guild, user, .. } = *who;
+    let music = data.music_data();
+    let mode = effective_play_mode(data, guild).await;
+    let idle = data.queue(guild).is_empty();
+    let track = build_track(resolved, &data.http_client)?;
+    let song = resolved_song(resolved);
+    let mut refused = None;
+    // 🔑 Every add holds the lease from its last check to its push, so two
+    // songs cannot both connect to the same one.
+    let entered = door::adding(
+        &music,
+        user,
+        guild,
+        who.actor.clone(),
+        async |guard, turn| {
+            // 🪤 The door's lease knows no settings.
+            ops::set_mode(guard, mode);
+            let listeners = listening(guard.voice().channel().await)?;
+            let allowed = checked(data, guild, |chain| {
+                chain.check(user, at, connection)?;
+                chain.check_new(&song)
+            });
+            if let Err(text) = allowed {
+                refused = Some(text);
+                return Err(CrackedError::Other("the chain refused the song"));
+            }
+            let was_empty = guard.queue().is_empty();
+            enqueue_track_back(guard, turn, track).await;
+            // `/connections end` does not take the lease, so the chain may be gone.
+            let link = data
+                .connections_games
+                .get_mut(&guild)
+                .filter(|chain| chain.id() == at.chain)
+                .and_then(|mut chain| {
+                    let number = chain.push(song, user, connection, idea());
+                    chain.advance(&listeners, Passed::Added(user), now());
+                    let (card, rows) = chain.link_card(number)?;
+                    Some((number, chain.with_turn(card, rows)))
+                });
+            Ok((link, was_empty))
+        },
+    )
+    .await;
+    let entered = entered.map_err(|error| refused.map_or(Refusal::Failed(error), Refusal::Rule))?;
+    let mut notes = Notes::of(&entered);
+    notes.queued(&music, user).await;
+    let (link, was_empty) = entered.value;
+    Ok(Chained {
+        link,
+        // A song that was brought may be what started.
+        started: was_empty || (idle && notes.brought > 0),
+        notes,
+    })
 }
 
 /// The one song `query` stands for.

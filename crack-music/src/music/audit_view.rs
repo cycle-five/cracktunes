@@ -81,24 +81,38 @@ pub fn how_text(row: &AuditRow) -> String {
     }
 }
 
+/// The one title, or a count and the first few names.
+fn tracks_text(tracks: &[TrackRef]) -> String {
+    if let [one] = tracks {
+        return title_text(one);
+    }
+    let names: Vec<String> = tracks.iter().take(ADD_NAMES).map(title_text).collect();
+    let more = tracks.len().saturating_sub(ADD_NAMES);
+    let tail = if more > 0 {
+        format!(" (+{more})")
+    } else {
+        String::new()
+    };
+    format!("{} tracks: {}{tail}", tracks.len(), names.join(", "))
+}
+
+/// Whose songs an action moved.
+fn whose(a: &Action) -> Option<u64> {
+    match a {
+        Action::Lift { owner, .. }
+        | Action::Image { owner, .. }
+        | Action::EndImage { owner, .. }
+        | Action::PutDown { owner, .. } => Some(owner.get()),
+        _ => None,
+    }
+}
+
 /// What changed, in plain text. The dashboard inserts it as text; `/auditlog`
 /// escapes it (see [`what`]). One source of words for both.
 #[must_use]
 pub fn what_text(a: &Action) -> String {
     match a {
-        Action::Add { tracks, .. } if tracks.len() == 1 => {
-            format!("added {}", title_text(&tracks[0]))
-        },
-        Action::Add { tracks, .. } => {
-            let names: Vec<String> = tracks.iter().take(ADD_NAMES).map(title_text).collect();
-            let more = tracks.len().saturating_sub(ADD_NAMES);
-            let tail = if more > 0 {
-                format!(" (+{more})")
-            } else {
-                String::new()
-            };
-            format!("added {} tracks: {}{tail}", tracks.len(), names.join(", "))
-        },
+        Action::Add { tracks, .. } => format!("added {}", tracks_text(tracks)),
         Action::Remove { track, index } => {
             format!("removed {} from #{index}", title_text(track))
         },
@@ -114,6 +128,15 @@ pub fn what_text(a: &Action) -> String {
         Action::Repeat { on: false } => "repeat off".to_owned(),
         Action::Leave { discarded } => format!("left voice, {discarded} tracks discarded"),
         Action::Reserve { label, .. } => format!("reserved a place for {label}"),
+        Action::Lift { tracks, .. } => format!("took out {}", tracks_text(tracks)),
+        Action::Image {
+            tracks,
+            locked: true,
+            ..
+        } => format!("locked {} as a copy", tracks_text(tracks)),
+        Action::Image { tracks, .. } => format!("left {} as a copy", tracks_text(tracks)),
+        Action::EndImage { tracks, .. } => format!("ended a copy, {}", tracks_text(tracks)),
+        Action::PutDown { tracks, .. } => format!("brought in {}", tracks_text(tracks)),
         Action::Unknown => "did something this version does not know".to_owned(),
     }
 }
@@ -124,11 +147,16 @@ fn what(a: &Action) -> String {
     escape(&what_text(a))
 }
 
-/// `<t:UNIX:R> WHO · HOW — WHAT`.
+/// `<t:UNIX:R> WHO · HOW — WHAT`, then whose songs they were when they were
+/// not the actor's.
 #[must_use]
 pub fn audit_line(row: &AuditRow) -> String {
+    let owner = whose(&row.detail)
+        .filter(|id| row.actor_user_id.and_then(|a| u64::try_from(a).ok()) != Some(*id))
+        .map(|id| format!(" (<@{id}>'s)"))
+        .unwrap_or_default();
     format!(
-        "<t:{}:R> {} · {} — {}",
+        "<t:{}:R> {} · {} — {}{owner}",
         row.at.timestamp(),
         who(row),
         how_text(row),
@@ -741,5 +769,75 @@ mod test {
     fn repeat_is_described() {
         assert_eq!(what_text(&Action::Repeat { on: true }), "repeat on");
         assert_eq!(what_text(&Action::Repeat { on: false }), "repeat off");
+    }
+}
+
+#[cfg(test)]
+mod moved_queue_tests {
+    use super::*;
+    use serenity::all::UserId;
+
+    #[test]
+    fn a_moved_queue_is_read_back_and_says_whose_it_was() {
+        let owner = UserId::new(7);
+        let tracks = vec![TrackRef {
+            title: Some("Creep".into()),
+            url: None,
+        }];
+        for (action, words) in [
+            (
+                Action::Lift {
+                    owner,
+                    tracks: tracks.clone(),
+                },
+                "took out Creep",
+            ),
+            (
+                Action::Image {
+                    owner,
+                    tracks: tracks.clone(),
+                    locked: true,
+                },
+                "locked Creep as a copy",
+            ),
+            (
+                Action::Image {
+                    owner,
+                    tracks: tracks.clone(),
+                    locked: false,
+                },
+                "left Creep as a copy",
+            ),
+            (
+                Action::EndImage {
+                    owner,
+                    tracks: tracks.clone(),
+                },
+                "ended a copy, Creep",
+            ),
+            (
+                Action::PutDown {
+                    owner,
+                    tracks: tracks.clone(),
+                },
+                "brought in Creep",
+            ),
+        ] {
+            let json = serde_json::to_string(&action).unwrap();
+            assert_eq!(serde_json::from_str::<Action>(&json).unwrap(), action);
+            let mut row = AuditRow {
+                at: DateTime::from_timestamp(0, 0).unwrap(),
+                actor_user_id: Some(9),
+                source: "slash".into(),
+                command: "leave".into(),
+                action: action.name().into(),
+                detail: action,
+            };
+            assert_eq!(what_text(&row.detail), words);
+            assert!(audit_line(&row).ends_with(&format!("{words} (<@7>'s)")));
+            // Their own doing needs no name.
+            row.actor_user_id = Some(7);
+            assert!(audit_line(&row).ends_with(words));
+        }
     }
 }

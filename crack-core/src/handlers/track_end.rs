@@ -25,6 +25,7 @@ use ::serenity::{
 };
 use crack_metrics::EndOutcome;
 use crack_music::db::track_match::{promptly, TrackMatch};
+use crack_music::music::turn::Turn;
 use crack_music::music::{
     guild_queue::Owed,
     lookup::Lookup,
@@ -191,7 +192,8 @@ impl TrackEndHandler {
     async fn settle_ended(&self, tracks: &[TrackEnded]) {
         // A walk-on theme is played beside the queue and never reaches this
         // listener: only the queue's own tracks end here.
-        for track in tracks {
+        // One that left with its owner's queue was neither skipped nor over.
+        for track in tracks.iter().filter(|track| !track.moved) {
             crack_metrics::track_ended(end_outcome(&track.ending.kind));
             if let Some((how, fate)) = track.match_fate() {
                 crack_metrics::matched_song_ended(how.via, how.grade, fate);
@@ -536,7 +538,7 @@ async fn queue_autoplay_pick(
         return Ok(None);
     }
     Ok(Some(
-        enqueue_track_back(&guard, found.into_track(None)).await,
+        enqueue_track_back(&guard, &Turn::house(), found.into_track(None)).await,
     ))
 }
 
@@ -582,6 +584,7 @@ fn autoplay_off_notice(has_recommender: bool) -> &'static str {
 mod tests {
     use super::*;
     use crack_music::music::lookup::ScriptedBackend;
+    use crack_music::music::view::Standing;
 
     #[test]
     fn end_outcome_from_end_kind() {
@@ -637,6 +640,8 @@ mod tests {
 
         assert_eq!(track.title(), Some("Want You Bad"));
         assert_eq!(track.requester, Some(Requester::Auto));
+        assert_eq!(track.standing, Standing::House);
+        assert_eq!(data.queue(guild_id).blocks()[0].owner, Requester::Auto);
         assert_eq!(data.queue(guild_id).current().map(|e| e.id), Some(track.id));
         let asked = backend.lookups();
         assert_eq!(asked.len(), 1);
@@ -692,6 +697,7 @@ mod tests {
             },
             left: Left::Nothing,
             skipped_by,
+            moved: false,
         };
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -710,6 +716,11 @@ mod tests {
                         ended(pick, Some(asker)),
                         ended(pick, None),
                         ended(None, Some(asker)),
+                        // Taken with its owner's queue: counted nowhere.
+                        TrackEnded {
+                            moved: true,
+                            ..ended(pick, None)
+                        },
                     ])
                     .await;
             });
@@ -722,6 +733,10 @@ mod tests {
         };
         assert_eq!(count("quick_skip"), Some(1));
         assert_eq!(count("kept"), Some(1));
+        assert_eq!(
+            c.counter(names::TRACKS_ENDED, &[("outcome", "skipped")]),
+            Some(3)
+        );
     }
 
     /// `/stop` while the pick was still being chosen: there was no lookup to end.

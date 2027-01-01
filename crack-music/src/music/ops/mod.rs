@@ -6,6 +6,8 @@
 mod add;
 pub use add::{add, Added, At};
 mod edit;
+#[cfg(test)]
+pub(crate) use edit::move_on;
 pub(crate) use edit::shuffle_on;
 pub use edit::{
     clear, move_track, remove, remove_on, removed_embed, shuffle, Cleared, Moved, Removed, Shuffled,
@@ -36,7 +38,7 @@ use crack_common::{
         OP_TRACK_PLAYING, OP_TRACK_STALE,
     },
 };
-use serenity::all::{Cache, GenericChannelId, GuildId, Http, MessageId};
+use serenity::all::{Cache, GenericChannelId, GuildId, Http, MessageId, UserId};
 use std::sync::Arc;
 
 /// Who is acting, and where.
@@ -80,12 +82,20 @@ pub enum OpRefused {
     NowPlaying,
     /// Skip's `expect` is no longer the current track.
     Stale,
+    /// The track is part of a locked image. `owner`: whose it is; `name`:
+    /// theirs, when the surface knows it.
+    Locked {
+        owner: Option<UserId>,
+        name: Option<String>,
+    },
     OutOfRange {
         what: &'static str,
         got: usize,
         min: usize,
         max: usize,
     },
+    /// The member got no turn to add on; the error says why.
+    NotEntered(CrackedError),
     /// A bad argument, with the words the command always used.
     Invalid(&'static str),
     Failed(Failure),
@@ -107,12 +117,14 @@ impl From<OpRefused> for CrackedError {
             OpRefused::Absent => CrackedError::Other(OP_TRACK_ABSENT),
             OpRefused::NowPlaying => CrackedError::Other(OP_TRACK_PLAYING),
             OpRefused::Stale => CrackedError::Other(OP_TRACK_STALE),
+            OpRefused::Locked { name, .. } => CrackedError::QueueLocked { owner: name },
             OpRefused::OutOfRange {
                 what,
                 got,
                 min,
                 max,
             } => CrackedError::NotInRange(what, got as isize, min as isize, max as isize),
+            OpRefused::NotEntered(e) => e,
             OpRefused::Invalid(s) => CrackedError::Other(s),
             OpRefused::Failed(Failure::Pause) => CrackedError::Other(FAIL_PAUSE),
             OpRefused::Failed(Failure::Resume) => CrackedError::FailedResume,

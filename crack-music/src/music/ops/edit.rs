@@ -3,8 +3,11 @@
 use super::{begin, Done, OpCx, OpRefused, QueueGuard, Settle, Target};
 use crate::music::{
     audit::TrackRef,
-    queue::{clear_from, remove_at, shuffle_behind_current},
+    door::{self, Saved},
+    policy::Playing,
+    queue::{clear_from, clear_from_saved, remove_by_id, shuffle_behind_current},
     remote::{MoveRefused, TrackSummary},
+    view::{QueueEntry, Standing},
 };
 use crack_common::{
     format::{http_url, INLINE_TITLE_MAX},
@@ -12,6 +15,7 @@ use crack_common::{
     messages::REMOVED_QUEUE,
 };
 use crack_model::{Card, Field};
+use serenity::all::UserId;
 
 /// What a remove took out: the first track (and its thumbnail, for the
 /// embed) and how many went. No songbird types: crack-web reads this.
@@ -35,6 +39,8 @@ pub struct Moved {
 #[derive(Debug)]
 pub struct Cleared {
     pub removed: usize,
+    /// How many other people's queues were saved.
+    pub saved: usize,
 }
 
 impl Shuffled {
@@ -45,7 +51,7 @@ impl Shuffled {
 
 impl Cleared {
     pub fn message(&self) -> CrackedMessage {
-        CrackedMessage::Clear
+        CrackedMessage::Clear.saving(self.saved)
     }
 }
 
@@ -73,13 +79,41 @@ pub fn removed_embed(first: &TrackSummary, thumbnail: Option<&str>) -> Card {
 /// as `/remove` takes them, 0 being the playing track), `Id` is by track id.
 pub async fn remove(cx: &OpCx, target: Target) -> Result<Done<Removed>, OpRefused> {
     let g = begin(cx).await?;
-    remove_on(&g, target).await
+    remove_on(&g, target).await.map_err(|e| named(cx, e))
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "music::ops is where these are orchestrated"
-)]
+/// A locked refusal with its owner's name, from the server's member list.
+fn named(cx: &OpCx, refused: OpRefused) -> OpRefused {
+    let OpRefused::Locked {
+        owner: Some(owner),
+        name: None,
+    } = refused
+    else {
+        return refused;
+    };
+    let name = cx.cache.guild(cx.guild_id).and_then(|guild| {
+        guild
+            .members
+            .get(&owner)
+            .map(|member| member.display_name().to_owned())
+    });
+    OpRefused::Locked {
+        owner: Some(owner),
+        name,
+    }
+}
+
+/// Refuse when `entry` is part of a locked image.
+fn unlocked(entry: &QueueEntry) -> Result<(), OpRefused> {
+    if entry.standing == (Standing::Image { locked: true }) {
+        return Err(OpRefused::Locked {
+            owner: entry.requester_id(),
+            name: None,
+        });
+    }
+    Ok(())
+}
+
 pub async fn remove_on(g: &QueueGuard, target: Target) -> Result<Done<Removed>, OpRefused> {
     let (first, count) = {
         let queue = g.queue().entries();
@@ -118,11 +152,11 @@ pub async fn remove_on(g: &QueueGuard, target: Target) -> Result<Done<Removed>, 
                 max: len,
             });
         }
+        queue[start..=until].iter().try_for_each(unlocked)?;
         let first = queue[start].clone();
-        // Removing repeatedly at `start` shifts each later track down into
-        // it, so this reaches the same tracks as a drain of the range.
-        for _ in start..=until {
-            remove_at(g, start).await;
+        // By id: in round robin a removal can change the order of the rest.
+        for entry in &queue[start..=until] {
+            remove_by_id(g, entry.id).await;
         }
         (first, until - start + 1)
     };
@@ -142,7 +176,9 @@ pub async fn remove_on(g: &QueueGuard, target: Target) -> Result<Done<Removed>, 
 }
 
 /// Shuffle what is queued behind the playing track. A short queue is not
-/// refused (`/shuffle` never refused one): `count` is then 0.
+/// refused (`/shuffle` never refused one): `count` is then 0. It is how many
+/// are queued behind, or with a locked song among them, how many were
+/// shuffled.
 pub async fn shuffle(cx: &OpCx) -> Result<Done<Shuffled>, OpRefused> {
     let g = begin(cx).await?;
     shuffle_on(&g).await
@@ -153,12 +189,17 @@ pub async fn shuffle(cx: &OpCx) -> Result<Done<Shuffled>, OpRefused> {
     reason = "music::ops is where these are orchestrated"
 )]
 pub(crate) async fn shuffle_on(g: &QueueGuard) -> Result<Done<Shuffled>, OpRefused> {
-    let upcoming = g.queue().len().saturating_sub(1);
-    shuffle_behind_current(g).await;
+    let entries = g.queue().entries();
+    let upcoming = entries.get(1..).unwrap_or_default();
+    let locks = upcoming.iter().any(|entry| unlocked(entry).is_err());
+    let shuffled = shuffle_behind_current(g).await;
+    let count = match upcoming.len() {
+        _ if locks => shuffled,
+        0 | 1 => 0,
+        all => all,
+    };
     Ok(Done {
-        outcome: Shuffled {
-            count: if upcoming >= 2 { upcoming } else { 0 },
-        },
+        outcome: Shuffled { count },
         settle: Settle::QueueMessages,
         connected: true,
     })
@@ -169,7 +210,7 @@ pub(crate) async fn shuffle_on(g: &QueueGuard) -> Result<Done<Shuffled>, OpRefus
 /// dashboard's move). `Moved.to` is the position used.
 pub async fn move_track(cx: &OpCx, target: Target, to: usize) -> Result<Done<Moved>, OpRefused> {
     let g = begin(cx).await?;
-    move_on(&g, target, to).await
+    move_on(&g, target, to).await.map_err(|e| named(cx, e))
 }
 
 #[expect(
@@ -190,17 +231,25 @@ pub(crate) async fn move_on(
             if !(to > 0 && to < len) {
                 return Err(OpRefused::Invalid("Index for `to` out of bounds"));
             }
+            unlocked(&g.queue().entries()[at])?;
             crate::music::queue::move_track(g, at, to).await;
             to
         },
-        Target::Id(id) => crate::music::queue::move_track_by_id(g, id, to)
-            .await
-            .map_err(|e| match e {
-                MoveRefused::Absent => OpRefused::Absent,
-                MoveRefused::NowPlaying => OpRefused::NowPlaying,
-                MoveRefused::NotPlaying => OpRefused::NotConnected,
-                MoveRefused::GameInProgress => OpRefused::GameInProgress,
-            })?,
+        Target::Id(id) => {
+            // The playing track is refused as playing, locked or not.
+            if let Some(entry) = g.queue().entries().iter().skip(1).find(|e| e.id == id) {
+                unlocked(entry)?;
+            }
+            crate::music::queue::move_track_by_id(g, id, to)
+                .await
+                .map_err(|e| match e {
+                    MoveRefused::Absent => OpRefused::Absent,
+                    MoveRefused::NowPlaying => OpRefused::NowPlaying,
+                    MoveRefused::NotPlaying => OpRefused::NotConnected,
+                    MoveRefused::GameInProgress => OpRefused::GameInProgress,
+                    MoveRefused::Locked { name } => OpRefused::Locked { owner: None, name },
+                })?
+        },
         Target::Range(..) => return Err(OpRefused::Invalid("A move takes one track")),
     };
     Ok(Done {
@@ -212,8 +261,47 @@ pub(crate) async fn move_on(
 
 /// Drop everything behind the playing track.
 pub async fn clear(cx: &OpCx) -> Result<Done<Cleared>, OpRefused> {
-    let g = begin(cx).await?;
-    clear_on(&g).await
+    let mut g = begin(cx).await?;
+    if !cx.data.slots.available() {
+        return clear_on(&g).await;
+    }
+    // Refused before anything is saved.
+    if g.queue().len() <= 1 {
+        return Err(OpRefused::QueueEmpty);
+    }
+    // A shelf is held before a lease: let go while they are saved.
+    drop(g);
+    let how = door::emptied_by(&cx.actor);
+    let actor = cx.actor.clone();
+    let saved = door::empty(&cx.data, cx.guild_id, how, Playing::Finishes, actor).await;
+    g = begin(cx).await?;
+    clear_saved_on(&g, &saved, cx.actor.user()).await
+}
+
+/// [`clear_on`] once [`door::empty`] has saved what it saves.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "music::ops is where these are orchestrated"
+)]
+async fn clear_saved_on(
+    g: &QueueGuard,
+    saved: &Saved,
+    member: Option<UserId>,
+) -> Result<Done<Cleared>, OpRefused> {
+    // A front still loading is not playing, so a clearer's own goes with the
+    // rest of their queue.
+    let theirs = g.queue().entries().first().is_some_and(|front| {
+        front.pending && front.standing == Standing::Own && front.requester_id() == member
+    });
+    let removed = clear_from_saved(g, usize::from(!theirs), saved).await;
+    Ok(Done {
+        outcome: Cleared {
+            removed,
+            saved: saved.people,
+        },
+        settle: Settle::QueueMessages,
+        connected: true,
+    })
 }
 
 #[expect(
@@ -227,7 +315,10 @@ pub(crate) async fn clear_on(g: &QueueGuard) -> Result<Done<Cleared>, OpRefused>
     }
     clear_from(g, 1).await;
     Ok(Done {
-        outcome: Cleared { removed: len - 1 },
+        outcome: Cleared {
+            removed: len - 1,
+            saved: 0,
+        },
         settle: Settle::QueueMessages,
         connected: true,
     })
@@ -236,7 +327,17 @@ pub(crate) async fn clear_on(g: &QueueGuard) -> Result<Done<Cleared>, OpRefused>
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::music::{audit::Action, ops::test_support::*};
+    use crate::music::{
+        audit::{Action, AuditEvent},
+        ops::test_support::*,
+        play_order::PlayMode,
+        player::PlaySource,
+        queue::{enqueue_track_back, new_track},
+        view::Requester,
+        MusicData,
+    };
+    use serenity::all::UserId;
+    use tokio::sync::mpsc;
 
     #[tokio::test]
     async fn remove_by_index_and_range() {
@@ -268,6 +369,96 @@ mod test {
         ));
         let _ = remove_on(&g, Target::Id(ids[2])).await.unwrap();
         assert_eq!(ids_of(&data).await, vec![ids[0], ids[1]]);
+    }
+
+    /// Round robin over storage `a0 b1 c1 b2`, Bob's two in two blocks and
+    /// `a0` playing: it plays `a0 b1 c1 b2`, and `b2 c1` once `b1` is gone.
+    async fn three_turns() -> (MusicData, Vec<uuid::Uuid>, mpsc::Receiver<AuditEvent>) {
+        let (tx, mut rx) = mpsc::channel(256);
+        let data = MusicData {
+            audit_tx: Some(tx),
+            ..test_music_data()
+        };
+        data.queues.get(GUILD).set_mode(PlayMode::RoundRobin);
+        let g = guard(&data).await;
+        let mut ids = Vec::new();
+        for (title, who) in [("a0", 100), ("b1", 200), ("c1", 300), ("b2", 200)] {
+            let track = new_track(
+                PlaySource::url(format!("https://example.invalid/{title}")),
+                Some(titled(title)),
+                Some(UserId::new(who)),
+            );
+            let added_on = turn(Requester::User(UserId::new(who)));
+            ids.push(enqueue_track_back(&g, &added_on, track).await.id);
+        }
+        drop(g);
+        while rx.try_recv().is_ok() {}
+        assert_eq!(ids_of(&data).await, ids);
+        (data, ids, rx)
+    }
+
+    #[tokio::test]
+    async fn a_range_removes_the_songs_at_those_numbers_in_round_robin() {
+        for locked in [false, true] {
+            let (data, ids, mut rx) = three_turns().await;
+            if locked {
+                data.queues
+                    .get(GUILD)
+                    .set_standing(ids[3], Standing::Image { locked: true });
+            }
+            let g = guard(&data).await;
+            let d = remove_on(&g, Target::Range(1, 2)).await.unwrap();
+            assert_eq!((d.outcome().first.id, d.outcome().count), (ids[1], 2));
+            assert_eq!(ids_of(&data).await, [ids[0], ids[3]], "locked: {locked}");
+            // Each with the number it had when it went.
+            let actions = recorded(&mut rx);
+            let removed: Vec<(Option<&str>, usize)> = actions
+                .iter()
+                .map(|a| match a {
+                    Action::Remove { track, index } => (track.title.as_deref(), *index),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(removed, [(Some("b1"), 1), (Some("c1"), 2)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_range_holding_a_locked_song_removes_nothing() {
+        let (data, ids, mut rx) = three_turns().await;
+        data.queues
+            .get(GUILD)
+            .set_standing(ids[2], Standing::Image { locked: true });
+        let g = guard(&data).await;
+        assert!(matches!(
+            remove_on(&g, Target::Range(1, 3)).await,
+            Err(OpRefused::Locked { .. })
+        ));
+        assert_eq!(ids_of(&data).await, ids);
+        assert!(recorded(&mut rx).is_empty());
+    }
+
+    /// Only with a lock does the count say how many were shuffled.
+    #[tokio::test]
+    async fn a_shuffle_counts_what_locked_songs_leave_it() {
+        let lock = Standing::Image { locked: true };
+        for (mode, locks, want) in [
+            (PlayMode::Linear, &[][..], 3),
+            (PlayMode::Linear, &[1][..], 2),
+            (PlayMode::Linear, &[1, 2][..], 0),
+            // Every song is its own block, so round robin moves none.
+            (PlayMode::RoundRobin, &[][..], 3),
+            (PlayMode::RoundRobin, &[1][..], 0),
+        ] {
+            let (data, ids, _rx) = three_turns().await;
+            data.queues.get(GUILD).set_mode(mode);
+            for &at in locks {
+                data.queues.get(GUILD).set_standing(ids[at], lock);
+            }
+            let g = guard(&data).await;
+            let d = shuffle_on(&g).await.unwrap();
+            assert_eq!(d.outcome().count, want, "{mode} {locks:?}");
+        }
     }
 
     #[tokio::test]

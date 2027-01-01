@@ -79,7 +79,7 @@ pub trait Backend: ViewSource {
         g: CommunityRef,
         track: SavedTrack,
         at: At,
-    ) -> impl Future<Output = Result<(), AddRefused>> + Send;
+    ) -> impl Future<Output = Result<Vec<String>, AddRefused>> + Send;
     fn room_settings(&self, g: CommunityRef) -> impl Future<Output = RoomSettingsView> + Send;
     fn save_room_settings(
         &self,

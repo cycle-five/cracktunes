@@ -188,7 +188,11 @@ pub struct AddRequest {
 #[derive(Debug, Serialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum AddResult {
-    Added { view: QueueView },
+    Added {
+        view: QueueView,
+        /// What only the person who added is told of their queues.
+        notes: Vec<String>,
+    },
     Expired,
     NotAllowed,
     PremiumRequired,
@@ -324,11 +328,11 @@ pub(crate) async fn add<B: Backend>(
         .add(user.clone(), &name, g.clone(), track, at)
         .await
     {
-        Ok(()) => {
+        Ok(notes) => {
             tracing::info!(guild = %g, user = %user, at = ?at, "dashboard add");
             s.hub.refresh(g.clone()).await;
             let view = s.backend.view(g.clone()).await;
-            add_answer(StatusCode::OK, AddResult::Added { view })
+            add_answer(StatusCode::OK, AddResult::Added { view, notes })
         },
         Err(AddRefused::NotPlaying) => add_answer(StatusCode::CONFLICT, AddResult::NotPlaying),
         Err(AddRefused::GameInProgress) => {
@@ -1051,6 +1055,23 @@ mod route_test {
             .expect("published without waiting for a tick")
             .unwrap();
         assert_eq!(**rx.borrow(), after_add(), "watchers see the new queue");
+    }
+
+    /// What the add did to the person's queues is in their own answer.
+    #[tokio::test]
+    async fn an_add_tells_the_person_who_added_what_became_of_their_queues() {
+        let fake = controller();
+        one_hit(&fake);
+        *fake.add_notes.lock().unwrap() = vec!["a queue made room".to_owned()];
+        let app = router(state(fake.clone()));
+        let id = first_hit(&app).await;
+        let r = add_hit(&app, id, "end").await;
+        #[derive(serde::Deserialize)]
+        struct Added {
+            notes: Vec<String>,
+        }
+        let answer: Added = serde_json::from_str(&body(r).await).unwrap();
+        assert_eq!(answer.notes, ["a queue made room"]);
     }
 
     #[tokio::test]

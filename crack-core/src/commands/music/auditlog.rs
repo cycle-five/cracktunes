@@ -132,6 +132,12 @@ pub enum ActionChoice {
     Resume,
     Repeat,
     Leave,
+    Lift,
+    Image,
+    #[name = "End image"]
+    EndImage,
+    #[name = "Put down"]
+    PutDown,
 }
 
 impl ActionChoice {
@@ -150,6 +156,10 @@ impl ActionChoice {
             ActionChoice::Resume => "resume",
             ActionChoice::Repeat => "repeat",
             ActionChoice::Leave => "leave",
+            ActionChoice::Lift => "lift",
+            ActionChoice::Image => "image",
+            ActionChoice::EndImage => "end_image",
+            ActionChoice::PutDown => "put_down",
         }
     }
 
@@ -168,6 +178,10 @@ impl ActionChoice {
             "resume" => ActionChoice::Resume,
             "repeat" => ActionChoice::Repeat,
             "leave" => ActionChoice::Leave,
+            "lift" => ActionChoice::Lift,
+            "image" => ActionChoice::Image,
+            "end_image" => ActionChoice::EndImage,
+            "put_down" => ActionChoice::PutDown,
             _ => return None,
         })
     }
@@ -255,10 +269,47 @@ mod test {
             (ActionChoice::Resume, Action::Resume),
             (ActionChoice::Repeat, Action::Repeat { on: true }),
             (ActionChoice::Leave, Action::Leave { discarded: 0 }),
+            (
+                ActionChoice::Lift,
+                Action::Lift {
+                    owner: serenity::all::UserId::new(1),
+                    tracks: vec![],
+                },
+            ),
+            (
+                ActionChoice::Image,
+                Action::Image {
+                    owner: serenity::all::UserId::new(1),
+                    tracks: vec![],
+                    locked: true,
+                },
+            ),
+            (
+                ActionChoice::EndImage,
+                Action::EndImage {
+                    owner: serenity::all::UserId::new(1),
+                    tracks: vec![],
+                },
+            ),
+            (
+                ActionChoice::PutDown,
+                Action::PutDown {
+                    owner: serenity::all::UserId::new(1),
+                    tracks: vec![],
+                },
+            ),
         ];
         for (c, a) in pairs {
             assert_eq!(c.name(), a.name());
         }
+    }
+
+    #[test]
+    fn choices_are_shown_in_plain_words() {
+        use poise::ChoiceParameter;
+        assert_eq!(ActionChoice::EndImage.name(), "end_image");
+        assert_eq!(ChoiceParameter::name(&ActionChoice::EndImage), "End image");
+        assert_eq!(ChoiceParameter::name(&ActionChoice::PutDown), "Put down");
     }
 
     #[test]
@@ -288,6 +339,10 @@ mod test {
             ActionChoice::Resume,
             ActionChoice::Repeat,
             ActionChoice::Leave,
+            ActionChoice::Lift,
+            ActionChoice::Image,
+            ActionChoice::EndImage,
+            ActionChoice::PutDown,
         ] {
             assert_eq!(ActionChoice::from_name(c.name()), Some(c));
         }

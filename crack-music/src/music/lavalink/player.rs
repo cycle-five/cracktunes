@@ -481,7 +481,11 @@ impl Drop for LavalinkPlayer {
 impl Player for LavalinkPlayer {
     async fn play(&self, req: PlayRequest) {
         let PlayRequest {
-            id, link, volume, ..
+            id,
+            link,
+            volume,
+            start_at,
+            ..
         } = req;
         let (stale, prepared, volume) = {
             let mut st = self.st();
@@ -533,7 +537,7 @@ impl Player for LavalinkPlayer {
                 started: false,
                 failure: None,
             });
-            st.position = Duration::ZERO;
+            st.position = start_at.unwrap_or_default();
         }
         let update = PlayerUpdate {
             track: Some(UpdateTrack {
@@ -542,6 +546,7 @@ impl Player for LavalinkPlayer {
             }),
             volume: volume.map(lavalink_volume),
             paused: Some(false),
+            position: start_at.map(ms),
             ..PlayerUpdate::default()
         };
         if let Err(error) = self.node.update(self.guild, &update).await {
@@ -934,6 +939,7 @@ mod tests {
             warm: None,
             volume: Some(0.5),
             preload_at: None,
+            start_at: None,
         }
     }
 
@@ -988,6 +994,27 @@ mod tests {
         assert_eq!(lavalink_volume(-1.0), 0);
         assert_eq!(lavalink_volume(50.0), 1000);
         assert_eq!(lavalink_volume(f32::NAN), 0);
+    }
+
+    #[tokio::test]
+    async fn a_track_with_a_place_starts_there_with_its_first_update() {
+        let rig = rig();
+        let id = Uuid::new_v4();
+        rig.player
+            .play(PlayRequest {
+                start_at: Some(Duration::from_secs(60)),
+                ..request(id)
+            })
+            .await;
+        let updates = rig.node.updates();
+        assert_eq!(updates.len(), 2);
+        assert!(updates[1].track.is_some());
+        assert_eq!(updates[1].position, Some(60_000));
+        // The node does not answer: the place is the last it knows.
+        let progress = rig.player.progress(id).await.expect("playing");
+        assert_eq!(progress.position, Duration::from_secs(60));
+        rig.player.play(request(Uuid::new_v4())).await;
+        assert_eq!(rig.node.updates().last().expect("played").position, None);
     }
 
     #[tokio::test]

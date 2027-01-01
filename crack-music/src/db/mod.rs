@@ -1,4 +1,5 @@
 pub mod metadata;
+pub mod person_queue;
 pub use metadata::{Metadata, MetadataRead};
 pub mod musicreco;
 pub use musicreco::{CachedRecommender, MUSICATLAS_DAILY_BUDGET};

@@ -727,7 +727,9 @@ mod test {
         use crate::music::queue::{enqueue_playing_back, new_track};
         use crate::music::PlaybackOwner;
         use crate::{Data, DataInner};
+        use crack_music::music::ops::test_support::turn;
         use crack_music::music::player::PlaySource;
+        use crack_music::music::view::Requester;
         use serenity::model::id::{GuildId, UserId};
 
         let guild = GuildId::new(1);
@@ -742,8 +744,11 @@ mod test {
             .unwrap();
         for (metadata, requester) in tracks {
             let source = PlaySource::url("https://example.invalid/queued");
+            let added_on = turn(requester.map_or(Requester::Auto, |id| {
+                Requester::from_stored(UserId::new(id))
+            }));
             let track = new_track(source, Some(metadata), requester.map(UserId::new));
-            enqueue_playing_back(&guard, track, None).await;
+            enqueue_playing_back(&guard, &added_on, track, None).await;
         }
         data.queue(guild).entries()
     }
@@ -1217,7 +1222,8 @@ mod test {
                 .with_user_id(UserId::new(9)),
         ] {
             let track = build_track(&resolved, &client).expect("built");
-            enqueue_playing_back(&guard, track, None).await;
+            let added_on = turn(Requester::from_stored(resolved.user_id));
+            enqueue_playing_back(&guard, &added_on, track, None).await;
         }
         let queue = data.queues.get(GUILD);
         let queued = queue.entries();
@@ -1229,10 +1235,12 @@ mod test {
         );
         enqueue_track_back(
             &guard,
+            &turn(Requester::Auto),
             new_track(file(), Some(titled("Want You Bad")), None),
         )
         .await;
-        enqueue_track_back(&guard, new_track(file(), None, None)).await;
+        let added_on = turn(Requester::Auto);
+        enqueue_track_back(&guard, &added_on, new_track(file(), None, None)).await;
 
         let entries = queue.entries();
         let _ = create_queue_embed(&entries, 0).await;

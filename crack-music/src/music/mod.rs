@@ -5,24 +5,34 @@ pub mod autoplay;
 mod autoplay_probe;
 pub mod connected;
 pub mod disconnect;
+pub mod door;
 pub mod guild_queue;
+pub mod held;
+pub mod homecoming;
+pub mod keeper;
 pub mod lavalink;
 pub mod lease;
 pub mod lookup;
+pub mod mine;
+pub mod moves;
 pub mod ops;
 pub mod pace;
 pub mod perms;
+pub mod pick_up;
 pub mod play_order;
 pub mod player;
 pub mod playing;
+pub mod policy;
 pub mod query;
 pub mod resolver;
 pub(crate) use query::NewQueryType;
 pub mod queue;
 pub mod remote;
 pub mod search;
+pub mod shelf;
 pub mod songbird_player;
 pub mod surface;
+pub mod turn;
 pub mod view;
 pub mod voice;
 
@@ -57,6 +67,10 @@ pub struct MusicData {
     pub surface: std::sync::Arc<dyn surface::Surface>,
     /// Every guild's own queue.
     pub queues: guild_queue::Queues,
+    /// Every person's queues.
+    pub slots: shelf::Slots,
+    /// The values the rules for those queues go by.
+    pub rules: policy::Rules,
 }
 
 impl std::fmt::Debug for MusicData {

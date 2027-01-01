@@ -427,7 +427,7 @@ impl Backend for LiveBackend {
         g: CommunityRef,
         track: SavedTrack,
         at: At,
-    ) -> Result<(), AddRefused> {
+    ) -> Result<Vec<String>, AddRefused> {
         let (Ok(g), Ok(user)) = (guild_id(&g), user_id(&user)) else {
             return Err(AddRefused::NotPlaying);
         };
@@ -444,7 +444,6 @@ impl Backend for LiveBackend {
             at,
         )
         .await
-        .map(|_| ())
     }
 
     async fn room_settings(&self, g: CommunityRef) -> RoomSettingsView {

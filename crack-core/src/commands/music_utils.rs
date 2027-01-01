@@ -112,6 +112,51 @@ pub async fn voice_or_join_author(ctx: Context<'_>) -> Result<Voice, CrackedErro
 
 pub(crate) use crack_music::music::voice::join_permitted;
 
+/// How long a command that may wait for a held shelf runs before it tells
+/// Discord the answer is on its way. Discord drops an interaction left
+/// unanswered for three seconds.
+const DEFER_AFTER: Duration = Duration::from_millis(1500);
+
+/// Run `work`, and call `defer` once if it is still going after `after`.
+///
+/// A fast answer is sent as it always was, with no "thinking" state in front
+/// of it. A slow one is deferred in time: without that the reply, right or
+/// wrong, arrives after Discord has given up and the person sees "The
+/// application did not respond".
+///
+/// `work` goes on while `defer` is sent, so nothing it holds is held for
+/// longer because of it.
+pub(crate) async fn defer_if_slow<T, D, DFut>(
+    work: impl std::future::Future<Output = T>,
+    after: Duration,
+    defer: D,
+) -> T
+where
+    D: FnOnce() -> DFut,
+    DFut: std::future::Future<Output = ()>,
+{
+    tokio::pin!(work);
+    tokio::select! {
+        biased;
+        out = &mut work => return out,
+        () = tokio::time::sleep(after) => {},
+    }
+    tokio::join!(work, defer()).0
+}
+
+/// [`defer_if_slow`] for a command whose reply is for the channel.
+pub(crate) async fn deferred_if_slow<T>(
+    ctx: Context<'_>,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    defer_if_slow(work, DEFER_AFTER, || async {
+        if let Err(e) = ctx.defer().await {
+            tracing::warn!("deferring a slow {}: {e}", ctx.command().qualified_name);
+        }
+    })
+    .await
+}
+
 /// Tell the user we joined; if the embed cannot be delivered, retry as text.
 ///
 /// The join has already succeeded by the time this runs, so a failure here must

@@ -46,7 +46,7 @@ crack-musicreco = { path = "../crack-musicreco" }
 
 reqwest = { workspace = true }
 tracing = { workspace = true }
-sqlx = { workspace = true }
+sqlx = { workspace = true, features = ["uuid"] }
 serenity = { workspace = true }
 songbird = { workspace = true }
 tokio = { workspace = true }

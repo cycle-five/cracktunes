@@ -9,6 +9,7 @@
 //! player, and the player's order is the order of the changes.
 
 use crate::music::{
+    audit::Actor,
     ops::TRACK_INFO_TIMEOUT,
     play_order::{play_order, PlayMode},
     player::{
@@ -16,27 +17,38 @@ use crate::music::{
     },
     playing::{QueueListener, TrackListener},
     queue::preload_from_metadata,
+    turn::Turn,
     view::{
-        BlockView, EndKind, Left, Playback, QueueEntry, QueueView, Requester, SeekOutcome,
-        SignalKind, TrackEnded, TrackGone, TrackSignal, Watch,
+        BlockView, EndKind, Ending, Left, Playback, QueueEntry, QueueView, Requester, SeekOutcome,
+        SignalKind, Standing, TrackEnded, TrackGone, TrackSignal, Watch,
     },
     voice::{Voice, Voices},
 };
+use crack_common::failure::FailReason;
+use crack_types::QueryType;
 use dashmap::DashMap;
 use futures::FutureExt;
 use rand::RngExt;
-use serenity::all::{GuildId, UserId};
+use serenity::all::{ChannelId, GuildId, UserId};
 use songbird::input::AuxMetadata;
 use std::{
     any::Any,
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ops::Range,
     panic::AssertUnwindSafe,
-    sync::{Arc, Mutex, MutexGuard, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard, Weak,
+    },
     time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
+
+mod clock;
+mod lift;
+use clock::Clock;
+pub use lift::{Lifted, PutDown};
 
 /// One entry to add: what readers see, and how to play it.
 pub struct NewEntry {
@@ -80,6 +92,22 @@ pub enum Place {
     Next,
 }
 
+/// Set when a place still being looked up is lifted out with its owner's
+/// queue, to tell that from a place removed. It outlives the place.
+#[derive(Debug, Default, Clone)]
+pub struct MovedMark(Arc<AtomicBool>);
+
+impl MovedMark {
+    #[must_use]
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn set(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 /// A place held in the queue for a track still being resolved. Dropping it
 /// without a fill gives the place up, so a resolve that fails, panics or is
 /// cancelled leaves nothing behind.
@@ -89,6 +117,7 @@ pub struct Reservation {
     id: Uuid,
     block: Uuid,
     at: Place,
+    moved: MovedMark,
 }
 
 impl Reservation {
@@ -102,6 +131,12 @@ impl Reservation {
     #[must_use]
     pub fn block(&self) -> Uuid {
         self.block
+    }
+
+    /// Whether the place left with its owner's queue: see [`MovedMark`].
+    #[must_use]
+    pub fn moved(&self) -> MovedMark {
+        self.moved.clone()
     }
 
     /// Where the place was asked for.
@@ -217,6 +252,9 @@ struct Skipped {
 pub struct Held {
     pub label: String,
     pub meta: AuxMetadata,
+    /// What was asked for, to look up again elsewhere. `None`: only the label
+    /// is known.
+    pub asked: Option<QueryType>,
 }
 
 /// A place known only by its label, such as a link or some words: the label is
@@ -229,6 +267,7 @@ impl From<String> for Held {
                 ..AuxMetadata::default()
             },
             label,
+            asked: None,
         }
     }
 }
@@ -250,6 +289,10 @@ struct Item {
     /// When the place was taken, for a track that was pending first; see
     /// [`State::cold_start`].
     reserved_at: Option<tokio::time::Instant>,
+    /// [`Held::asked`], while the entry is pending.
+    asked: Option<QueryType>,
+    /// Shared with the reservation of an entry that was pending.
+    moved: Option<MovedMark>,
 }
 
 impl Item {
@@ -258,17 +301,19 @@ impl Item {
     }
 
     /// A place held in `block` for a track still being resolved, shown as
-    /// `meta`.
-    fn pending(meta: AuxMetadata, block: Uuid, owner: Requester) -> Self {
+    /// `held` says.
+    fn pending(held: Held, block: Uuid, owner: Requester) -> Self {
         Self {
             entry: QueueEntry {
                 pending: true,
-                ..QueueEntry::new(Uuid::new_v4(), Some(meta), Some(owner))
+                ..QueueEntry::new(Uuid::new_v4(), Some(held.meta), Some(owner))
             },
             block,
             link: None,
             warm: None,
             reserved_at: Some(tokio::time::Instant::now()),
+            asked: held.asked,
+            moved: Some(MovedMark::default()),
         }
     }
 }
@@ -291,6 +336,8 @@ struct State {
     /// The departing entries that were skipped, which are kept as played
     /// when their `Ended` comes. 🪤 Their block must outlive the removal.
     skipped: HashMap<Uuid, Skipped>,
+    /// The departing entries that left with their owner's queue.
+    moved_away: HashSet<Uuid>,
     /// The ids of all played tracks, oldest first; bounded by [`PLAYED_CAP`].
     history: VecDeque<Uuid>,
     watchers: HashMap<Uuid, Vec<Watcher>>,
@@ -302,6 +349,8 @@ struct State {
     playing: Option<Uuid>,
     /// The entry the player holds as next.
     prepared: Option<Uuid>,
+    /// Times the entry in `playing`.
+    clock: Option<Clock>,
     /// The mode in force: `chosen`, or linear while a game owns playback.
     mode: PlayMode,
     /// The mode the guild asked for.
@@ -314,9 +363,24 @@ struct State {
     /// The queue has announced its end and nothing has played since: a late
     /// `Ended` of a stopped track, or a lost load, is not a second end.
     end_reported: bool,
+    /// Makes shuffles repeat in tests.
+    #[cfg(test)]
+    shuffle_seed: Option<rand::rngs::StdRng>,
     /// A pause was asked for while nothing was current but entries were
     /// loading: the next entry to start is paused as it starts.
     hold: bool,
+    /// How many [`Emptying`]s are held, and how many of them halt the list:
+    /// while one does, no entry starts that was not playing already.
+    emptying: usize,
+    halted: usize,
+    /// The play order as it was when the list began to be emptied, or was
+    /// dropped. What leaves it one person after another is saved in this order:
+    /// in `round_robin`, taking one person's songs can turn another's around.
+    noted: Vec<Uuid>,
+    /// Set once the bot has left and the list is kept only so that its songs
+    /// can be saved. It is then frozen: the player is told nothing and heard
+    /// no more, and a place is not given up.
+    dropped: Option<Dropped>,
     /// The requesters with a turn, in the order each first had an item.
     turns: Vec<Requester>,
     /// The track the queue started while it was playing nothing, not yet
@@ -328,6 +392,16 @@ struct State {
     /// began if nothing had been heard by then. A place taken while music
     /// played is timed from here, not from when it was taken.
     idle_since: Option<tokio::time::Instant>,
+}
+
+/// How a list came to be dropped, and whose songs were saved from it since.
+#[derive(Debug, Clone)]
+pub(crate) struct Dropped {
+    /// Who made the bot leave.
+    pub(crate) by: Actor,
+    /// The channel it left.
+    pub(crate) room: Option<ChannelId>,
+    pub(crate) saved: HashSet<UserId>,
 }
 
 /// How long a stopped track's `Ended` is still expected. A player that never
@@ -366,6 +440,14 @@ impl State {
             .map(|i| self.owner_of(i.block))
             .collect();
         play_order(&owners, &self.turns, self.mode)
+    }
+
+    /// Keep the play order, unless one is kept already.
+    fn note_order(&mut self) {
+        if self.noted.is_empty() {
+            let order = self.order().into_iter();
+            self.noted = order.map(|at| self.entries[at].entry.id).collect();
+        }
     }
 
     /// The storage index a new block of `owner` goes in at play-order
@@ -491,6 +573,32 @@ pub enum Owed {
     Empty,
 }
 
+/// Held while a list's songs are saved before it is emptied: see
+/// [`GuildQueue::emptying`].
+#[derive(Debug)]
+pub(crate) struct Emptying {
+    queue: Arc<GuildQueue>,
+    halts: bool,
+}
+
+impl Drop for Emptying {
+    fn drop(&mut self) {
+        // A poisoned lock must not turn a drop into a second panic.
+        let mut st = self
+            .queue
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.halted = st.halted.saturating_sub(usize::from(self.halts));
+        st.emptying = st.emptying.saturating_sub(1);
+        // A dropped list keeps its order: it is saved from later.
+        if st.emptying == 0 && st.dropped.is_none() {
+            st.noted.clear();
+        }
+        self.queue.reconcile(&mut st, None);
+    }
+}
+
 pub struct GuildQueue {
     guild: GuildId,
     state: Mutex<State>,
@@ -498,6 +606,8 @@ pub struct GuildQueue {
     voice: Voice,
     cmds: mpsc::UnboundedSender<Cmd>,
     announce: mpsc::UnboundedSender<Announce>,
+    /// Itself, for a task that may outlast the call that started it.
+    me: Weak<GuildQueue>,
 }
 
 impl std::fmt::Debug for GuildQueue {
@@ -516,7 +626,8 @@ impl GuildQueue {
         let (cmds, cmd_rx) = mpsc::unbounded_channel();
         let (announce, announce_rx) = mpsc::unbounded_channel();
         let player = factory(guild, events_tx);
-        let queue = Arc::new(Self {
+        let queue = Arc::new_cyclic(|me| Self {
+            me: me.clone(),
             guild,
             state: Mutex::new(State::default()),
             player: player.clone(),
@@ -537,6 +648,21 @@ impl GuildQueue {
 
     fn st(&self) -> MutexGuard<'_, State> {
         self.state.lock().expect("queue state poisoned")
+    }
+
+    /// For a room whose songs are being saved before it is emptied: until what
+    /// is returned is dropped, they are saved in the order they are in now.
+    /// With `halts`, what plays plays on and nothing starts after it.
+    pub(crate) fn emptying(self: &Arc<Self>, halts: bool) -> Emptying {
+        let mut st = self.st();
+        st.note_order();
+        st.emptying += 1;
+        st.halted += usize::from(halts);
+        drop(st);
+        Emptying {
+            queue: self.clone(),
+            halts,
+        }
     }
 
     // ---- reads ----
@@ -707,12 +833,36 @@ impl GuildQueue {
     async fn playback_of_flags(&self, id: Uuid, paused: bool, looping: bool) -> Option<Playback> {
         let progress = self.progress_of(id).await?;
         Some(Playback {
-            position: progress.position,
+            position: self.believed(id, progress.position),
             play_time: progress.play_time,
             playing: !paused,
             paused,
             looping,
         })
+    }
+
+    /// Where the current entry `id` is, the player saying `said`: the clock's
+    /// place until the player has got to where the song was to start.
+    fn believed(&self, id: Uuid, said: Duration) -> Duration {
+        let mut st = self.st();
+        let looping = st.looping;
+        let Some(clock) = st.clock.as_mut().filter(|c| c.id == id) else {
+            return said;
+        };
+        if clock.place.is_some_and(|place| said < place) {
+            return clock.position(looping);
+        }
+        clock.place = None;
+        said
+    }
+
+    /// The current entry and how far into its song it is, by the queue's own
+    /// clock: the player is not asked.
+    #[must_use]
+    pub fn position(&self) -> Option<(Uuid, Duration)> {
+        let st = self.st();
+        let clock = st.clock.as_ref().filter(|c| st.playing == Some(c.id))?;
+        Some((clock.id, clock.position(st.looping)))
     }
 
     // ---- listeners ----
@@ -770,19 +920,39 @@ impl GuildQueue {
         self.insert_new_block(&mut st, at, block, new)
     }
 
-    /// Hold a place for a track still being resolved: a new block of its own
-    /// owned by `owner`, labelled as `held` is, with one pending entry at the
-    /// back or in the `Next` slot. The block is not `loading` (the spec's
-    /// draft said it was): a one-track block has nothing more to load, and a
-    /// loading flag would keep the block alive after the entry is removed or
-    /// failed. The place is given up when the
-    /// reservation is dropped without a fill.
+    /// [`reserve_on`](Self::reserve_on) for `owner`'s own song.
+    #[cfg(test)]
     pub(crate) fn reserve(
         self: &Arc<Self>,
         owner: Requester,
         held: Held,
         at: Place,
     ) -> Reservation {
+        self.reserve_on(&Turn::resumed(owner, Standing::Own), held, at)
+    }
+
+    /// [`reserve_many_on`](Self::reserve_many_on) for `owner`'s own songs.
+    #[cfg(test)]
+    pub(crate) fn reserve_many(
+        self: &Arc<Self>,
+        owner: Requester,
+        label: String,
+        held: Vec<Held>,
+        at: Place,
+    ) -> Vec<Reservation> {
+        let turn = Turn::resumed(owner, Standing::Own);
+        self.reserve_many_on(&turn, label, held, at)
+    }
+
+    /// Hold a place for a track still being resolved: a new block of its own
+    /// owned by `turn`'s owner, labelled as `held` is, with one pending entry at the
+    /// back or in the `Next` slot. The block is not `loading` (the spec's
+    /// draft said it was): a one-track block has nothing more to load, and a
+    /// loading flag would keep the block alive after the entry is removed or
+    /// failed. The place is given up when the
+    /// reservation is dropped without a fill.
+    pub(crate) fn reserve_on(self: &Arc<Self>, turn: &Turn, held: Held, at: Place) -> Reservation {
+        let owner = turn.owner();
         let mut st = self.st();
         let index = match at {
             Place::Back => st.entries.len(),
@@ -790,10 +960,13 @@ impl GuildQueue {
         };
         let slot = st.slot(index, owner);
         let block = Uuid::new_v4();
-        let item = Item::pending(held.meta, block, owner);
+        let label = held.label.clone();
+        let mut item = Item::pending(held, block, owner);
+        turn.stamp(&mut item.entry);
         let id = item.entry.id;
+        let moved = item.moved.clone().unwrap_or_default();
         st.blocks
-            .push(Block::new(block, owner, held.label, false, false));
+            .push(Block::new(block, owner, label, false, false));
         st.entries.insert(slot, item);
         st.sync_turns();
         self.reconcile(&mut st, None);
@@ -803,19 +976,20 @@ impl GuildQueue {
             id,
             block,
             at,
+            moved,
         }
     }
 
     /// Hold a place for every track of a list still being resolved: one new
-    /// block labelled `label` owned by `owner`, with one pending entry per
+    /// block labelled `label` owned by `turn`'s owner, with one pending entry per
     /// element of `held` (shown as it says), together and in order: at the
-    /// back, or where [`reserve`](Self::reserve) puts a `Next` place. Every
+    /// back, or where [`reserve_on`](Self::reserve_on) puts a `Next` place. Every
     /// reservation is at `at`, in the same block; each gives its place up
     /// when dropped without a fill. `held` empty: nothing is reserved and
     /// no block is made.
-    pub(crate) fn reserve_many(
+    pub(crate) fn reserve_many_on(
         self: &Arc<Self>,
-        owner: Requester,
+        turn: &Turn,
         label: String,
         held: Vec<Held>,
         at: Place,
@@ -823,6 +997,7 @@ impl GuildQueue {
         if held.is_empty() {
             return Vec::new();
         }
+        let owner = turn.owner();
         let mut st = self.st();
         let index = match at {
             Place::Back => st.entries.len(),
@@ -831,21 +1006,24 @@ impl GuildQueue {
         let slot = st.slot(index, owner);
         let block = Uuid::new_v4();
         st.blocks.push(Block::new(block, owner, label, false, true));
-        let mut ids = Vec::with_capacity(held.len());
+        let mut places = Vec::with_capacity(held.len());
         for (offset, held) in held.into_iter().enumerate() {
-            let item = Item::pending(held.meta, block, owner);
-            ids.push(item.entry.id);
+            let mut item = Item::pending(held, block, owner);
+            turn.stamp(&mut item.entry);
+            places.push((item.entry.id, item.moved.clone().unwrap_or_default()));
             st.entries.insert(slot + offset, item);
         }
         st.sync_turns();
         self.reconcile(&mut st, None);
         drop(st);
-        ids.into_iter()
-            .map(|id| Reservation {
+        places
+            .into_iter()
+            .map(|(id, moved)| Reservation {
                 queue: self.clone(),
                 id,
                 block,
                 at,
+                moved,
             })
             .collect()
     }
@@ -873,23 +1051,50 @@ impl GuildQueue {
             .collect()
     }
 
-    /// Turn the pending entry `id` into `new`, keeping its id and place.
-    /// `false`: there is no such pending entry (it was removed, or already
-    /// filled), and nothing is added.
-    pub(crate) fn fill(&self, id: Uuid, new: NewEntry) -> bool {
+    /// Turn the pending entry `id` into `new`, keeping its id, place,
+    /// standing and requester.
+    /// The entry as the queue now holds it. `None`: there is no such pending
+    /// entry (it was removed, or already filled), and nothing is added.
+    pub(crate) fn fill(&self, id: Uuid, new: NewEntry) -> Option<QueueEntry> {
         let mut st = self.st();
-        let Some(item) = st
+        let item = st
             .entries
             .iter_mut()
-            .find(|i| i.entry.id == id && !i.ready())
-        else {
-            return false;
+            .find(|i| i.entry.id == id && !i.ready())?;
+        // What was found may be too short to hold the place.
+        let start_at = item
+            .entry
+            .start_at
+            .or(new.entry.start_at)
+            .filter(|at| new.entry.duration().is_none_or(|length| *at < length));
+        item.entry = QueueEntry {
+            id,
+            standing: item.entry.standing,
+            requester: item.entry.requester,
+            start_at,
+            ..new.entry
         };
-        item.entry = QueueEntry { id, ..new.entry };
+        item.asked = None;
+        item.moved = None;
         item.link = Some(new.source.link);
         item.warm = new.source.warm;
+        let entry = item.entry.clone();
         self.reconcile(&mut st, None);
-        true
+        Some(entry)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_shuffles(&self, seed: u64) {
+        use rand::SeedableRng;
+        self.st().shuffle_seed = Some(rand::rngs::StdRng::seed_from_u64(seed));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_standing(&self, id: Uuid, standing: crate::music::view::Standing) {
+        let mut st = self.st();
+        if let Some(item) = st.entries.iter_mut().find(|i| i.entry.id == id) {
+            item.entry.standing = standing;
+        }
     }
 
     /// Give up the pending entry `id`. Losing the last loading entry after
@@ -901,6 +1106,10 @@ impl GuildQueue {
     }
 
     fn fail_in(&self, st: &mut State, id: Uuid) -> bool {
+        // A place in a dropped list is still to be saved, as what was asked.
+        if st.dropped.is_some() {
+            return false;
+        }
         let Some(at) = st
             .entries
             .iter()
@@ -996,6 +1205,8 @@ impl GuildQueue {
                     link: Some(n.source.link),
                     warm: n.source.warm,
                     reserved_at: None,
+                    asked: None,
+                    moved: None,
                 },
             );
         }
@@ -1073,6 +1284,10 @@ impl GuildQueue {
             }
         } else if st.playing.is_some() {
             Left::Ready
+        } else if st.halted > 0 {
+            // The room is being emptied: what is left is neither announced as
+            // next nor as the end.
+            Left::Departing
         } else {
             Left::Loading
         }
@@ -1127,6 +1342,8 @@ impl GuildQueue {
             link: Some(played.link),
             warm: None,
             reserved_at: None,
+            asked: None,
+            moved: None,
         });
         st.sync_turns();
         self.reconcile(&mut st, stop);
@@ -1185,9 +1402,10 @@ impl GuildQueue {
             item
         };
         let entry = item.entry.clone();
-        // 🪤 A pending entry never played: nothing to stop, nothing to wait
-        // for, nothing to record or announce, even as the front.
-        let playing = index == 0 && item.ready();
+        // 🪤 A pending entry never played, nor did a front held back by a
+        // `Halt`: nothing to stop, nothing to wait for, nothing to record or
+        // announce.
+        let playing = index == 0 && st.playing == Some(entry.id);
         if let (true, true, Some(link)) = (playing, skipped, item.link) {
             st.skipped.insert(
                 entry.id,
@@ -1241,6 +1459,15 @@ impl GuildQueue {
 
     /// Remove play-order `range` (clamped); returns how many were removed.
     pub(crate) fn drain(&self, range: Range<usize>) -> usize {
+        self.drain_if(range, |_| true)
+    }
+
+    /// [`Self::drain`], of those `doomed` says.
+    pub(crate) fn drain_if(
+        &self,
+        range: Range<usize>,
+        doomed: impl Fn(&QueueEntry) -> bool,
+    ) -> usize {
         let mut st = self.st();
         let len = st.entries.len();
         let (start, end) = (range.start.min(len), range.end.min(len));
@@ -1251,7 +1478,9 @@ impl GuildQueue {
         let order = st.order();
         let doomed: Vec<Uuid> = order[start..end]
             .iter()
-            .map(|&at| st.entries[at].entry.id)
+            .map(|&at| &st.entries[at].entry)
+            .filter(|entry| doomed(entry))
+            .map(|entry| entry.id)
             .collect();
         let mut stop = None;
         for id in doomed.iter().rev() {
@@ -1267,51 +1496,63 @@ impl GuildQueue {
         }
         st.sync_turns();
         self.reconcile(&mut st, stop);
-        end - start
+        doomed.len()
     }
 
     /// Returns how many were reordered; fewer than two changes nothing.
     /// `linear` shuffles every upcoming entry; `round_robin` shuffles inside
     /// each block (a block with one upcoming entry has nothing to shuffle).
+    /// An entry of a locked image keeps its place, and the others are
+    /// shuffled around it.
     pub(crate) fn shuffle_upcoming(&self) -> usize {
         let mut st = self.st();
-        let shuffled = match st.mode {
-            PlayMode::Linear => {
-                let upcoming = st.entries.len().saturating_sub(1);
-                if upcoming < 2 {
-                    return 0;
-                }
-                fisher_yates(&mut st.entries.make_contiguous()[1..], rand::rng());
-                for b in &mut st.blocks {
-                    b.ordered = false;
-                }
-                upcoming
-            },
+        let free: Vec<(usize, Uuid)> = st
+            .entries
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter(|(_, item)| item.entry.standing != (Standing::Image { locked: true }))
+            .map(|(at, item)| (at, item.block))
+            .collect();
+        // The storage slots that trade places with each other.
+        let groups: Vec<Vec<usize>> = match st.mode {
+            PlayMode::Linear => vec![free.iter().map(|(at, _)| *at).collect()],
             PlayMode::RoundRobin => {
-                // The storage slots each block holds, in first-seen order.
-                let mut slots: Vec<(Uuid, Vec<usize>)> = Vec::new();
-                for (at, item) in st.entries.iter().enumerate().skip(1) {
-                    let block = item.block;
-                    match slots.iter_mut().find(|(b, _)| *b == block) {
+                let mut blocks: Vec<(Uuid, Vec<usize>)> = Vec::new();
+                for &(at, block) in &free {
+                    match blocks.iter_mut().find(|(b, _)| *b == block) {
                         Some((_, held)) => held.push(at),
-                        None => slots.push((block, vec![at])),
+                        None => blocks.push((block, vec![at])),
                     }
                 }
-                let mut shuffled = 0;
-                let mut rng = rand::rng();
-                for (block, held) in slots.iter().filter(|(_, held)| held.len() >= 2) {
-                    st.unorder(*block);
-                    fisher_yates_swaps(held.len(), &mut rng, |a, b| {
-                        st.entries.swap(held[a], held[b]);
-                    });
-                    shuffled += held.len();
-                }
-                if shuffled == 0 {
-                    return 0;
-                }
-                shuffled
+                blocks.into_iter().map(|(_, held)| held).collect()
             },
         };
+        let mut shuffled = 0;
+        #[cfg(not(test))]
+        let mut rng = rand::rng();
+        #[cfg(test)]
+        let mut rng = st.shuffle_seed.take().unwrap_or_else(|| {
+            use rand::SeedableRng;
+            rand::rngs::StdRng::seed_from_u64(rand::random())
+        });
+        for held in groups.iter().filter(|held| held.len() >= 2) {
+            for &at in held {
+                let block = st.entries[at].block;
+                st.unorder(block);
+            }
+            fisher_yates_swaps(held.len(), &mut rng, |a, b| {
+                st.entries.swap(held[a], held[b]);
+            });
+            shuffled += held.len();
+        }
+        #[cfg(test)]
+        {
+            st.shuffle_seed = Some(rng);
+        }
+        if shuffled == 0 {
+            return 0;
+        }
         self.reconcile(&mut st, None);
         shuffled
     }
@@ -1335,10 +1576,20 @@ impl GuildQueue {
 
     /// Empty the queue; returns how many were queued.
     pub(crate) fn stop_all(&self) -> usize {
+        self.stop_if(|_| true)
+    }
+
+    /// Remove the entries `doomed` says, wherever they are; returns how many.
+    pub(crate) fn stop_if(&self, doomed: impl Fn(&QueueEntry) -> bool) -> usize {
         let mut st = self.st();
         let len = st.entries.len();
         let mut stop = None;
+        let mut removed = 0;
         for index in (0..len).rev() {
+            if !doomed(&st.entries[index].entry) {
+                continue;
+            }
+            removed += 1;
             if index == 0 {
                 st.sync_turns();
             }
@@ -1350,7 +1601,7 @@ impl GuildQueue {
         st.dry = false;
         st.hold = false;
         self.reconcile(&mut st, stop);
-        len
+        removed
     }
 
     /// Play in `mode` from now on (once any game is over, when one owns
@@ -1388,6 +1639,14 @@ impl GuildQueue {
         }
         if st.paused != paused {
             st.paused = paused;
+            let (looping, frozen) = (st.looping, st.dropped.is_some());
+            if let Some(clock) = &mut st.clock {
+                if paused {
+                    clock.stop(looping);
+                } else if clock.playable && !frozen {
+                    clock.run();
+                }
+            }
             if paused {
                 // Songbird may not ready a paused track until it is resumed.
                 st.cold_start = None;
@@ -1404,6 +1663,12 @@ impl GuildQueue {
             return false;
         }
         if st.looping != on {
+            // Fold the time run so far the old way.
+            let looping = st.looping;
+            if let Some(clock) = &mut st.clock {
+                let position = clock.position(looping);
+                clock.set(position);
+            }
             st.looping = on;
             self.send(Cmd::Looping(on));
         }
@@ -1427,13 +1692,18 @@ impl GuildQueue {
     ) -> SeekOutcome {
         let (tx, rx) = oneshot::channel();
         {
-            let st = self.st();
+            let mut st = self.st();
             if st
                 .entries
                 .front()
                 .is_none_or(|i| i.entry.id != id || !i.ready())
             {
                 return SeekOutcome::Failed;
+            }
+            // Past its start, a seek that fails is the asker's, not the
+            // start's.
+            if let Some(clock) = st.clock.as_mut().filter(|c| c.playable) {
+                clock.starting = false;
             }
             self.send(Cmd::Barrier(tx));
         }
@@ -1443,19 +1713,45 @@ impl GuildQueue {
             if rx.await.is_err() {
                 return SeekOutcome::Failed;
             }
-            match self.player.seek(id, to).await {
-                Ok(()) => SeekOutcome::Done,
-                Err(error) => {
-                    tracing::warn!(%id, %error, "the player could not seek");
-                    SeekOutcome::Failed
-                },
-            }
+            // Its own task: a seek that confirms after `limit` still moves
+            // the clock.
+            let (player, queue) = (self.player.clone(), self.me.clone());
+            let seek = tokio::spawn(async move {
+                match player.seek(id, to).await {
+                    Ok(()) => {
+                        if let Some(queue) = queue.upgrade() {
+                            queue.sought(id, to);
+                        }
+                        SeekOutcome::Done
+                    },
+                    Err(error) => {
+                        tracing::warn!(%id, %error, "the player could not seek");
+                        SeekOutcome::Failed
+                    },
+                }
+            });
+            seek.await.unwrap_or_else(|error| {
+                tracing::warn!(%id, %error, "the seek did not finish");
+                SeekOutcome::Failed
+            })
         };
         match limit {
             Some(limit) => tokio::time::timeout(limit, run)
                 .await
                 .unwrap_or(SeekOutcome::TimedOut),
             None => run.await,
+        }
+    }
+
+    /// The player moved `id` to `to`.
+    fn sought(&self, id: Uuid, to: Duration) {
+        let mut st = self.st();
+        if st.dropped.is_some() || st.playing != Some(id) {
+            return;
+        }
+        if let Some(clock) = st.clock.as_mut().filter(|c| c.id == id) {
+            clock.set(to);
+            clock.place = None;
         }
     }
 
@@ -1507,6 +1803,7 @@ impl GuildQueue {
             warm: item.warm.take(),
             volume,
             preload_at: preload_from_metadata(item.entry.meta.as_ref()),
+            start_at: item.entry.start_at,
         })
     }
 
@@ -1514,6 +1811,9 @@ impl GuildQueue {
     /// current)` if `stop`; `Play(new current)`; `ForgetPrepared`;
     /// `Prepare(play-order [1])`.
     fn reconcile(&self, st: &mut State, stop: Option<Uuid>) {
+        if st.dropped.is_some() {
+            return;
+        }
         if let Some(old) = stop {
             self.send(Cmd::Stop(old));
         }
@@ -1521,7 +1821,11 @@ impl GuildQueue {
         let volume = st.volume;
         // 🔑 A pending front is not playing: nothing is current until a
         // ready entry is.
-        let current = st.entries.front().filter(|i| i.ready()).map(|i| i.entry.id);
+        let mut current = st.entries.front().filter(|i| i.ready()).map(|i| i.entry.id);
+        // 🔑 Halted, a ready front that was not playing stays unstarted.
+        if st.halted > 0 && current != st.playing {
+            current = None;
+        }
         if current != st.playing {
             let stopped = st.playing.is_some() && current.is_none();
             let was_idle = st.playing.is_none();
@@ -1550,6 +1854,11 @@ impl GuildQueue {
             st.playing = current;
             st.paused = false;
             st.looping = false;
+            st.clock = st
+                .entries
+                .front()
+                .filter(|_| current.is_some())
+                .map(|front| Clock::new(&front.entry));
             // Playback stopped into loading entries: the end is owed if
             // they are all lost.
             if stopped && !st.entries.is_empty() {
@@ -1583,7 +1892,7 @@ impl GuildQueue {
             st.prepared = None;
             self.send(Cmd::ForgetPrepared);
         }
-        if let (Some(id), None) = (next, st.prepared) {
+        if let (Some(id), None, 0) = (next, st.prepared, st.halted) {
             if let Some(request) = next_at
                 .and_then(|at| st.entries.get_mut(at))
                 .and_then(|item| Self::request(id, item, volume))
@@ -1609,8 +1918,18 @@ impl GuildQueue {
     /// A player event, handled under the lock; maybe an announcement.
     fn on_event(&self, event: PlayerEvent) {
         let mut st = self.st();
+        if st.dropped.is_some() {
+            return;
+        }
         match event {
             PlayerEvent::Ended(id, ending) => {
+                if Self::starts_over(&st, id, &ending) {
+                    if let EndKind::Failed { reason, error } = &ending.kind {
+                        tracing::warn!(%id, ?reason, %error, "could not start at its place; playing from the top");
+                    }
+                    self.start_over(&mut st);
+                    return;
+                }
                 // A failed track's wait goes on: `reconcile` hands it over.
                 if !matches!(ending.kind, EndKind::Failed { .. })
                     && st.cold_start.is_some_and(|(started, ..)| started == id)
@@ -1618,6 +1937,7 @@ impl GuildQueue {
                     st.cold_start = None;
                 }
                 let mut skipped_by = None;
+                let moved = st.moved_away.remove(&id);
                 let entry = if st.entries.front().is_some_and(|i| i.entry.id == id) {
                     let Some(item) = st.advance() else {
                         return;
@@ -1655,6 +1975,7 @@ impl GuildQueue {
                     ending,
                     left,
                     skipped_by,
+                    moved,
                 })));
             },
             PlayerEvent::Playable(id) => {
@@ -1662,11 +1983,66 @@ impl GuildQueue {
                     st.cold_start = None;
                     crack_metrics::first_audio(since, at.elapsed());
                 }
+                Self::started(&mut st, id);
                 self.signal(&st, id, TrackSignal::Playable);
             },
             PlayerEvent::Errored(id, ending) => {
-                self.signal(&st, id, TrackSignal::Errored(ending));
+                // Nobody hears of a failure that is about to be retried.
+                if !Self::starts_over(&st, id, &ending) {
+                    self.signal(&st, id, TrackSignal::Errored(ending));
+                }
             },
+        }
+    }
+
+    /// `id` is ready: its clock runs, and its place has been used.
+    fn started(st: &mut State, id: Uuid) {
+        if st.playing != Some(id) {
+            return;
+        }
+        let paused = st.paused;
+        if let Some(clock) = st.clock.as_mut().filter(|c| c.id == id) {
+            clock.playable = true;
+            if !paused {
+                clock.run();
+            }
+        }
+        if let Some(front) = st.entries.front_mut() {
+            front.entry.start_at = None;
+        }
+    }
+
+    /// Whether `id`, ending so, is to be played again from the top: it is the
+    /// current entry, was to start at a place, and never got there.
+    fn starts_over(st: &State, id: Uuid, ending: &Ending) -> bool {
+        let EndKind::Failed { reason, .. } = &ending.kind else {
+            return false;
+        };
+        // A track readied ahead may say `Playable` before its seek is done.
+        // The clock times the current entry and no other.
+        st.clock.as_ref().is_some_and(|c| {
+            c.id == id && c.starting && (!c.playable || *reason == FailReason::Seek)
+        })
+    }
+
+    /// Play the current entry again, from the top, as the same entry.
+    fn start_over(&self, st: &mut State) {
+        let (volume, paused, looping) = (st.volume, st.paused, st.looping);
+        let Some(front) = st.entries.front_mut() else {
+            return;
+        };
+        front.entry.start_at = None;
+        let clock = Clock::new(&front.entry);
+        let request = Self::request(front.entry.id, front, volume);
+        st.clock = Some(clock);
+        if let Some(request) = request {
+            self.send(Cmd::Play(request));
+            if paused {
+                self.send(Cmd::Pause);
+            }
+            if looping {
+                self.send(Cmd::Looping(true));
+            }
         }
     }
 
@@ -1677,13 +2053,6 @@ impl GuildQueue {
             let _ = self.announce.send(Announce::Signal(id, signal));
         }
     }
-}
-
-fn fisher_yates<T, R>(values: &mut [T], rng: R)
-where
-    R: rand::Rng + Sized,
-{
-    fisher_yates_swaps(values.len(), rng, |a, b| values.swap(a, b));
 }
 
 /// The swaps of a Fisher-Yates shuffle of `len` places.
@@ -1742,6 +2111,8 @@ async fn listen(queue: Weak<GuildQueue>, mut announcements: mpsc::UnboundedRecei
             Announce::Barrier(done) => {
                 let _ = done.send(());
             },
+            // The bot has left: nobody is told of what the list did.
+            _ if queue.st().dropped.is_some() => {},
             Announce::RanDry => {
                 let listeners = queue.st().listeners.clone();
                 for listener in listeners {
@@ -1824,12 +2195,20 @@ pub(crate) fn panic_message(panic: &(dyn Any + Send)) -> &str {
     }
 }
 
+/// What [`Queues::after_looks`] has waiting: the looks left, and what to run.
+#[cfg(test)]
+type AfterLooks = (usize, Box<dyn FnOnce() + Send>);
+
 /// Every guild's queue. Cheap to clone; clones share the map.
 #[derive(Clone)]
 pub struct Queues {
     voices: Voices,
     map: Arc<DashMap<GuildId, Arc<GuildQueue>>>,
+    /// The dropped lists whose songs are not all saved yet.
+    leaving: Arc<DashMap<GuildId, Vec<Arc<GuildQueue>>>>,
     factory: PlayerFactory,
+    #[cfg(test)]
+    after_looks: Arc<Mutex<Option<AfterLooks>>>,
     #[cfg(any(test, feature = "test-support"))]
     fakes: Option<crate::music::player::FakePlayers>,
 }
@@ -1840,7 +2219,10 @@ impl Queues {
         Self {
             voices,
             map: Arc::default(),
+            leaving: Arc::default(),
             factory,
+            #[cfg(test)]
+            after_looks: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             fakes: None,
         }
@@ -1897,12 +2279,79 @@ impl Queues {
 
     /// The guild's queue if one exists, without making one.
     pub fn existing(&self, guild: GuildId) -> Option<Arc<GuildQueue>> {
-        self.map.get(&guild).map(|q| q.clone())
+        let found = self.map.get(&guild).map(|q| q.clone());
+        #[cfg(test)]
+        self.looked();
+        found
     }
 
-    /// Drop the guild's queue. Publishes nothing.
-    pub fn discard(&self, guild: GuildId) {
+    /// Run `then` after the `looks`th look at a list from now, live or left:
+    /// what another thread could do in between. 0: nothing.
+    #[cfg(test)]
+    pub(crate) fn after_looks(&self, looks: usize, then: impl FnOnce() + Send + 'static) {
+        let then: Box<dyn FnOnce() + Send> = Box::new(then);
+        *self.after_looks.lock().unwrap() = (looks > 0).then_some((looks, then));
+    }
+
+    #[cfg(test)]
+    fn looked(&self) {
+        let due = {
+            let mut waiting = self.after_looks.lock().unwrap();
+            match waiting.as_mut() {
+                Some((looks, _)) if *looks > 1 => {
+                    *looks -= 1;
+                    None
+                },
+                _ => waiting.take(),
+            }
+        };
+        if let Some((_, then)) = due {
+            then();
+        }
+    }
+
+    /// Drop the guild's queue, keeping nothing: for where no shelf can be.
+    pub(crate) fn remove(&self, guild: GuildId) {
         self.map.remove(&guild);
+    }
+
+    /// Drop the guild's queue, which `by` made the bot leave in `room`.
+    /// Publishes nothing. The list is kept, frozen, among [`Self::leaving`]
+    /// until [`Self::forget`]: there is no moment at which its songs are in
+    /// neither. Returns it, with whose songs are in it.
+    pub fn discard(
+        &self,
+        guild: GuildId,
+        by: &Actor,
+        room: Option<ChannelId>,
+    ) -> Option<(Arc<GuildQueue>, Vec<UserId>)> {
+        let queue = self.existing(guild)?;
+        let owners = queue.freeze(by, room);
+        self.leaving.entry(guild).or_default().push(queue.clone());
+        self.map
+            .remove_if(&guild, |_, now| Arc::ptr_eq(now, &queue));
+        Some((queue, owners))
+    }
+
+    /// The guild's dropped lists that are still kept.
+    #[must_use]
+    pub fn leaving(&self, guild: GuildId) -> Vec<Arc<GuildQueue>> {
+        let found = self
+            .leaving
+            .get(&guild)
+            .map_or_else(Vec::new, |q| q.clone());
+        #[cfg(test)]
+        self.looked();
+        found
+    }
+
+    /// Let go of a dropped list.
+    pub(crate) fn forget(&self, queue: &Arc<GuildQueue>) {
+        let guild = queue.guild();
+        if let Some(mut kept) = self.leaving.get_mut(&guild) {
+            kept.retain(|q| !Arc::ptr_eq(q, queue));
+        }
+        self.leaving.remove_if(&guild, |_, kept| kept.is_empty());
     }
 }
 
@@ -1910,7 +2359,8 @@ impl Queues {
 mod tests {
     use super::*;
     use crate::music::player::{FakeCall, FakePlayer};
-    use crate::music::view::Ending;
+    use crate::music::{audit::BotReason, view::Ending};
+    use crack_common::failure::FailReason;
     use serenity::async_trait;
     use songbird::input::AuxMetadata;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2042,6 +2492,7 @@ mod tests {
                     warm: false,
                     volume: None,
                     preload_at: Some(SECS(190)),
+                    start_at: None,
                 },
                 FakeCall::Prepare { id: v[1] },
             ]
@@ -2402,6 +2853,22 @@ mod tests {
         assert_eq!(ended.len(), 1);
         assert_eq!(ended[0].entry.id, v[0]);
         assert!(matches!(&ended[0].ending.kind, EndKind::Failed { error, .. } if error == "boom"));
+    }
+
+    /// The list the bot left is kept as it was until its songs are saved.
+    #[tokio::test]
+    async fn a_player_event_that_reaches_a_dropped_list_changes_nothing() {
+        let (q, _fake) = queue();
+        let before = push(&q, &["a", "b"]);
+        q.freeze(&Actor::bot(crate::music::audit::BotReason::Kicked), None);
+        let ending = Ending {
+            play_time: SECS(1),
+            position: SECS(1),
+            kind: EndKind::Finished,
+        };
+        q.on_event(PlayerEvent::Ended(before[0], ending));
+        assert_eq!(ids(&q), before);
+        assert!(played_ids(&q).iter().all(Vec::is_empty));
     }
 
     #[tokio::test]
@@ -2811,7 +3278,8 @@ mod tests {
         q.add_listener(heard.clone());
         push(&q, &["a", "b"]);
         assert_eq!(queues.len_of(G), 2);
-        queues.discard(G);
+        let by = Actor::bot(crate::music::audit::BotReason::Kicked);
+        queues.discard(G, &by, None);
         assert_eq!(queues.len_of(G), 0);
         assert!(!Arc::ptr_eq(&q, &queues.get(G)));
         drop(q);
@@ -3142,7 +3610,7 @@ mod tests {
         let next = q.reserve(user(1), "next".into(), Place::Next);
         assert_eq!(ids(&q), vec![v[0], next.id(), v[1], back.id()]);
         assert_ne!(back.block(), next.block());
-        assert!(q.fill(back.id(), entry("c")));
+        assert!(q.fill(back.id(), entry("c")).is_some());
         assert_eq!(ids(&q), vec![v[0], next.id(), v[1], back.id()]);
         let filled = &q.entries()[3];
         assert_eq!((filled.title(), filled.pending), (Some("c"), false));
@@ -3331,7 +3799,7 @@ mod tests {
             None,
             None,
         );
-        assert!(q.fill(ids[0], song.into_new_entry()));
+        assert!(q.fill(ids[0], song.into_new_entry()).is_some());
         assert!(q.pending().iter().all(|(_, id)| *id != ids[0]));
     }
 
@@ -3351,7 +3819,7 @@ mod tests {
             None,
         )
         .matched(how);
-        assert!(q.fill(r.id(), track.into_new_entry()));
+        assert!(q.fill(r.id(), track.into_new_entry()).is_some());
         let entry = q.current().unwrap();
         assert_eq!(entry.id, r.id());
         assert_eq!(entry.matched, Some(how));
@@ -3382,7 +3850,7 @@ mod tests {
             vec!["a".into(), "b".into(), "c".into()],
             Place::Back,
         );
-        assert!(q.fill(rs[0].id(), entry("a")));
+        assert!(q.fill(rs[0].id(), entry("a")).is_some());
         q.settled().await;
         assert_eq!(play_of(&fake.calls()), vec![rs[0].id()]);
         assert!(q.skip_current(None).is_some());
@@ -3450,7 +3918,7 @@ mod tests {
         let c = rs.pop().unwrap();
         let b = rs.pop().unwrap();
         drop(b);
-        assert!(q.fill(c.id(), entry("c")));
+        assert!(q.fill(c.id(), entry("c")).is_some());
         q.settled().await;
         assert_eq!(q.blocks().len(), 1);
         let state: Vec<_> = q.entries().iter().map(|e| (e.id, e.pending)).collect();
@@ -3468,10 +3936,10 @@ mod tests {
             vec!["a".into(), "b".into(), "c".into()],
             Place::Back,
         );
-        assert!(q.fill(rs[2].id(), entry("c")));
+        assert!(q.fill(rs[2].id(), entry("c")).is_some());
         q.settled().await;
         assert!(play_of(&fake.calls()).is_empty());
-        assert!(q.fill(rs[0].id(), entry("a")));
+        assert!(q.fill(rs[0].id(), entry("a")).is_some());
         q.settled().await;
         assert_eq!(play_of(&fake.calls()), vec![rs[0].id()]);
         assert!(q.skip_current(None).is_some());
@@ -3481,7 +3949,7 @@ mod tests {
             q.current().is_some_and(|e| e.pending),
             "nothing is playing while c is held"
         );
-        assert!(q.fill(rs[1].id(), entry("b")));
+        assert!(q.fill(rs[1].id(), entry("b")).is_some());
         q.settled().await;
         assert_eq!(play_of(&fake.calls()), vec![rs[0].id(), rs[1].id()]);
         assert!(q.skip_current(None).is_some());
@@ -3503,11 +3971,11 @@ mod tests {
                 vec!["a".into(), "b".into(), "c".into()],
                 Place::Back,
             );
-            assert!(q.fill(rs[2].id(), entry("c")));
-            assert!(q.fill(rs[1].id(), entry("b")));
+            assert!(q.fill(rs[2].id(), entry("c")).is_some());
+            assert!(q.fill(rs[1].id(), entry("b")).is_some());
             q.settled().await;
             assert!(play_of(&fake.calls()).is_empty(), "{mode:?}");
-            assert!(q.fill(rs[0].id(), entry("a")));
+            assert!(q.fill(rs[0].id(), entry("a")).is_some());
             q.settled().await;
             assert!(q.skip_current(None).is_some());
             q.settled().await;
@@ -3529,7 +3997,7 @@ mod tests {
                 vec!["a".into(), "b".into(), "c".into()],
                 Place::Back,
             );
-            assert!(q.fill(rs[1].id(), entry("b")));
+            assert!(q.fill(rs[1].id(), entry("b")).is_some());
             q.settled().await;
             assert!(play_of(&fake.calls()).is_empty(), "{mode:?}: in list order");
             // Shuffle until a pending place precedes b.
@@ -3558,7 +4026,7 @@ mod tests {
                 vec!["a".into(), "b".into(), "c".into()],
                 Place::Back,
             );
-            assert!(q.fill(rs[1].id(), entry("b")));
+            assert!(q.fill(rs[1].id(), entry("b")).is_some());
             q.settled().await;
             assert!(play_of(&fake.calls()).is_empty(), "{mode:?}");
             // c goes in front of b.
@@ -3579,11 +4047,11 @@ mod tests {
                 vec!["a".into(), "b".into(), "c".into()],
                 Place::Back,
             );
-            assert!(q.fill(rs[2].id(), entry("c")));
+            assert!(q.fill(rs[2].id(), entry("c")).is_some());
             assert!(q.remove_by_id(rs[1].id()).is_some());
             q.settled().await;
             assert!(play_of(&fake.calls()).is_empty(), "{mode:?}: c waits for a");
-            assert!(q.fill(rs[0].id(), entry("a")));
+            assert!(q.fill(rs[0].id(), entry("a")).is_some());
             q.settled().await;
             assert_eq!(play_of(&fake.calls()), vec![rs[0].id()], "{mode:?}");
         }
@@ -3603,8 +4071,8 @@ mod tests {
         let c = rs.pop().unwrap();
         let b = rs.pop().unwrap();
         let a = rs.pop().unwrap();
-        assert!(q.fill(a.id(), entry("a")));
-        assert!(q.fill(c.id(), entry("c")));
+        assert!(q.fill(a.id(), entry("a")).is_some());
+        assert!(q.fill(c.id(), entry("c")).is_some());
         q.settled().await;
         assert_eq!(play_of(&fake.calls()), vec![a.id()]);
         fake.finish(a.id(), SECS(1));
@@ -3631,8 +4099,8 @@ mod tests {
         );
         let c = rs.pop().unwrap();
         let b = rs.pop().unwrap();
-        assert!(q.fill(b.id(), entry("b")));
-        assert!(q.fill(c.id(), entry("c")));
+        assert!(q.fill(b.id(), entry("b")).is_some());
+        assert!(q.fill(c.id(), entry("c")).is_some());
         q.settled().await;
         assert!(play_of(&fake.calls()).is_empty());
         drop(rs);
@@ -3669,7 +4137,7 @@ mod tests {
                 Place::Back,
             );
             for i in [2, 1, 0] {
-                assert!(q.fill(rs[i].id(), entry("t")));
+                assert!(q.fill(rs[i].id(), entry("t")).is_some());
             }
             q.settled().await;
             for _ in 0..2 {
@@ -3692,7 +4160,7 @@ mod tests {
         );
         assert!(q.is_pending(rs[0].id()));
         assert!(q.is_pending(rs[1].id()));
-        assert!(q.fill(rs[0].id(), entry("a")));
+        assert!(q.fill(rs[0].id(), entry("a")).is_some());
         assert!(!q.is_pending(rs[0].id()));
         assert!(q.remove_by_id(rs[1].id()).is_some());
         assert!(!q.is_pending(rs[1].id()));
@@ -3771,7 +4239,7 @@ mod tests {
         let r = q.reserve(user(1), "x".into(), Place::Back);
         fake.finish(a, SECS(1));
         q.settled().await;
-        assert!(q.fill(r.id(), entry("x")));
+        assert!(q.fill(r.id(), entry("x")).is_some());
         q.settled().await;
         assert_eq!(heard.ran_dry(), 0);
         fake.finish(r.id(), SECS(1));
@@ -3817,7 +4285,7 @@ mod tests {
         fake.finish(a, SECS(1));
         q.settled().await;
         assert!(q.set_paused(true));
-        assert!(q.fill(r.id(), entry("x")));
+        assert!(q.fill(r.id(), entry("x")).is_some());
         q.settled().await;
         let calls = fake.calls();
         let at = calls
@@ -3838,7 +4306,7 @@ mod tests {
         q.settled().await;
         assert!(q.set_paused(true));
         assert!(q.set_paused(false));
-        assert!(q.fill(r.id(), entry("x")));
+        assert!(q.fill(r.id(), entry("x")).is_some());
         q.settled().await;
         assert!(!fake.calls().iter().any(|c| matches!(c, FakeCall::Pause)));
         assert!(!q.paused());
@@ -4043,7 +4511,7 @@ mod tests {
         assert!(q.playback().await.is_none());
         assert!(q.set_paused(true), "armed");
         assert!(q.set_paused(false));
-        assert!(q.fill(r.id(), entry("x")));
+        assert!(q.fill(r.id(), entry("x")).is_some());
         q.settled().await;
         assert_eq!(play_of(&fake.calls()), vec![r.id()]);
         assert_eq!(q.current().map(|e| e.id), Some(r.id()));
@@ -4058,7 +4526,7 @@ mod tests {
         assert_eq!(play_of(&fake.calls()), vec![r]);
         assert_eq!(ids(&q), vec![r, p.id()]);
         assert!(!has_prepare(&fake.calls()));
-        assert!(q.fill(p.id(), entry("p")));
+        assert!(q.fill(p.id(), entry("p")).is_some());
         q.settled().await;
         assert!(fake.calls().contains(&FakeCall::Prepare { id: p.id() }));
     }
@@ -4071,7 +4539,7 @@ mod tests {
         q.settled().await;
         assert_eq!(play_of(&fake.calls()), vec![v[0]]);
         assert!(!has_prepare(&fake.calls()));
-        assert!(q.fill(p.id(), entry("p")));
+        assert!(q.fill(p.id(), entry("p")).is_some());
         q.settled().await;
         assert!(fake.calls().contains(&FakeCall::Prepare { id: p.id() }));
     }
@@ -4125,25 +4593,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_filled_place_keeps_its_standing() {
+        let (q, _fake) = queue();
+        push(&q, &["a"]);
+        let held = Held {
+            asked: Some(QueryType::Keywords("words".into())),
+            ..Held::from("words")
+        };
+        let r = q.reserve(user(1), held, Place::Back);
+        assert!(matches!(
+            q.st().entries[1].asked,
+            Some(QueryType::Keywords(_))
+        ));
+        q.st().entries[1].entry.standing = Standing::Bought;
+        // The track that was found says `Own` of itself.
+        assert!(q.fill(r.id(), entry("found")).is_some());
+        assert_eq!(q.entries()[1].standing, Standing::Bought);
+        assert!(q.st().entries[1].asked.is_none(), "nothing left to look up");
+    }
+
+    #[test]
+    fn a_new_entry_is_its_users_or_nobodys() {
+        let standing = |who| QueueEntry::new(Uuid::new_v4(), None, who).standing;
+        assert_eq!(standing(Some(user(7))), Standing::Own);
+        assert_eq!(standing(Some(Requester::Auto)), Standing::House);
+        assert_eq!(standing(None), Standing::House);
+    }
+
+    #[tokio::test]
     async fn fill_after_removal_is_false_and_adds_nothing() {
         let (q, fake) = queue();
         // removed by id
         let r = q.reserve(user(1), "a".into(), Place::Back);
         assert!(q.remove_by_id(r.id()).is_some());
-        assert!(!q.fill(r.id(), entry("a")));
+        assert!(q.fill(r.id(), entry("a")).is_none());
         // emptied by stop_all
         let r = q.reserve(user(1), "b".into(), Place::Back);
         q.stop_all();
-        assert!(!q.fill(r.id(), entry("b")));
+        assert!(q.fill(r.id(), entry("b")).is_none());
         // skipped as the current entry
         let r = q.reserve(user(1), "c".into(), Place::Back);
         q.remove_at(0);
-        assert!(!q.fill(r.id(), entry("c")));
+        assert!(q.fill(r.id(), entry("c")).is_none());
         // removed behind a playing track
         let v = push(&q, &["d"]);
         let r = q.reserve(user(1), "e".into(), Place::Back);
         q.remove_at(1);
-        assert!(!q.fill(r.id(), entry("e")));
+        assert!(q.fill(r.id(), entry("e")).is_none());
         q.settled().await;
         assert_eq!(ids(&q), v);
         assert_eq!(play_of(&fake.calls()), v);
@@ -4168,7 +4664,7 @@ mod tests {
         let (q, _fake) = queue();
         let r = q.reserve(user(1), "p".into(), Place::Back);
         let id = r.id();
-        assert!(q.fill(id, entry("p")));
+        assert!(q.fill(id, entry("p")).is_some());
         drop(r);
         assert_eq!(ids(&q), vec![id]);
     }
@@ -4199,7 +4695,7 @@ mod tests {
         assert!(heard.ended().is_empty() && fake.calls().is_empty());
         assert!(q.st().departing.is_empty() && q.st().skipped.is_empty());
         // The place is still there to fill.
-        assert!(q.fill(r.id(), entry("x")));
+        assert!(q.fill(r.id(), entry("x")).is_some());
         q.settled().await;
         assert_eq!(play_of(&fake.calls()), vec![r.id()]);
     }
@@ -4263,9 +4759,16 @@ mod tests {
         assert_eq!(ids(&q), vec![a[0], p.id(), a[1], c[0]]);
         q.settled().await;
         assert!(!fake.calls().contains(&FakeCall::Prepare { id: p.id() }));
-        assert!(q.fill(p.id(), entry("b")));
+        assert!(q.fill(p.id(), entry("b")).is_some());
         q.settled().await;
         assert!(fake.calls().contains(&FakeCall::Prepare { id: p.id() }));
+    }
+
+    fn fisher_yates<T, R>(values: &mut [T], rng: R)
+    where
+        R: rand::Rng + Sized,
+    {
+        fisher_yates_swaps(values.len(), rng, |a, b| values.swap(a, b));
     }
 
     #[test]
@@ -4330,7 +4833,7 @@ mod tests {
             let (q, fake) = queue();
             let r = q.reserve(user(1), "x".into(), Place::Back);
             q.settled().await;
-            assert!(q.fill(r.id(), entry("x")));
+            assert!(q.fill(r.id(), entry("x")).is_some());
             q.settled().await;
             fake.playable(r.id());
             q.settled().await;
@@ -4362,7 +4865,7 @@ mod tests {
             let (q, fake) = queue();
             let first = q.reserve(user(1), "x".into(), Place::Back);
             let second = q.reserve(user(1), "y".into(), Place::Back);
-            assert!(q.fill(first.id(), entry("x")));
+            assert!(q.fill(first.id(), entry("x")).is_some());
             q.settled().await;
             fake.playable(first.id());
             q.settled().await;
@@ -4371,7 +4874,7 @@ mod tests {
             assert!(q.skip_current(None).is_some());
             q.settled().await;
             tokio::time::advance(SECS(2)).await;
-            assert!(q.fill(second.id(), entry("y")));
+            assert!(q.fill(second.id(), entry("y")).is_some());
             q.settled().await;
             tokio::time::advance(SECS(1)).await;
             fake.playable(second.id());
@@ -4402,13 +4905,13 @@ mod tests {
             let (q, fake) = queue();
             let first = q.reserve(user(1), "x".into(), Place::Back);
             let second = q.reserve(user(1), "y".into(), Place::Back);
-            assert!(q.fill(first.id(), entry("x")));
+            assert!(q.fill(first.id(), entry("x")).is_some());
             q.settled().await;
             tokio::time::advance(SECS(15)).await;
             fake.fail(first.id(), "refused");
             q.settled().await;
             tokio::time::advance(SECS(3)).await;
-            assert!(q.fill(second.id(), entry("y")));
+            assert!(q.fill(second.id(), entry("y")).is_some());
             q.settled().await;
             fake.playable(second.id());
             q.settled().await;
@@ -4422,7 +4925,7 @@ mod tests {
             let (q, fake) = queue();
             let r = q.reserve(user(1), "x".into(), Place::Back);
             assert!(q.set_paused(true));
-            assert!(q.fill(r.id(), entry("x")));
+            assert!(q.fill(r.id(), entry("x")).is_some());
             q.settled().await;
             tokio::time::advance(SECS(600)).await;
             assert!(q.set_paused(false));
@@ -4445,5 +4948,403 @@ mod tests {
             q.settled().await;
         });
         assert_eq!(first_audio(&c, "play"), 0);
+    }
+
+    // ---- the clock, and a place to start ----
+
+    fn entry_at(title: &str, at: u64) -> NewEntry {
+        let mut new = entry(title);
+        new.entry.start_at = Some(SECS(at));
+        new
+    }
+
+    fn push_at(q: &GuildQueue, title: &str, at: u64) -> Uuid {
+        let new = vec![entry_at(title, at)];
+        q.push_back(NewBlock::of(&new), new).1[0].id
+    }
+
+    /// Every `Play`: the id and where it was to start.
+    fn starts(fake: &FakePlayer) -> Vec<(Uuid, Option<Duration>)> {
+        fake.calls()
+            .iter()
+            .filter_map(|c| match c {
+                FakeCall::Play { id, start_at, .. } => Some((*id, *start_at)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn at(q: &GuildQueue) -> u64 {
+        q.position().expect("something is current").1.as_secs()
+    }
+
+    async fn pass(q: &GuildQueue, secs: u64) {
+        q.settled().await;
+        tokio::time::advance(SECS(secs)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_clock_runs_from_playable_and_stops_while_paused() {
+        let (q, fake) = queue();
+        assert_eq!(q.position(), None);
+        let id = push(&q, &["a"])[0];
+        pass(&q, 30).await;
+        assert_eq!(q.position(), Some((id, SECS(0))), "not playable yet");
+        fake.playable(id);
+        pass(&q, 40).await;
+        assert_eq!(at(&q), 40);
+        assert!(q.set_paused(true));
+        pass(&q, 3600).await;
+        assert_eq!(at(&q), 40);
+        // A player says `Playable` again after some seeks: still paused.
+        fake.playable(id);
+        pass(&q, 10).await;
+        assert_eq!(at(&q), 40);
+        assert!(q.set_paused(false));
+        pass(&q, 5).await;
+        fake.playable(id);
+        pass(&q, 5).await;
+        assert_eq!(at(&q), 50);
+        pass(&q, 1000).await;
+        assert_eq!(at(&q), 200, "never past the end");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_resume_before_playable_does_not_start_the_clock() {
+        let (q, fake) = queue();
+        let id = push(&q, &["a"])[0];
+        assert!(q.set_paused(true));
+        assert!(q.set_paused(false));
+        pass(&q, 20).await;
+        assert_eq!(at(&q), 0);
+        fake.playable(id);
+        pass(&q, 2).await;
+        assert_eq!(at(&q), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_clock_is_set_by_a_seek_that_succeeded() {
+        let (q, fake) = queue();
+        let id = push(&q, &["a"])[0];
+        fake.playable(id);
+        pass(&q, 10).await;
+        assert_eq!(q.seek(id, SECS(90), None).await, SeekOutcome::Done);
+        pass(&q, 5).await;
+        assert_eq!(at(&q), 95);
+        fake.set_seek_result(Err(TrackGone("no".into())));
+        assert_eq!(q.seek(id, SECS(10), None).await, SeekOutcome::Failed);
+        assert_eq!(at(&q), 95);
+        fake.set_seek_result(Ok(()));
+        assert!(q.set_paused(true));
+        assert_eq!(q.seek(id, SECS(20), None).await, SeekOutcome::Done);
+        pass(&q, 7).await;
+        assert_eq!(at(&q), 20);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_clock_wraps_on_repeat() {
+        let (q, fake) = queue();
+        let id = push(&q, &["a"])[0];
+        fake.playable(id);
+        q.settled().await;
+        assert!(q.set_looping(true));
+        pass(&q, 450).await;
+        assert_eq!(at(&q), 50);
+        assert!(q.set_looping(false));
+        pass(&q, 10).await;
+        assert_eq!(at(&q), 60);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_frozen_list_stops_its_clock_for_good() {
+        let (q, fake) = queue();
+        let id = push(&q, &["a"])[0];
+        fake.playable(id);
+        pass(&q, 25).await;
+        let _ = q.freeze(&Actor::bot(BotReason::Autopause), None);
+        pass(&q, 60).await;
+        assert_eq!(q.position(), Some((id, SECS(25))));
+        q.set_paused(true);
+        q.set_paused(false);
+        fake.playable(id);
+        let _ = q.seek(id, SECS(100), None).await;
+        pass(&q, 60).await;
+        assert_eq!(q.position(), Some((id, SECS(25))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_song_starts_at_its_place_first_or_after_its_turn() {
+        let (q, fake) = queue();
+        let a = push_at(&q, "a", 60);
+        let b = push_at(&q, "b", 80);
+        q.settled().await;
+        assert_eq!(starts(&fake), [(a, Some(SECS(60)))]);
+        assert!(fake.calls().contains(&FakeCall::Prepare { id: b }));
+        assert_eq!(q.position(), Some((a, SECS(60))));
+        fake.playable(a);
+        pass(&q, 5).await;
+        assert_eq!(at(&q), 65);
+        assert_eq!(
+            q.current().expect("a").start_at,
+            None,
+            "it has started there"
+        );
+        fake.finish(a, SECS(5));
+        q.settled().await;
+        assert_eq!(starts(&fake).last(), Some(&(b, Some(SECS(80)))));
+        assert_eq!(q.position(), Some((b, SECS(80))));
+    }
+
+    #[tokio::test]
+    async fn a_filled_place_keeps_where_it_was() {
+        let (q, fake) = queue();
+        let held = |q: &Arc<GuildQueue>| {
+            let r = q.reserve(user(1), "x".into(), Place::Back);
+            let mut st = q.st();
+            let item = st.entries.iter_mut().find(|i| i.entry.id == r.id());
+            item.expect("held").entry.start_at = Some(SECS(70));
+            drop(st);
+            r
+        };
+        let first = held(&q);
+        let filled = q.fill(first.id(), entry("x")).expect("filled");
+        assert_eq!(filled.start_at, Some(SECS(70)));
+        let second = held(&q);
+        q.fill(second.id(), entry("y")).expect("filled");
+        q.settled().await;
+        fake.finish(first.id(), SECS(1));
+        q.settled().await;
+        assert_eq!(
+            starts(&fake),
+            [(first.id(), Some(SECS(70))), (second.id(), Some(SECS(70)))]
+        );
+        // What was found is shorter than the place: from the top.
+        let third = held(&q);
+        let mut short = entry("z");
+        short.entry.meta.as_mut().expect("meta").duration = Some(SECS(70));
+        let filled = q.fill(third.id(), short).expect("filled");
+        assert_eq!(filled.start_at, None);
+    }
+
+    /// A song told to start at 60 s, with a listener and a watcher.
+    async fn placed() -> (
+        Arc<GuildQueue>,
+        Arc<FakePlayer>,
+        Arc<Heard>,
+        Arc<Signals>,
+        Uuid,
+    ) {
+        let (q, fake) = queue();
+        let heard = Arc::new(Heard::default());
+        q.add_listener(heard.clone());
+        let a = push_at(&q, "a", 60);
+        let signals = Signals::new(Watch::Keep);
+        q.watch(
+            a,
+            &[SignalKind::Errored, SignalKind::Ended],
+            signals.clone(),
+        )
+        .expect("queued");
+        q.settled().await;
+        (q, fake, heard, signals, a)
+    }
+
+    fn fail_seek(fake: &FakePlayer, id: Uuid) {
+        let ending = Ending {
+            play_time: Duration::ZERO,
+            position: Duration::ZERO,
+            kind: EndKind::Failed {
+                reason: FailReason::Seek,
+                error: "cannot seek".into(),
+            },
+        };
+        fake.emit(PlayerEvent::Errored(id, ending.clone()));
+        fake.emit(PlayerEvent::Ended(id, ending));
+    }
+
+    #[tokio::test]
+    async fn a_start_that_fails_is_played_once_from_the_top() {
+        // Before it was playable; and a seek that failed after it was.
+        for (playable, seek) in [(false, false), (false, true), (true, true)] {
+            let (q, fake, heard, signals, a) = placed().await;
+            let b = push(&q, &["b"])[0];
+            if playable {
+                fake.playable(a);
+            }
+            if seek {
+                fail_seek(&fake, a);
+            } else {
+                fake.fail(a, "403");
+            }
+            q.settled().await;
+            assert_eq!(starts(&fake), [(a, Some(SECS(60))), (a, None)]);
+            assert_eq!(ids(&q), [a, b]);
+            assert_eq!(q.position(), Some((a, SECS(0))));
+            assert!(heard.ended().is_empty(), "{:?}", heard.ended());
+            assert!(signals.heard().is_empty(), "{:?}", signals.heard());
+            // The second failure is the song's.
+            fake.fail(a, "403 again");
+            q.settled().await;
+            assert_eq!(heard.ids(), [a]);
+            assert_eq!(signals.heard().len(), 2);
+            assert_eq!(q.current().map(|e| e.id), Some(b));
+            assert_eq!(starts(&fake).len(), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn starting_over_keeps_the_pause_and_the_repeat() {
+        let (q, fake, _heard, _signals, a) = placed().await;
+        assert!(q.set_paused(true));
+        assert!(q.set_looping(true));
+        q.settled().await;
+        fake.clear_calls();
+        fake.fail(a, "403");
+        q.settled().await;
+        let calls = fake.calls();
+        assert!(
+            matches!(
+                calls.as_slice(),
+                [
+                    FakeCall::Play { start_at: None, .. },
+                    FakeCall::Pause,
+                    FakeCall::Looping(true)
+                ]
+            ),
+            "{calls:?}"
+        );
+        assert!(q.paused() && q.looping());
+    }
+
+    #[tokio::test]
+    async fn a_song_that_breaks_off_after_it_started_is_not_played_again() {
+        let (q, fake, heard, _signals, a) = placed().await;
+        fake.playable(a);
+        let ending = Ending {
+            play_time: SECS(9),
+            position: SECS(69),
+            kind: EndKind::Failed {
+                reason: FailReason::BrokeOff,
+                error: "reset".into(),
+            },
+        };
+        fake.emit(PlayerEvent::Ended(a, ending));
+        q.settled().await;
+        assert_eq!(heard.ids(), [a]);
+        assert!(q.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_seek_somebody_asked_for_fails_as_it_always_did() {
+        let (q, fake, heard, _signals, a) = placed().await;
+        fake.playable(a);
+        q.settled().await;
+        fake.set_seek_result(Err(TrackGone("no".into())));
+        let _ = q.seek(a, SECS(90), None).await;
+        fail_seek(&fake, a);
+        q.settled().await;
+        assert_eq!(heard.ids(), [a]);
+        assert_eq!(starts(&fake).len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_length_of_zero_is_no_length() {
+        let (q, fake) = queue();
+        let mut new = entry("live");
+        new.entry.meta.as_mut().expect("meta").duration = Some(Duration::ZERO);
+        let new = vec![new];
+        let id = q.push_back(NewBlock::of(&new), new).1[0].id;
+        fake.playable(id);
+        pass(&q, 30).await;
+        assert_eq!(at(&q), 30);
+    }
+
+    /// Only the current song is started again.
+    #[tokio::test]
+    async fn a_song_taken_away_before_it_started_is_not_played_again() {
+        let (q, fake, _heard, _signals, a) = placed().await;
+        let b = push_at(&q, "b", 80);
+        q.skip_current(None).expect("skipped");
+        q.settled().await;
+        fake.fail(a, "403");
+        q.settled().await;
+        assert_eq!(starts(&fake), [(a, Some(SECS(60))), (b, Some(SECS(80)))]);
+        assert_eq!(ids(&q), [b]);
+    }
+
+    /// A player whose seek confirms twenty seconds late.
+    struct LateSeek(Arc<FakePlayer>);
+
+    #[async_trait]
+    impl Player for LateSeek {
+        async fn play(&self, req: PlayRequest) {
+            self.0.play(req).await;
+        }
+        async fn prepare(&self, _req: PlayRequest) {}
+        async fn forget_prepared(&self) {}
+        async fn stop(&self, _id: Uuid) {}
+        async fn pause(&self) {}
+        async fn resume(&self) {}
+        async fn set_volume(&self, _volume: f32) {}
+        async fn set_looping(&self, _on: bool) {}
+        async fn seek(&self, _id: Uuid, _to: Duration) -> Result<(), TrackGone> {
+            tokio::time::sleep(SECS(20)).await;
+            Ok(())
+        }
+        async fn progress(&self, _id: Uuid) -> Option<Progress> {
+            None
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_seek_that_confirms_late_still_moves_the_clock() {
+        let made: Arc<Mutex<Option<Arc<FakePlayer>>>> = Arc::default();
+        let keep = made.clone();
+        let factory: PlayerFactory = Arc::new(move |_, events| {
+            let fake = FakePlayer::new(events);
+            *keep.lock().unwrap() = Some(fake.clone());
+            Arc::new(LateSeek(fake))
+        });
+        let q = GuildQueue::new(G, Voices::offline().of(G), &factory);
+        let fake = made.lock().unwrap().clone().expect("made");
+        let id = push(&q, &["a"])[0];
+        fake.playable(id);
+        q.settled().await;
+        assert_eq!(
+            q.seek(id, SECS(90), Some(SECS(10))).await,
+            SeekOutcome::TimedOut
+        );
+        tokio::time::sleep(SECS(15)).await;
+        // It confirmed at 20 s, five seconds ago.
+        assert_eq!(at(&q), 95);
+    }
+
+    /// A song picked up part-way is shown there while the player still says it
+    /// is at the start; once it has got there, the player is believed again.
+    #[tokio::test(start_paused = true)]
+    async fn the_position_is_the_clocks_until_the_player_is_at_the_songs_place() {
+        let (q, fake) = queue();
+        let mut new = entry("a");
+        new.entry.start_at = Some(SECS(117));
+        let id = new.entry.id;
+        q.push_back(NewBlock::of(std::slice::from_ref(&new)), vec![new]);
+        let says = |secs: u64| {
+            fake.set_progress(Some(Progress {
+                position: SECS(secs),
+                play_time: Duration::ZERO,
+                volume: 1.0,
+            }));
+        };
+        let shown = async || q.playback().await.map(|p| p.position);
+        says(0);
+        assert_eq!(shown().await, Some(SECS(117)), "not ready yet");
+        fake.playable(id);
+        q.settled().await;
+        tokio::time::advance(SECS(2)).await;
+        assert_eq!(shown().await, Some(SECS(119)));
+        says(120);
+        assert_eq!(shown().await, Some(SECS(120)), "it got there");
+        says(1);
+        assert_eq!(shown().await, Some(SECS(1)), "and is believed after");
     }
 }
