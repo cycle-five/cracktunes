@@ -30,7 +30,7 @@ anyhow = "1.0"
 dashmap = "6"
 serde_json = "1.0"
 url = "2.5"
-crack-osint = { git = "https://github.com/cycle-five/crack-osint", tag = "v0.1.0", optional = true, features = ["checkpass", "virustotal", "scan"] }
+crack-osint = { git = "https://github.com/cycle-five/crack-osint", rev = "c937769f2d69", optional = true, features = ["checkpass", "virustotal", "scan"] }
 crack-model = { path = "../crack-model" }
 crack-types = { path = "../crack-types" }
 reqwest = { workspace = true }
