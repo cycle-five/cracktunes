@@ -10,6 +10,16 @@ checks both.
 
 ## Unreleased
 
+## v0.67.0 (2027-01-01)
+
+### Internal
+
+- symphonia, which reads audio files and streams, is at 0.6, with songbird's own
+  move to it.
+- Everything that plays music uses reqwest 0.13, as serenity already did. It was
+  held at 0.12 by songbird and rusty_ytdl.
+- rusty_ytdl's JavaScript engine, boa, is at 0.22.
+
 ## v0.66.1 (2027-01-01)
 
 ### Fixed

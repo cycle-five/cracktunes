@@ -31,15 +31,14 @@ serenity = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 typemap_rev = "0.4.0"
-reqwest = { version = "0.12.9", default-features = false, features = [
+reqwest = { version = "0.13", default-features = false, features = [
   "blocking",
   "json",
   "multipart",
-  "rustls-tls",
+  "rustls",
   "cookies",
   "charset",
   "http2",
-  "macos-system-configuration",
 ] }
 url = "2.5"
 thiserror = "2.0.20"
@@ -57,7 +56,7 @@ features = ["client-reqwest", "reqwest-rustls-tls"]
 [dependencies.rusty_ytdl]
 version = "0.7.4"
 default-features = false
-features = ["live", "rustls-tls", "search", "blocking", "ffmpeg"]
+features = ["live", "rustls", "search", "blocking", "ffmpeg"]
 
 [dev-dependencies]
 crack-metrics = { path = "../crack-metrics", features = ["testing"] }

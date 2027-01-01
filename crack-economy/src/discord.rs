@@ -395,7 +395,7 @@ mod tests {
 
     async fn http_error(code: u32) -> serenity::Error {
         let body = format!(r#"{{"code": {code}, "message": "nope"}}"#);
-        let response = reqwest13::Response::from(
+        let response = reqwest::Response::from(
             http::Response::builder()
                 .status(403)
                 .body(body)
