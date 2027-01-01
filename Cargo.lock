@@ -1442,11 +1442,11 @@ dependencies = [
 
 [[package]]
 name = "crack-osint"
-version = "0.1.0"
-source = "git+https://github.com/cycle-five/crack-osint?tag=v0.1.0#e665d43c403d2c63cdce6ccb7d9d7fcce12d3a80"
+version = "0.2.0"
+source = "git+https://github.com/cycle-five/crack-osint?rev=c937769f2d69#c937769f2d69a9d8dc39a7fe1624f37ae8d02e51"
 dependencies = [
  "ipinfo",
- "reqwest 0.12.28",
+ "reqwest 0.13.4",
  "serde",
  "serde_json",
  "sha1 0.10.7",
@@ -5561,12 +5561,8 @@ checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
 dependencies = [
  "base64 0.22.1",
  "bytes",
- "cookie",
- "cookie_store",
  "encoding_rs",
- "futures-channel",
  "futures-core",
- "futures-util",
  "h2",
  "http",
  "http-body",
@@ -5577,7 +5573,6 @@ dependencies = [
  "js-sys",
  "log",
  "mime",
- "mime_guess",
  "percent-encoding",
  "pin-project-lite",
  "quinn",
