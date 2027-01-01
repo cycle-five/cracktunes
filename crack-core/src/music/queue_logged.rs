@@ -122,7 +122,7 @@ pub struct Notes {
 }
 
 impl Notes {
-    fn of<T>(entered: &Entered<T>) -> Self {
+    pub(crate) fn of<T>(entered: &Entered<T>) -> Self {
         Self {
             brought: entered.brought,
             stayed: entered.stayed,
@@ -132,7 +132,7 @@ impl Notes {
 
     /// Something the person asked for is really queued: a full shelf makes
     /// room, and the queues that held songs are noted.
-    async fn queued(&mut self, data: &MusicData, user: UserId) {
+    pub(crate) async fn queued(&mut self, data: &MusicData, user: UserId) {
         let fell_off = door::make_room(data, user).await;
         let songs = fell_off.iter().map(PersonQueue::len);
         self.dropped.extend(songs.filter(|&count| count > 0));

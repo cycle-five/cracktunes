@@ -10,7 +10,7 @@ checks both.
 
 ## Unreleased
 
-## v0.66.0 (2026-12-30)
+## v0.66.0 (2026-12-31)
 
 ### Added
 
@@ -30,6 +30,20 @@ checks both.
 - `/auditlog` has four more kinds of change to filter by: Lift (someone's
   waiting songs taken out of the queue), Image (a copy of them left in the
   server), End image (that copy removed) and Put down (songs put into a queue).
+- **Connections**, a game for building the queue together. `/connections start`
+  begins one: each person in the voice channel gets a turn to queue a song that
+  connects to the one before it, in any way they can explain, with
+  `/connections add` or the button on each card. It picks up from the last song
+  in the queue, if there is one, and the other music commands keep working.
+- Whoever takes too long is skipped and the next person is up: 120 seconds, or
+  `turn_time` on `/connections start`. `/connections optout` sits you out and
+  `/connections optin` brings you back; `/connections kick` (Manage Server)
+  removes someone until the next game.
+- Everyone else in the voice channel can call a link Solid, worth a point to
+  whoever added it, or a Stretch. `/connections show` lists the songs so far,
+  and `/connections end` sums the game up with the strongest link and the
+  points; the songs stay in the queue. A game also ends when the bot leaves
+  voice, and a restart forgets it.
 
 ### Changed
 
@@ -42,11 +56,30 @@ checks both.
   also saved, the song playing included, when the bot is disconnected, leaves by
   itself or a game starts.
 - `/play`'s song is now optional.
+- **Wrong Prompt** voting opens as soon as the last song ends, and closes when
+  everyone has voted or after 45 seconds. There is no countdown before it.
+- Wrong Prompt shows song names, while they play, in the vote and in the results,
+  instead of "Clip 1", "Clip 2" and so on.
+- Wrong Prompt has a new set of 96 prompt pairs, up from 72. They are shorter,
+  each one asks plainly for a song, and the two in a pair are opposites.
+- **Guess the Statistic** lets you pick yourself, for the usual points, and no
+  longer tells you before the answer that a statistic is about you, or isn't.
+  The round now waits for everyone's guess, including the person it is about.
 
 ### Fixed
 
 - In round-robin mode, `/remove` with a range now removes the songs that
   `/queue` shows at those numbers.
+
+### Internal
+
+- The topology tool reads the symbol names Rust 1.101 writes. It had been naming
+  outside code wrongly in its map.
+- The build no longer needs a second, older copy of the Opus audio library, or the
+  CMake setting it took to compile it.
+- The Opus audio codec is now written in Rust instead of C.
+- Dependency updates: 18 Rust crates, among them tokio 1.55.1, itertools 0.16 and
+  tokio-tungstenite 0.30.
 
 ## v0.65.0 (2026-12-28)
 

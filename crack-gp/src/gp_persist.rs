@@ -55,7 +55,7 @@ use crate::db::{
 use crate::gp::{
     gp_post, gp_rendered, user_refs, wrong_prompt_results, GpCard, GpClip, GpData, GpGame, GpPhase,
     GpPlayed, GpReveal, GpRound, GpTrack, GpWrongPrompt, WrongPromptCard,
-    GP_WRONG_PROMPT_MIN_PLAYERS,
+    GP_WRONG_PROMPT_BALLOT_SECS, GP_WRONG_PROMPT_MIN_PLAYERS,
 };
 use crate::gp_prompts::{GpCategories, GpCategory};
 use ::serenity::all::{ChannelId, GenericChannelId, Guild, GuildId, MessageId, UserId};
@@ -74,6 +74,7 @@ use tokio::sync::{mpsc, oneshot};
 
 const PHASE_SUBMITTING: &str = "submitting";
 const PHASE_PLAYING: &str = "playing";
+/// Written up to v0.65.0, when a ballot opened only after a discussion.
 const PHASE_DISCUSSING: &str = "discussing";
 const PHASE_VOTING: &str = "voting";
 const PHASE_FINISHED: &str = "finished";
@@ -223,7 +224,6 @@ impl GpGame {
         let phase = match self.phase {
             GpPhase::Submitting => PHASE_SUBMITTING,
             GpPhase::Playing => PHASE_PLAYING,
-            GpPhase::Discussing => PHASE_DISCUSSING,
             GpPhase::Voting => PHASE_VOTING,
             GpPhase::Finished => PHASE_FINISHED,
         };
@@ -344,8 +344,7 @@ impl GpGame {
         let phase = match g.phase.as_str() {
             PHASE_SUBMITTING => GpPhase::Submitting,
             PHASE_PLAYING => GpPhase::Playing,
-            PHASE_DISCUSSING => GpPhase::Discussing,
-            PHASE_VOTING => GpPhase::Voting,
+            PHASE_DISCUSSING | PHASE_VOTING => GpPhase::Voting,
             PHASE_FINISHED => GpPhase::Finished,
             other => return Err(GpLoadError(format!("unknown phase {other:?}"))),
         };
@@ -364,8 +363,16 @@ impl GpGame {
                 joined.dedup();
                 wrong.joined = joined;
             }
+            if g.phase == PHASE_DISCUSSING {
+                // Its deadline was the discussion's: the ballot starts there.
+                if let Some(round) = wrong.rounds.get_mut(g.current_round as usize) {
+                    if let Some(deadline) = round.as_mut().and_then(|r| r.closes_at.as_mut()) {
+                        *deadline += GP_WRONG_PROMPT_BALLOT_SECS;
+                    }
+                }
+            }
         }
-        if matches!(phase, GpPhase::Discussing | GpPhase::Voting) && wrong_prompt.is_none() {
+        if phase == GpPhase::Voting && wrong_prompt.is_none() {
             return Err(GpLoadError(format!(
                 "missing Wrong Prompt state for {phase:?}"
             )));
@@ -545,7 +552,7 @@ fn validate_wrong_prompt(game: &GpGame) -> Result<(), GpLoadError> {
             game.current_round
         )));
     }
-    let in_ballot = matches!(game.phase, GpPhase::Discussing | GpPhase::Voting);
+    let in_ballot = game.phase == GpPhase::Voting;
     if in_ballot && game.wrong_prompt_window().is_none() {
         return Err(GpLoadError(
             "missing active Wrong Prompt ballot window".into(),
@@ -1356,7 +1363,18 @@ mod test {
         assert_eq!(resumed.phase, GpPhase::Voting);
         assert_eq!(window.closes_at, NOW + 50);
         assert_eq!(window.message, Some(ballot_message));
+        assert_eq!(window.songs.len(), 4);
         assert_eq!(resumed.to_saved(), saved);
+
+        // Saved in the discussion older versions held before the ballot.
+        let mut discussing = saved.clone();
+        discussing.game.phase = PHASE_DISCUSSING.into();
+        let resumed = GpGame::from_saved(&discussing).unwrap();
+        assert_eq!(resumed.phase, GpPhase::Voting);
+        assert_eq!(
+            resumed.wrong_prompt_window().unwrap().closes_at,
+            NOW + 50 + GP_WRONG_PROMPT_BALLOT_SECS
+        );
 
         saved.game.wrong_prompt.as_mut().unwrap()["rounds"][0]["ballots"] =
             serde_json::json!(HashMap::from([(A, odd_clip)]));

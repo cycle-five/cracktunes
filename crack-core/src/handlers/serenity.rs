@@ -4,6 +4,7 @@ use crate::commands::registration::{
 use crate::messaging::discord;
 use crate::{
     // commands::queue_aux_metadata,
+    commands::music::connections,
     commands::music::finish_lyrics,
     commands::music::gp::{
         handle_gp_component, handle_stat_component, GP_CUSTOM_ID_PREFIX, STAT_CUSTOM_ID_PREFIX,
@@ -244,6 +245,30 @@ impl EventHandler for SerenityHandler {
                 }
                 // The generic interaction logger serializes the modal's answer.
                 return;
+            },
+            // Connections buttons, and the modal "Add a song" opens. The two
+            // kinds of id share a prefix; the interaction says which it is.
+            FullEvent::InteractionCreate {
+                interaction: Interaction::Component(button),
+            } if button
+                .data
+                .custom_id
+                .starts_with(connections::CONNECTIONS_PREFIX) =>
+            {
+                if let Err(error) = connections::handle_button(&self.data, ctx, button).await {
+                    tracing::warn!("Connections button: {error}");
+                }
+            },
+            FullEvent::InteractionCreate {
+                interaction: Interaction::Modal(modal),
+            } if modal
+                .data
+                .custom_id
+                .starts_with(connections::CONNECTIONS_PREFIX) =>
+            {
+                if let Err(error) = connections::handle_modal(&self.data, ctx, modal).await {
+                    tracing::warn!("Connections modal: {error}");
+                }
             },
             // Now-playing buttons: routed by custom-id prefix, like `/gp`'s.
             FullEvent::InteractionCreate {
@@ -588,6 +613,10 @@ impl SerenityHandler {
     ) {
         // do nothing if this is a voice update event for a user, not a bot
         if new.user_id != ctx.cache.current_user().id {
+            // Except a Connections game, which passes on the turn of whoever left.
+            if let Some(guild) = new.guild_id {
+                connections::pass_if_gone(&self.data, &ctx, guild, new.user_id).await;
+            }
             return;
         }
 
@@ -643,6 +672,8 @@ impl SerenityHandler {
             guild_id,
         )
         .await;
+
+        connections::end_on_disconnect(&self.data, &ctx, guild_id).await;
 
         // Kicked or disconnected mid-game: don't leave a zombie game behind.
         if self.data.gp_remove(guild_id).is_some() {

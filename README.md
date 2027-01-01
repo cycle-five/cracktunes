@@ -100,6 +100,23 @@ public-domain song, and `crack-core/src/commands/music/finish_lyrics/packs.rs`
 describes it. Anyone who may use the music commands can stop a game with
 `/finishlyrics end`.
 
+Connections (`/connections start`) is for building the queue together. People in
+the bot's voice channel take turns adding a song that connects to the one before
+it, and say how: a shared word, the same producer, a cover, anything they can
+explain. Use `/connections add` or the "Add a song" button; each card suggests
+an idea for whoever is stuck, and no song is used twice. Turns go round the
+voice channel, starting with whoever started the game. Someone who takes longer
+than `turn_time` (120 seconds unless `/connections start` sets it) or leaves is
+skipped; once everyone in a row has been, anyone can add the next song and the
+turns resume from there. `/connections optout` sits you out, `/connections
+optin` brings you back, and `/connections kick` (Manage Server) removes someone
+until the next game. Others vote a link Solid (a point for whoever added it) or
+a Stretch (worth nothing). The game only adds to the back of the ordinary queue,
+so `/play`, `/skip` and the rest still work, and it follows the order songs were
+added: in the `round_robin` play mode they can play in another one.
+`/connections show` lists it so far and `/connections end` sums it up. It is
+kept in memory, and ends when the bot leaves voice or restarts.
+
 Autoplay (`/autoplay`) is off by default and lasts until the bot restarts. It
 picks the next track from the one that just ended: YouTube's own Mix for that
 video first (listed through yt-dlp, which playback already needs), then
@@ -216,8 +233,7 @@ pip install -U yt-dlp
 
 ### Windows **FIXME**
 
-If you are using the MSVC toolchain, a prebuilt DLL for Opus is already provided for you.  
-You will only need to download [FFmpeg](https://ffmpeg.org/download.html), and install [yt-dlp](https://github.com/yt-dlp/yt-dlp) which can be done through Python's package manager, pip.
+You will need to download [FFmpeg](https://ffmpeg.org/download.html), and install [yt-dlp](https://github.com/yt-dlp/yt-dlp) which can be done through Python's package manager, pip.
 
 ```shell
 pip install -U yt-dlp
