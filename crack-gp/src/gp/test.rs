@@ -2946,21 +2946,12 @@ fn wrong_prompt_private_cards_and_round_scoring() {
         let odd = odd[0];
         let start = submit_wrong_prompt(&data, &opened);
         assert!(start.wrong_prompt && start.players.is_empty());
-        let GpNext::Discuss(discussion) = play_wrong_prompt_attempt(&data, start, GpPlayed::Heard)
-        else {
+        let GpNext::Vote(ballot) = play_wrong_prompt_attempt(&data, start, GpPlayed::Heard) else {
             panic!("all four clips played");
         };
-        assert_eq!(
-            discussion.closes_at,
-            NOW + 13 + GP_WRONG_PROMPT_DISCUSSION_SECS
-        );
-        let ballot = data
-            .gp_open_wrong_prompt_ballot(G, discussion.generation, discussion.closes_at)
-            .unwrap();
-        assert_eq!(
-            ballot.closes_at,
-            discussion.closes_at + GP_WRONG_PROMPT_BALLOT_SECS
-        );
+        // Open from the moment the last song ends.
+        assert_eq!(ballot.closes_at, NOW + 13 + GP_WRONG_PROMPT_BALLOT_SECS);
+        assert_eq!(ballot.songs.len(), 4);
 
         let tracks = game(&data).rounds[0]
             .tracks
@@ -2980,7 +2971,8 @@ fn wrong_prompt_private_cards_and_round_scoring() {
         assert!(!data
             .gp_wrong_prompt_choices(G, ballot.generation, odd, vote_time)
             .unwrap()
-            .contains(&odd_clip));
+            .iter()
+            .any(|(idx, _)| *idx == odd_clip));
         assert!(data
             .gp_wrong_prompt_choices(G, ballot.generation, spectator, vote_time)
             .is_err());
@@ -3054,14 +3046,10 @@ fn wrong_prompt_unheard_and_empty_ballots_retry_with_fresh_pairs() {
     assert!(data
         .gp_finish_track_if(G, expired_track, 0, 0, NOW, GpPlayed::Heard)
         .is_none());
-    let GpNext::Discuss(discussion) =
-        play_wrong_prompt_attempt(&data, second_track, GpPlayed::Heard)
+    let GpNext::Vote(ballot) = play_wrong_prompt_attempt(&data, second_track, GpPlayed::Heard)
     else {
         panic!("the second attempt's four clips played");
     };
-    let ballot = data
-        .gp_open_wrong_prompt_ballot(G, discussion.generation, discussion.closes_at)
-        .unwrap();
     let finished = data
         .gp_finish_wrong_prompt_ballot(G, ballot.generation, ballot.closes_at)
         .unwrap();
@@ -3107,13 +3095,9 @@ fn wrong_prompt_ends_when_a_retry_used_the_last_pair() {
         })
         .unwrap();
     let track = submit_wrong_prompt(&data, &second);
-    let GpNext::Discuss(discussion) = play_wrong_prompt_attempt(&data, track, GpPlayed::Heard)
-    else {
+    let GpNext::Vote(ballot) = play_wrong_prompt_attempt(&data, track, GpPlayed::Heard) else {
         panic!("all four clips played");
     };
-    let ballot = data
-        .gp_open_wrong_prompt_ballot(G, discussion.generation, discussion.closes_at)
-        .unwrap();
     let odd = game(&data).rounds[0]
         .tracks
         .iter()

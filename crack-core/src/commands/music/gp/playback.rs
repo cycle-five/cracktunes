@@ -458,9 +458,7 @@ pub(super) async fn gp_follow(
     match next {
         GpNext::Track(start) => gp_play_track(&pb, *start).await,
         GpNext::Window(opened) => gp_open_round(&pb, opened).await,
-        GpNext::Discuss(window) => {
-            wrong_prompt::gp_resume_wrong_prompt(pb, window, GpPhase::Discussing).await
-        },
+        GpNext::Vote(window) => wrong_prompt::gp_open_wrong_prompt_ballot(pb, window).await,
         GpNext::Finished(scores) => {
             // Remove first: a game that cannot post its scoreboard must still end,
             // or the guild keeps a finished game blocking its music commands.
@@ -552,6 +550,8 @@ pub async fn gp_play_track(pb: &GpPlayback, start: GpTrackStart) -> Result<(), E
             total_rounds: start.total_rounds,
             track_idx: start.track_idx,
             total_tracks: start.total_tracks,
+            title: start.track.get_title(),
+            url: start.track.get_url(),
             state: WrongPromptClipState::Playing,
         })
     } else {
@@ -853,6 +853,8 @@ async fn gp_advance_track_if(
             total_rounds: res.total_rounds,
             track_idx: res.track_idx,
             total_tracks: res.total_tracks,
+            title: res.title,
+            url: res.url,
             state: if played != GpPlayed::Heard {
                 WrongPromptClipState::Failed
             } else {

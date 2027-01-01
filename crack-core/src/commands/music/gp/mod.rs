@@ -29,7 +29,7 @@ pub use playback::{
     handle_gp_component, GpPlayback,
 };
 pub(crate) use statistic::handle_stat_component;
-pub use wrong_prompt::{gp_resume_wrong_prompt, gp_resume_wrong_prompt_submission};
+pub use wrong_prompt::{gp_open_wrong_prompt_ballot, gp_resume_wrong_prompt_submission};
 
 #[cfg(test)]
 mod test_delivery;

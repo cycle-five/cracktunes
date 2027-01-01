@@ -471,13 +471,13 @@ mod test {
         for (pool, theme) in WRONG_PROMPTS.iter().zip(WrongPromptTheme::ALL) {
             assert_eq!(pool.theme, theme);
             assert_eq!(WrongPromptTheme::from_key(theme.key()), Some(theme));
-            assert_eq!(pool.pairs.len(), 6, "{}", theme.label());
+            assert_eq!(pool.pairs.len(), 8, "{}", theme.label());
             for prompt in pool.pairs.iter().flatten() {
                 assert!(!prompt.trim().is_empty());
                 assert!(prompts.insert(prompt));
             }
         }
-        assert_eq!(prompts.len(), 144);
+        assert_eq!(prompts.len(), 192);
     }
 
     #[test]
@@ -498,7 +498,7 @@ mod test {
                 let mut rng = StdRng::seed_from_u64(seed);
                 let drawn = draw_wrong_prompts(themes, &mut rng);
                 let width = themes.as_slice().len();
-                assert_eq!(drawn.len(), width * 6);
+                assert_eq!(drawn.len(), width * 8);
                 let mut distinct = HashSet::new();
                 let mut draw_themes = Vec::new();
                 for draw in &drawn {

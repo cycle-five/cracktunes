@@ -234,15 +234,12 @@ pub fn statistics(members: &HashMap<UserId, MemberStats>) -> Vec<Statistic> {
 // The game
 // ------------------------------------------------------------------
 
-/// What came of a guess.
+/// What came of a guess. The guesser is told only this, so nobody learns before
+/// the answer that a fact is about them, or is not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatGuess {
     Recorded,
     Changed,
-    /// The guesser is who it is about. Nothing is recorded.
-    AboutYou,
-    /// They picked themselves, and it is not about them. Nothing is recorded.
-    NotYou,
 }
 
 #[derive(Clone, Debug)]
@@ -396,8 +393,9 @@ impl StatGame {
         Some(card)
     }
 
-    /// Record a guess from someone in `voice`. When everyone in `present` who
-    /// can guess has, the round is over.
+    /// Record a guess from someone in `voice`, who may pick themselves. When
+    /// everyone in `present` has guessed, the round is over. That includes who
+    /// it is about: not waiting for them would give them away.
     pub fn guess(
         &mut self,
         number: usize,
@@ -414,13 +412,6 @@ impl StatGame {
         if voice != Some(self.voice) {
             return Err(CrackedError::NotInGameVoiceChannel);
         }
-        let subject = round.statistic.subject;
-        if guesser == subject {
-            return Ok(StatGuess::AboutYou);
-        }
-        if guessed == guesser {
-            return Ok(StatGuess::NotYou);
-        }
         if !self.players.iter().any(|(id, _)| *id == guessed) {
             return Err(CrackedError::Other(STAT_ROUND_OVER));
         }
@@ -428,10 +419,8 @@ impl StatGame {
         // On the board from the first guess, right or wrong.
         self.scores.entry(guesser).or_default();
         // An empty list is a cache miss, not an empty room: the guesser is in it.
-        let everyone_in = !present.is_empty()
-            && present
-                .iter()
-                .all(|p| *p == subject || round.guesses.contains_key(p));
+        let everyone_in =
+            !present.is_empty() && present.iter().all(|p| round.guesses.contains_key(p));
         if everyone_in {
             self.over.send_replace(number);
         }
@@ -478,8 +467,11 @@ impl StatGame {
         for guesser in &correct {
             *self.scores.entry(*guesser).or_default() += GP_POINTS_CORRECT;
         }
+        // Of the others: the subject's own guess, right or wrong, fools nobody.
         // Nobody trying is not the same as nobody getting it.
-        let fooled_everyone = correct.is_empty() && !round.guesses.is_empty();
+        let mut others = round.guesses.iter().filter(|(id, _)| **id != subject);
+        let fooled_everyone =
+            others.clone().next().is_some() && others.all(|(_, guessed)| *guessed != subject);
         if fooled_everyone {
             *self.scores.entry(subject).or_default() += GP_POINTS_FOOLED_ALL;
         }
@@ -500,8 +492,7 @@ impl StatGame {
         scores
     }
 
-    /// `/aa status`. It counts the guesses and names nobody: whoever has not
-    /// guessed could be who it is about.
+    /// `/aa status`. It counts the guesses and does not say who made them.
     pub fn status(&self, now: i64) -> StatCard {
         StatCard::Status {
             round: self
@@ -582,7 +573,7 @@ impl StatCard {
                 title: title(number, total),
                 description: Some(clip(
                     &format!(
-                        "{question}\n\nPick who you think it is. You can change your guess until the round closes <t:{closes_at}:R>, or as soon as everyone has guessed."
+                        "{question}\n\nPick who you think it is, even if that is you. You can change your guess until the round closes <t:{closes_at}:R>, or as soon as everyone has guessed."
                     ),
                     DESCRIPTION_MAX,
                 )),
@@ -859,14 +850,13 @@ mod tests {
         let mut guess = |who, whom| game.guess(1, who, Some(VC), whom, &all).unwrap();
         assert_eq!(guess(A, C), StatGuess::Recorded);
         assert_eq!(guess(A, B), StatGuess::Changed);
-        assert_eq!(guess(B, B), StatGuess::AboutYou);
-        assert_eq!(guess(B, A), StatGuess::AboutYou);
-        assert_eq!(guess(C, C), StatGuess::NotYou);
-        assert_eq!(guess(C, A), StatGuess::Recorded);
+        // Who it is about, and who it is not, hear the same as anyone else.
+        assert_eq!(guess(B, B), StatGuess::Recorded);
+        assert_eq!(guess(C, C), StatGuess::Recorded);
         let result = game.finish_round().unwrap();
-        assert_eq!(result.correct, [A]);
+        assert_eq!(result.correct, [A, B]);
         assert!(!result.fooled_everyone);
-        assert_eq!(result.scores, [(A, 100), (C, 0)]);
+        assert_eq!(result.scores, [(A, 100), (B, 100), (C, 0)]);
         assert!(game.finish_round().is_none());
         let body = format!("{:?}", StatCard::result(result, 0).render().cards);
         assert!(body.contains("It was <@2>"), "{body}");
@@ -886,6 +876,24 @@ mod tests {
         let fooled = game.finish_round().unwrap();
         assert!(fooled.fooled_everyone);
         assert_eq!(fooled.scores, [(B, 100), (A, 0)]);
+
+        // The subject's own guess neither spoils the bonus nor earns it alone.
+        for (own, others_guess, fooled, points) in [
+            (B, true, true, 200),
+            (A, true, true, 100),
+            (B, false, false, 100),
+            (A, false, false, 0),
+        ] {
+            let mut game = about_b();
+            open(&mut game, 1, &[A, B, C]).unwrap();
+            game.guess(1, B, Some(VC), own, &[A, B, C]).unwrap();
+            if others_guess {
+                game.guess(1, A, Some(VC), C, &[A, B, C]).unwrap();
+            }
+            let result = game.finish_round().unwrap();
+            assert_eq!(result.fooled_everyone, fooled);
+            assert!(result.scores.contains(&(B, points)), "{result:?}");
+        }
     }
 
     #[test]
@@ -905,17 +913,17 @@ mod tests {
     }
 
     #[test]
-    fn the_round_is_over_once_everyone_who_can_guess_has() {
+    fn the_round_is_over_once_everyone_has_guessed() {
         let mut game = about_b();
         let over = game.over();
         let all = [A, B, C, NEW];
         open(&mut game, 1, &all).unwrap();
-        for who in [A, C] {
+        for who in [A, C, NEW] {
             game.guess(1, who, Some(VC), B, &all).unwrap();
-            assert_eq!(*over.borrow(), 0, "{who} was not the last");
+            assert_eq!(*over.borrow(), 0, "B is waited for like anyone");
         }
-        game.guess(1, NEW, Some(VC), B, &all).unwrap();
-        assert_eq!(*over.borrow(), 1, "B is not waited for");
+        game.guess(1, B, Some(VC), B, &all).unwrap();
+        assert_eq!(*over.borrow(), 1);
     }
 
     #[test]
