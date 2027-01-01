@@ -26,7 +26,7 @@ use futures::FutureExt;
 use serenity::async_trait;
 use songbird::{
     events::EventData,
-    input::{HttpRequest, Input, YoutubeDl},
+    input::{Input, YoutubeDl},
     tracks::{PlayMode, Track, TrackHandle, TrackState},
     Event, EventContext, EventHandler, TrackEvent,
 };
@@ -42,7 +42,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
 
 /// The songbird input for a link: `Url` through `ytdl_for_url` then
-/// `with_proxy_fallback`; `Direct` through `HttpRequest`; `Search` through
+/// `with_proxy_fallback`; `Direct` through `upload`; `Search` through
 /// `YoutubeDl::new_search`.
 ///
 /// The refused-stream retry is not applied here: [`SongbirdPlayer`] applies it
@@ -56,7 +56,7 @@ pub(crate) fn input_for(link: &PlayLink, http: &reqwest::Client) -> Result<Input
             ytdl_for_url(http.clone(), url)?.into(),
             url.clone(),
         ),
-        PlayLink::Direct(url) => HttpRequest::new(http.clone(), url.clone()).into(),
+        PlayLink::Direct(url) => crate::sources::upload::upload(http.clone(), url.clone()),
         // 🔒 `new_search`, never `new`: its `ytsearch1:` prefix keeps search
         // text starting with `-` from being read as a yt-dlp option.
         PlayLink::Search(text) => YoutubeDl::new_search(http.clone(), text.clone()).into(),

@@ -26,7 +26,7 @@ use symphonia::core::io::MediaSource;
 /// response (`input/sources/http.rs` at the pinned revision). It is a string
 /// boxed as an error, so the text is all there is to match on; a test below
 /// pins it against songbird itself.
-const REFUSED: &str = "failed with http status code:";
+pub(crate) const REFUSED: &str = "failed with http status code:";
 
 /// Did the source fail because the server refused the stream URL?
 fn refused(err: &AudioStreamError) -> bool {

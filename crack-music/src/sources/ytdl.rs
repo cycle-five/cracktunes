@@ -97,9 +97,11 @@ impl MyYoutubeDl {
 
 #[cfg(test)]
 mod test {
-    /// The production failure, end to end: yt-dlp picks SoundCloud's format,
-    /// songbird fetches it, and symphonia probes it. Without the format sort
-    /// this fails with "adts: only 1 aac frame per adts packet is supported".
+    /// The production failures, end to end: yt-dlp picks SoundCloud's format,
+    /// songbird fetches it, and symphonia probes it. The first track has an
+    /// MP3. The second has only AAC over HLS, which fails with "adts: only 1
+    /// aac frame per adts packet is supported" unless songbird fetches the
+    /// initialisation section its playlist names.
     /// It lives in crack-core because crack-core's symphonia has the readers
     /// the bot ships with; crack-types' own test binary has no MP3 reader.
     #[tokio::test]
@@ -109,16 +111,17 @@ mod test {
             codecs::{get_codec_registry, get_probe},
             Input,
         };
-        let ytdl = crack_types::ytdl_for_url(
-            reqwest::Client::new(),
+        for link in [
             "https://soundcloud.com/realtimechris/t-sne-the-whole-thing-into-oblivion",
-        )
-        .unwrap();
-        let input: Input = ytdl.into();
-        let playable = input
-            .make_playable_async(get_codec_registry(), get_probe())
-            .await;
-        assert!(playable.is_ok(), "{:?}", playable.err());
+            "https://soundcloud.com/brad_grimble/brads-i-will-not-calm-down",
+        ] {
+            let ytdl = crack_types::ytdl_for_url(reqwest::Client::new(), link).unwrap();
+            let input: Input = ytdl.into();
+            let playable = input
+                .make_playable_async(get_codec_registry(), get_probe())
+                .await;
+            assert!(playable.is_ok(), "{link}: {:?}", playable.err());
+        }
     }
 
     /// YouTube refuses a stream URL until yt-dlp's `available_at`, when any

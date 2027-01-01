@@ -25,7 +25,7 @@ use crate::{
     messaging::interface::now_playing_card,
     messaging::messages::{
         brought_along, PLAY_MOVED_WHILE_LOADING, PLAY_REMOVED_WHILE_LOADING, PLAY_UNKNOWN_MODE,
-        TRACK_UNTITLED,
+        SOUNDCLOUD_PROTECTED, SOUNDCLOUD_STAND_IN, TRACK_UNTITLED,
     },
     messaging::placeholder::{discard_on_err, Placeholder},
     messaging::render::{render, RenderCx, Rendered},
@@ -538,6 +538,8 @@ struct FilledReply {
     shortfall: Option<ListingShortfall>,
     /// Set when a listing was cut to `playlist_limit`.
     cap: Option<ListingCap>,
+    /// The song is a stand-in for one that cannot be played.
+    stands_in: bool,
     /// Whether the now-playing status follows the reply.
     post_status: bool,
     /// Whether `match_mode` put a track in the queue.
@@ -574,6 +576,7 @@ async fn fill_search_reply(
         query: query_type,
         shortfall,
         cap,
+        stands_in,
     } = resolved;
 
     tracing::warn!("query_type: {:?}", query_type);
@@ -603,7 +606,11 @@ async fn fill_search_reply(
         search_msg.clone(),
         &mut watch.trace,
     )
-    .await?;
+    .await
+    .map_err(|e| match e {
+        CrackedError::TrackFail(_) if stands_in => CrackedError::Other(SOUNDCLOUD_PROTECTED),
+        e => e,
+    })?;
 
     let after_move_on = std::time::Instant::now();
 
@@ -668,6 +675,7 @@ async fn fill_search_reply(
     Ok(FilledReply {
         shortfall,
         cap,
+        stands_in,
         post_status,
         outcome: play_outcome(
             &watch.trace,
@@ -900,6 +908,7 @@ async fn play_body(
     let FilledReply {
         shortfall,
         cap,
+        stands_in,
         post_status,
         outcome,
         after_query_type: _after_query_type,
@@ -943,6 +952,11 @@ async fn play_body(
             kept: cap.kept,
             total: cap.total,
         };
+        footnote = Some(courier::reply_as(ctx, msg, private).await?);
+    }
+
+    if stands_in {
+        let msg = CrackedMessage::Other(SOUNDCLOUD_STAND_IN.to_owned());
         footnote = Some(courier::reply_as(ctx, msg, private).await?);
     }
 

@@ -10,8 +10,8 @@ pub mod metadata;
 pub mod queue_form;
 pub use fallback::or_ask_ytdlp;
 pub use http::{
-    canonical_youtube_playlist_url, is_public_http_url, parse_url, ytdl_for_url, ytdl_search,
-    ytdl_url, NotAYtdlUrl, Site,
+    canonical_youtube_playlist_url, is_public_http_url, is_soundcloud, parse_url, ytdl_details,
+    ytdl_for_url, ytdl_search, ytdl_url, NotAYtdlUrl, Site,
 };
 pub use metadata::{
     search_result_to_aux_metadata, video_info_to_aux_metadata, AuxMetadata, Duration, FullTrack,
