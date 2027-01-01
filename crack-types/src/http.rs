@@ -220,9 +220,34 @@ pub async fn ytdl_search(
     query: &str,
     n: usize,
 ) -> Result<Vec<crate::AuxMetadata>, YtdlSearchFailed> {
+    run_ytdlp(&ytdl_search_args(site, query, n)).await
+}
+
+/// What yt-dlp knows of the one song at `url`, without asking for a way to play
+/// it: for a song that cannot be played, such as a copy-protected one.
+///
+/// # Errors
+/// yt-dlp must not be given the link, or could not read one song from it.
+pub async fn ytdl_details(url: &str) -> Result<crate::AuxMetadata, YtdlSearchFailed> {
+    let url = ytdl_url(url).map_err(|e| YtdlSearchFailed(e.to_string()))?;
+    let args = ["-j", "--no-playlist", "--ignore-no-formats-error", "--"];
+    let args: Vec<_> = args.into_iter().map(str::to_owned).chain([url]).collect();
+    one_song(run_ytdlp(&args).await?)
+}
+
+/// The only one of `songs`: a set is not a song.
+fn one_song(mut songs: Vec<crate::AuxMetadata>) -> Result<crate::AuxMetadata, YtdlSearchFailed> {
+    match (songs.pop(), songs.is_empty()) {
+        (Some(song), true) => Ok(song),
+        _ => Err(YtdlSearchFailed("not one song".to_owned())),
+    }
+}
+
+/// Run yt-dlp with `args` and read the songs it lists.
+async fn run_ytdlp(args: &[String]) -> Result<Vec<crate::AuxMetadata>, YtdlSearchFailed> {
     use std::process::Stdio;
     let output = tokio::process::Command::new("yt-dlp")
-        .args(ytdl_search_args(site, query, n))
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -255,14 +280,19 @@ pub async fn ytdl_search(
 /// trade the opus stream for AAC.
 pub const SOUNDCLOUD_FORMAT_SORT: &str = "acodec:mp3";
 
+/// Whether the link's host is SoundCloud.
+#[must_use]
+pub fn is_soundcloud(url: &Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        let host = host.to_ascii_lowercase();
+        host == "soundcloud.com" || host.ends_with(".soundcloud.com")
+    })
+}
+
 /// Extra yt-dlp arguments for `url`, ahead of songbird's own.
 #[must_use]
 pub fn ytdl_args_for(url: &Url) -> Vec<String> {
-    let soundcloud = url.host_str().is_some_and(|host| {
-        let host = host.to_ascii_lowercase();
-        host == "soundcloud.com" || host.ends_with(".soundcloud.com")
-    });
-    if soundcloud {
+    if is_soundcloud(url) {
         vec!["-S".to_owned(), SOUNDCLOUD_FORMAT_SORT.to_owned()]
     } else {
         Vec::new()
@@ -497,6 +527,21 @@ mod test {
     #[test]
     fn proxied_ytdl_rejects_option_like_url() {
         assert!(ytdl_for_url_proxied(Client::new(), "--evil", "http://u:p@gw:823").is_err());
+    }
+
+    #[test]
+    fn a_set_is_not_one_song() {
+        let song = || crate::AuxMetadata::default();
+        assert!(one_song(vec![song()]).is_ok());
+        assert!(one_song(vec![]).is_err());
+        assert!(one_song(vec![song(), song()]).is_err());
+    }
+
+    #[tokio::test]
+    async fn details_are_not_asked_for_anything_but_a_link() {
+        assert!(ytdl_details("--batch-file=/proc/self/environ")
+            .await
+            .is_err());
     }
 
     #[test]

@@ -479,6 +479,9 @@ pub struct ResolvedQuery {
     pub shortfall: Option<ListingShortfall>,
     /// Set only when a Spotify listing was cut to `playlist_limit`. See [`ListingCap`].
     pub cap: Option<ListingCap>,
+    /// The link names a song that cannot be played, and the query is a search
+    /// for it elsewhere.
+    pub stands_in: bool,
 }
 
 /// The order a list goes into the queue in.

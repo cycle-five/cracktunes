@@ -21,6 +21,9 @@ checks both.
 
 ### Changed
 
+- A copy-protected SoundCloud song is looked up on YouTube by its title, artist and
+  length, as a Spotify song is, and the reply says so. When nothing there fits, the
+  reply says that the song is protected.
 - A Suno link gets an answer that says what to do instead: download the song there
   and upload it with `/playfile`. It can't be played from the link.
 

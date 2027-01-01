@@ -11,12 +11,15 @@ use crate::sources::sleevenote;
 use colored::Colorize as _;
 use crack_common::errors::{CrackedError, Error};
 use crack_common::messages::{
-    LYRA_GP_ONE_SONG, LYRA_UNSUPPORTED_KIND, SPOTIFY_GP_ONE_SONG, SPOTIFY_NOTHING_PLAYABLE,
-    SUNO_UNSUPPORTED,
+    LYRA_GP_ONE_SONG, LYRA_UNSUPPORTED_KIND, SOUNDCLOUD_PROTECTED, SPOTIFY_GP_ONE_SONG,
+    SPOTIFY_NOTHING_PLAYABLE, SUNO_UNSUPPORTED,
 };
 use crack_common::CrackedResult;
 use crack_metrics::{ExpandSource, ResolveOutcome};
-use crack_types::{canonical_youtube_playlist_url, is_public_http_url, ytdl_for_url, QueryType};
+use crack_types::{
+    canonical_youtube_playlist_url, is_public_http_url, is_soundcloud, ytdl_details, ytdl_for_url,
+    AuxMetadata, Hint, QueryType,
+};
 use songbird::input::Compose as _;
 use url::Url;
 
@@ -156,6 +159,7 @@ pub async fn resolve(request: Request, limits: Limits) -> Result<ResolvedQuery, 
         query: NewQueryType(query),
         shortfall: None,
         cap: None,
+        stands_in: false,
     };
     match request {
         Request::Search(words) => Ok(plain(QueryType::Keywords(words))),
@@ -184,6 +188,7 @@ pub async fn resolve(request: Request, limits: Limits) -> Result<ResolvedQuery, 
                 query: NewQueryType(found.query),
                 shortfall: found.shortfall,
                 cap: found.cap,
+                stands_in: false,
             })
         },
         Request::Lyra(raw) => {
@@ -193,6 +198,7 @@ pub async fn resolve(request: Request, limits: Limits) -> Result<ResolvedQuery, 
                 query: NewQueryType(found.query),
                 shortfall: found.shortfall,
                 cap: found.cap,
+                stands_in: false,
             })
         },
         Request::Attachment(file) => Ok(plain(QueryType::File(file))),
@@ -214,12 +220,37 @@ pub async fn resolve(request: Request, limits: Limits) -> Result<ResolvedQuery, 
                 Ok(metadata) => metadata,
                 Err(e) => {
                     tracing::error!("yt-dlp error: {}", e);
+                    if is_soundcloud(&parsed) && is_protected(&e.to_string()) {
+                        let song = timed_expand(ExpandSource::OtherUrl, ytdl_details(&raw)).await;
+                        let song = song.ok().and_then(song_of);
+                        let song = song.ok_or(CrackedError::Other(SOUNDCLOUD_PROTECTED))?;
+                        return Ok(ResolvedQuery {
+                            stands_in: true,
+                            ..plain(QueryType::Song(song))
+                        });
+                    }
                     return Err(CrackedError::AudioStream(e).into());
                 },
             };
             Ok(plain(QueryType::NewYoutubeDl((ytdl, metadata))))
         },
     }
+}
+
+/// Whether yt-dlp refused a song because it has DRM.
+fn is_protected(error: &str) -> bool {
+    error.contains("DRM protected")
+}
+
+/// The song `known` describes, to search for. `None` without a title.
+fn song_of(known: AuxMetadata) -> Option<Hint> {
+    Some(Hint {
+        title: known.title.filter(|title| !title.trim().is_empty())?,
+        artists: known.artist.into_iter().collect(),
+        duration: known.duration,
+        cover: known.thumbnail,
+        ..Hint::default()
+    })
 }
 
 /// Run one expand step and record how long it took and how it ended, under
@@ -562,6 +593,54 @@ mod tests {
         let url = "https://cdn.discordapp.com/attachments/1/2/a.mp3";
         let request = classify(url, Some(attachment(url)));
         assert!(matches!(resolve_one(request).await, Ok(QueryType::File(_))));
+    }
+
+    #[test]
+    fn a_protected_song_is_searched_for_by_what_is_known_of_it() {
+        let known = AuxMetadata {
+            title: Some("Raw Thoughts VII".into()),
+            artist: Some("Chris Webby".into()),
+            duration: Some(std::time::Duration::from_secs(420)),
+            source_url: Some("https://soundcloud.com/a/b".into()),
+            ..AuxMetadata::default()
+        };
+        let song = song_of(known.clone()).unwrap();
+        assert_eq!(song.search_text(), "Raw Thoughts VII Chris Webby");
+        // The length is what tells an edit or another part from the song.
+        assert_eq!(song.duration, known.duration);
+        let title = Some(" ".into());
+        assert_eq!(song_of(AuxMetadata { title, ..known }), None);
+    }
+
+    #[test]
+    fn only_drm_makes_a_song_protected() {
+        let said = "yt-dlp failed with non-zero status code: ERROR: [soundcloud] 1: This video is DRM protected";
+        assert!(is_protected(said));
+        assert!(!is_protected(
+            "ERROR: [soundcloud] drm-song: Unable to download JSON"
+        ));
+    }
+
+    /// The whole way for a song SoundCloud protects: refused, described, and
+    /// found on YouTube as the same part of the series, at the same length.
+    #[tokio::test]
+    #[ignore = "hits live SoundCloud and YouTube and needs yt-dlp on PATH"]
+    async fn a_protected_soundcloud_song_is_found_on_youtube() {
+        let link = "https://soundcloud.com/chriswebby/raw-thoughts-vii";
+        let limits = Limits { playlist: 1 };
+        let resolved = resolve(classify(link, None), limits).await.unwrap();
+        assert!(resolved.stands_in);
+        let NewQueryType(QueryType::Song(song)) = resolved.query else {
+            panic!("expected a search for a song");
+        };
+        let client = crack_testing::CrackTrackClient::default();
+        let found = client.find_song(&song).await.unwrap();
+        println!(
+            "{song:?}\n=> {} {:?} {:?}",
+            found.url, found.metadata.title, found.how
+        );
+        let title = found.metadata.title.unwrap();
+        assert!(title.contains("Raw Thoughts VII"), "{title}");
     }
 
     #[tokio::test]
