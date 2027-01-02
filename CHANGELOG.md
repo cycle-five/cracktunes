@@ -10,6 +10,14 @@ checks both.
 
 ## Unreleased
 
+## v0.67.1 (2027-01-01)
+
+### Internal
+
+- Two libraries that needed a C compiler are gone: `zstd`, which serenity brought in
+  and the bot never used, and `sys-info`, whose only user was a system report that
+  nothing called. `ring` and `aws-lc` are the last two.
+
 ## v0.67.0 (2027-01-01)
 
 ### Fixed

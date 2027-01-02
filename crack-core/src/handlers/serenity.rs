@@ -1,7 +1,6 @@
 use crate::commands::registration::{
     refresh_guilds, sync_global, CommandRegistration, LiveCommandsDiscord,
 };
-use crate::messaging::discord;
 use crate::{
     // commands::queue_aux_metadata,
     commands::music::connections,
@@ -14,12 +13,10 @@ use crate::{
     guild::settings::{GuildSettings, Provenance, DEFAULT_ACTIVITY},
     handlers::{metrics_sampler, voice_chat_stats::cam_status_loop},
     sources::spotify::{Spotify, SPOTIFY},
-    BotConfig,
     Data,
 };
 use ::serenity::{builder::CreateMessage, gateway::ActivityData};
 use colored::Colorize;
-use crack_model::{Card, Field};
 use crack_music::music::keeper::{self, CacheListeners, Keeper};
 use crack_types::discord::ToRef;
 // use dashmap;
@@ -28,7 +25,7 @@ use serenity::CacheHttp;
 use serenity::{
     async_trait,
     model::{application::Interaction, gateway::Ready, id::GuildId, prelude::VoiceState},
-    GenericChannelId, {Context as SerenityContext, EventHandler, FullEvent},
+    {Context as SerenityContext, EventHandler, FullEvent},
 };
 use std::sync::{atomic::Ordering, Arc};
 
@@ -917,64 +914,6 @@ impl SerenityHandler {
 //     }
 // }
 
-// Parked, not abandoned. Its only caller sat behind a literal `if false` in
-// `on_cache_ready`, so it has not run for as long as that has been there; removing
-// the surrounding block to move `cam_status_loop` off `CacheReady` is what made the
-// deadness visible to the compiler. Kept so re-enabling it stays a one-line change.
-#[expect(
-    dead_code,
-    reason = "parked: its only caller sat behind `if false` in on_cache_ready; kept so re-enabling is one line"
-)]
-async fn log_system_load(ctx: Arc<SerenityContext>, config: Arc<BotConfig>) {
-    let cpu_load = sys_info::loadavg().unwrap();
-    let mem_use = sys_info::mem_info().unwrap();
-
-    // We can use GenericChannelId directly to send a message to a specific channel; in this case, the
-    // message would be sent to the #testing channel on the discord server.
-    if let Some(chan_id) = config.sys_log_channel_id {
-        #[expect(clippy::disallowed_methods, reason = "messaging arc: not migrated yet")]
-        let message = GenericChannelId::new(chan_id)
-            .send_message(
-                ctx.http(),
-                CreateMessage::new().embed(discord::embed(&system_load_card(
-                    cpu_load.one,
-                    mem_use.free,
-                    mem_use.total,
-                ))),
-            )
-            .await;
-        if let Err(why) = message {
-            tracing::error!("Error sending message: {:?}", why);
-        };
-    } else {
-        tracing::error!("No system log channel set");
-    }
-}
-
-/// The system-load report: CPU load average and memory, in KB as `sys_info` counts.
-fn system_load_card(cpu_one: f64, mem_free: u64, mem_total: u64) -> Card {
-    Card {
-        title: Some("System Resource Load".to_owned()),
-        fields: vec![
-            Field {
-                name: "CPU Load Average".to_owned(),
-                value: format!("{:.2}%", cpu_one * 10.0),
-                inline: false,
-            },
-            Field {
-                name: "Memory Usage".to_owned(),
-                value: format!(
-                    "{:.2} MB Free out of {:.2} MB",
-                    mem_free as f32 / 1000.0,
-                    mem_total as f32 / 1000.0
-                ),
-                inline: false,
-            },
-        ],
-        ..Card::default()
-    }
-}
-
 /// Returns a string describing the difference between two voice states.
 pub async fn voice_state_diff_str(
     old: &Option<VoiceState>,
@@ -1206,20 +1145,6 @@ mod provenance_wiring_tests {
             "with_provenance must be on the Ok arm of get_or_create, so a failed \
              load keeps the Fallback default: {}",
             marks[0]
-        );
-    }
-}
-
-#[cfg(test)]
-mod system_load_tests {
-    use super::*;
-
-    #[test]
-    fn the_system_load_card_renders_as_before() {
-        let wire = serde_json::to_string(&discord::embed(&system_load_card(0.5, 1500, 8000)));
-        assert_eq!(
-            wire.unwrap(),
-            r#"{"title":"System Resource Load","type":"rich","fields":[{"name":"CPU Load Average","value":"5.00%","inline":false},{"name":"Memory Usage","value":"1.50 MB Free out of 8.00 MB","inline":false}]}"#
         );
     }
 }
