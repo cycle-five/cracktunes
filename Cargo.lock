@@ -1443,7 +1443,7 @@ dependencies = [
 [[package]]
 name = "crack-osint"
 version = "0.2.0"
-source = "git+https://github.com/cycle-five/crack-osint?rev=c937769f2d69#c937769f2d69a9d8dc39a7fe1624f37ae8d02e51"
+source = "git+https://github.com/cycle-five/crack-osint?tag=v0.2.0#746e8556210b7a5a8f117c7f386270f227c78790"
 dependencies = [
  "ipinfo",
  "reqwest 0.13.4",
