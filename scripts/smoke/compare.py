@@ -26,7 +26,7 @@ def steps(folder):
         text = re.sub(r"<t:\d+", "<t:TIME", text)
         # Depends on the second the command came in: compared to ten seconds.
         text = re.sub(
-            r"(until play: )(\d+):(\d\d)",
+            r"(until play: |Paused at )(\d+):(\d\d)",
             lambda m: f"{m[1]}about {round((int(m[2]) * 60 + int(m[3])) / 10) * 10} s",
             text,
         )
