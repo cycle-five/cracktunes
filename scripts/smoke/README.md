@@ -22,16 +22,17 @@ It runs by hand only. Nothing on GitHub runs it or waits for it.
 
 ## What it needs
 
-- [Microcord](https://github.com/microcord/server), the fake Discord, built with the
-  three fixes below. `MICROCORD_BIN` is its binary, `dcb`.
+- [Microcord](https://github.com/microcord/server), the fake Discord, built from the branch
+  `music-bot-fixes` of [our fork](https://github.com/cycle-five/microcord/tree/music-bot-fixes).
+  `MICROCORD_BIN` is its binary, `dcb`.
 - mitmproxy, pasta, socat, PostgreSQL, node, jq, ffmpeg and numpy.
 - `short.mp3` and `song.mp4` in `~/.local/share/cracktunes-smoke/fixtures`.
 
 The recordings are kept beside the fixtures and never go in git: they hold the home
 IP address. On another computer, run `record` first.
 
-Microcord `54b3e04` needs these fixes for a bot that plays music. They are not copied
-here because Microcord is AGPL-3.0.
+The branch has three fixes that a bot playing music needs. They are not copied here
+because Microcord is AGPL-3.0.
 
 1. Voice: before version 8, a binary message has no sequence number in front of its
    opcode. Without this, encrypted voice never starts.
