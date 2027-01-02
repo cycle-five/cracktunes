@@ -36,6 +36,8 @@ impl ShardManagerOptionsBuilder {
             presence: None,
             voice_manager: None,
             ws_url,
+            ws_proxy: None,
+            capabilities: None,
         })
     }
 

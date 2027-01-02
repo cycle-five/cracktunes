@@ -748,6 +748,7 @@ mod tests {
                     limit: 0,
                 },
             )]),
+            hidden: Default::default(),
             read_at: serenity::all::Timestamp::now(),
         };
         let settings = crate::rooms::settings::RoomSettings::off(G);

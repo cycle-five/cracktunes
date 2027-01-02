@@ -176,7 +176,7 @@ pub async fn poise_framework(
                         {
                             return Ok(None);
                         } else {
-                            return Ok(Some(msg.content.split_at(7)));
+                            return Ok(Some(&msg.content[..7]));
                         }
                     }
                     // The bot is Discord-verified WITHOUT the MESSAGE_CONTENT
@@ -204,7 +204,7 @@ pub async fn poise_framework(
                         .await
                         .unwrap_or(DEFAULT_PREFIX.to_string());
                     if msg.content.starts_with(&original_prefix) {
-                        return Ok(Some(msg.content.split_at(original_prefix.len())));
+                        return Ok(Some(&msg.content[..original_prefix.len()]));
                     }
                     // ----------------
 
@@ -221,7 +221,7 @@ pub async fn poise_framework(
                         }
 
                         if let Some(prefix_len) = check_prefixes(prefixes, &msg.content) {
-                            Ok(Some(msg.content.split_at(prefix_len)))
+                            Ok(Some(&msg.content[..prefix_len]))
                         } else {
                             tracing::trace!("Prefix not found");
                             Ok(None)

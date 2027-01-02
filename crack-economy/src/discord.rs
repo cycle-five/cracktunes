@@ -401,9 +401,9 @@ mod tests {
                 .body(body)
                 .expect("a valid response"),
         );
-        serenity::Error::Http(HttpError::UnsuccessfulRequest(
+        serenity::Error::Http(HttpError::UnsuccessfulRequest(Box::new(
             ErrorResponse::from_response(response, http::Method::PATCH).await,
-        ))
+        )))
     }
 
     /// What a [`ShopChangeLog`] was told, in order.

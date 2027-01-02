@@ -104,7 +104,7 @@ pub(super) async fn run(
         let present = gp_voice_players(&serenity_ctx.cache, guild, voice);
         let outcome = slot.with(|lobby| {
             let (action, values) = parts(&click);
-            let press = lobby.press(click.user.id, &present, action, &values);
+            let press = lobby.press(click.user().id, &present, action, &values);
             (press, lobby.clone())
         });
         let (card, private, done) = match outcome {

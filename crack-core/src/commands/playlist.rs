@@ -541,7 +541,7 @@ async fn autocomplete_list<'a>(
 ) -> CreateAutocompleteResponse<'a> {
     let mut names = Vec::new();
     if let Some(pool) = ctx.data().database_pool.as_ref() {
-        match Playlist::summaries(pool, ctx.interaction.user.id.get() as i64).await {
+        match Playlist::summaries(pool, ctx.interaction.user().id.get() as i64).await {
             Ok(lists) => names = matching(lists.into_iter().map(|list| list.name), partial),
             Err(err) => tracing::warn!("playlist autocomplete: {err}"),
         }
@@ -568,7 +568,7 @@ async fn autocomplete_song<'a>(
         });
     let mut offered = Vec::new();
     if let (Some(name), Some(pool)) = (name, ctx.data().database_pool.as_ref()) {
-        match Playlist::songs(pool, ctx.interaction.user.id.get() as i64, name).await {
+        match Playlist::songs(pool, ctx.interaction.user().id.get() as i64, name).await {
             Ok(Some((_, songs))) => offered = suggestions(&songs, partial),
             Ok(None) => {},
             Err(err) => tracing::warn!("playlist song autocomplete: {err}"),

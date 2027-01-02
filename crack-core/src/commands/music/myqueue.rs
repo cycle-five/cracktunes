@@ -488,7 +488,7 @@ async fn autocomplete_queue<'a>(
     partial: &'a str,
 ) -> CreateAutocompleteResponse<'a> {
     let data = ctx.data().music_data();
-    let user = ctx.interaction.user.id;
+    let user = ctx.interaction.user().id;
     let shelf = match data.slots.peek(user) {
         Some(shelf) => Some(shelf),
         None => mine::show(&data, user).await.ok(),

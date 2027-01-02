@@ -87,7 +87,7 @@ impl<'ctx> ContextExt<'ctx> for crate::Context<'ctx> {
     /// Get the user id from a context.
     fn get_user_id(self) -> serenity::UserId {
         match self {
-            poise::Context::Application(ctx) => ctx.interaction.user.id,
+            poise::Context::Application(ctx) => ctx.interaction.user().id,
             poise::Context::Prefix(ctx) => ctx.msg.author.id,
         }
     }
@@ -446,7 +446,7 @@ impl<'ctx> PoiseContextExt<'ctx> for crate::Context<'ctx> {
 
         // Does not access cache, but relies on above guild cache reference.
         let channel = guild
-            .channels
+            .viewable_channels
             .get(&self.channel_id().expect_channel())
             .try_unwrap()?;
 

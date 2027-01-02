@@ -8,11 +8,11 @@ use serde::Serialize;
 use serenity::{
     all::{
         ActionExecution, ApplicationId, CacheHttp, ClientStatus, CommandPermissions,
-        Context as SerenityContext, CurrentUser, GenericChannelId, Guild, GuildChannel, GuildId,
+        Context as SerenityContext, CurrentUser, GenericChannelId, Guild, GuildId,
         GuildScheduledEventUserAddEvent, GuildScheduledEventUserRemoveEvent, Integration,
-        IntegrationId, Interaction, InviteCreateEvent, InviteDeleteEvent, Member, Message,
-        MessageId, MessageUpdateEvent, Presence, Role, RoleId, ScheduledEvent, Sticker, StickerId,
-        UnavailableGuild,
+        IntegrationId, Interaction, InviteCreateEvent, InviteDeleteEvent, MaybeObfuscated, Member,
+        Message, MessageId, MessageUpdateEvent, Presence, Role, RoleId, ScheduledEvent, Sticker,
+        StickerId, UnavailableGuild,
     },
     model::guild::automod::AutoModRule,
     small_fixed_array::FixedString,
@@ -220,13 +220,12 @@ pub async fn log_invite_create(
 
 use extract_map::ExtractMap;
 /// Log Guild Stickers Update Event.
-pub async fn log_guild_stickers_update(
+pub async fn log_guild_stickers_update<S>(
     channel_id: GenericChannelId,
     guild_id: GuildId,
     http: &impl CacheHttp,
-    log_data: &&ExtractMap<StickerId, Sticker>,
+    log_data: &&ExtractMap<StickerId, Sticker, S>,
 ) -> Result<(), Error> {
-    let _stickers: &ExtractMap<StickerId, Sticker> = log_data;
     let title = format!("Guild Stickers Update for guild {}", guild_id);
     let description = serde_json::to_string_pretty(&log_data).unwrap_or_default();
     let avatar_url = "";
@@ -679,10 +678,10 @@ pub async fn log_channel_delete(
     channel_id: GenericChannelId,
     guild_id: GuildId,
     http: &impl CacheHttp,
-    log_data: &(&GuildChannel, &Option<VecDeque<Message>>),
+    log_data: &(&MaybeObfuscated, &Option<VecDeque<Message>>),
 ) -> Result<(), Error> {
     let &(guild_channel, messages) = log_data;
-    let del_channel_id = guild_channel.id;
+    let del_channel_id = guild_channel.id();
     let title = format!("Channel Deleted: {}", del_channel_id);
     let description = format!(
         "messages deleted: {}",

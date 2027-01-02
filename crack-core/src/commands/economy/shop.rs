@@ -1161,7 +1161,7 @@ async fn reveal_autocomplete<'a>(
     let choices: Vec<AutocompleteChoice<'a>> = reveal_choices(
         &ctx.data().economy_data(),
         guild,
-        ctx.interaction.user.id,
+        ctx.interaction.user().id,
         10,
     )
     .await

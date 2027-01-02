@@ -66,7 +66,7 @@ pub async fn clean_internal(ctx: Context<'_>) -> Result<(), Error> {
             )
             .await?;
         tracing::warn!("Deleting message {}", msg.id);
-        match msg.delete(ctx.http(), None).await {
+        match msg.delete(ctx.http()).await {
             Ok(()) => {
                 deleted += 1;
                 settled.push(sent_at);
@@ -77,7 +77,7 @@ pub async fn clean_internal(ctx: Context<'_>) -> Result<(), Error> {
     }
     forget_messages(&data.id_cache_map, cache_id, &settled);
 
-    status_msg.delete(ctx.http(), None).await?;
+    status_msg.delete(ctx.http()).await?;
     send_reply(&ctx, CrackedMessage::Clean(deleted), true).await?;
     Ok(())
 }
@@ -292,7 +292,7 @@ mod tests {
             .ratelimiter_disabled(true)
             .build();
         GenericChannelId::new(1)
-            .delete_message(&http, MessageId::new(2), None)
+            .delete_message(&http, MessageId::new(2))
             .await
             .expect_err("the stand-in refuses every delete")
     }

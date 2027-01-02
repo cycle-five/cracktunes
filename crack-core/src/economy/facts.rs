@@ -26,7 +26,7 @@ pub fn can_join(cache: &Cache, guild: GuildId, member: UserId, channel: ChannelI
     if !roles_resolvable(guild, &m.roles, |r| g.roles.contains_key(&r)) {
         return None;
     }
-    let ch = g.channels.get(&channel)?;
+    let ch = g.viewable_channels.get(&channel)?;
     let everyone = g.roles.get(&RoleId::new(guild.get()))?.permissions;
     let role_perms: HashMap<RoleId, Permissions> =
         g.roles.iter().map(|r| (r.id, r.permissions)).collect();

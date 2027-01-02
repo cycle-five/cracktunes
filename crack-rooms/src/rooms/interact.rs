@@ -162,7 +162,7 @@ pub async fn handle_press(
         http: &ctx.http,
         interaction: i,
     };
-    let presser = i.user.id;
+    let presser = i.user().id;
     let (Some(id), Some(guild)) = (ButtonId::parse(&i.data.custom_id), i.guild_id) else {
         tracing::warn!(
             "rooms: press with an unusable id {:?} from {presser}",
@@ -190,7 +190,7 @@ pub async fn handle_submit(data: &RoomsData, ctx: &serenity::all::Context, i: &M
         http: &ctx.http,
         interaction: i,
     };
-    let submitter = i.user.id;
+    let submitter = i.user().id;
     let (Some(id), Some(guild)) = (ModalId::parse(&i.data.custom_id), i.guild_id) else {
         tracing::warn!(
             "rooms: submit with an unusable id {:?} from {submitter}",

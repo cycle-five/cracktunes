@@ -20,7 +20,7 @@ use colored::Colorize;
 use crack_music::music::keeper::{self, CacheListeners, Keeper};
 use crack_types::discord::ToRef;
 // use dashmap;
-use poise::serenity_prelude::{self as serenity, Member, Mentionable};
+use poise::serenity_prelude::{self as serenity, GuildCreateGuild, Member, Mentionable};
 use serenity::CacheHttp;
 use serenity::{
     async_trait,
@@ -57,7 +57,10 @@ impl EventHandler for SerenityHandler {
             FullEvent::GuildDelete { .. } => {
                 crack_metrics::set_guilds(ctx.cache.guild_count());
             },
-            FullEvent::GuildCreate { guild, .. } => {
+            FullEvent::GuildCreate {
+                guild: GuildCreateGuild::Available(guild),
+                ..
+            } => {
                 crack_metrics::set_guild_info(guild.id.get(), &guild.name);
                 crack_metrics::set_guilds(ctx.cache.guild_count());
                 self.on_guild_create(ctx.clone(), guild.clone()).await;
@@ -193,7 +196,7 @@ impl EventHandler for SerenityHandler {
             },
             // A voice room deleted by hand drops its row and its timer.
             FullEvent::ChannelDelete { channel, .. } => {
-                crate::rooms::lifecycle::on_channel_delete(&self.data.rooms_data(), channel.id)
+                crate::rooms::lifecycle::on_channel_delete(&self.data.rooms_data(), channel.id())
                     .await;
             },
             FullEvent::CacheReady { guilds } => {

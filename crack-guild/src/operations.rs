@@ -637,7 +637,7 @@ impl GuildSettingsOperations for GuildData {
 /// Get all guilds the bot is in (that are cached).
 pub async fn get_guilds(ctx: Arc<SerenityContext>) -> Vec<GuildId> {
     ctx.http
-        .get_guilds(None, None)
+        .get_guilds(None, None, None, None)
         .await
         .unwrap()
         .into_iter()

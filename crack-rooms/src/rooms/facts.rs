@@ -129,14 +129,14 @@ pub async fn gather(
             // Voice channels only: rooms are voice channels, and a server
             // has a few hundred channels at most, unlike members.
             overwrites: g
-                .channels
+                .viewable_channels
                 .iter()
                 .filter(|c| c.base.kind == ChannelType::Voice)
                 .map(|c| {
                     let ows = c
                         .permission_overwrites
                         .iter()
-                        .filter_map(StoredOverwrite::of)
+                        .map(StoredOverwrite::from)
                         .collect();
                     (c.id, ows)
                 })

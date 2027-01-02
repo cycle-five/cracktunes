@@ -76,7 +76,7 @@ pub fn for_guild(cache: &Cache, data: &RoomsData, guild: GuildId) -> Option<Vec<
     let bot_guild = g.member_permissions(bot);
     let channel = data.modlog.settings(guild).channel;
     let bot_in_channel = channel
-        .and_then(|ch| g.channels.get(&ch))
+        .and_then(|ch| g.viewable_channels.get(&ch))
         .map(|ch| g.user_permissions_in(ch, bot));
     let suspended = data.modlog.is_suspended(guild, tokio::time::Instant::now());
     Some(preflight(bot_guild, bot_in_channel, channel, suspended))

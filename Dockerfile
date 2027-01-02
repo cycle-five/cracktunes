@@ -11,7 +11,7 @@
 # ALONE, then copies the source and compiles only our crates. The dependency
 # layer caches until Cargo.lock, a manifest's dependencies or the toolchain file
 # changes.
-FROM rust:1.98.0-alpine3.22 AS chef
+FROM rust:1.100.1-alpine3.22 AS chef
 
 # Install build dependencies
 # RUN apk add --no-cache build-base musl-dev openssl-dev openssl cmake
@@ -141,7 +141,7 @@ CMD ["/app/start.sh"]
 #
 # Pinned to ~0.8 to match the sqlx 0.8.2 that writes the _sqlx_migrations
 # ledger; a mismatched CLI can disagree with the library about that table.
-FROM rust:1.98.0-alpine3.22 AS sqlx-cli
+FROM rust:1.100.1-alpine3.22 AS sqlx-cli
 RUN apk add --no-cache build-base musl-dev cmake
 RUN cargo install sqlx-cli --version '~0.8' --no-default-features --features rustls,postgres
 

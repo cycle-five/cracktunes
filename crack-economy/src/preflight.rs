@@ -100,7 +100,7 @@ pub fn bot_perms(cache: &Cache, guild: GuildId, channels: &[ChannelId]) -> Optio
     let in_channel = channels
         .iter()
         .filter_map(|ch| {
-            g.channels
+            g.viewable_channels
                 .get(ch)
                 .map(|c| (*ch, g.user_permissions_in(c, bot)))
         })
