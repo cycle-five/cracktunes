@@ -10,6 +10,19 @@ checks both.
 
 ## Unreleased
 
+## v0.68.2 (2027-01-02)
+
+### Security
+
+- davey 0.4, which encrypts voice, fixes several security problems, its own and those of
+  openmls. A malformed message could crash or stall the bot, and someone in a call could
+  stay after being removed or pose as another member.
+
+### Changed
+
+- When someone joins or leaves a call, the bot sends with the new key once Discord says
+  that everyone has it, not at once.
+
 ## v0.68.1 (2027-01-02)
 
 ### Security
