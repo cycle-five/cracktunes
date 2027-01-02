@@ -15,6 +15,7 @@ const TEXT: GenericChannelId = GenericChannelId::new(20);
 const VOICE: ChannelId = ChannelId::new(10);
 const ANN: UserId = UserId::new(100);
 const BOB: UserId = UserId::new(101);
+const CAT: UserId = UserId::new(102);
 
 fn song(title: &str) -> Song {
     Song {
@@ -30,7 +31,11 @@ fn song(title: &str) -> Song {
 /// A chain Ann opened and Bob connected to.
 fn running() -> Data {
     let data = Data::default();
-    let mut chain = Chain::new(7, TEXT, None, Vec::new(), 120, 0);
+    let mut chain = Chain::new(7, TEXT, None, vec![ANN, BOB], 120, 0);
+    // Both ran out of time, so either may go.
+    for _ in 0..2 {
+        chain.advance(&[ANN, BOB], Passed::Missed, 0);
+    }
     chain.push(song("one"), ANN, None, IDEAS[0]);
     chain.push(song("two"), BOB, Some("both are numbers"), IDEAS[0]);
     data.connections_games.insert(G, chain);
@@ -45,6 +50,7 @@ fn who(user: UserId, voice: Option<ChannelId>) -> Presser<'static> {
         member: None,
         channel: TEXT,
         voice,
+        listeners: vec![ANN, BOB, CAT],
     }
 }
 
@@ -81,7 +87,7 @@ fn connections_is_registered_and_every_subcommand_runs_the_music_check() {
         .collect();
     assert_eq!(
         names,
-        ["start", "add", "show", "optout", "optin", "kick", "end"]
+        ["start", "add", "show", "join", "leave", "kick", "end"]
     );
     for sub in &command.subcommands {
         assert_eq!(sub.checks.len(), 1, "{}", sub.name);
@@ -145,6 +151,58 @@ async fn the_clock_waits_for_a_lookup_but_not_forever() {
         timed.wait(&data, G).await;
         assert_eq!(started.elapsed().as_secs(), secs);
     }
+}
+
+#[tokio::test]
+async fn only_someone_who_joined_may_add() {
+    let data = running();
+    let ops = pressed(&data, "connections:7:add", who(CAT, Some(VOICE))).await;
+    assert!(refusal(&ops).contains("/connections join"), "{ops:?}");
+    let ops = pressed(&data, "connections:7:join", who(CAT, Some(VOICE))).await;
+    assert_eq!(refusal(&ops), JOINED);
+    let ops = pressed(&data, "connections:7:add", who(CAT, Some(VOICE))).await;
+    assert!(matches!(&ops[..], [PressOp::Modal(_)]), "{ops:?}");
+}
+
+#[tokio::test]
+async fn a_turn_opens_when_the_last_song_starts() {
+    tokio::time::pause();
+    let data = playing(PlayMode::Linear);
+    let turn = || data.connections_games.get(&G).and_then(|c| Timed::of(&c));
+    // The first song plays at once, so Bob may go at once.
+    chained(&data, ANN, "one").await.unwrap();
+    assert_eq!(turn().unwrap().cued(&data, G).await, Some(None));
+    // The second has to wait for it, and so does Ann.
+    chained(&data, BOB, "two").await.unwrap();
+    let anns = turn().unwrap();
+    let hour = Duration::from_secs(3600);
+    let waited = tokio::time::timeout(hour, anns.cued(&data, G)).await;
+    assert!(waited.is_err(), "not while the first song plays");
+    let early = chained(&data, ANN, "three").await.unwrap_err();
+    assert!(
+        matches!(&early, Refusal::Rule(text) if text.contains("starts playing")),
+        "{early:?}"
+    );
+    assert_eq!(data.queue(G).len(), 2);
+
+    let guard = data
+        .lock_queue(G, PlaybackOwner::Free, Actor::button(ANN, ADD_COMMAND))
+        .await
+        .unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "stands in for the first song ending"
+    )]
+    crack_music::music::queue::remove_at(&guard, 0).await;
+    drop(guard);
+    let (channel, message) = anns.cued(&data, G).await.unwrap().unwrap();
+    assert_eq!(channel, TEXT);
+    let text = message.content.unwrap();
+    assert!(text.contains("<@100>, you’re up"), "{text}");
+    assert_eq!(anns.cued(&data, G).await, Some(None), "said once");
+    // A turn that ended leaves nothing to wait for.
+    chained(&data, ANN, "three").await.unwrap();
+    assert_eq!(anns.cued(&data, G).await, None);
 }
 
 /// Both queue songs, or read the queue to start from, so a game refuses them.

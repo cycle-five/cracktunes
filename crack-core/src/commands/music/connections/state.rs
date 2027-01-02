@@ -9,6 +9,7 @@ use serenity::all::{GenericChannelId, UserId};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
+use uuid::Uuid;
 
 /// Every Connections button and modal id starts with this.
 pub(crate) const CONNECTIONS_PREFIX: &str = "connections:";
@@ -114,9 +115,13 @@ pub(super) enum Passed {
 
 /// A running chain.
 ///
-/// Turns go round the people listening: the front of `players` is up. When
-/// everyone has run out of time in a row the turn is open, and the first song
-/// anyone adds starts the round again.
+/// Only people who joined play. Turns go round those of them who are listening:
+/// the front of `players` is up. When everyone has run out of time in a row the
+/// turn is open, and the first song any of them adds starts the round again.
+///
+/// 🔑 A turn opens when the song to connect to starts playing, not when it was
+/// queued: otherwise the game runs through its turns faster than the songs
+/// play, and asks people to connect to ones they have not heard.
 #[derive(Debug, Clone)]
 pub(crate) struct Chain {
     id: u64,
@@ -124,8 +129,9 @@ pub(crate) struct Chain {
     text: GenericChannelId,
     links: Vec<Link>,
     players: VecDeque<UserId>,
-    /// Sitting out by choice; `/connections optin` brings them back.
-    opted_out: HashSet<UserId>,
+    /// Everyone who joined and has not left the game. One who leaves the voice
+    /// channel loses their place in `players`, and gets one back on returning.
+    joined: HashSet<UserId>,
     /// Removed by a moderator, for the rest of the chain.
     kicked: HashSet<UserId>,
     /// Anyone may add the next song, and no clock runs.
@@ -135,7 +141,10 @@ pub(crate) struct Chain {
     /// Which turn this is, so a timer can tell its own from a later one.
     turn: u64,
     turn_secs: u16,
-    /// When this turn ends, in Unix seconds.
+    /// The last song's entry in the queue, until it starts playing. Nobody
+    /// may add a song while this is set, and no clock runs.
+    cue: Option<Uuid>,
+    /// When this turn ends, in Unix seconds. Means nothing while `cue` is set.
     ends_at: i64,
     /// The player's song is being looked up, so the clock waits.
     looking_up: bool,
@@ -167,12 +176,13 @@ impl Chain {
             text,
             links,
             open: players.is_empty(),
+            joined: players.iter().copied().collect(),
             players: players.into(),
-            opted_out: HashSet::new(),
             kicked: HashSet::new(),
             missed: 0,
             turn: 0,
             turn_secs,
+            cue: None,
             ends_at: now + i64::from(turn_secs),
             looking_up: false,
         }
@@ -202,13 +212,29 @@ impl Chain {
         }
     }
 
-    fn is_out(&self, user: UserId) -> bool {
-        self.opted_out.contains(&user) || self.kicked.contains(&user)
+    /// The queued song this turn waits to hear; `None` once it is open.
+    pub(super) fn cue(&self) -> Option<Uuid> {
+        self.cue
+    }
+
+    /// Keep the turn closed until `entry`, the last song, starts playing.
+    pub(super) fn wait_for(&mut self, entry: Uuid) {
+        self.cue = Some(entry);
+    }
+
+    /// The last song is playing, or never will: open this turn.
+    pub(super) fn begin(&mut self, now: i64) {
+        self.cue = None;
+        self.ends_at = now + i64::from(self.turn_secs);
+    }
+
+    fn is_in(&self, user: UserId) -> bool {
+        self.joined.contains(&user) && !self.kicked.contains(&user)
     }
 
     /// End this turn and start the next. `listeners` is who is in the voice
-    /// channel now: people who left lose their place, and newcomers join at
-    /// the back, ahead of whoever just went.
+    /// channel now: players who left it lose their place, and ones who came
+    /// back join at the back, ahead of whoever just went.
     pub(super) fn advance(&mut self, listeners: &[UserId], passed: Passed, now: i64) {
         let went = match passed {
             Passed::Added(user) => {
@@ -224,7 +250,7 @@ impl Chain {
         let playing: Vec<UserId> = listeners
             .iter()
             .copied()
-            .filter(|user| !self.is_out(*user))
+            .filter(|user| self.is_in(*user))
             .collect();
         self.players
             .retain(|user| playing.contains(user) && Some(*user) != went);
@@ -253,22 +279,8 @@ impl Chain {
         was_up
     }
 
-    /// Sit `user` out by their own choice. Whether the turn passed on.
-    pub(super) fn opt_out(
-        &mut self,
-        user: UserId,
-        listeners: &[UserId],
-        now: i64,
-    ) -> Result<bool, &'static str> {
-        if self.is_out(user) {
-            return Err("You’re already out of this game’s turns.");
-        }
-        self.opted_out.insert(user);
-        Ok(self.take_out(user, listeners, now))
-    }
-
-    /// Bring `user` back, last in line. Whether that made it their turn.
-    pub(super) fn opt_in(
+    /// Let `user` in, last in line. Whether that made it their turn.
+    pub(super) fn join(
         &mut self,
         user: UserId,
         listeners: &[UserId],
@@ -277,18 +289,43 @@ impl Chain {
         if self.kicked.contains(&user) {
             return Err(KICKED);
         }
-        if !self.opted_out.remove(&user) {
+        if !self.joined.insert(user) {
             return Err("You’re already in. Your turn will come round.");
         }
-        if self.players.is_empty() {
+        // Someone playing alone is up again right after their own song, so the
+        // first to join them goes ahead.
+        let alone = self.players.len() == 1
+            && self.up() == self.links.last().and_then(|link| link.by)
+            && !self.looking_up;
+        if self.players.is_empty() || alone {
             self.missed = 0;
-            self.advance(listeners, Passed::Out, now);
-            return Ok(self.up().is_some());
-        }
-        if listeners.contains(&user) {
+            let was_up = self.players.pop_front();
             self.players.push_back(user);
+            self.players.extend(was_up);
+            self.advance(listeners, Passed::Out, now);
+            return Ok(self.up() == Some(user));
         }
+        self.players.push_back(user);
         Ok(false)
+    }
+
+    /// Take `user` out by their own choice. Whether the turn passed on.
+    pub(super) fn leave(
+        &mut self,
+        user: UserId,
+        listeners: &[UserId],
+        now: i64,
+    ) -> Result<bool, &'static str> {
+        if !self.is_in(user) {
+            return Err("You’re not in this game.");
+        }
+        self.joined.remove(&user);
+        Ok(self.take_out(user, listeners, now))
+    }
+
+    /// How many people are taking turns.
+    pub(super) fn playing(&self) -> usize {
+        self.players.len()
     }
 
     /// Remove `user` for the rest of the chain. Whether the turn passed on.
@@ -304,21 +341,31 @@ impl Chain {
         Ok(self.take_out(user, listeners, now))
     }
 
-    /// Who is up, as the text over a card: text pings them, a card does not.
+    /// Who is up, as the text over a card: text can ping them, a card cannot.
     fn turn_text(&self) -> String {
         match self.up() {
+            Some(user) if self.cue.is_some() => format!(
+                "<@{user}> is next. Their turn opens when **{}** starts playing.",
+                self.last_title()
+            ),
             Some(user) => format!(
                 "<@{user}>, you’re up! Your turn ends <t:{}:R>.",
                 self.ends_at
             ),
-            None => "Anyone can add the next song.".to_owned(),
+            None if self.players.is_empty() => "Nobody is playing. Join to go next.".to_owned(),
+            None => "Any player can add the next song.".to_owned(),
         }
     }
 
-    /// `card` under the turn text, pinging whoever is up.
+    /// `card` under the turn text. Whoever is up is pinged once a turn, as
+    /// it opens.
     pub(super) fn with_turn(&self, card: Card, rows: Vec<Row>) -> Rendered {
         Rendered {
-            mentions: Mentions::Users,
+            mentions: if self.cue.is_some() {
+                Mentions::None
+            } else {
+                Mentions::Users
+            },
             ..Rendered::card(card)
                 .with_content(self.turn_text())
                 .with_rows(rows)
@@ -338,7 +385,10 @@ impl Chain {
             colour: Some(colour::BLURPLE),
             ..Card::default()
         };
-        self.with_turn(card, vec![Row::Buttons(vec![self.add_button()])])
+        self.with_turn(
+            card,
+            vec![Row::Buttons(vec![self.add_button(), self.join_button()])],
+        )
     }
 
     pub(super) fn id(&self) -> u64 {
@@ -361,7 +411,7 @@ impl Chain {
         self.links.last().map(|link| &link.song)
     }
 
-    fn last_title(&self) -> String {
+    pub(super) fn last_title(&self) -> String {
         self.last_song()
             .map(|song| song.label.title_text(TITLE_MAX))
             .unwrap_or_default()
@@ -402,12 +452,18 @@ impl Chain {
         if self.kicked.contains(&user) {
             return Err(KICKED.into());
         }
-        if self.opted_out.contains(&user) {
-            return Err("You’re sitting this game out. Use `/connections optin` to rejoin.".into());
+        if !self.joined.contains(&user) {
+            return Err(
+                "You’re not in this game yet. Press Join or use `/connections join` first.".into(),
+            );
         }
         match self.up() {
             Some(up) if up != user => Err(format!(
                 "It’s <@{up}>’s turn. You can add a song when yours comes round."
+            )),
+            _ if self.cue.is_some() => Err(format!(
+                "Not yet. The next turn opens when **{}** starts playing.",
+                self.last_title()
             )),
             _ => Ok(()),
         }
@@ -488,15 +544,18 @@ impl Chain {
             title: Some("🔗 Connections".into()),
             description: Some(format!(
                 "{next}\n\nEach song connects to the one before it, in any way you can explain. \
-                 Turns go round the voice channel, {} seconds each. \
-                 Rather just listen? Use `/connections optout`.",
+                 Press **Join** to play. Players take turns, and yours lasts {} seconds from \
+                 when the last song starts playing.",
                 self.turn_secs
             )),
             footer: Some(idea_footer(idea)),
             colour: Some(colour::BLURPLE),
             ..Card::default()
         };
-        (card, vec![Row::Buttons(vec![self.add_button()])])
+        (
+            card,
+            vec![Row::Buttons(vec![self.add_button(), self.join_button()])],
+        )
     }
 
     /// The message for link `number`, with its votes as they are now.
@@ -516,7 +575,7 @@ impl Chain {
         if let Some(by) = link.by {
             let _ = write!(text, "\nAdded by <@{by}>");
         }
-        let mut buttons = vec![self.add_button()];
+        let mut buttons = vec![self.add_button(), self.join_button()];
         if link.connection.is_some() {
             buttons.push(self.vote_button(link, number, Vote::Solid));
             buttons.push(self.vote_button(link, number, Vote::Stretch));
@@ -545,7 +604,10 @@ impl Chain {
             colour: Some(colour::BLURPLE),
             ..Card::default()
         };
-        (card, vec![Row::Buttons(vec![self.add_button()])])
+        (
+            card,
+            vec![Row::Buttons(vec![self.add_button(), self.join_button()])],
+        )
     }
 
     /// The finished chain: every link that fits, the strongest one, and who
@@ -655,6 +717,16 @@ impl Chain {
         }
     }
 
+    fn join_button(&self) -> Button {
+        Button {
+            id: Press::Join.id(self.id),
+            label: Some("Join".into()),
+            emoji: Some("👋".into()),
+            style: ButtonStyle::Secondary,
+            disabled: false,
+        }
+    }
+
     fn vote_button(&self, link: &Link, number: usize, vote: Vote) -> Button {
         let (name, emoji) = match vote {
             Vote::Solid => ("Solid", "🔗"),
@@ -696,6 +768,7 @@ fn votes_text(n: usize) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Press {
     Add,
+    Join,
     Vote(usize, Vote),
 }
 
@@ -703,6 +776,7 @@ impl Press {
     pub(super) fn id(self, chain: u64) -> String {
         match self {
             Self::Add => format!("{CONNECTIONS_PREFIX}{chain}:add"),
+            Self::Join => format!("{CONNECTIONS_PREFIX}{chain}:join"),
             Self::Vote(number, Vote::Solid) => {
                 format!("{CONNECTIONS_PREFIX}{chain}:solid:{number}")
             },
@@ -717,6 +791,7 @@ impl Press {
         let (chain, rest) = id.strip_prefix(CONNECTIONS_PREFIX)?.split_once(':')?;
         let press = match rest.split_once(':') {
             None if rest == "add" => Self::Add,
+            None if rest == "join" => Self::Join,
             Some(("solid", number)) => Self::Vote(number.parse().ok()?, Vote::Solid),
             Some(("stretch", number)) => Self::Vote(number.parse().ok()?, Vote::Stretch),
             _ => return None,
@@ -767,9 +842,12 @@ mod tests {
         Chain::new(7, GenericChannelId::new(9), None, players.to_vec(), 120, 0)
     }
 
-    /// Nobody's turn, so anyone may add.
+    /// All three play and the turn is open, so any of them may add.
     fn empty() -> Chain {
-        with_players(&[])
+        Chain {
+            open: true,
+            ..with_players(&[ANN, BOB, CAT])
+        }
     }
 
     /// Ann opened, Bob connected.
@@ -794,12 +872,12 @@ mod tests {
     }
 
     #[test]
-    fn a_queued_song_can_open_the_chain_and_anyone_may_follow_it() {
+    fn a_queued_song_can_open_the_chain() {
         let chain = Chain::new(
             7,
             GenericChannelId::new(9),
             Some(numbered(1)),
-            Vec::new(),
+            vec![ANN],
             120,
             0,
         );
@@ -844,39 +922,89 @@ mod tests {
     }
 
     #[test]
-    fn people_who_leave_lose_their_place_and_newcomers_get_one() {
+    fn a_player_who_leaves_voice_gets_a_place_back_and_a_listener_gets_none() {
         let mut chain = with_players(&[ANN, BOB]);
         chain.advance(&[ANN, CAT], Passed::Added(ANN), 0);
-        assert_eq!(chain.players, [CAT, ANN]);
+        assert_eq!(chain.players, [ANN], "Cat never joined");
+        assert!(chain.check_turn(CAT).unwrap_err().contains("join"));
+        chain.advance(&[ANN, BOB, CAT], Passed::Added(ANN), 0);
+        assert_eq!(chain.players, [BOB, ANN]);
         chain.advance(&[], Passed::Out, 0);
         assert_eq!(chain.up(), None);
     }
 
     #[test]
-    fn opting_out_passes_your_turn_on_and_opting_in_puts_you_last() {
+    fn leaving_passes_your_turn_on_and_joining_puts_you_last() {
         let all = [ANN, BOB, CAT];
         let mut chain = with_players(&all);
-        let passed = chain.opt_out(CAT, &all, 0).unwrap();
+        let passed = chain.leave(CAT, &all, 0).unwrap();
         assert!(!passed, "it was not their turn");
         assert_eq!(chain.up(), Some(ANN));
-        assert!(chain.opt_out(ANN, &all, 0).unwrap());
+        assert!(chain.leave(ANN, &all, 0).unwrap());
         assert_eq!(chain.up(), Some(BOB));
-        assert!(chain.opt_out(ANN, &all, 0).is_err());
-        assert!(chain.check_turn(ANN).unwrap_err().contains("optin"));
+        assert!(chain.leave(ANN, &all, 0).is_err());
         chain.advance(&all, Passed::Added(BOB), 0);
         assert_eq!(chain.players, [BOB], "still out next time round");
-        assert!(!chain.opt_in(ANN, &all, 0).unwrap());
-        assert!(chain.opt_in(ANN, &all, 0).is_err());
+        assert!(!chain.join(ANN, &all, 0).unwrap());
+        assert!(chain.join(ANN, &all, 0).is_err());
         assert_eq!(chain.players, [BOB, ANN]);
     }
 
     #[test]
-    fn the_first_to_opt_back_in_is_up() {
+    fn the_first_to_join_an_empty_game_is_up() {
         let mut chain = with_players(&[ANN]);
-        assert!(chain.opt_out(ANN, &[ANN], 0).unwrap());
+        assert!(chain.leave(ANN, &[ANN], 0).unwrap());
         assert_eq!(chain.up(), None);
-        assert!(chain.opt_in(ANN, &[ANN], 0).unwrap());
-        assert_eq!(chain.up(), Some(ANN));
+        assert!(chain.turn_text().contains("Join"));
+        assert!(chain.join(BOB, &[ANN, BOB], 0).unwrap());
+        assert_eq!(chain.up(), Some(BOB));
+    }
+
+    #[test]
+    fn whoever_joins_someone_playing_alone_goes_before_their_second_song() {
+        let all = [ANN, BOB];
+        let mut chain = with_players(&[ANN]);
+        assert!(
+            !chain.clone().join(BOB, &all, 0).unwrap(),
+            "Ann has yet to go"
+        );
+        chain.push(numbered(1), ANN, None, IDEAS[0]);
+        chain.advance(&all, Passed::Added(ANN), 0);
+        let mut busy = chain.clone();
+        let looking_up = true;
+        busy.hold(ANN, looking_up);
+        assert!(
+            !busy.join(BOB, &all, 0).unwrap(),
+            "Ann's next is on its way"
+        );
+        assert!(chain.join(BOB, &all, 0).unwrap());
+        assert_eq!(chain.players, [BOB, ANN]);
+    }
+
+    #[test]
+    fn a_turn_is_closed_and_pings_nobody_until_the_last_song_plays() {
+        let all = [ANN, BOB];
+        let mut chain = with_players(&all);
+        chain.push(numbered(1), ANN, None, IDEAS[0]);
+        chain.advance(&all, Passed::Added(ANN), 0);
+        chain.wait_for(Uuid::from_u128(1));
+        let out = chain.turn_message("", IDEAS[0]);
+        assert_eq!(out.mentions, Mentions::None);
+        let text = out.content.unwrap();
+        assert!(
+            text.contains("**Song 1**") && !text.contains("<t:"),
+            "{text}"
+        );
+        assert!(chain.check_turn(BOB).unwrap_err().contains("**Song 1**"));
+        // Whoever is next after them waits for the same song.
+        let mut left = chain.clone();
+        assert!(left.leave(BOB, &all, 5).unwrap());
+        assert_eq!((left.up(), left.cue()), (Some(ANN), chain.cue()));
+        chain.begin(300);
+        assert_eq!(chain.check_turn(BOB), Ok(()));
+        let out = chain.turn_message("", IDEAS[0]);
+        assert_eq!(out.mentions, Mentions::Users);
+        assert!(out.content.unwrap().contains("<t:420:R>"));
     }
 
     #[test]
@@ -888,7 +1016,7 @@ mod tests {
         assert!(chain.kick(ANN, &all, 0).unwrap());
         assert_eq!(chain.up(), Some(BOB));
         assert!(chain.kick(ANN, &all, 0).is_err());
-        assert_eq!(chain.opt_in(ANN, &all, 0), Err(KICKED));
+        assert_eq!(chain.join(ANN, &all, 0), Err(KICKED));
         assert_eq!(chain.vote(2, ANN, Vote::Solid), Err(KICKED));
         assert!(chain.check_turn(ANN).is_err());
     }
@@ -991,10 +1119,10 @@ mod tests {
             panic!("buttons");
         };
         let labels: Vec<_> = buttons.iter().filter_map(|b| b.label.as_deref()).collect();
-        assert_eq!(labels, ["Add a song", "Solid · 1", "Stretch"]);
+        assert_eq!(labels, ["Add a song", "Join", "Solid · 1", "Stretch"]);
         // The opener connects to nothing, so there is nothing to vote on.
         let (_, rows) = chain.link_card(1).unwrap();
-        assert!(matches!(&rows[0], Row::Buttons(b) if b.len() == 1));
+        assert!(matches!(&rows[0], Row::Buttons(b) if b.len() == 2));
         assert!(chain.link_card(3).is_none());
         assert!(chain.link_card(0).is_none());
     }
@@ -1044,6 +1172,7 @@ mod tests {
     fn button_and_modal_ids_read_back_and_are_not_confused() {
         for press in [
             Press::Add,
+            Press::Join,
             Press::Vote(3, Vote::Solid),
             Press::Vote(12, Vote::Stretch),
         ] {

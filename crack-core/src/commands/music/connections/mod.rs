@@ -45,6 +45,7 @@ use serenity::all::{
     LabelComponent, Member, ModalComponent, ModalInteraction, User, UserId,
 };
 use std::{sync::Arc, time::Duration};
+use uuid::Uuid;
 
 /// The modal's fields.
 const SONG_FIELD: &str = "song";
@@ -59,8 +60,12 @@ const ADD_COMMAND: &str = "connections add";
 const TURN_SECS: u16 = 120;
 /// How much longer a turn may last while its song is being looked up.
 const LOOKUP_GRACE_SECS: u64 = 60;
+/// How often a waiting turn looks whether the last song has started.
+const CUE_POLL: Duration = Duration::from_secs(1);
 
 const NO_GAME: &str = "There’s no Connections game running. Start one with `/connections start`.";
+const JOINED: &str =
+    "You’re in. Your turn will come round. Use `/connections leave` to stop playing.";
 const GAME_ENDED: &str =
     "That Connections game has ended. Start a new one with `/connections start`.";
 
@@ -73,8 +78,8 @@ const GAME_ENDED: &str =
         "connections_start",
         "connections_add",
         "connections_show",
-        "connections_optout",
-        "connections_optin",
+        "connections_join",
+        "connections_leave",
         "connections_kick",
         "connections_end"
     ),
@@ -84,11 +89,11 @@ pub(crate) async fn connections(_: Context<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-/// Start a game of Connections. It picks up from the last song in the queue, if there is one.
+/// Start a game of Connections, for whoever joins. It picks up from the last song in the queue.
 #[poise::command(slash_command, guild_only, rename = "start", check = "cmd_check_music")]
 async fn connections_start(
     ctx: Context<'_>,
-    #[description = "Seconds each person gets before they are skipped (default 120)"]
+    #[description = "Seconds each player gets once the last song starts playing (default 120)"]
     #[min = 30]
     #[max = 600]
     turn_time: Option<u16>,
@@ -104,23 +109,22 @@ async fn connections_start(
     let voice = voice_or_join_author(ctx).await?.channel().await;
     require_same_voice(voice, voice_of(ctx.cache(), guild, ctx.author().id))?;
 
-    let opener = data.queue(guild).entries().last().and_then(queued_song);
-    // Whoever starts it goes first.
-    let host = ctx.author().id;
-    let mut players = vec![host];
-    players.extend(
-        listeners(ctx.cache(), guild, voice)
-            .into_iter()
-            .filter(|user| *user != host),
-    );
-    let chain = Chain::new(
+    let queued = data.queue(guild).entries();
+    let opener = queued.last().and_then(queued_song);
+    // Everyone else joins by choice, so whoever starts it goes first.
+    let mut chain = Chain::new(
         ctx.id(),
         ctx.channel_id(),
         opener,
-        players,
+        vec![ctx.author().id],
         turn_time.unwrap_or(TURN_SECS),
         now(),
     );
+    if let Some(last) = queued.last().filter(|_| chain.last_song().is_some()) {
+        if !is_heard(&data, guild, last.id) {
+            chain.wait_for(last.id);
+        }
+    }
     let (card, rows) = chain.start_card(idea());
     let out = chain.with_turn(card, rows);
     match data.connections_games.entry(guild) {
@@ -203,35 +207,37 @@ async fn connections_show(ctx: Context<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-/// Sit out the game's turns. You can still vote, and rejoin with /connections optin.
-#[poise::command(
-    slash_command,
-    guild_only,
-    rename = "optout",
-    check = "cmd_check_music"
-)]
-async fn connections_optout(ctx: Context<'_>) -> Result<(), Error> {
+/// Join the game and take turns adding songs.
+#[poise::command(slash_command, guild_only, rename = "join", check = "cmd_check_music")]
+async fn connections_join(ctx: Context<'_>) -> Result<(), Error> {
+    let guild = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
+    let data = ctx.data();
     let user = ctx.author().id;
-    change_players(
-        ctx,
-        "You’re out of the turns. Use `/connections optin` to rejoin.",
-        &format!("<@{user}> is sitting out."),
-        |chain, listeners| chain.opt_out(user, listeners, now()),
-    )
-    .await
+    if data.connections_games.contains_key(&guild) {
+        let voice = data.voices.of(guild).channel().await;
+        require_same_voice(voice, voice_of(ctx.cache(), guild, user))?;
+    }
+    let joined = change_players(ctx, JOINED, |chain, listeners| {
+        chain.join(user, listeners, now())
+    })
+    .await?;
+    if let Some(is_up) = joined {
+        announce_joined(&data, ctx.serenity_context(), guild, user, is_up).await;
+    }
+    Ok(())
 }
 
-/// Rejoin the game's turns after opting out.
-#[poise::command(slash_command, guild_only, rename = "optin", check = "cmd_check_music")]
-async fn connections_optin(ctx: Context<'_>) -> Result<(), Error> {
+/// Stop taking turns. You can still vote, and rejoin with /connections join.
+#[poise::command(slash_command, guild_only, rename = "leave", check = "cmd_check_music")]
+async fn connections_leave(ctx: Context<'_>) -> Result<(), Error> {
     let user = ctx.author().id;
-    change_players(
+    let left = change_players(
         ctx,
-        "You’re back in. Your turn will come round.",
-        &format!("<@{user}> is back in."),
-        |chain, listeners| chain.opt_in(user, listeners, now()),
+        "You’re out of the game. Use `/connections join` to rejoin.",
+        |chain, listeners| chain.leave(user, listeners, now()),
     )
-    .await
+    .await?;
+    announce_if_passed(ctx, left, &format!("<@{user}> left the game.")).await
 }
 
 /// Remove someone from this Connections game (needs Manage Server).
@@ -247,23 +253,27 @@ async fn connections_kick(
     #[description = "Who to remove. They can't rejoin until the next game"] user: User,
 ) -> Result<(), Error> {
     let user = user.id;
-    change_players(
+    let kicked = change_players(
         ctx,
         &format!("Removed <@{user}> from this game. Their songs stay."),
-        &format!("<@{user}> was removed from the game."),
         |chain, listeners| chain.kick(user, listeners, now()),
+    )
+    .await?;
+    announce_if_passed(
+        ctx,
+        kicked,
+        &format!("<@{user}> was removed from the game."),
     )
     .await
 }
 
 /// Apply `change` to the running chain and answer privately with `done`, or
-/// with why not. If the turn moved, say so to everyone, starting with `why`.
+/// with why not. Whether the turn moved; `None` if the change was refused.
 async fn change_players(
     ctx: Context<'_>,
     done: &str,
-    why: &str,
     change: impl FnOnce(&mut Chain, &[UserId]) -> Result<bool, &'static str>,
-) -> Result<(), Error> {
+) -> Result<Option<bool>, Error> {
     let guild = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
     let data = ctx.data();
     let voice = data.voices.of(guild).channel().await;
@@ -276,13 +286,48 @@ async fn change_players(
         Ok(_) => done,
         Err(refusal) => refusal,
     };
-    let answered = courier::reply_rendered(ctx, Rendered::text(text), true).await;
-    // The turn is announced even if that answer was lost.
-    if changed == Ok(true) {
-        announce_turn(&data, ctx.serenity_context(), guild, why).await;
+    // The change stands even if its answer is lost, and a moved turn needs its
+    // timer, so this is not returned.
+    if let Err(error) = courier::reply_rendered(ctx, Rendered::text(text), true).await {
+        tracing::warn!(%guild, "answering a Connections command failed: {error}");
     }
-    answered?;
+    Ok(changed.ok())
+}
+
+/// If the turn `passed` on, tell everyone, starting with `why`.
+async fn announce_if_passed(
+    ctx: Context<'_>,
+    passed: Option<bool>,
+    why: &str,
+) -> Result<(), Error> {
+    if passed == Some(true) {
+        let guild = ctx.guild_id().ok_or(CrackedError::NoGuildId)?;
+        announce_turn(&ctx.data(), ctx.serenity_context(), guild, why).await;
+    }
     Ok(())
+}
+
+/// Tell everyone `user` joined, and that it is their turn if it is.
+async fn announce_joined(
+    data: &Data,
+    ctx: &SerenityContext,
+    guild: GuildId,
+    user: UserId,
+    is_up: bool,
+) {
+    let Some((channel, playing)) = data
+        .connections_games
+        .get(&guild)
+        .map(|chain| (chain.text(), chain.playing()))
+    else {
+        return;
+    };
+    let text = format!("👋 <@{user}> joined Connections. Players: {playing}.");
+    if is_up {
+        announce_turn(data, ctx, guild, &text).await;
+    } else {
+        courier::post_to_channel(&DiscordTransport::of(ctx), channel, Rendered::text(text)).await;
+    }
 }
 
 /// `user`'s voice state changed: pass their turn on if they left.
@@ -340,6 +385,12 @@ fn start_timer(data: &Data, ctx: &SerenityContext, guild: GuildId) {
     let transport = DiscordTransport::of(ctx);
     tokio::spawn(async move {
         loop {
+            let Some(cued) = timed.cued(&data, guild).await else {
+                return;
+            };
+            if let Some((channel, message)) = cued {
+                courier::post_to_channel(&transport, channel, message).await;
+            }
             timed.wait(&data, guild).await;
             let voice = data.voices.of(guild).channel().await;
             let listeners = listeners(&transport.cache, guild, voice);
@@ -383,6 +434,35 @@ impl Timed {
 
     fn is_on(self, chain: &Chain) -> bool {
         Self::of(chain) == Some(self)
+    }
+
+    /// Wait until the song to connect to is heard, then open the turn and
+    /// give the message that says so; no message if it was open already. `None` if the turn ended first.
+    async fn cued(
+        self,
+        data: &Data,
+        guild: GuildId,
+    ) -> Option<Option<(GenericChannelId, Rendered)>> {
+        loop {
+            let cue = data
+                .connections_games
+                .get(&guild)
+                .filter(|chain| self.is_on(chain))
+                .map(|chain| chain.cue())?;
+            let Some(entry) = cue else {
+                return Some(None);
+            };
+            if is_heard(data, guild, entry) {
+                let mut chain = data
+                    .connections_games
+                    .get_mut(&guild)
+                    .filter(|chain| self.is_on(chain))?;
+                chain.begin(now());
+                let why = format!("▶️ Time to follow **{}**.", chain.last_title());
+                return Some(Some((chain.text(), chain.turn_message(&why, idea()))));
+            }
+            tokio::time::sleep(CUE_POLL).await;
+        }
     }
 
     /// Sleep until the turn is over: its time, and then a little more while
@@ -586,6 +666,7 @@ async fn chain_song(
     let mode = effective_play_mode(data, guild).await;
     let idle = data.queue(guild).is_empty();
     let track = build_track(resolved, &data.http_client)?;
+    let entry = track.id();
     let song = resolved_song(resolved);
     let mut refused = None;
     // 🔑 Every add holds the lease from its last check to its push, so two
@@ -617,6 +698,11 @@ async fn chain_song(
                 .and_then(|mut chain| {
                     let number = chain.push(song, user, connection, idea());
                     chain.advance(&listeners, Passed::Added(user), now());
+                    if is_heard(data, guild, entry) {
+                        chain.begin(now());
+                    } else {
+                        chain.wait_for(entry);
+                    }
                     let (card, rows) = chain.link_card(number)?;
                     Some((number, chain.with_turn(card, rows)))
                 });
@@ -662,6 +748,16 @@ fn checked(
         Some(chain) => check(&chain),
         None => Err(GAME_ENDED.to_owned()),
     }
+}
+
+/// Whether the queued song `entry` is playing, or has left the queue: played,
+/// skipped or removed. Either way there is nothing more to wait for.
+fn is_heard(data: &Data, guild: GuildId, entry: Uuid) -> bool {
+    data.queue(guild)
+        .entries()
+        .iter()
+        .position(|queued| queued.id == entry)
+        .is_none_or(|at| at == 0)
 }
 
 /// The voice channel `user` is in.
@@ -765,6 +861,8 @@ struct Presser<'a> {
     member: Option<&'a Member>,
     channel: GenericChannelId,
     voice: Option<ChannelId>,
+    /// Who is in the bot's voice channel.
+    listeners: Vec<UserId>,
 }
 
 pub(crate) async fn handle_button(
@@ -776,45 +874,66 @@ pub(crate) async fn handle_button(
         http: &ctx.http,
         interaction: button,
     };
+    let bot_voice = match button.guild_id {
+        Some(guild) => data.voices.of(guild).channel().await,
+        None => None,
+    };
+    let user = button.user().id;
     let who = Presser {
         guild: button.guild_id,
-        user: button.user().id,
+        user,
         is_bot: button.user().bot(),
         member: button.member(),
         channel: button.channel_id,
         voice: button
             .guild_id
-            .and_then(|guild| voice_of(&ctx.cache, guild, button.user().id)),
+            .and_then(|guild| voice_of(&ctx.cache, guild, user)),
+        listeners: button
+            .guild_id
+            .map(|guild| listeners(&ctx.cache, guild, bot_voice))
+            .unwrap_or_default(),
     };
-    let bot_voice = match button.guild_id {
-        Some(guild) => data.voices.of(guild).channel().await,
-        None => None,
-    };
-    answer_button(data, &press, &button.data.custom_id, who, bot_voice).await
+    let joined = answer_button(data, &press, &button.data.custom_id, who, bot_voice).await;
+    if let (Some(guild), Some(is_up)) = (button.guild_id, joined?) {
+        announce_joined(data, ctx, guild, user, is_up).await;
+    }
+    Ok(())
 }
 
-/// [`handle_button`] without Discord.
+/// [`handle_button`] without Discord. If it let someone join, whether that
+/// made it their turn.
 async fn answer_button(
     data: &Data,
     press: &dyn Press,
     custom_id: &str,
     who: Presser<'_>,
     bot_voice: Option<ChannelId>,
-) -> Result<(), Error> {
+) -> Result<Option<bool>, Error> {
     let answer = match press_answer(data, custom_id, who, bot_voice).await {
         Ok(answer) => answer,
-        Err(refusal) => return Ok(press.respond(refusal.rendered(), true).await?),
+        Err(refusal) => {
+            press.respond(refusal.rendered(), true).await?;
+            return Ok(None);
+        },
     };
     match answer {
         Answer::Modal(modal) => press.open_modal(*modal).await?,
         Answer::Redraw(card) => press.update(card).await?,
+        Answer::Joined { is_up } => {
+            // They are in even if this is lost, and a moved turn needs its timer.
+            if let Err(error) = press.respond(Rendered::text(JOINED), true).await {
+                tracing::warn!("answering a Connections join failed: {error}");
+            }
+            return Ok(Some(is_up));
+        },
     }
-    Ok(())
+    Ok(None)
 }
 
 enum Answer {
     Modal(Box<CreateModal<'static>>),
     Redraw(Rendered),
+    Joined { is_up: bool },
 }
 
 async fn press_answer(
@@ -848,6 +967,10 @@ async fn press_answer(
             chain.check_turn(who.user)?;
             Ok(Answer::Modal(Box::new(add_modal(&chain))))
         },
+        GamePress::Join => chain
+            .join(who.user, &who.listeners, now())
+            .map(|is_up| Answer::Joined { is_up })
+            .map_err(|text| Refusal::Rule(text.to_owned())),
         GamePress::Vote(number, vote) => {
             chain
                 .vote(number, who.user, vote)

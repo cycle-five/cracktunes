@@ -10,6 +10,18 @@ checks both.
 
 ## Unreleased
 
+### Changed
+
+- Connections is opt-in. Only people who press Join or use `/connections join` take
+  turns, where everyone in the voice channel used to. `/connections leave` stops;
+  it and `join` replace `optout` and `optin`.
+
+### Fixed
+
+- Connections no longer runs ahead of the music. A turn opens when the song to
+  connect to starts playing, and its time limit counts from then, so songs do not
+  pile up before anyone has heard the last one.
+
 ## v0.68.1 (2027-01-02)
 
 ### Security
