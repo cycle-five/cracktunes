@@ -2,10 +2,12 @@ use crate::music::from_ctx::{OpCxFromCtx, ReplyThenSettle};
 use crate::{
     commands::cmd_check_music,
     errors::{verify, CrackedError},
+    guild::operations::GuildSettingsOperations,
     messaging::courier,
     messaging::message::CrackedMessage,
     messaging::messages::{FAIL_MINUTES_PARSING, FAIL_NO_TRACK_PLAYING, FAIL_SECONDS_PARSING},
     music::ops::{self, OpCx, OpRefused},
+    poise_ext::PoiseContextExt,
     Context, Error,
 };
 use std::{borrow::Cow, time::Duration};
@@ -39,6 +41,18 @@ pub async fn seek_internal(ctx: Context<'_>, seek_time: String) -> Result<(), Er
     let timestamp = minutes * 60 + seconds;
 
     let cx = OpCx::from_ctx(&ctx)?;
+    // Going back in a stream opens it again, which takes longer than the three
+    // seconds Discord waits for an answer. A reply's visibility is fixed when it
+    // is deferred, so that is decided here.
+    let private = crate::messaging::status::reply_privately(
+        ctx.data().get_ephemeral_replies(cx.guild_id).await,
+        ctx.is_prefix(),
+    );
+    if private {
+        ctx.defer_ephemeral().await?;
+    } else {
+        ctx.defer().await?;
+    }
     let msg = match ops::seek(&cx, Duration::from_secs(timestamp)).await {
         Ok(done) => {
             let msg = CrackedMessage::Seek {

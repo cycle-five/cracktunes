@@ -38,9 +38,8 @@ crack-test-macros = { path = "../crack-test-macros" }
 crack-test-db = { path = "../crack-test-db" }
 # Builds a Discord error response for the 50013/10003 mapping tests.
 http = "1"
-# The reqwest serenity itself uses (the workspace one is 0.12); its error
-# responses can only be built from one of its `Response`s.
-reqwest13 = { package = "reqwest", version = "0.13", default-features = false }
+# serenity's error responses can only be built from a `Response`.
+reqwest = { workspace = true }
 # `#[tokio::test(start_paused = true)]` and `tokio::time::advance`.
 tokio = { workspace = true, features = ["test-util"] }
 

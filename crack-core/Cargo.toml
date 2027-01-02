@@ -73,7 +73,7 @@ futures = "0.3"
 urlencoding = "2.1"
 extract_map = "0.3"
 
-crack-osint = { git = "https://github.com/cycle-five/crack-osint", tag = "v0.1.0", optional = true, features = ["checkpass", "virustotal", "scan"] }
+crack-osint = { git = "https://github.com/cycle-five/crack-osint", tag = "v0.2.0", optional = true, features = ["checkpass", "virustotal", "scan"] }
 crack-bf = { git = "https://github.com/cycle-five/crack-bf", tag = "v0.1.1", optional = true }
 crack-testing = { path = "../crack-testing", optional = true }
 crack-common = { path = "../crack-common" }
@@ -103,7 +103,7 @@ symphonia = { workspace = true }
 [dependencies.rusty_ytdl]
 version = "0.7.4"
 default-features = false
-features = ["live", "rustls-tls", "search", "blocking", "ffmpeg"]
+features = ["live", "rustls", "search", "blocking", "ffmpeg"]
 
 # 0.3 looks lyrics up on LRCLIB; Genius now answers scripted clients with a
 # 403 human check, so the old spotify-player copy finds nothing.
@@ -131,9 +131,6 @@ crack-music = { path = "../crack-music", features = ["test-support"] }
 crack-gp = { path = "../crack-gp", features = ["test-support"] }
 # Builds a Discord error response for the 50013/10003 mapping test.
 http = "1"
-# The reqwest serenity itself uses (the workspace one is 0.12); its error
-# responses can only be built from one of its `Response`s.
-reqwest13 = { package = "reqwest", version = "0.13", default-features = false }
 # `#[tokio::test(start_paused = true)]`: /gp's reveal pauses five seconds.
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
