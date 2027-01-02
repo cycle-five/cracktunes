@@ -10,6 +10,18 @@ checks both.
 
 ## Unreleased
 
+## v0.68.1 (2027-01-02)
+
+### Security
+
+- openmls 0.8.3, which encrypts voice, fixes three security bugs. In one, a rejected
+  message could block the later ones from the same sender; in another, bad data could
+  stop the program.
+
+### Internal
+
+- Seven dependencies updated, reqwest 0.13.6 among them.
+
 ## v0.68.0 (2027-01-02)
 
 ### Fixed
