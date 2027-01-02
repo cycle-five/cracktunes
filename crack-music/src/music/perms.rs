@@ -433,6 +433,15 @@ pub struct JoinPermit {
 }
 
 impl JoinPermit {
+    /// A permit no gate has issued, for tests of what comes after the gate.
+    #[cfg(test)]
+    pub(crate) fn ungated(guild_id: GuildId, channel_id: ChannelId) -> Self {
+        Self {
+            guild_id,
+            channel_id,
+        }
+    }
+
     /// The guild and channel this permit authorises.
     ///
     /// Consuming, because a permit authorises exactly one join: spending it is

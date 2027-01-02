@@ -10,6 +10,15 @@ checks both.
 
 ## Unreleased
 
+## v0.68.4 (2027-01-02)
+
+### Fixed
+
+- `/leave` followed at once by `/play` works. The bot could end up in the channel without
+  knowing it, and every `/play` after that failed too.
+- Two people can use `/play` at the same moment while the bot is in no call. The bot could
+  leave again right after it joined, and the songs stayed silent.
+
 ## v0.68.3 (2027-01-02)
 
 ### Security
