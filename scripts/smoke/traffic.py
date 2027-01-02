@@ -3,6 +3,7 @@ them from that recording instead of the internet.
 
 Not mitmproxy's own server replay: that cannot answer for a part of a file it
 recorded whole, and where a seek reads from may differ between versions."""
+import asyncio
 import os
 import re
 
@@ -55,8 +56,10 @@ def line(flow, what):
     out.write(f"{flow.request.method} {flow.request.host} {flow.request.path.split('?')[0]} {what}\n")
 
 
-def request(flow):
+async def request(flow):
     if "REPLAY" in os.environ:
+        if flow.request.host.endswith(".googlevideo.com"):
+            await asyncio.sleep(float(os.environ.get("SMOKE_SLOW", "0")))
         flow.response = answer(flow.request)
         if flow.response is None:
             line(flow, "NOT RECORDED")

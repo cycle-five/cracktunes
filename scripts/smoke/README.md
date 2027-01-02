@@ -11,6 +11,10 @@ scripts/smoke/smoke.sh live   ~/.cache/cargo-target/release/cracktunes my-change
 scripts/smoke/smoke.sh record ~/.cache/cargo-target/release/cracktunes v0.67.0    # make this the expected run
 ```
 
+`SMOKE_SLOW=4` before a replay holds back each answer from YouTube's file servers by
+four seconds, to see what the bot does when they are slow. Its differences are expected;
+look for `failed`.
+
 It ends with `SAME`, or a list of what changed. A change you meant to make is
 accepted by recording again.
 
