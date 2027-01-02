@@ -8,7 +8,7 @@ flag, and a person decides whether the code or the recording is at fault.
 
 **Goal now:** compare v0.67.0 (symphonia 0.6, reqwest 0.13) with v0.66.1.
 
-**Not goals:** GitHub Actions (not for now), judging whether the recorded
+**Not goals:** running on GitHub or gating anything there, judging whether the recorded
 behaviour is good, and every command.
 
 ## How

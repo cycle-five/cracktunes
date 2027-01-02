@@ -4,13 +4,12 @@
 #   smoke.sh record <bot binary> <name>   real internet; becomes the expected run
 #   smoke.sh replay <bot binary> <name>   the recorded internet; compared with it
 #   smoke.sh live   <bot binary> <name>   real internet; compared with it
-# Needs Microcord (MICROCORD_DIR), mitmproxy, pasta, socat, node, jq and ffmpeg.
+# Needs Microcord (MICROCORD_BIN), mitmproxy, pasta, socat, node, jq and ffmpeg.
 set -euo pipefail
 here=$(realpath "$(dirname "$0")"); repo=$(realpath "$here/../..")
 mode=$1 bot=$(realpath "$2") name=$3
 [[ $mode == record || $mode == replay || $mode == live ]] || { echo "unknown mode $mode" >&2; exit 2; }
 export SMOKE=${SMOKE_DIR:-$HOME/.local/share/cracktunes-smoke} HOST_UID=$UID
-microcord=${MICROCORD_DIR:-$HOME/projects/sunbird-tools/.tools/microcord}
 out=$SMOKE/runs/$name; work=$(mktemp -d); group=
 mkdir -p -m 700 "$SMOKE"; rm -rf "$out"; mkdir -p "$out"
 for f in short.mp3 song.mp4; do [[ -e $SMOKE/fixtures/$f ]] || { echo "missing $SMOKE/fixtures/$f" >&2; exit 2; }; done
@@ -21,7 +20,7 @@ finish() {
     sleep 2; pkill -TERM -g "$group" mitmdump || true
     sleep 2; pkill -KILL -g "$group" || true
   fi
-  "$microcord/local.sh" stop || true
+  "$here/microcord.sh" stop || true
   rm -rf "$work"
 }
 trap finish EXIT
@@ -37,7 +36,7 @@ if [[ ! -e $SMOKE/mitm/mitmproxy-ca.pem ]]; then
 fi
 grep -h ^nameserver /etc/resolv.conf /run/systemd/resolve/resolv.conf >"$work/resolv.host" 2>/dev/null || true
 
-DCB__VOICE__ENDPOINTS='["voice.discord.gg:443"]' DCB__CDN__PUBLIC_URL=https://cdn.discordapp.com "$microcord/local.sh" start >/dev/null
+DCB__VOICE__ENDPOINTS='["voice.discord.gg:443"]' DCB__CDN__PUBLIC_URL=https://cdn.discordapp.com "$here/microcord.sh" start >/dev/null
 node "$here/setup.mjs" "$work/setup.json"
 db="postgres://dcb@localhost/cracktunes?host=/tmp/dcb-$UID"
 createdb -h "/tmp/dcb-$UID" -U dcb cracktunes

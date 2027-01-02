@@ -18,8 +18,23 @@ look for `failed`.
 It ends with `SAME`, or a list of what changed. A change you meant to make is
 accepted by recording again.
 
-It needs Microcord, with our fix for uploads in slash commands (`MICROCORD_DIR`),
-mitmproxy, pasta, socat, node, jq, ffmpeg and numpy, and `short.mp3` and
-`song.mp4` in `~/.local/share/cracktunes-smoke/fixtures`. The recordings are kept
-beside them and never go in git: they hold the home IP address. It runs by hand
-only, not on GitHub.
+It runs by hand only. Nothing on GitHub runs it or waits for it.
+
+## What it needs
+
+- [Microcord](https://github.com/microcord/server), the fake Discord, built with the
+  three fixes below. `MICROCORD_BIN` is its binary, `dcb`.
+- mitmproxy, pasta, socat, PostgreSQL, node, jq, ffmpeg and numpy.
+- `short.mp3` and `song.mp4` in `~/.local/share/cracktunes-smoke/fixtures`.
+
+The recordings are kept beside the fixtures and never go in git: they hold the home
+IP address. On another computer, run `record` first.
+
+Microcord `54b3e04` needs these fixes for a bot that plays music. They are not copied
+here because Microcord is AGPL-3.0.
+
+1. Voice: before version 8, a binary message has no sequence number in front of its
+   opcode. Without this, encrypted voice never starts.
+2. Gateway: a bot gets `GUILD_CREATE` for each of its servers after `READY`.
+3. Interactions: an uploaded option carries the stored attachment's id, the same in the
+   option and in `resolved`. Without this, `/playfile` cannot find its file.
