@@ -778,13 +778,13 @@ pub(crate) async fn handle_button(
     };
     let who = Presser {
         guild: button.guild_id,
-        user: button.user.id,
-        is_bot: button.user.bot(),
-        member: button.member.as_deref(),
+        user: button.user().id,
+        is_bot: button.user().bot(),
+        member: button.member(),
         channel: button.channel_id,
         voice: button
             .guild_id
-            .and_then(|guild| voice_of(&ctx.cache, guild, button.user.id)),
+            .and_then(|guild| voice_of(&ctx.cache, guild, button.user().id)),
     };
     let bot_voice = match button.guild_id {
         Some(guild) => data.voices.of(guild).channel().await,
@@ -887,8 +887,8 @@ async fn submitted(
     music_access(
         data,
         guild,
-        modal.member.as_deref(),
-        modal.user.bot(),
+        modal.member(),
+        modal.user().bot(),
         modal.channel_id,
         ADD_COMMAND,
     )
@@ -897,9 +897,9 @@ async fn submitted(
     let connection = typed(&modal.data.components, CONNECTION_FIELD);
     let adder = Adder {
         guild,
-        user: modal.user.id,
+        user: modal.user().id,
         channel: modal.channel_id,
-        actor: Actor::button(modal.user.id, ADD_COMMAND),
+        actor: Actor::button(modal.user().id, ADD_COMMAND),
     };
     add_song(data, ctx, adder, at, &song, connection.as_deref()).await
 }

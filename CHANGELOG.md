@@ -10,6 +10,20 @@ checks both.
 
 ## Unreleased
 
+## v0.68.0 (2027-01-02)
+
+### Fixed
+
+- Since 2026-11-16 Discord hides the details of channels that CrackTunes cannot view.
+  The dashboard no longer offers them as `___hidden___` when you pick a voice channel
+  for rooms, and a room is not made in a category whose permissions are hidden.
+
+### Internal
+
+- serenity and poise are at their newest upstream versions. CrackTunes now needs Rust
+  1.100, and the Docker image builds with it.
+- serenity no longer uses `chrono`, and there is one websocket library in place of two.
+
 ## v0.67.1 (2027-01-01)
 
 ### Internal

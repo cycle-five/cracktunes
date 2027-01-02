@@ -26,7 +26,7 @@ use colored::Colorize;
 use crack_model::RoomRef;
 use crack_types::discord::{generic_channel_id, ToRef};
 use poise::serenity_prelude as serenity;
-use poise::serenity_prelude::{FullEvent, GenericChannelId, GuildId};
+use poise::serenity_prelude::{FullEvent, GenericChannelId, GuildCreateGuild, GuildId};
 use serde::{ser::SerializeStruct, Serialize};
 use serenity::User;
 
@@ -445,7 +445,7 @@ pub async fn handle_event(
             guild_settings,
             event_in,
             &(event_name, category),
-            category.base.guild_id,
+            category.guild_id(),
             &ctx,
             event_log,
             event_name
@@ -455,7 +455,7 @@ pub async fn handle_event(
             guild_settings,
             event_in,
             &(event_name, category),
-            category.base.guild_id,
+            category.guild_id(),
             &ctx,
             event_log,
             event_name
@@ -465,7 +465,7 @@ pub async fn handle_event(
             guild_settings,
             event_in,
             &(channel, messages),
-            channel.base.guild_id,
+            channel.guild_id(),
             &ctx,
             event_log,
             event_name
@@ -481,12 +481,7 @@ pub async fn handle_event(
             event_name
         ),
         FullEvent::ChannelUpdate { old, new } => {
-            let guild_id = new
-                .clone()
-                .base
-                .guild(&ctx.cache)
-                .map(|x| x.id)
-                .unwrap_or_default();
+            let guild_id = new.guild_id();
             log_event!(
                 log_unimplemented_event,
                 guild_settings,
@@ -532,6 +527,11 @@ pub async fn handle_event(
         },
         #[cfg(feature = "cache")]
         FullEvent::GuildCreate { guild, is_new } => {
+            // Down, or we were removed from it: only an id, and no name to store.
+            let GuildCreateGuild::Available(guild) = guild else {
+                tracing::info!("guild {} arrived unavailable", guild.id());
+                return Ok(());
+            };
             if is_new.unwrap_or(false) {
                 tracing::warn!("New Guild!!! {}", guild.name);
             }
@@ -1308,7 +1308,7 @@ mod tests {
 
     fn guild_created() -> poise::serenity_prelude::FullEvent {
         poise::serenity_prelude::FullEvent::GuildCreate {
-            guild: poise::serenity_prelude::Guild::default(),
+            guild: poise::serenity_prelude::GuildCreateGuild::Available(Default::default()),
             is_new: Some(true),
         }
     }
@@ -1375,7 +1375,7 @@ mod tests {
         let mut settings = GuildSettings::new(GuildId::new(123).to_ref(), None, None);
         settings.set_all_log_channel(GenericChannelId::new(123).to_ref());
         let event = poise::serenity_prelude::FullEvent::GuildCreate {
-            guild: poise::serenity_prelude::Guild::default(),
+            guild: poise::serenity_prelude::GuildCreateGuild::Available(Default::default()),
             is_new: Some(true),
         };
         assert_eq!(

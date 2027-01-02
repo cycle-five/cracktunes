@@ -128,6 +128,9 @@ pub struct ExistingChannel {
 #[derive(Debug, Clone)]
 pub struct Channels {
     pub listed: HashMap<ChannelId, ExistingChannel>,
+    /// There, but Discord keeps their details from CrackTunes, which cannot view
+    /// them: a room among these has not been deleted.
+    pub hidden: HashSet<ChannelId>,
     pub read_at: Timestamp,
 }
 
@@ -140,6 +143,7 @@ impl Channels {
     fn gone(&self, ch: ChannelId) -> bool {
         let made = ch.created_at().unix_timestamp_millis();
         !self.listed.contains_key(&ch)
+            && !self.hidden.contains(&ch)
             && made <= self.read_at.unix_timestamp_millis() - UNLISTED_GRACE_MS
     }
 }
@@ -707,7 +711,7 @@ pub async fn reconcile(
         }
         match channels.listed.get(&ch) {
             None if channels.gone(ch) => drop_row(data, ch).await,
-            // Too new to tell: left for the next reconcile.
+            // Hidden, or too new to tell: left for the next reconcile.
             None => {},
             Some(channel) => {
                 data.rooms.insert(LiveRoom {
@@ -769,10 +773,10 @@ fn count_humans(
 /// The hub as `g` holds it. `None` when the hub is not there, or when its
 /// category is not: an unread category could be hiding an 18+ gate.
 fn hub_in(g: &Guild, hub: ChannelId) -> Option<Hub> {
-    let parent = g.channels.get(&hub)?.parent_id;
+    let parent = g.viewable_channels.get(&hub)?.parent_id;
     let category_overwrites = match parent {
         Some(category) => g
-            .channels
+            .viewable_channels
             .get(&category)?
             .permission_overwrites
             .iter()
@@ -788,7 +792,7 @@ fn hub_in(g: &Guild, hub: ChannelId) -> Option<Hub> {
 }
 
 fn existing_channels(g: &Guild) -> HashMap<ChannelId, ExistingChannel> {
-    g.channels
+    g.viewable_channels
         .iter()
         .map(|c| {
             let limit = c
@@ -1074,14 +1078,16 @@ async fn reconcile_with(data: &RoomsData, ctx: &Context, guild: GuildId, stored:
     let read = ctx.cache.guild(guild).map(|g| {
         (
             existing_channels(&g),
+            g.obfuscated_channels.iter().map(|c| c.id).collect(),
             settings.hub.and_then(|h| hub_in(&g, h)),
         )
     });
-    let Some((listed, hub)) = read else {
+    let Some((listed, hidden, hub)) = read else {
         return;
     };
     let channels = Channels {
         listed,
+        hidden,
         read_at: Timestamp::now(),
     };
     let sweep = Sweep::live(ctx);
@@ -1393,6 +1399,7 @@ mod tests {
             .collect();
         Channels {
             listed,
+            hidden: HashSet::new(),
             read_at: Timestamp::now(),
         }
     }
@@ -1410,6 +1417,7 @@ mod tests {
     fn none_listed_at_t() -> Channels {
         Channels {
             listed: HashMap::new(),
+            hidden: HashSet::new(),
             read_at: Timestamp::from_millis(T).unwrap(),
         }
     }
@@ -2381,6 +2389,7 @@ mod tests {
                     limit: 5,
                 },
             )]),
+            hidden: HashSet::new(),
             read_at: Timestamp::now(),
         };
         w.occupancy.set(ROOM, 1);
@@ -2546,17 +2555,18 @@ mod tests {
     // --- the glue's cache reads
 
     fn channel(id: ChannelId, parent: Option<ChannelId>) -> GuildChannel {
-        let mut c = GuildChannel::default();
-        c.id = id;
-        c.parent_id = parent;
-        c
+        GuildChannel {
+            id,
+            parent_id: parent,
+            ..GuildChannel::default()
+        }
     }
 
     #[test]
     fn a_hub_whose_category_is_not_cached_is_unknown() {
         let mut g = Guild::default();
         assert_eq!(hub_in(&g, HUB), None, "no hub");
-        g.channels.insert(channel(HUB, Some(CATEGORY)));
+        g.viewable_channels.insert(channel(HUB, Some(CATEGORY)));
         assert_eq!(
             hub_in(&g, HUB),
             None,
@@ -2565,11 +2575,12 @@ mod tests {
         let mut cat = channel(CATEGORY, None);
         cat.permission_overwrites =
             FixedArray::from_vec_trunc(gate().iter().map(StoredOverwrite::to_serenity).collect());
-        g.channels.insert(cat);
+        g.viewable_channels.insert(cat);
         assert_eq!(hub_in(&g, HUB), Some(hub()));
 
         // A hub outside any category has no category overwrites.
-        g.channels.insert(channel(ChannelId::new(302), None));
+        g.viewable_channels
+            .insert(channel(ChannelId::new(302), None));
         assert_eq!(
             hub_in(&g, ChannelId::new(302)),
             Some(Hub {
@@ -2580,14 +2591,52 @@ mod tests {
         );
     }
 
+    /// `ch` as Discord sends a channel that the bot cannot view.
+    fn hidden(ch: ChannelId, kind: u8) -> serenity::all::ObfuscatedChannel {
+        let sent = format!(
+            r#"{{"id": "{ch}", "type": {kind}, "guild_id": "{G}", "name": "___hidden___",
+                "flags": 131072, "position": 0, "parent_id": null, "permission_overwrites":
+                [{{"id": "{G}", "type": 0, "allow": "0", "deny": "1024"}}]}}"#
+        );
+        match serde_json::from_str(&sent).expect("a channel") {
+            serenity::all::MaybeObfuscated::Obfuscated(channel) => channel,
+            serenity::all::MaybeObfuscated::Viewable(_) => panic!("read as one we can view"),
+        }
+    }
+
+    #[test]
+    fn a_hub_whose_category_is_hidden_is_unknown() {
+        // Its overwrites are not the real ones: a room made from them would
+        // have the wrong permissions.
+        let mut g = Guild::default();
+        g.viewable_channels.insert(channel(HUB, Some(CATEGORY)));
+        g.obfuscated_channels.insert(hidden(CATEGORY, 4));
+        assert_eq!(hub_in(&g, HUB), None);
+    }
+
+    #[tokio::test]
+    async fn reconcile_keeps_a_room_it_cannot_view() {
+        let w = World::new();
+        w.data.rooms.insert(live(ROOM, OWNER2));
+        let mut channels = existing(&[]);
+        channels.hidden.insert(ROOM);
+        w.reconcile(&facts(), vec![], &channels, &RoomSettings::off(G))
+            .await;
+        assert!(w.data.rooms.get(ROOM).is_some(), "hidden is not deleted");
+        assert!(
+            !w.data.rooms.timer_pending(ROOM),
+            "and not swept on a guess"
+        );
+    }
+
     #[test]
     fn existing_channels_reads_names_and_limits() {
         let mut g = Guild::default();
         let mut a = channel(ROOM, Some(CATEGORY));
         a.base.name = FixedString::from_str_trunc("Saucey's room");
         a.user_limit = NonMaxU16::new(5);
-        g.channels.insert(a);
-        g.channels.insert(channel(HUB, None));
+        g.viewable_channels.insert(a);
+        g.viewable_channels.insert(channel(HUB, None));
         let got = existing_channels(&g);
         assert_eq!(
             got.get(&ROOM),
@@ -2909,6 +2958,29 @@ mod tests {
             assert!(
                 w.data.rooms.get(young).is_none(),
                 "not loaded without its channel"
+            );
+            Ok(())
+        }
+
+        #[crack_test_macros::db_test(migrator = "MIGRATOR")]
+        #[cfg_attr(
+            not(feature = "db-tests"),
+            ignore = "needs a postgres at DATABASE_URL; enable the db-tests feature"
+        )]
+        async fn reconcile_keeps_the_row_of_a_room_it_cannot_view(
+            pool: PgPool,
+        ) -> sqlx::Result<()> {
+            insert_room(&pool, &stored(ROOM, JOINER)).await?;
+            let w = world(&pool, synced());
+            let rows = rooms_in(&pool, G).await?;
+            let mut channels = existing(&[]);
+            channels.hidden.insert(ROOM);
+            w.reconcile(&facts(), rows, &channels, &RoomSettings::off(G))
+                .await;
+            assert_eq!(rooms_in(&pool, G).await?, vec![stored(ROOM, JOINER)]);
+            assert!(
+                w.data.rooms.get(ROOM).is_none(),
+                "not loaded without its name and limit"
             );
             Ok(())
         }

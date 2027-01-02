@@ -53,7 +53,7 @@ impl ReplyHandleTrait for ReplyHandleWrapper {
                 .into_message()
                 .await
             {
-                Ok(x) => x.delete(&ctx, Some("bye")).await,
+                Ok(x) => x.delete(&ctx).await,
                 Err(_) => Ok(()),
             }
         })

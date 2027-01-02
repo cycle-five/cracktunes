@@ -193,7 +193,7 @@ async fn check_camera_status(
     ctx: Arc<SerenityContext>,
     guild_id: GuildId,
 ) -> (Vec<CamPollEvent>, String) {
-    let (voice_states, guild_name): (ExtractMap<UserId, VoiceState>, String) =
+    let (voice_states, guild_name): (ExtractMap<UserId, VoiceState, _>, String) =
         match guild_id.to_guild_cached(&ctx.cache.clone()) {
             Some(guild) => (guild.voice_states.clone(), guild.name.to_string()),
             None => {
@@ -225,7 +225,7 @@ async fn check_camera_status(
                 .await
             {
                 Ok(chan) => match chan {
-                    Channel::Guild(chan) => chan.base.name.to_string(),
+                    Channel::GuildViewable(chan) => chan.base.name.to_string(),
                     Channel::Private(chan) => chan.recipient.name.to_string(),
                     _ => UNKNOWN.to_string(),
                 },

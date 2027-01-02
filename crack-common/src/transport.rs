@@ -130,7 +130,7 @@ impl Transport for DiscordTransport {
         reason = "messaging is where sends are made"
     )]
     async fn delete(&self, channel: GenericChannelId, id: MessageId) -> Result<(), TransportError> {
-        Ok(channel.delete_message(&self.http, id, None).await?)
+        Ok(channel.delete_message(&self.http, id).await?)
     }
 
     #[expect(
@@ -163,7 +163,7 @@ impl Transport for DiscordTransport {
     fn last_message_id(&self, guild: GuildId, channel: GenericChannelId) -> Option<MessageId> {
         let guild = self.cache.guild(guild)?;
         let (channel_id, thread_id) = channel.split();
-        match guild.channels.get(&channel_id) {
+        match guild.viewable_channels.get(&channel_id) {
             Some(guild_channel) => guild_channel.base.last_message_id,
             None => guild
                 .threads

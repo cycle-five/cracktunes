@@ -928,8 +928,8 @@ pub async fn handle_gp_component(
                 .ok_or(CrackedError::NoDatabasePool)?;
             crate::db::gp_saved::save(
                 pool,
-                mci.user.id.get() as i64,
-                mci.user.name.to_string(),
+                mci.user().id.get() as i64,
+                mci.user().name.to_string(),
                 guild_id.get() as i64,
                 mci.channel_id.get() as i64,
                 &aux,
@@ -979,7 +979,7 @@ pub(super) fn gp_component_vc_check(
             .ok_or(CrackedError::NoGuildCached)?;
         guild
             .voice_states
-            .get(&mci.user.id)
+            .get(&mci.user().id)
             .and_then(|vs| vs.channel_id)
     };
     if user_vc != Some(game_vc) {
@@ -989,10 +989,10 @@ pub(super) fn gp_component_vc_check(
 }
 
 fn interaction_display_name(mci: &ComponentInteraction) -> String {
-    mci.member
+    mci.member()
         .as_ref()
         .map(|m| m.display_name().to_string())
-        .unwrap_or_else(|| mci.user.name.to_string())
+        .unwrap_or_else(|| mci.user().name.to_string())
 }
 
 /// The synchronous part of a guess.
@@ -1016,7 +1016,7 @@ fn gp_guess_outcome(
         guild_id,
         round_idx,
         track_idx,
-        mci.user.id,
+        mci.user().id,
         interaction_display_name(mci),
         guessed,
     )
@@ -1037,7 +1037,7 @@ fn gp_like_outcome(
         guild_id,
         round_idx,
         track_idx,
-        mci.user.id,
+        mci.user().id,
         interaction_display_name(mci),
     )
 }

@@ -428,16 +428,18 @@ fn stat_guess(
         return Err(gone);
     };
     // Read the cache before taking the game's lock.
-    let voice = guild
-        .to_guild_cached(&ctx.cache)
-        .and_then(|g| g.voice_states.get(&mci.user.id).and_then(|v| v.channel_id));
+    let voice = guild.to_guild_cached(&ctx.cache).and_then(|g| {
+        g.voice_states
+            .get(&mci.user().id)
+            .and_then(|v| v.channel_id)
+    });
     let present = voice.map_or_else(Vec::new, |vc| gp_voice_players(&ctx.cache, guild, vc));
     let mut game = data
         .gp_stat_games
         .get_mut(&guild)
         .filter(|game| game.id == id)
         .ok_or(gone)?;
-    game.guess(number, mci.user.id, voice, UserId::new(guessed), &present)
+    game.guess(number, mci.user().id, voice, UserId::new(guessed), &present)
 }
 
 fn guess_text(guess: StatGuess) -> &'static str {

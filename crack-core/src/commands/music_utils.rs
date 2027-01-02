@@ -245,7 +245,7 @@ pub async fn do_join(
         let guild = guild_id
             .to_guild_cached(ctx.cache())
             .ok_or(CrackedError::NoGuildCached)?;
-        let channel = guild.channels.get(&channel_id);
+        let channel = guild.viewable_channels.get(&channel_id);
         // A channel missing from the cache is ambiguous: either Discord
         // withheld it (the bot lacks VIEW_CHANNEL, and it omits those from
         // GUILD_CREATE) or it is not a channel in this guild at all --

@@ -72,10 +72,10 @@ pub async fn mute_others(
 }
 
 /// Mute all other users in a voice channel.
-pub async fn mute_others_internal(
+pub async fn mute_others_internal<S>(
     ctx: impl AsRef<serenity::Cache> + CacheHttp,
     guild_id: GuildId,
-    voice_states: ExtractMap<UserId, VoiceState>,
+    voice_states: ExtractMap<UserId, VoiceState, S>,
     user_id: UserId,
     voice_channel: ChannelId,
     mute: bool,

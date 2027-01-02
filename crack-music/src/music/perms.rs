@@ -340,7 +340,7 @@ pub fn resolve(
         text_channel,
         |cid| {
             guild
-                .channels
+                .viewable_channels
                 .get(&cid)
                 .map(|chan| guild.user_permissions_in(chan, bot))
         },
@@ -358,10 +358,10 @@ pub fn resolve(
     // to stay pinned by a test.
     let voice = classify_voice(
         guild.voice_states.get(&author).and_then(|vs| vs.channel_id),
-        |cid| guild.channels.get(&cid).is_some(),
+        |cid| guild.viewable_channels.get(&cid).is_some(),
         |cid| {
             guild
-                .channels
+                .viewable_channels
                 .get(&cid)
                 .map(|chan| guild.user_permissions_in(chan, bot))
                 .unwrap_or_else(Permissions::empty)
@@ -525,10 +525,10 @@ fn join_lookup(cache: &Cache, guild_id: GuildId, channel_id: ChannelId) -> JoinL
         // An under-reported bitset would refuse a join that works: see
         // [`roles_resolvable`].
         roles_resolvable(guild_id, &bot.roles, |r| guild.roles.get(&r).is_some()),
-        |cid| guild.channels.get(&cid).is_some(),
+        |cid| guild.viewable_channels.get(&cid).is_some(),
         |cid| {
             guild
-                .channels
+                .viewable_channels
                 .get(&cid)
                 .map(|chan| guild.user_permissions_in(chan, bot))
                 .unwrap_or_else(Permissions::empty)

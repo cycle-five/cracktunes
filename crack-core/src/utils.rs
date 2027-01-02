@@ -487,7 +487,6 @@ pub fn interaction_to_guild_id(interaction: &Interaction) -> Option<GuildId> {
         Interaction::Modal(int) => int.guild_id,
         Interaction::Autocomplete(int) => int.guild_id,
         Interaction::Ping(_) => None,
-        _ => None,
     }
 }
 

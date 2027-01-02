@@ -266,7 +266,7 @@ pub async fn handle_press(data: &Data, ctx: &serenity::all::Context, i: &Compone
         &press,
         &transport,
         i.guild_id,
-        i.user.id,
+        i.user().id,
         &i.data.custom_id,
     )
     .await;
@@ -366,7 +366,7 @@ pub async fn handle_submit(data: &Data, ctx: &serenity::all::Context, i: &ModalI
     if let Err(err) = press.acknowledge().await {
         tracing::warn!("economy: acknowledging a rename-back submit failed: {err:?}");
     }
-    let submitter = i.user.id;
+    let submitter = i.user().id;
     let (Some(action), Some(guild)) = (parse_modal_id(&i.data.custom_id), i.guild_id) else {
         tracing::warn!(
             "economy: submit with an unusable id {:?} from {submitter}",
@@ -392,7 +392,7 @@ pub async fn handle_submit(data: &Data, ctx: &serenity::all::Context, i: &ModalI
         Err(err) => return refuse_after(&press, member_fetch_refusal(&err.into())).await,
     };
     // The submitter as the interaction resolved them.
-    let buyer = match i.member.as_deref() {
+    let buyer = match i.member() {
         Some(m) => m.clone(),
         None => match guild.member(ctx, submitter).await {
             Ok(m) => m,

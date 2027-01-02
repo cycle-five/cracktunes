@@ -39,7 +39,7 @@ pub enum Request {
     /// A link whose host is exactly [`lyra::LYRA_HOST`], unparsed.
     Lyra(String),
     /// A file uploaded with the command.
-    Attachment(serenity::all::Attachment),
+    Attachment(Box<serenity::all::Attachment>),
     /// Any other link that has a host.
     OtherUrl(String),
     /// A Suno link. yt-dlp refuses the site on purpose, so it is never asked.
@@ -108,7 +108,7 @@ pub fn classify(input: &str, attachment: Option<serenity::all::Attachment>) -> R
                 "attachement file".blue(),
                 input.underline().blue()
             );
-            Request::Attachment(file)
+            Request::Attachment(Box::new(file))
         },
         Some(lyra::LYRA_HOST) => Request::Lyra(input.to_string()),
         Some("suno.com" | "www.suno.com") => Request::Suno,
@@ -201,7 +201,7 @@ pub async fn resolve(request: Request, limits: Limits) -> Result<ResolvedQuery, 
                 stands_in: false,
             })
         },
-        Request::Attachment(file) => Ok(plain(QueryType::File(file))),
+        Request::Attachment(file) => Ok(plain(QueryType::File(*file))),
         Request::Suno => Err(CrackedError::Other(SUNO_UNSUPPORTED).into()),
         Request::OtherUrl(raw) => {
             // 🔒 yt-dlp's generic extractor fetches whatever it is handed,
@@ -315,7 +315,7 @@ pub async fn resolve_one(request: Request) -> CrackedResult<QueryType> {
                 None => Err(CrackedError::Other(LYRA_UNSUPPORTED_KIND)),
             }
         },
-        Request::Attachment(file) => Ok(QueryType::File(file)),
+        Request::Attachment(file) => Ok(QueryType::File(*file)),
         Request::Suno => Err(CrackedError::Other(SUNO_UNSUPPORTED)),
     }
 }

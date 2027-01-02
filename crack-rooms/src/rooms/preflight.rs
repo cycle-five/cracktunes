@@ -99,12 +99,12 @@ pub fn for_guild(cache: &Cache, guild: GuildId, hub: ChannelId) -> Option<Vec<Fi
     if !roles_resolvable(guild, &bot.roles, |r| g.roles.get(&r).is_some()) {
         return None;
     }
-    let hub_chan = g.channels.get(&hub)?;
+    let hub_chan = g.viewable_channels.get(&hub)?;
     let bot_in_hub = g.user_permissions_in(hub_chan, bot);
     let category = hub_chan.parent_id;
     let (bot_in_category, category_overwrites) = match category {
         Some(cid) => {
-            let cat = g.channels.get(&cid)?;
+            let cat = g.viewable_channels.get(&cid)?;
             (
                 g.user_permissions_in(cat, bot),
                 cat.permission_overwrites

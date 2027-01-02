@@ -43,7 +43,9 @@ use crack_core::{
 };
 use crack_model::{CommunityRef, UserRef};
 use crack_types::discord::{guild_id, user_id, ToRef};
-use serenity::all::{Cache, ChannelId, ChannelType, GuildId, Http, Permissions, RoleId, UserId};
+use serenity::all::{
+    Cache, ChannelId, ChannelType, Guild, GuildId, Http, Permissions, RoleId, UserId,
+};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -88,22 +90,7 @@ impl LiveBackend {
             .deps
             .cache
             .guild(g)
-            .map(|guild| {
-                let mut voice: Vec<_> = guild
-                    .channels
-                    .iter()
-                    .filter(|c| c.base.kind == ChannelType::Voice)
-                    .map(|c| (c.position, c.id, c.base.name.to_string()))
-                    .collect();
-                voice.sort();
-                voice
-                    .into_iter()
-                    .map(|(_, id, name)| ChannelOption {
-                        id: id.to_string(),
-                        name,
-                    })
-                    .collect()
-            })
+            .map(|guild| voice_channel_options(&guild))
             .unwrap_or_default();
         let findings = hub
             .and_then(|h| preflight::for_guild(&self.deps.cache, g, h))
@@ -112,7 +99,12 @@ impl LiveBackend {
                     self.deps
                         .cache
                         .guild(g)
-                        .and_then(|guild| guild.channels.get(&c).map(|ch| ch.base.name.to_string()))
+                        .and_then(|guild| {
+                            guild
+                                .viewable_channels
+                                .get(&c)
+                                .map(|ch| ch.base.name.to_string())
+                        })
                         .unwrap_or_else(|| format!("channel {c}"))
                 };
                 found
@@ -129,7 +121,7 @@ impl LiveBackend {
         let n: u64 = raw.parse().ok().filter(|n| *n != 0 && *n != u64::MAX)?;
         let id = ChannelId::new(n);
         let guild = self.deps.cache.guild(g)?;
-        (guild.channels.get(&id)?.base.kind == ChannelType::Voice).then_some(id)
+        (guild.viewable_channels.get(&id)?.base.kind == ChannelType::Voice).then_some(id)
     }
 
     /// `raw` as a text channel of `g` in the cache; ids serenity cannot hold
@@ -138,7 +130,7 @@ impl LiveBackend {
         let n: u64 = raw.parse().ok().filter(|n| *n != 0 && *n != u64::MAX)?;
         let id = ChannelId::new(n);
         let guild = self.deps.cache.guild(g)?;
-        (guild.channels.get(&id)?.base.kind == ChannelType::Text).then_some(id)
+        (guild.viewable_channels.get(&id)?.base.kind == ChannelType::Text).then_some(id)
     }
 
     fn member_name(&self, g: GuildId, u: UserId) -> Option<String> {
@@ -352,7 +344,7 @@ impl Backend for LiveBackend {
                 Some(guild) => (
                     guild.name.to_string(),
                     guild
-                        .channels
+                        .viewable_channels
                         .get(&channel)
                         .map(|c| c.base.name.to_string()),
                 ),
@@ -514,15 +506,18 @@ impl Backend for LiveBackend {
         let (mut text_channels, name) = match self.deps.cache.guild(g) {
             Some(guild) => {
                 let mut text: Vec<_> = guild
-                    .channels
+                    .viewable_channels
                     .iter()
                     .filter(|c| c.base.kind == ChannelType::Text)
                     .map(|c| (c.position, c.id, c.base.name.to_string()))
                     .collect();
                 text.sort();
-                let name = s
-                    .channel
-                    .and_then(|ch| guild.channels.get(&ch).map(|c| c.base.name.to_string()));
+                let name = s.channel.and_then(|ch| {
+                    guild
+                        .viewable_channels
+                        .get(&ch)
+                        .map(|c| c.base.name.to_string())
+                });
                 (text, name)
             },
             None => (Vec::new(), None),
@@ -531,7 +526,12 @@ impl Backend for LiveBackend {
             self.deps
                 .cache
                 .guild(g)
-                .and_then(|guild| guild.channels.get(&c).map(|ch| ch.base.name.to_string()))
+                .and_then(|guild| {
+                    guild
+                        .viewable_channels
+                        .get(&c)
+                        .map(|ch| ch.base.name.to_string())
+                })
                 .unwrap_or_else(|| format!("channel {c}"))
         };
         let findings = s
@@ -611,7 +611,7 @@ impl Backend for LiveBackend {
         };
         let options = |kind: ChannelType| {
             let mut v: Vec<_> = guild
-                .channels
+                .viewable_channels
                 .iter()
                 .filter(|c| c.base.kind == kind)
                 .map(|c| (c.position, c.id, c.base.name.to_string()))
@@ -628,7 +628,7 @@ impl Backend for LiveBackend {
         view.text_channels = options(ChannelType::Text);
         let name_of = |c: ChannelId| {
             guild
-                .channels
+                .viewable_channels
                 .get(&c)
                 .map(|ch| ch.base.name.to_string())
                 .unwrap_or_else(|| format!("channel {c}"))
@@ -789,9 +789,48 @@ async fn serve(env: WebEnv, deps: WebDeps) -> std::io::Result<()> {
     axum::serve(listener, routes::router(state)).await
 }
 
+/// The voice channels of `guild` that CrackTunes can view, in Discord's order.
+fn voice_channel_options(guild: &Guild) -> Vec<ChannelOption> {
+    let mut voice: Vec<_> = guild
+        .viewable_channels
+        .iter()
+        .filter(|c| c.base.kind == ChannelType::Voice)
+        .map(|c| (c.position, c.id, c.base.name.to_string()))
+        .collect();
+    voice.sort();
+    voice
+        .into_iter()
+        .map(|(_, id, name)| ChannelOption {
+            id: id.to_string(),
+            name,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn a_hidden_voice_channel_is_not_offered() {
+        use serenity::all::MaybeObfuscated;
+        // As Discord sends them: the second is one the bot cannot view.
+        let sent = r#"[
+            {"id": "10", "type": 2, "guild_id": "1", "name": "Lounge", "flags": 0},
+            {"id": "11", "type": 2, "guild_id": "1", "name": "___hidden___", "flags": 131072}
+        ]"#;
+        let mut guild = Guild::default();
+        for channel in serde_json::from_str::<Vec<MaybeObfuscated>>(sent).unwrap() {
+            match channel {
+                MaybeObfuscated::Viewable(c) => drop(guild.viewable_channels.insert(c)),
+                MaybeObfuscated::Obfuscated(c) => drop(guild.obfuscated_channels.insert(c)),
+            }
+        }
+        assert_eq!(guild.channels().count(), 2);
+        let offered = voice_channel_options(&guild);
+        let names: Vec<_> = offered.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["Lounge"]);
+    }
 
     #[test]
     fn a_guild_that_is_not_a_snowflake_reads_as_never_configured() {

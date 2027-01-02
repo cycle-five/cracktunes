@@ -6,15 +6,6 @@
 //! cycle.five
 
 #![expect(clippy::disallowed_methods, reason = "messaging arc: not migrated yet")]
-// Rust 1.100 reports an `Err(Infallible)` arm as unreachable code. poise's
-// prefix parser for a `#[rest]` `String` has one (`String`'s converter cannot
-// fail), and the lint lands on `#[poise::command]`, whose generated function
-// no attribute on the command can reach, so it is expected for the file.
-// Remove this when poise stops generating that arm; clippy will say so.
-#![expect(
-    unreachable_code,
-    reason = "poise::command generates an Err(Infallible) arm for a #[rest] String"
-)]
 //---------------------------------------------------
 
 use crate::commands::CrackedError;
@@ -24,6 +15,13 @@ use crate::utils::{create_paged_embed, send_reply_owned, PagedStyle};
 use crate::{require, Context, Data, Error};
 use ::serenity::all::{AutocompleteChoice, CreateAutocompleteResponse};
 use itertools::Itertools;
+
+/// The command or subcommand that `text` starts with.
+fn find_command<'a>(commands: &'a [crate::Command], text: &'a str) -> Option<&'a crate::Command> {
+    let mut path = Vec::new();
+    poise::find_command(commands, text, true, &mut path)?;
+    path.pop()
+}
 
 /// Optional configuration for how the help message from [`help()`] looks
 pub struct HelpConfiguration<'a> {
@@ -217,9 +215,8 @@ pub async fn command_func(ctx: Context<'_>, command: Option<&str>) -> Result<(),
         let n = cmd_str.find(' ').unwrap_or(cmd_str.len());
         let remainder = cmd_str.split_off(n);
 
-        let opt_find_cmd = poise::find_command(commands, &cmd_str, true, &mut Vec::new());
-        let command_obj = match opt_find_cmd {
-            Some((cmd, _, _)) => cmd,
+        let command_obj = match find_command(commands, &cmd_str) {
+            Some(cmd) => cmd,
             None => {
                 let msg = CrackedError::CommandNotFound(Cow::Owned(cmd_str.clone()));
                 let _ = send_reply_owned(ctx, msg.into(), true).await?;
@@ -232,25 +229,17 @@ pub async fn command_func(ctx: Context<'_>, command: Option<&str>) -> Result<(),
 
     if !remaining_args.is_empty() {
         //let mut command_obj_copy = command_obj.clone();
-        (command_obj, _, _) = require!(
-            poise::find_command(
-                &command_obj.subcommands,
-                &remaining_args,
-                true,
-                &mut Vec::new()
-            ),
-            {
-                let group_name = command_obj.name.clone();
-                let subcommand_name = remaining_args;
-                let msg = CrackedMessage::SubcommandNotFound {
-                    group: Cow::Owned(group_name.to_string().clone()),
-                    subcommand: Cow::Owned(subcommand_name.to_string().clone()),
-                };
+        command_obj = require!(find_command(&command_obj.subcommands, &remaining_args), {
+            let group_name = command_obj.name.clone();
+            let subcommand_name = remaining_args;
+            let msg = CrackedMessage::SubcommandNotFound {
+                group: Cow::Owned(group_name.to_string().clone()),
+                subcommand: Cow::Owned(subcommand_name.to_string().clone()),
+            };
 
-                let _ = send_reply_owned(ctx, msg, true).await?;
-                Ok(())
-            }
-        );
+            let _ = send_reply_owned(ctx, msg, true).await?;
+            Ok(())
+        });
     };
 
     if command_obj.owners_only && !framework_options.owners.contains(&ctx.author().id) {
@@ -392,9 +381,7 @@ async fn help_single_command(
     });
     // Then interpret command name as a normal command (possibly nested subcommand)
     if command.is_none() {
-        if let Some((c, _, _)) = poise::find_command(commands, command_name, true, &mut vec![]) {
-            command = Some(c);
-        }
+        command = find_command(commands, command_name);
     }
 
     let reply = if let Some(command) = command {

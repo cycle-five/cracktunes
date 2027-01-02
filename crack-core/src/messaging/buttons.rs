@@ -239,9 +239,9 @@ pub async fn handle(data: &Data, ctx: &serenity::all::Context, interaction: &Com
     };
     let who = Presser {
         guild: interaction.guild_id,
-        user: interaction.user.id,
-        is_bot: interaction.user.bot(),
-        member: interaction.member.as_deref(),
+        user: interaction.user().id,
+        is_bot: interaction.user().bot(),
+        member: interaction.member(),
         channel: interaction.channel_id,
     };
     let music = data.music_data();

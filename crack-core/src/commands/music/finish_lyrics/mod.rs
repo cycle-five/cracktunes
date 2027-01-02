@@ -620,7 +620,7 @@ pub(crate) async fn handle_button(
             &button.data.custom_id,
             button.guild_id,
             button.channel_id,
-            button.user.id,
+            button.user().id,
         )
         .ok_or("That round has closed.")?;
         let voice = guess.voice_channel(ctx);
@@ -665,7 +665,7 @@ pub(crate) async fn handle_modal(
             &modal.data.custom_id,
             modal.guild_id,
             modal.channel_id,
-            modal.user.id,
+            modal.user().id,
         )
         .filter(|guess| guess.choice.is_none())
         .ok_or("That round has closed.")?;

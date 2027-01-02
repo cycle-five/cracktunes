@@ -105,7 +105,7 @@ fn answer(
     generation: u64,
 ) -> CrackedResult<(GpCard, bool)> {
     let gp = data.gp_data();
-    let user = interaction.user.id;
+    let user = interaction.user().id;
     let card = match (action, &interaction.data.kind) {
         (WrongPromptAction::Prompt, ComponentInteractionDataKind::Button) => {
             WrongPromptCard::PrivatePrompt {
