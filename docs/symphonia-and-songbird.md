@@ -23,6 +23,10 @@ depend on symphonia, and our side of it is a few imports.
 `serenity-next` branch moved to 0.6. Our fork took that in for v0.67.0, and nothing in
 this workspace had to change but the version.
 
+🪤 symphonia 0.6.1 seeks WebM by jumping in the stream, even one that only goes forward,
+as YouTube's do here. Seeking in a YouTube song failed and ended it. Our songbird fork
+reads ahead instead (`Parsed::seek`, `f265e2ed`): keep that until symphonia fixes it.
+
 ## 🪤 The trap: do not "clean up" our direct dependency
 
 songbird re-exports symphonia, which suggests an obvious tidy-up: drop our direct

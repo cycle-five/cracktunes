@@ -6594,7 +6594,7 @@ dependencies = [
 [[package]]
 name = "songbird"
 version = "0.6.1"
-source = "git+https://github.com/CycleFive/songbird?branch=symphonia-0.6#43a32148ef41a29f06521322445b1135ff28b6ca"
+source = "git+https://github.com/CycleFive/songbird?branch=symphonia-0.6#f265e2eda7f443f1c731588d6bca711286cd1870"
 dependencies = [
  "aead 0.6.1",
  "aes-gcm 0.11.1",
