@@ -66,6 +66,8 @@ pub struct Voices {
     /// Guilds whose voice session is lent to another player (Lavalink): the
     /// call stays registered and joined, but its driver is disconnected.
     lent: Arc<dashmap::DashSet<GuildId>>,
+    /// One join at a time per guild; see [`Voice::join_turn`].
+    joining: Arc<dashmap::DashMap<GuildId, Arc<Mutex<()>>>>,
 }
 
 /// One guild's Discord voice session, as another player needs it to connect
@@ -122,6 +124,7 @@ impl Voices {
         Self {
             backing: Backing::Manager(Songbird::serenity_from_config(config)),
             lent: Arc::default(),
+            joining: Arc::default(),
         }
     }
 
@@ -241,6 +244,7 @@ impl Voices {
                 channel: Arc::new(std::sync::Mutex::new(channel)),
             },
             lent: Arc::default(),
+            joining: Arc::default(),
         }
     }
 
@@ -351,6 +355,16 @@ impl Voice {
             #[cfg(any(test, feature = "test-support"))]
             Backing::Offline { call, .. } => call.clone(),
         }
+    }
+
+    /// This guild's turn to join, held until the join has ended and a failed one
+    /// has been cleaned up. songbird starts a join that overlaps another by
+    /// leaving, and that leave ends the call for both.
+    ///
+    /// Not the call's lock: that one must stay free while the gateway answers.
+    async fn join_turn(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        let turn = self.voices.joining.entry(self.guild).or_default().clone();
+        turn.lock_owned().await
     }
 
     /// songbird's two join stages, run by hand so the bot can deafen in between.

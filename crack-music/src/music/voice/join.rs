@@ -23,6 +23,8 @@ use songbird::error::JoinError;
 pub async fn join_permitted(data: &MusicData, permit: JoinPermit) -> Result<Voice, JoinError> {
     let (guild_id, channel_id) = permit.into_parts();
     let voice = data.voices.of(guild_id);
+    // Held to the end, so that the cleanup below is over before the next join.
+    let _turn = voice.join_turn().await;
     let joined = voice.join_deafened(channel_id).await;
     match joined {
         Ok(()) => Ok(voice),
@@ -65,7 +67,11 @@ pub async fn join_permitted(data: &MusicData, permit: JoinPermit) -> Result<Voic
 
 #[cfg(test)]
 mod tests {
-    use crate::music::voice::voices_with_shard;
+    use super::join_permitted;
+    use crate::music::{
+        ops::test_support::test_music_data_on, perms::JoinPermit, voice::voices_with_shard,
+        MusicData,
+    };
     use futures::channel::mpsc::UnboundedReceiver;
     use serenity::all::{ChannelId, GuildId};
     use serenity::gateway::ShardRunnerMessage;
@@ -179,5 +185,51 @@ mod tests {
         .await
         .expect("the Call lock is held across stage 2");
         joining.abort();
+    }
+
+    /// Two people use `/play` at the same moment, and the bot is in no call.
+    #[tokio::test]
+    async fn a_second_join_waits_for_the_first() {
+        let (voices, mut rx) = voices_with_shard(Duration::from_millis(500)).await;
+        let data = test_music_data_on(voices);
+        let join = |data: MusicData| {
+            tokio::spawn(async move { join_permitted(&data, JoinPermit::ungated(G, C)).await })
+        };
+        let (first, second) = (join(data.clone()), join(data.clone()));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        // The first join's request and its deafen, and nothing of the second's.
+        // songbird starts an overlapping join by leaving, and that leave would
+        // end the call for both.
+        assert_eq!(
+            voice_updates(&mut rx),
+            vec![(Some(C), false), (Some(C), true)]
+        );
+
+        // Nothing answers, so the first gives up and cleans up. Only then does the
+        // second ask, and it gets its own full wait.
+        first.await.unwrap().expect_err("nothing answers offline");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            voice_updates(&mut rx),
+            vec![(None, true), (Some(C), false), (Some(C), true)]
+        );
+        second.await.unwrap().expect_err("nothing answers offline");
+    }
+
+    #[tokio::test]
+    async fn joins_in_two_servers_do_not_wait_for_each_other() {
+        let (voices, mut rx) = voices_with_shard(Duration::from_secs(10)).await;
+        let data = test_music_data_on(voices);
+        let other = tokio::spawn({
+            let data = data.clone();
+            async move { join_permitted(&data, JoinPermit::ungated(GuildId::new(8), C)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let ours =
+            tokio::spawn(async move { join_permitted(&data, JoinPermit::ungated(G, C)).await });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(voice_updates(&mut rx).len(), 2);
+        other.abort();
+        ours.abort();
     }
 }
