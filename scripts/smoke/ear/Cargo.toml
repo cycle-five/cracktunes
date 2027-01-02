@@ -1,0 +1,20 @@
+# The bot that listens in the smoke test. Outside the workspace, so that nothing
+# else builds it.
+[package]
+name = "smoke-ear"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+serenity = { git = "https://github.com/serenity-rs/serenity", branch = "next", default-features = false, features = ["cache", "gateway", "http", "model", "rustls_backend", "voice"] }
+songbird = { git = "https://github.com/CycleFive/songbird", rev = "61ca2767", default-features = false, features = ["driver", "gateway", "receive", "rustls", "serenity", "tungstenite"] }
+# So that voice trusts the certificate in SSL_CERT_FILE, as the bot does.
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["rustls-tls-native-roots"] }
+tokio = { version = "1", features = ["full"] }
+
+[profile.dev.package."*"]
+opt-level = 2
