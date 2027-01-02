@@ -10,6 +10,16 @@ checks both.
 
 ## Unreleased
 
+## v0.68.3 (2027-01-02)
+
+### Security
+
+- In an encrypted call, music waits until there is an encryption key. If there was none,
+  it used to go out without end-to-end encryption, and nothing said so.
+- catacombs 0.3, which signs people in to the dashboard, drops three libraries with known
+  flaws: `rsa` 0.9, `crypto-bigint` 0.5 and `libsqlite3-sys` 0.30. None was in use.
+  Nobody has to sign in again.
+
 ## v0.68.2 (2027-01-02)
 
 ### Security
