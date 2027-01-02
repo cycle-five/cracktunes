@@ -12,6 +12,12 @@ checks both.
 
 ## v0.67.0 (2027-01-01)
 
+### Fixed
+
+- `/seek` no longer says "The application did not respond" when the song takes more
+  than three seconds to move, as going back in a YouTube song can. The seek itself
+  did work.
+
 ### Internal
 
 - symphonia, which reads audio files and streams, is at 0.6, with songbird's own
