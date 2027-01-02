@@ -11,9 +11,7 @@ publish = false
 [dependencies]
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 serenity = { git = "https://github.com/serenity-rs/serenity", branch = "next", default-features = false, features = ["cache", "gateway", "http", "model", "rustls_backend", "voice"] }
-songbird = { git = "https://github.com/CycleFive/songbird", rev = "61ca2767", default-features = false, features = ["driver", "gateway", "receive", "rustls", "serenity", "tungstenite"] }
-# So that voice trusts the certificate in SSL_CERT_FILE, as the bot does.
-tokio-tungstenite = { version = "0.26", default-features = false, features = ["rustls-tls-native-roots"] }
+songbird = { git = "https://github.com/CycleFive/songbird", rev = "f265e2ed", default-features = false, features = ["driver", "gateway", "receive", "rustls", "serenity", "tungstenite"] }
 tokio = { version = "1", features = ["full"] }
 
 [profile.dev.package."*"]
